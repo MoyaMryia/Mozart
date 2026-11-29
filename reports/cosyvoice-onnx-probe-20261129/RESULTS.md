@@ -140,3 +140,21 @@ RTF 0.57——距 0.5 门限差 14%，未做 int8/调优，**方向确认可行*
 适配已发布 checkpoint 结构（官方脚本读 `gpt2_config`，Nano checkpoint 无），
 官方 ONNX 资产仓库未发布；导出后接 ort 流式 decode 即可全链达标。
 基准脚本 `cloud-asr/moss_stream_bench.py`（仓外工具），冒烟产物 `/tmp/moss-onnx/`。
+
+## 第六轮：耗时缺口定位（20261129 晚，canonical 停止口径）
+
+自研插桩基准（会话级计时，复制循环完整）在 CUDA EP 下：
+
+| 会话 | 调用次数 | 总耗时 | 单次 |
+| --- | --- | --- | --- |
+| frame（融合采样图） | 97 | 2.41-2.54 s | 24.9-26.2 ms |
+| decode（全局状态步进） | 96 | 1.81-1.84 s | 18.9-19.2 ms |
+| prefill | 1 | 0.20 s | 209 ms |
+| **python 及采样开销** | — | — | **0.06 s（排除）** |
+
+结论：每帧 = frame + decode 两会话 ≈ 44 ms → RTF 0.59-0.60（0.57 首测口径已复现；
+1.25-1.30 为测量污染——canonical 运行时 GPU 争用口径，已记教训）。
+
+已试无效：四图 fp16 转换（frame 26.2 / decode 18.9，无变化——瓶颈非 GEMM 精度）。
+遗留疑点：decode_step 19 ms 的算子级构成；16 个 Memcpy 节点（部分算子被迫留 CPU）；
+两图是否有冗余子图。已设 19:13 转交 astra 按 profiler 剖面收口。
