@@ -210,3 +210,21 @@ runtime 对 decode_step 的 KV 喂入协议（当前基准里 past 随帧增长�
 3. CUDA Graph 捕获协议：首帧捕获后输出才可用，基准需先预热；
 4. 预算口径：prefill 有效 ~213 帧 + 240 帧 < 800 容量，先以有限长度达成
    RTF ≤ 0.5 与图捕获，环形全长支持可作为第二阶段。
+
+## 第十轮：IOBinding + CUDA Graph 实破（20261129 19:20）
+
+1. CUDA Graph 重放期 `sess.run()` 返回**空输出**（ORT 已知行为）——必须
+   IOBinding：输入绑 CUDA OrtValue、输出绑显存缓冲，`copy_outputs_to_cpu()` 读回。
+   预热 3 次完成捕获后重放稳定。
+2. 融合帧图（local_fixed_sampled_frame，全静态 1572 节点）IOBinding + CUDA Graph：
+   单帧 **24.9 → 10.5 ms**（30 次 median 10.5 / min 10.4，重放输出形状正确）。
+3. 静态图端到端已先跑通（无图捕获）：116 帧（9.3 s 音频）RTF 0.66——
+   decode 32.2 ms（对 800 槽全量注意力，常量成本）、frame 18.3 ms、prefill 0.21 s；
+   滑窗裁剪协议（present 保留最新 800）+ 绝对位置（wpe/past_valid_lengths）自洽。
+
+### 剩余（交接）
+
+- decode 会话同法 IOBinding + CUDA Graph：32 组 KV 输入/输出绑定 + present
+  截断喂回（device-to-device），预计 19 → ~10 ms；
+- 全链预期 ~20 ms/帧 → **RTF ≈ 0.25**，远超 0.5 门限；
+- 数值对拍（静态 vs torch 同 seed）与 codec ONNX 导出为后续。
