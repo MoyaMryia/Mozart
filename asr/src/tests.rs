@@ -362,7 +362,7 @@ fn decoder_utterance_cap_is_fatal() {
     let shared = Arc::new(Shared::new("teststart".to_string()));
     let result = decoder::run_with(fake, ring, None, tx, shared, stop_flag());
     let message = result.unwrap_err();
-    assert!(message.contains("700"), "致命错误应带上限：{message}");
+    assert!(message.contains("1500"), "致命错误应带上限：{message}");
 }
 
 #[test]

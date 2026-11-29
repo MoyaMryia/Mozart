@@ -16,8 +16,14 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 句音频缓冲上限（帧）：700 帧 = 14 s，超过即进程退出（SPEC-05 兜底）。
-pub const MAX_UTTERANCE_FRAMES: usize = 700;
+/// 句音频缓冲上限（帧）：1500 帧 = 30 s，超过即进程退出（SPEC-05 兜底）。
+pub const MAX_UTTERANCE_FRAMES: usize = 1500;
+/// 软切起始帧（22 s）：超过后进入低谷 seek，等能量低谷切出（SPEC-05 步骤 4 软切）。
+const SOFT_CUT_START_FRAMES: usize = 1100;
+/// 低谷阈值系数：帧 RMS 低于「语音参考 RMS」的该比例视为换气/停顿低谷。
+const VALLEY_RATIO: f32 = 0.25;
+/// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
+const SPEECH_RMS_DECAY: f32 = 0.999;
 /// SIGTERM/空闲收尾喂入的静音样本数：0.3 s × 16 kHz。
 const TAIL_SILENCE_SAMPLES: usize = mozart_core::INPUT_SAMPLE_RATE as usize * 3 / 10;
 /// partial 最小发送间隔（沿用旧 0.1 s 节流）。
@@ -74,6 +80,8 @@ pub struct Decoder {
     pcm: Vec<f32>,
     start_pts: Option<u64>,
     end_pts: u64,
+    /// 语音参考 RMS（帧级慢速跟踪，用于低谷判定）。
+    speech_rms: f32,
     /// 已切出 final 的累计字符位置（get_result 是全连接累计文本）。
     cut_chars: usize,
     last_partial: String,
@@ -101,10 +109,11 @@ impl Decoder {
             last_partial: String::new(),
             last_partial_emit: Instant::now(),
             finals: 0,
+            speech_rms: 0.0,
         }
     }
 
-    /// 喂入一帧。首包开流（模型约束：须从连接首包喂数据）。超 700 帧返回致命错误。
+    /// 喂入一帧。首包开流（模型约束：须从连接首包喂数据）。超 1500 帧返回致命错误。
     pub fn feed(&mut self, frame: InputFrame) -> Result<(), String> {
         // packed 字段按值读取，避免非对齐引用。
         let pts = frame.meta.pts_ns;
@@ -119,17 +128,40 @@ impl Decoder {
         if self.pcm.is_empty() {
             self.start_pts = Some(pts);
         }
-        if self.pcm.len() / INPUT_SAMPLES >= MAX_UTTERANCE_FRAMES {
-            return Err(format!(
-                "句音频缓冲超过 {MAX_UTTERANCE_FRAMES} 帧（14 s）上限，进程退出"
-            ));
-        }
         self.pcm.extend_from_slice(&pcm);
         self.end_pts = pts + FRAME_NS;
         {
             let stream = self.stream.as_mut().expect("stream 已在首包创建");
             stream.accept_waveform(&pcm);
             stream.decode();
+        }
+        // 软切：句长超过起始帧后，等帧 RMS 跌入低谷（换气/停顿）即切出，
+        // 避免上限硬切落在语流中间（SPEC-05 步骤 4）。硬上限仍兜底。
+        let frame_rms = {
+            let sum = pcm.iter().map(|x| x * x).sum::<f32>();
+            (sum / pcm.len().max(1) as f32).sqrt()
+        };
+        if frame_rms > self.speech_rms {
+            self.speech_rms = frame_rms;
+        } else {
+            self.speech_rms *= SPEECH_RMS_DECAY;
+        }
+        let frames = self.pcm.len() / INPUT_SAMPLES;
+        if frames >= MAX_UTTERANCE_FRAMES {
+            return Err(format!(
+                "句音频缓冲超过 {MAX_UTTERANCE_FRAMES} 帧（30 s）上限，进程退出"
+            ));
+        }
+        if frames >= SOFT_CUT_START_FRAMES
+            && self.speech_rms > 0.0
+            && frame_rms < self.speech_rms * VALLEY_RATIO
+        {
+            self.cut_final();
+            self.stream.as_mut().expect("stream 存在").reset();
+            self.cut_chars = 0;
+            self.last_partial.clear();
+            self.speech_rms = 0.0;
+            return Ok(());
         }
         self.show_partial();
         if self.stream.as_ref().expect("stream 存在").is_endpoint() {

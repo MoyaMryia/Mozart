@@ -450,8 +450,8 @@ mod real {
     const FEATURE_DIM: i32 = 80;
     /// endpoint 阈值沿用旧 stt_service.py 默认（rule1/rule2/rule3，单位秒）。
     const RULE1_MIN_TRAILING_SILENCE: f32 = 1.2;
-    const RULE2_MIN_TRAILING_SILENCE: f32 = 0.6;
-    const RULE3_MIN_UTTERANCE_LENGTH: f32 = 12.0;
+    const RULE2_MIN_TRAILING_SILENCE: f32 = 1.0;
+    const RULE3_MIN_UTTERANCE_LENGTH: f32 = 24.0;
 
     fn cstring_path(path: &Path) -> Result<CString, String> {
         CString::new(path.as_os_str().as_bytes())
