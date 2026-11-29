@@ -158,3 +158,27 @@ RTF 0.57——距 0.5 门限差 14%，未做 int8/调优，**方向确认可行*
 已试无效：四图 fp16 转换（frame 26.2 / decode 18.9，无变化——瓶颈非 GEMM 精度）。
 遗留疑点：decode_step 19 ms 的算子级构成；16 个 Memcpy 节点（部分算子被迫留 CPU）；
 两图是否有冗余子图。已设 19:13 转交 astra 按 profiler 剖面收口。
+
+## 第七轮：根因确认——内核启动开销（20261129 18:50）
+
+算子普查 + 实验链：
+
+1. 两图合计 7800 节点（decode_step 2866 / frame 4949），全展开含海量
+   Shape/Unsqueeze/Cast/ConstantOfShape 形状记账小算子——每帧 ~7800 次
+   内核启动 × ~5 µs ≈ 44 ms，与实测逐帧成本完全吻合。**瓶颈 = 启动开销，
+   不是计算（fp16 无效的原因）**。
+2. CPU 回退算子已定位（verbose 日志）：`ConstantOfShape`×16、`Gather`、
+   `Reshape`、rotary `Slice`——即 16 组 Memcpy 警告的来源。
+3. onnxsim 常量折叠：节点数砍半（2866→1423、4949→2045），RTF 0.56 微降
+   （仍剩 ~3400 节点，非折叠部分依赖运行期动态形状）。
+4. CUDA Graph 开启失败：「all compute graph nodes have not been partitioned
+   to CUDAExecutionProvider」——CPU 回退算子阻断捕获。
+
+### 结论与路径
+
+启动开销的正解是**定长静态形状重导出 + CUDA Graph 捕获**：官方导出脚本本有
+`--sample-seq-len/--sample-past-len` 静态形状参数（trace 口径），配合固定容量
+KV 环形缓存协议（runtime 已有 `CodecStreamingDecodeSession` 同款范式）即可全
+CUDA 化 + 图捕获，预期单帧成本从 44 ms 降到 <10 ms（RTF < 0.3）。需确认官方
+runtime 对 decode_step 的 KV 喂入协议（当前基准里 past 随帧增长仍能跑通，说明
+导出图存在动态维度——静态重导出需同步调整 runtime 喂入）。
