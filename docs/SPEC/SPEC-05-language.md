@@ -89,6 +89,24 @@
 - [ ] TTS 合成与播放解耦消除句间空白（步骤 3）：已完成代码实现与主机验证——`tts/src/synth.rs` 拆分 `synth` 合成线程与常驻 `playback_loop` 播放线程（在 `std::thread::scope` 内独占 `FrameWriter`），引入容量为 `1` 的 `PrefetchSlot` 并在播放当前句的同时预合成下一句 PocketTTS LM 与解码阶段，`SEG_BUFFER` 调至 `32` 使预合成短句可完整解码；`tts/src/state.rs` 新增 `in_flight` 原子计数并统一 `SeqCst` 发布顺序，保证仅当合成、预合成槽与播放全部收敛后 `state` 才回落 `"idle"`，同时保持 `TTS_JOB_STOP` / `SIGTERM` 中止契约；弹性变速播放（`libmozart-tempo`）本步未启用，视板端积压实测决定。待验证勾选项：部署至 Jetson 运行 `tools/jetson-e2e.sh --language` 与连续播报实测，确认超过 `1.5 s` 的异常空白占比 `≤ 10%`、单次最大空白 `≤ 2.5 s`、`tts.skipped == 0`。（`tts/src/synth.rs`、`tts/src/state.rs`）
 - [ ] 双工断句与长句软切升级（步骤 4）：取消 `asr/src/decoder.rs` 句音频缓冲满 `700` 帧（`14 s`）直接退出重启的做法，改为连续说话超过 `8 s` 后借小换气或声音低谷安全软切并重置解码流；启用板端 `sherpa-onnx` 原生内置的 `Silero VAD v5` 将纯底噪挡在识别缓冲之外；在 `mozart-asr` 接入轻量端侧轮次结束模型 `Smart Turn v3`（约 `8 MB` INT8 ONNX），以短静音（约 `300 ms`）初判加未完结动态延展窗口替代固定 `rule2 = 0.6 s` 单阈值切句；外放双讲场景后续再衔接 `SPEC-02` 的回声消除（WebRTC AEC3）。验收：同音频 3 轮重放句数波动 `≤ 8%`、切分边界重合度 `≥ 85%`、短碎句率与句尾未完切率均 `≤ 15%`、超过 `15 s` 连续语音零重启零丢句、全栈剩余可用内存 `≥ 700 MiB`。（`asr/src/decoder.rs:20,122-140`、`asr/src/ffi.rs:440-442,472-475`）
 
+- [ ] **同传改造步骤 5（大拆建主线）：双工双向 + 同传状态机**
+  1. 目标语方向配置化：`bridge.target_language`（`en` 默认 / `zh`），替代 `is_target_language` 硬编码；配对 `[[bridge.models]]` 按 `prompt_profile` 供不同方向提示词；qc 层按目标语种分派规则（中文输出用汉字数/字符比规则，不再套英文字母规则）。
+  2. 流式 LLM 转正：`translate_with_timings` 插桩（已实现，env 门控）转为正式流式翻译通道；增量触发：ASR partial（带尾静音判定）先发增量译，final 到达后修订重播；字幕/播报记录词级到达时刻（tokens.jsonl 契约转正为 `bridge` 内建指标）。
+  3. 播报选路：按目标语种选 TTS 声音/引擎（PocketTTS 无中文，zh 方向接 CosyVoice2 ONNX，见步骤 7）。
+  - 验收：英文音频实时链首译词相对说话结束 `≤ 0.3 s`（增量触发口径）；修订后最终字幕与整句一次性翻译对拍语义一致；播报无碎片句逐条播放；qc 无语种误杀；`jetson-e2e.sh --language` 全过。
+  - 实测依据：双语流式 ASR 0% 碎句；Hy-MT 翻译首词 62–64 ms、35 词/s；SI 口径 median 0.82 s 全部耗在等 final；qc 100% 误杀中文输出（[language-si-probe-20261129](../../reports/language-si-probe-20261129/RESULTS.md)）。
+- [ ] **同传改造步骤 6：双语流式 ASR 上岗**
+  - 资产 `asr/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8，已入设备）；`ffi.rs` 硬编码非 int8 文件名改为优先 `*.int8.onnx` 回退原名单；canonical 配置切换双语模型并复测。
+  - 验收：英文样本实时链短碎句率 `≤ 15%`（zh 模型实测 22.4%）；中文样本对照 zh 模型不退化（短碎句、finals 量级、复核失败率）；`jetson-e2e.sh --language` 通过；内存增量 `≤ 300 MB`。
+- [ ] **同传改造步骤 7：CosyVoice2 全 ONNX 化移植（换 TTS）**
+  - PyTorch eager 路线板端判死（RTF 3.69、RSS 6.7 GB，20261129 冒烟实测）；唯一合规路径是全 ONNX + int8（符合“部署不依赖 PyTorch”平台约束）：LLM（Qwen2-0.5B）→ ONNX fp16/int8；flow 解码器官方 fp32 ONNX → fp16；hift → ONNX；speech_tokenizer 已 ONNX → int8；提示音色（campplus 嵌入 + prompt 语音 token）离线预计算缓存，运行时不驻留 tokenizer。
+  - `tts/` 新增引擎后端与 PocketTTS 并存可切换；Bi-Streaming 增量解码（文本流进 → 音频块出）对接步骤 5 的词级时间戳。
+  - 验收：板端 RTF `≤ 0.5`（流式合成口径）；进程 RSS `≤ 1.5 GB`；首包（含 LLM 首 token）`≤ 400 ms`；克隆音色 MOS 主观不低于 PocketTTS 英文基线；canonical 并发最坏口径零 OOM。
+  - 资产 `tts/CosyVoice2-0.5B`（4.16 GB 已入设备）；冒烟环境 `mozart-toolkit/cosy-env` + 仓库克隆保留作导出源。
+- [ ] **同传改造步骤 8：双向质检与术语表增强**
+  - qc 语种分派后补齐中文输出规则（汉字数下限、无英文字母不拒）；术语表在双向方向都注入（访谈场景“昇腾/海思/鲲鹏”等领域词）；ASR 听写错误（夕洋→夕阳）靠复核 + 术语表兜底，不改 qc。
+  - 验收：访谈样本 qc 误杀 `≤ 2%`（20261129 实测中→英 2%、英→中 100%）；领域词译名正确率抽查 ≥ 95%。
+
 ## 回归检查
 
 - 测试修正记录已移入 [archive/SPEC-05-language.md](archive/SPEC-05-language.md)「回归检查」节。

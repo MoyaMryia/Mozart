@@ -11,10 +11,12 @@ use crate::checks::ContextItem;
 use crate::http::{LlamaClient, TranslateRequest};
 use crate::preprocess::{self, Glossary};
 use crate::quality;
-use crate::state::{Queues, Shared, SpeechJob, TranslateJob};
+use crate::state::{unix_ms, Queues, Shared, SpeechJob, TranslateJob};
 use crate::subtitles::SubtitleStore;
 use mozart_core::config::LLM_CONTEXT_WINDOW_MAX;
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -127,7 +129,10 @@ fn process_job(
     let started = Instant::now();
     // 源文本身已是目标语（如多语种复核还原出的纯英文句）：直接落字幕并播报，不经中译英 LLM。
     let trimmed_source = text.trim();
-    if is_target_language(trimmed_source) {
+    // 目标语方向插桩：MOZART_BRIDGE_TARGET=zh 时英文原文也走 LLM（默认 en：纯英文直通）。
+    // 配套需要 [[bridge.models]] 用 custom 提示词配置 en→zh；正式双向能力由 SPEC-05 待办接管。
+    let target_zh = std::env::var_os("MOZART_BRIDGE_TARGET").is_some_and(|v| v == "zh");
+    if !target_zh && is_target_language(trimmed_source) {
         publish_and_enqueue(
             job,
             trimmed_source,
@@ -140,17 +145,41 @@ fn process_job(
         return Ok(());
     }
     let matched_glossary = glossary.match_terms(&text);
+    // 词级时间戳插桩：仅当 MOZART_BRIDGE_TOKEN_LOG 指向文件时启用流式请求。
+    let token_log_path = std::env::var_os("MOZART_BRIDGE_TOKEN_LOG").map(std::path::PathBuf::from);
     let mut retries = 0u32;
     let mut last_reason = String::new();
+    let mut word_times: Vec<(u64, String)> = Vec::new();
     let completion = loop {
+        let attempt_started_ms = unix_ms();
+        word_times.clear();
         let request = TranslateRequest {
             text: &text,
             context: context.make_contiguous(),
             glossary: &matched_glossary,
         };
-        match client.translate_with(&request, stop) {
+        let attempt = if token_log_path.is_some() {
+            client
+                .translate_with_timings(&request, stop)
+                .map(|(completion, timings)| {
+                    word_times = timings;
+                    completion
+                })
+        } else {
+            client.translate_with(&request, stop)
+        };
+        match attempt {
             Ok(completion) => {
                 stats.attempt_ok();
+                if let Some(path) = &token_log_path {
+                    append_token_log(
+                        path,
+                        &job.utterance_id,
+                        attempt_started_ms,
+                        &word_times,
+                        &completion.content,
+                    );
+                }
                 break Some(completion);
             }
             Err(reason) => {
@@ -241,6 +270,35 @@ fn process_job(
     )?;
     shared.resolve(DEGRADED_TRANSLATE_FAILED);
     Ok(())
+}
+
+/// 词级时间戳插桩落盘：一行一请求，时刻自该次请求起点毫秒计。
+/// 词时刻 + attempt_started_at_ms（Unix ms）可与 subtitles.jsonl 的
+/// audio_start_pts_ns / asr_emitted_at 关联出同传延迟。
+fn append_token_log(
+    path: &Path,
+    utterance_id: &str,
+    attempt_started_ms: u64,
+    word_times: &[(u64, String)],
+    content: &str,
+) {
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        eprintln!("mozart-bridge: token log 打开失败 {}，插桩数据丢失", path.display());
+        return;
+    };
+    let words: Vec<(u64, &str)> = word_times
+        .iter()
+        .map(|(ms, text)| (*ms, text.as_str()))
+        .collect();
+    let line = serde_json::json!({
+        "utterance_id": utterance_id,
+        "attempt_started_at_ms": attempt_started_ms,
+        "words": words,
+        "content": content,
+    });
+    if writeln!(file, "{line}").is_err() {
+        eprintln!("mozart-bridge: token log 写入失败 {}，插桩数据丢失", path.display());
+    }
 }
 
 #[cfg(test)]
