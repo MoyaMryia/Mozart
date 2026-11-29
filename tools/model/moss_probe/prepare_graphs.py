@@ -52,6 +52,7 @@ def convert(args):
                 and not v.name.removeprefix('local_').startswith(('past_', 'present_'))]
         model.convert_float_to_float16(keep_io_types=keep, use_symbolic_shape_infer=False,
                                        min_positive_val=5.96e-8, max_finite_val=65504)
+        model.topological_sort()
         dst = args.work / 'slim'
         dst.mkdir(exist_ok=True)
         data = Path(args.name).with_suffix('.data').name
@@ -59,6 +60,7 @@ def convert(args):
             raise FileExistsError(dst / data)
         onnx.save_model(model.model, dst / args.name, save_as_external_data=True, all_tensors_to_one_file=True,
                         location=data, size_threshold=1024)
+        onnx.checker.check_model(str(dst / args.name))
 
 
 if __name__ == '__main__':
