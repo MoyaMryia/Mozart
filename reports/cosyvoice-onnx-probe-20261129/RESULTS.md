@@ -87,3 +87,37 @@ c) fp16 autocast 反复 cast 的碎片分配（RSS 波动 5.8↔6.4 GB 与之相
 「带流式缓存的 flow 导出」命题撤销——flow 本身已按块常量成本设计；导出重点是
 encoder（带 conformer cache）+ estimator（静态形状）+ hift（带 cache），三者均
 为常规 ONNX 导出。RTF 门限 ≤ 0.5 是否可达取决于劣化源定位结果，暂不改门限。
+
+## 第四轮：路线切换——MOSS-TTS-Nano 探测（20261129 续）
+
+CosyVoice2 判死依据充分（RTF 劣化随流增长 + RSS 6.7 GB + 全 ONNX 化方向未定），
+切换目标为 MOSS-TTS-Nano（OpenMOSS，0.1B，48 kHz 双声道，20 语种含中文，
+Apache 2.0，官方流式，4 核 CPU 实时宣传口径）。设备已入：权重 238 MB +
+tokenizer 88 MB（`tts/MOSS-TTS-Nano/`），仓库克隆 `~/mozart-toolkit/MOSS-TTS-Nano`。
+
+### 探测结果（板端实测，voice_clone 模式，bria 15 s 参考）
+
+| 配置 | 墙钟（含载入） | 推理口径 RTF |
+| --- | --- | --- |
+| torch CPU fp32（4.4-5.4 s 音频） | 26-30 s | ~3.9-5.9 |
+| torch CUDA fp16（4.7 s 音频） | 26.1 s | ~3.4（去载入） |
+
+判断：torch 全文合成模式不实时；官方部署路径是 ONNX 流式运行时
+（`ort_cpu_runtime.py`，导出图即 `prefill`/`local_cached_step`/`decode_step`
+三段式真流式设计——TTS 半边导出已在本机成功）。
+
+### 阻塞点（精确）
+
+1. `OpenMOSS-Team/MOSS-TTS-Nano-100M-ONNX` 与 `MOSS-Audio-Tokenizer-Nano-ONNX`
+   两个 ONNX 资产仓库尚未公开发布（HF 404，auto-download 失败）。
+2. `onnx/export_moss_tts_browser_onnx.py` 读 `model.config.gpt2_config`
+   （n_embd/n_head/n_layer），而已发布 Nano tokenizer checkpoint（HF 与
+   ModelScope 两个版本均无此键）——导出脚本针对未发布的更新版 checkpoint。
+   TTS 半边导出与该脚本无此依赖，已成功。
+
+### 下一步
+
+适配导出脚本到已发布 Nano tokenizer 的真实结构（读
+`modeling_moss_audio_tokenizer.py` 的 causal transformer 实际参数来源），导出
+tokenizer ONNX 后即可用官方 ort 流式运行时压测（prefill/decode_step 口径），
+再决定 RTF/RSS 是否达标与 Rust 对接方式。CosyVoice2 资产与环境保留不删。

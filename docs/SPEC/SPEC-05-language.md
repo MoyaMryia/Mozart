@@ -105,12 +105,15 @@
   - canonical 切换实测后回退：双语模型 asr RSS `1.05 GB`（zh-14M `369 MB`），增量实测 `679 MB`，超出 `300 MB` 门限；叠加实时 RVC（rvc `971 MB`）与 llama-server（`1.99 GB`）后整机余量不足以支撑最坏并发口径，已回退 zh-14M 并恢复服务（回退后 available `3.06 GB`）。双语资产与 ffi int8 能力保留，重新上岗的前置：ASR 内存优化（如 int8 权重外置量化、特征缓冲收缩）或门限修订，见未验证项。
   - 未验证项：双语模型在 canonical 最坏并发口径（实时 RVC + 翻译播报同时运行）的稳定性。阻塞原因：内存增量实测超门限，已回退；解除条件：ASR 常驻内存压回增量 `≤ 300 MB` 后重新切换并复测。
   - 验收：英文样本实时链短碎句率 `≤ 15%`（zh 模型实测 22.4%）；中文样本对照 zh 模型不退化（短碎句、finals 量级、复核失败率）；`jetson-e2e.sh --language` 通过；内存增量 `≤ 300 MB`。
-- [ ] **同传改造步骤 7：CosyVoice2 全 ONNX 化移植（换 TTS）**
-  - PyTorch eager 路线板端判死（RTF 3.69、RSS 6.7 GB，20261129 冒烟实测）；唯一合规路径是全 ONNX + int8（符合“部署不依赖 PyTorch”平台约束）：LLM（Qwen2-0.5B）→ ONNX fp16/int8；flow 解码器官方 fp32 ONNX → fp16；hift → ONNX；speech_tokenizer 已 ONNX → int8；提示音色（campplus 嵌入 + prompt 语音 token）离线预计算缓存，运行时不驻留 tokenizer。
-  - `tts/` 新增引擎后端与 PocketTTS 并存可切换；Bi-Streaming 增量解码（文本流进 → 音频块出）对接步骤 5 的词级时间戳。
-  - 验收：板端 RTF `≤ 0.5`（流式合成口径）；进程 RSS `≤ 1.5 GB`；首包（含 LLM 首 token）`≤ 400 ms`；克隆音色 MOS 主观不低于 PocketTTS 英文基线；canonical 并发最坏口径零 OOM。
-  - 资产 `tts/CosyVoice2-0.5B`（4.16 GB 已入设备）；冒烟环境 `mozart-toolkit/cosy-env` + 仓库克隆保留作导出源。
-  - 前半段板测见[社区 Flow／HiFT ONNX 与 PyTorch FP16 LLM 混合压测](../../reports/cosyvoice-onnx-probe-20261129/RESULTS.md)。该 Flow 图没有流式缓存接口；前缀重算不作为步骤 7 验收。
+- [ ] **同传改造步骤 7：TTS 引擎换型——MOSS-TTS-Nano（取代 CosyVoice2 路线）**
+  - CosyVoice2 判死（20261129 实测）：PyTorch eager RTF 3.69/RSS 6.7 GB，流式随流劣化（RTF 2.8→9.3）；
+    社区混合 ONNX RTF 6.27（无流式缓存）；架构上 flow estimator 无跨块缓存，全 ONNX 化收益不确定。资产与环境保留备查。
+  - 新目标 MOSS-TTS-Nano（0.1B、48 kHz 双声道、20 语种、原生流式、Apache 2.0、零样本克隆；权重已入设备 `tts/MOSS-TTS-Nano/`）：
+    1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 `modeling_moss_audio_tokenizer.py` 实际结构适配导出脚本。
+    2. ort 流式运行时压测（prefill/decode_step 口径）：目标 CPU RTF `≤ 0.5`、RSS `≤ 800 MB`、首包 `≤ 400 ms`（12.5 Hz token 流 + RVQ16）。
+    3. 达标后 Rust `tts/` 新后端对接（onnxruntime），与 PocketTTS 并存可切换；克隆音色由 MOSS 直接出（bria 参考），或「普通音色 + RVC 变声」双方案择优。
+  - 验收：板端 CPU 实时流式 + RSS 预算 + canonical 最坏并发零 OOM；听感对比 PocketTTS。
+  - 实测依据：[cosyvoice-onnx-probe-20261129](../../reports/cosyvoice-onnx-probe-20261129/RESULTS.md) 第四轮。
 - [ ] **同传改造步骤 8：双向质检与术语表增强**
   - [x] 质检按目标语分派。英文规则不变；中文译文至少含一个汉字，沿用有效字符长度比上限，拦截复读、截断与源文阿拉伯数字缺失。数字核对接受等值汉字数字。
   - [ ] 术语表双向注入（访谈场景“昇腾/海思/鲲鹏”等领域词）；ASR 听写错误（夕洋→夕阳）靠复核 + 术语表兜底，不改质检。
