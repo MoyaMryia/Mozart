@@ -121,3 +121,22 @@ tokenizer 88 MB（`tts/MOSS-TTS-Nano/`），仓库克隆 `~/mozart-toolkit/MOSS-
 `modeling_moss_audio_tokenizer.py` 的 causal transformer 实际参数来源），导出
 tokenizer ONNX 后即可用官方 ort 流式运行时压测（prefill/decode_step 口径），
 再决定 RTF/RSS 是否达标与 Rust 对接方式。CosyVoice2 资产与环境保留不删。
+
+## 第五轮：MOSS-TTS-Nano ONNX 核心流式基准（20261129 续）
+
+自研基准脚本（复刻 ort_cpu_runtime.generate_audio_frames 循环，codec 会话桩替，
+帧率换算 RTF；900 字文本、伪造 prompt codes、sample_mode=fixed）：
+
+| 配置 | 帧数（音频） | 墙钟 | **TTS 核心 RTF** | 每帧均耗时 |
+| --- | --- | --- | --- | --- |
+| CPU EP，6 线程 | 95 帧（7.6 s） | 9.6 s | **1.26** | 101 ms |
+| **CUDA EP** | 96 帧（7.7 s） | 4.4 s | **0.57** | 46 ms |
+
+对照：CosyVoice2 全 torch 3.69 / 混合 ONNX 6.27。MOSS 官方导出图
+（prefill/decode_step/local_cached_step 三段式）在 CUDA EP 上首轮即达
+RTF 0.57——距 0.5 门限差 14%，未做 int8/调优，**方向确认可行**。
+
+工程余项（SPEC-05 步骤 7 子项 1）：codec（Audio-Tokenizer）ONNX 导出脚本
+适配已发布 checkpoint 结构（官方脚本读 `gpt2_config`，Nano checkpoint 无），
+官方 ONNX 资产仓库未发布；导出后接 ort 流式 decode 即可全链达标。
+基准脚本 `cloud-asr/moss_stream_bench.py`（仓外工具），冒烟产物 `/tmp/moss-onnx/`。
