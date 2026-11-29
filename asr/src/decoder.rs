@@ -36,8 +36,9 @@ const SMART_TURN_EVAL_INTERVAL: usize = 10;
 const SMART_TURN_SILENCE_FRAMES: usize = 15;
 /// 最小句长（帧）：短于此不判定。
 const SMART_TURN_MIN_FRAMES: usize = 100;
-/// 最大句长（帧）：40 s 硬上限，超限无论概率都切（避免连读挂死）。
-const SMART_TURN_FORCE_FRAMES: usize = 1000;
+/// 最大句长（帧）：20 s 硬上限，超限无论概率都切。zipformer 在超长 utterance
+/// 上解码退化（实测 118 s 段输出乱码），故上限须短于退化拐点。
+const SMART_TURN_FORCE_FRAMES: usize = 500;
 /// Smart Turn 输入窗（尾部 8 s）样本数。
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 /// 句末标点（中文句号/问号/叹号/分号与英文对应）。
