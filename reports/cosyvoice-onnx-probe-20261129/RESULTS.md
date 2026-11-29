@@ -182,3 +182,31 @@ KV 环形缓存协议（runtime 已有 `CodecStreamingDecodeSession` 同款范�
 CUDA 化 + 图捕获，预期单帧成本从 44 ms 降到 <10 ms（RTF < 0.3）。需确认官方
 runtime 对 decode_step 的 KV 喂入协议（当前基准里 past 随帧增长仍能跑通，说明
 导出图存在动态维度——静态重导出需同步调整 runtime 喂入）。
+
+## 第八轮：静态重导出达成，卡在 KV 容量协议（20261129 19:25）
+
+完成：
+1. `export_moss_tts_browser_onnx.py` 去掉 dynamic_axes（batch/seq/past 全定长），
+   `--sample-seq-len 400 --sample-past-len 800` 重导出至 `/tmp/moss-onnx/tts-static/`，
+   全图无动态维（代码确认）。
+2. onnxsim 折叠：decode_step 1974→861、frame 3368→1572、prefill 2050→856。
+3. 基准填充式喂入打通 prefill（[1,400,17] 填充 + attention_mask 置零）与帧生成。
+
+卡点（精确）：
+- decode 图输入 past 固定 `[1, 800, h, d]`，输出 present = `801`（trace 时
+  past+1 的形状固化）——下一步喂入 801 ≠ 800 即报错。
+- torch 原生流式没有此问题（KV 自然增长）；ONNX 静态图需要**环形缓存语义**
+  （present 截断到容量、past_valid_lengths 维护总数、注意力位置语义按环处理）。
+  torch 侧 `RingKVCache` 类已存在该语义，ONNX 导出未覆盖。
+- CUDA Graph 模式另有问题：捕获期首帧 run 返回的输出数量不足（zip 报错），
+  需捕获完成后再读输出（ORT 捕获协议），未及处理。
+
+### 下一步（交接 astra）
+
+1. 读 `RingKVCache` 与 `MossAudioTokenizerDecodeSession` 的环语义，确认 ONNX
+   decode 图 `past_valid_lengths` 对「容量内有效数 vs 总数」的确切约定；
+2. 两种可行方案择一：a) present 截断 `[:, -800:]` + 位置修正；b) 导出时把
+   trace 的 past 形状直接定为容量、图内实现环形索引（需改导出包装）；
+3. CUDA Graph 捕获协议：首帧捕获后输出才可用，基准需先预热；
+4. 预算口径：prefill 有效 ~213 帧 + 240 帧 < 800 容量，先以有限长度达成
+   RTF ≤ 0.5 与图捕获，环形全长支持可作为第二阶段。
