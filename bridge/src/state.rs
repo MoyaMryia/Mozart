@@ -154,6 +154,7 @@ impl SpeechGate {
 
 pub struct Shared {
     pub subtitles_path: PathBuf,
+    pub target_language: mozart_core::config::TargetLanguage,
     translate_enabled: AtomicBool,
     // 开关与一次非阻塞发送在同一把锁下串行。
     speech_generation: Mutex<SpeechGate>,
@@ -169,9 +170,19 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     pub fn new(switches: Switches, subtitles_path: PathBuf) -> Self {
+        Self::for_target(switches, subtitles_path, Default::default())
+    }
+
+    pub fn for_target(
+        switches: Switches,
+        subtitles_path: PathBuf,
+        target_language: mozart_core::config::TargetLanguage,
+    ) -> Self {
         Self {
             subtitles_path,
+            target_language,
             translate_enabled: AtomicBool::new(switches.translate_enabled),
             speech_generation: Mutex::new(SpeechGate {
                 active: switches

@@ -6,7 +6,7 @@
 //! 单请求总时限 REQUEST_TIMEOUT。
 
 use crate::checks::ContextItem;
-use mozart_core::config::{LlmModelConfig, PromptProfile};
+use mozart_core::config::{LlmModelConfig, PromptProfile, TargetLanguage};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -18,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// 翻译系统提示词（旧实现原文，subtitle_bridge.py SYSTEM_PROMPT）。
-pub const SYSTEM_PROMPT: &str = "Translate the Chinese utterance into English. \
-Return only the translation. Preserve names, years, numbers, negation and uncertainty exactly. \
+/// 双向翻译共用的忠实度要求。
+const TRANSLATION_RULES: &str = "Return only the translation. Preserve names, years, numbers, negation and uncertainty exactly. \
 Use Arabic numerals for years and large quantities. \
 Do not invent context, people, relationships or events. \
 Keep direct address as direct address, not a possession or a family relationship.";
@@ -39,6 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// 一次翻译请求的输入载荷：待译源文、历史上下文与命中的术语对。
 #[derive(Debug, Clone, Copy)]
 pub struct TranslateRequest<'a> {
+    pub target: TargetLanguage,
     pub text: &'a str,
     pub context: &'a [ContextItem],
     pub glossary: &'a [(String, String)],
@@ -48,6 +48,7 @@ impl<'a> TranslateRequest<'a> {
     #[cfg(test)]
     pub fn plain(text: &'a str) -> Self {
         Self {
+            target: TargetLanguage::En,
             text,
             context: &[],
             glossary: &[],
@@ -318,19 +319,23 @@ fn render_template(template: &str, text: &str, context: &str, glossary: &str) ->
     out
 }
 
-fn build_hymt_prompt(text: &str, context: &str, glossary: &str) -> String {
+fn build_hymt_prompt(target: TargetLanguage, text: &str, context: &str, glossary: &str) -> String {
+    let language = match target {
+        TargetLanguage::En => "英文",
+        TargetLanguage::Zh => "中文",
+    };
     match (context.is_empty(), glossary.is_empty()) {
         (true, true) => format!(
-            "将以下文本翻译为英文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+            "将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
         ),
         (true, false) => format!(
-            "参考下面的翻译：\n{glossary}\n将以下文本翻译为英文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+            "参考下面的翻译：\n{glossary}\n将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
         ),
         (false, true) => format!(
-            "{context}\n参考上面的信息，把下面的文本翻译为英文，注意不需要翻译上文，也不要额外解释：\n{text}"
+            "{context}\n参考上面的信息，把下面的文本翻译为{language}，注意不需要翻译上文，也不要额外解释：\n{text}"
         ),
         (false, false) => format!(
-            "{context}\n参考上面的信息，并参考下面的翻译：\n{glossary}\n把下面的文本翻译为英文，注意不需要翻译上文，也不要额外解释：\n{text}"
+            "{context}\n参考上面的信息，并参考下面的翻译：\n{glossary}\n把下面的文本翻译为{language}，注意不需要翻译上文，也不要额外解释：\n{text}"
         ),
     }
 }
@@ -346,11 +351,18 @@ fn build_messages<'a>(
                 .system_prompt
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(SYSTEM_PROMPT);
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    let direction = match req.target {
+                        TargetLanguage::En => "Translate the Chinese utterance into English.",
+                        TargetLanguage::Zh => "Translate the English utterance into Chinese.",
+                    };
+                    Cow::Owned(format!("{direction} {TRANSLATION_RULES}"))
+                });
             vec![
                 ChatMessage {
                     role: "system",
-                    content: Cow::Borrowed(system),
+                    content: system,
                 },
                 ChatMessage {
                     role: "user",
@@ -363,7 +375,7 @@ fn build_messages<'a>(
             let glossary = format_glossary_lines(req.glossary);
             vec![ChatMessage {
                 role: "user",
-                content: Cow::Owned(build_hymt_prompt(req.text, &context, &glossary)),
+                content: Cow::Owned(build_hymt_prompt(req.target, req.text, &context, &glossary)),
             }]
         }
         PromptProfile::Custom => {
@@ -838,6 +850,14 @@ mod tests {
             ("纠错".to_string(), "error correction".to_string()),
         ];
 
+        let reverse = TranslateRequest {
+            target: TargetLanguage::Zh,
+            ..TranslateRequest::plain("Good night.")
+        };
+        let zh = parse_request_body(build_request_for(&model, &reverse));
+        assert_eq!(zh["messages"][0]["content"],
+            "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\nGood night.");
+
         // 1. 纯单句：无 system，无 chat_template_kwargs。
         let plain = parse_request_body(build_request_for(&model, &TranslateRequest::plain("你好")));
         assert!(plain.get("chat_template_kwargs").is_none());
@@ -853,6 +873,7 @@ mod tests {
         let gloss_only = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "量子计算需要纠错",
                 context: &[],
                 glossary: &glossary,
@@ -870,6 +891,7 @@ mod tests {
         let ctx_only = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "接下来怎么办",
                 context: &context,
                 glossary: &[],
@@ -887,6 +909,7 @@ mod tests {
         let both = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "量子计算需要纠错",
                 context: &context,
                 glossary: &glossary,
@@ -922,6 +945,7 @@ mod tests {
         let value = parse_request_body(build_request_for(
             &with_sys,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "含{glossary}的术语",
                 context: &context,
                 glossary: &glossary,

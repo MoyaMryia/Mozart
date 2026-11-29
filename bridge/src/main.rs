@@ -83,9 +83,10 @@ fn run(cli: Cli) -> Result<(), String> {
             && std::env::var_os(mozart_core::speech::SUPERVISED_BRIDGE_BOOT_ENV).as_deref() != Some(std::ffi::OsStr::new("1")),
     };
 
-    let shared = Arc::new(Shared::new(
+    let shared = Arc::new(Shared::for_target(
         switches,
         config.bridge.subtitles_path.clone(),
+        config.bridge.target_language,
     ));
     // 容量已由配置校验保证 ≥ 1。
     let queues = Arc::new(Queues::new(

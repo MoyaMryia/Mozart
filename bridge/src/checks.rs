@@ -58,6 +58,7 @@ const SCALE_WORDS: [(&str, i64); 4] = [
 const MIN_TERM_RUN: usize = 3;
 /// 中文数量词全集（用于归一化的边界环视）。
 const NUMERALS: &str = "零〇一二两三四五六七八九十百千万亿";
+const HAN_DIGITS: &str = "零〇一二两三四五六七八九";
 
 fn english_small(word: &str) -> Option<i64> {
     SMALL_WORDS
@@ -641,6 +642,96 @@ fn decade(text: &str) -> String {
     })
 }
 
+fn quantity_scale(unit: &str) -> i64 {
+    match unit {
+        "万" => 10_000,
+        "亿" => 100_000_000,
+        "千" => 1_000,
+        "百" => 100,
+        "" => 1,
+        word => english_scale(word).expect("quantity unit"),
+    }
+}
+
+/// 用十进制移位换算单位，避免大整数与小数经过浮点舍入。
+fn canonical_quantity(digits: &str, unit: &str) -> String {
+    let digits = digits.replace(',', "");
+    let (whole, fraction) = digits.split_once('.').unwrap_or((&digits, ""));
+    let power = quantity_scale(unit).ilog10() as usize;
+    let (high, low) = fraction.split_at(power.min(fraction.len()));
+    let whole = format!("{whole}{high:0<power$}");
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    match low.trim_end_matches('0') {
+        "" => whole.to_string(),
+        low => format!("{whole}.{low}"),
+    }
+}
+
+fn arabic_quantity_counts(text: &str) -> Counter {
+    cached_re!(quantity, &format!(
+        r"([-−]?)([0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]+)?)([万亿千百]|\s+(?i:{})\b)?",
+        SCALE_WORDS.iter().map(|(word, _)| *word).collect::<Vec<_>>().join("|")
+    ));
+    // 中文译文中的全角数字、负号与小数点等价于半角写法。
+    let text: String = text.chars().map(|c| match c {
+        '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+        '－' => '-',
+        '．' => '.',
+        _ => c,
+    }).collect();
+    let mut counts = Counter::default();
+    for caps in quantity().captures_iter(text.as_str()).filter_map(Result::ok) {
+        let unit = caps.get(3).map_or("", |m| m.as_str().trim());
+        let mut value = canonical_quantity(&caps[2], &unit.to_ascii_lowercase());
+        let start = caps.get(0).expect("group 0").start();
+        // 两个数字间的连字符是范围或日期分隔符，不是负号。
+        if !caps[1].is_empty() && !text[..start].ends_with(|c: char| c.is_ascii_digit()) {
+            value.insert(0, '-');
+        }
+        counts.add(&value, 1);
+    }
+    counts
+}
+
+/// 英译中核对源文中的阿拉伯数字；按完整数值和次数比对，不做子串查找。
+pub fn missing_numbers_in_chinese(source: &str, translation: &str) -> Vec<String> {
+    let required = arabic_quantity_counts(source);
+    if required.entries.is_empty() {
+        return Vec::new();
+    }
+    // 源文的钟点拆成时、分核对，其他「点」按小数核对，例如三点五万。
+    cached_re!(clock_source, r"[0-9]:[0-9]");
+    cached_re!(clock_minutes, &format!(r"点([{NUMERALS}0-9]+)分"));
+    let signed = translation.replace("零下", "-").replace('负', "-");
+    let clock = if is_match(clock_source(), source) {
+        sub(clock_minutes(), &signed, |caps| format!(":{}分", &caps[1]))
+    } else {
+        signed
+    };
+    cached_re!(fraction, &format!(r"点([{HAN_DIGITS}]+)(?![{HAN_DIGITS}十])"));
+    let decimal = sub(fraction(), &clock, |caps| {
+        format!(".{}", chinese_digits(&caps[1]).expect("decimal digits"))
+    });
+    let normalized = sub(exact_composites_re(), &decimal, |caps| {
+        let raw = &caps[0];
+        chinese_digits(raw)
+            .or_else(|| crate::preprocess::eval_number(raw).map(|n| n.to_string()))
+            .unwrap_or_else(|| raw.to_string())
+    });
+    let actual = arabic_quantity_counts(&normalized);
+    required.iter()
+        .filter(|(n, count)| actual.get(n) < *count)
+        .map(|(n, _)| n.to_string())
+        .collect()
+}
+
+fn chinese_digits(text: &str) -> Option<String> {
+    text.chars()
+        .map(|c| digit(c).map(|n| char::from(b'0' + n as u8)))
+        .collect()
+}
+
 /// 源文必须保留的数字计数（含单位换算、逐字年份、口语年代、范围端点与口语省位）。
 pub fn required_number_counts(source: &str) -> Counter {
     let text = decade(&normalize_tail_amounts(&normalize_composites(source, true)));
@@ -656,14 +747,7 @@ pub fn required_number_counts(source: &str) -> Counter {
             continue;
         }
         if !unit_str.is_empty() {
-            let scale: f64 = match unit_str {
-                "万" => 10_000.0,
-                "亿" => 100_000_000.0,
-                "千" => 1_000.0,
-                "百" => 100.0,
-                _ => unreachable!("unit class"),
-            };
-            let value: f64 = digits.parse::<f64>().expect("digit string") * scale;
+            let value = digits.parse::<f64>().expect("digit string") * quantity_scale(unit_str) as f64;
             numbers.add(&amount_str(value), 1);
         } else {
             numbers.add(digits, 1);
@@ -933,6 +1017,34 @@ pub fn changed_loan_repayment(source: &str, translation: &str) -> bool {
     let has_repayment = is_match(&repayment, translation);
     let has_borrowing = is_match(&borrowing, translation);
     !has_repayment || (has_borrowing && !source.contains('借'))
+}
+
+// 统一表意文字及中文数字〇；假名、谚文不是汉字。
+const HAN: &str = r"[\p{Unified_Ideograph}〇]";
+cached_re!(han_re, HAN);
+cached_re!(other_letters_re, &format!(r"[\p{{Alphabetic}}--{HAN}]"));
+
+pub fn contains_han(text: &str) -> bool {
+    is_match(han_re(), text)
+}
+
+pub fn only_han_letters(text: &str) -> bool {
+    contains_han(text) && !is_match(other_letters_re(), text)
+}
+
+/// 中文没有空格词界，同时核对相邻及用标点分隔的重复片段。
+pub fn repeated_han_phrase(source: &str, text: &str) -> Result<bool, String> {
+    use crate::quality::MAX_CONSECUTIVE_WORD_REPEATS;
+    cached_re!(repetition, &format!(
+        r"({HAN}+?)(?:[\s\p{{P}}]*\1){{{}}}", MAX_CONSECUTIVE_WORD_REPEATS - 1
+    ));
+    // 与原文一致的逐位读号不是复读，例如 111 → 一一一。
+    cached_re!(spoken_id, &format!(r"[{HAN_DIGITS}]{{{MAX_CONSECUTIVE_WORD_REPEATS},}}"));
+    let normalized = sub(spoken_id(), text, |caps| {
+        let digits = chinese_digits(&caps[0]).expect("spoken digits");
+        if source.contains(&digits) { digits } else { caps[0].to_string() }
+    });
+    repetition().is_match(&normalized).map_err(|err| format!("Chinese repetition check: {err}"))
 }
 
 /// 译文残留中文（CJK 统一表意文字及扩展 A）。

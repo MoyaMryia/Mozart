@@ -451,7 +451,7 @@ pub fn normalize_numbers(text: &str) -> String {
 /// 支持百/千/万/亿后的单数字口语省位（如 两万七→27000、三千五→3500、两百五→250、一亿二→120000000），
 /// 含“零/〇”占位时不省位（如 两万零七→20007、一百零三→103）；
 /// 万/亿节前出现百/千省位（如 两千五万、两百五万）存在歧义，返回 None 保留原文。
-fn eval_number(run: &str) -> Option<u64> {
+pub(crate) fn eval_number(run: &str) -> Option<u64> {
     let mut total = 0u64;
     let mut section = 0u64;
     let mut current = 0u64;
@@ -790,17 +790,14 @@ mod tests {
             let normalized = normalize_numbers(&source);
             assert_eq!(normalized, format!("一共花了{digits}元"), "预处理：{source}");
             let en = format!("Spent {digits} yuan in total.");
-            assert!(
-                crate::quality::check(&source, &en, None, &[]).is_ok(),
-                "质检误拒：{source} -> {en}: {:?}",
-                crate::quality::check(&source, &en, None, &[])
-            );
+            let result = crate::quality::check(mozart_core::config::TargetLanguage::En, &source, &en, None, &[]);
+            assert!(result.is_ok(), "质检误拒：{source} -> {en}: {result:?}");
         }
         // 节前省位歧义「两千五万」不展开，也不被质检错判为必须包含 20050000。
         let ambiguous = "一共花了两千五万元";
         assert_eq!(normalize_numbers(ambiguous), ambiguous);
         assert!(crate::checks::required_numbers(ambiguous).is_empty());
-        assert!(crate::quality::check(ambiguous, "Spent a large amount of money.", None, &[]).is_ok());
+        assert!(crate::quality::check(mozart_core::config::TargetLanguage::En, ambiguous, "Spent a large amount of money.", None, &[]).is_ok());
     }
 
     #[test]

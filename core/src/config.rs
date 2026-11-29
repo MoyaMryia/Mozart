@@ -657,6 +657,15 @@ impl LlmModelConfig {
     }
 }
 
+/// 字幕桥的翻译目标语言。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
 /// 字幕桥配置（语言链）：控制面、字幕落盘、翻译/播报开关与 llama-server 接入。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -669,6 +678,7 @@ pub struct BridgeConfig {
     pub corrections_path: Option<PathBuf>,
     /// 翻译术语表文件（JSON {"中文术语":"英文译名"}）；加载时展开 `~`。
     pub glossary_path: Option<PathBuf>,
+    pub target_language: TargetLanguage,
     /// 翻译开关的 TOML 基线。
     pub translate_enabled: bool,
     /// 播报开关的 TOML 基线。
@@ -694,6 +704,7 @@ impl Default for BridgeConfig {
             subtitles_path: PathBuf::from("~/.local/state/mozart/subtitles.jsonl"),
             corrections_path: None,
             glossary_path: None,
+            target_language: TargetLanguage::default(),
             translate_enabled: true,
             speech_enabled: false,
             llama_socket: "llama.sock".to_string(),
@@ -2915,6 +2926,23 @@ mod tests {
         assert_eq!(config.process.bridge_bin, PathBuf::from("mozart-bridge"));
         assert_eq!(config.process.llama_bin, PathBuf::from("llama-server"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn bridge_target_language_is_validated_at_load() {
+        assert_eq!(BridgeConfig::default().target_language, TargetLanguage::En);
+        let dir = temp_config_dir("target-language");
+        let path = dir.join("mozart.toml");
+        for (value, target) in [("en", TargetLanguage::En), ("zh", TargetLanguage::Zh)] {
+            std::fs::write(&path, format!("[bridge]\ntarget_language = '{value}'")).unwrap();
+            assert_eq!(Config::load_from(Some(&path)).unwrap().bridge.target_language, target);
+        }
+        std::fs::write(&path, "[bridge]\ntarget_language = 'fr'").unwrap();
+        let err = Config::load_from(Some(&path)).unwrap_err().to_string();
+        for expected in ["target_language", "fr", "`en`", "`zh`"] {
+            assert!(err.contains(expected), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

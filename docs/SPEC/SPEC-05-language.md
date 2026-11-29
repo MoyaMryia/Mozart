@@ -57,7 +57,7 @@
 
 - 翻译模型用 llama-server（llama.cpp 的 C++ 服务程序）独立进程，不链库进 Rust，以隔离崩溃域、解耦构建；模型与启动参数经 `[bridge]` 的 `llama_model_id` 与 `[[bridge.models]]` 统一配置（兼容旧单键 `llama_model`），由 `Config::active_llm_model` 同时供给 daemon 启动参数与 bridge 提示词策略。llama-server 由 daemon 监管，跟随 SPEC-04。（`core/src/config.rs`、`daemon/src/supervisor.rs`、`bridge/src/http.rs`）
 - 传输用 Unix socket（llama-server 的 --host 填 .sock 路径），协议沿用其原生 HTTP（OpenAI /v1/chat/completions）。这是系统唯一保留 HTTP 协议之处：不重写第三方推理服务，传输层仍统一 Unix socket。板端需确认 llama-server 支持 --host .sock，不支持则重建 llama.cpp 或暂退 TCP 本机回环。（板端确认仍未做，保留退路）
-- Rust 桥当 HTTP 客户端（经 Unix socket 连接），负责推理之外的全部编排：预处理（同音字纠正、术语表、数字归一化）、质检、失败重试（最多 2 次）、上下文管理、落字幕、投递。llama-server 只做中文→英文纯推理。（`bridge/src/http.rs`、`bridge/src/translate.rs`、`bridge/src/quality.rs`）
+- Rust 桥当 HTTP 客户端（经 Unix socket 连接），负责推理之外的全部编排：预处理（同音字纠正、术语表、数字归一化）、质检、失败重试（最多 2 次）、上下文管理、落字幕、投递。llama-server 只做翻译推理，目标语由 `[bridge].target_language` 指定。（`bridge/src/http.rs`、`bridge/src/translate.rs`、`bridge/src/quality.rs`）
 - 同音字纠错（显式表）：显式纠错表搬成 Rust，有行为测试。（`bridge/src/preprocess.rs:13-26`、`bridge/tests/process.rs:395-427`）
 - 同音字纠错（术语同音索引，拼音匹配、词频过滤）：术语表生成无声调拼音索引，识别文本中与术语同音、写法不同的 2–4 字中文片段换成术语写法；词频不低于 10 的真词不替换。拼音用 pinyin crate 逐字 plain 读音（与 pypinyin 同源，ü 归一化为 v），词频表内嵌 jieba 的 2–4 字高频子集。先显式表、后拼音索引，接入翻译预处理与字幕原文纠错。（`bridge/src/preprocess.rs`、`bridge/data/word_freq.txt`）
 - 第一版整句才翻译（未开复核在 `final` 触发，开启复核待 `refined` 触发）；提前断句（stable_clauses）与可选断句模型推迟到第一版之后，见 FUTURE。
@@ -90,7 +90,8 @@
 - [ ] 双工断句与长句软切升级（步骤 4）：取消 `asr/src/decoder.rs` 句音频缓冲满 `700` 帧（`14 s`）直接退出重启的做法，改为连续说话超过 `8 s` 后借小换气或声音低谷安全软切并重置解码流；启用板端 `sherpa-onnx` 原生内置的 `Silero VAD v5` 将纯底噪挡在识别缓冲之外；在 `mozart-asr` 接入轻量端侧轮次结束模型 `Smart Turn v3`（约 `8 MB` INT8 ONNX），以短静音（约 `300 ms`）初判加未完结动态延展窗口替代固定 `rule2 = 0.6 s` 单阈值切句；外放双讲场景后续再衔接 `SPEC-02` 的回声消除（WebRTC AEC3）。验收：同音频 3 轮重放句数波动 `≤ 8%`、切分边界重合度 `≥ 85%`、短碎句率与句尾未完切率均 `≤ 15%`、超过 `15 s` 连续语音零重启零丢句、全栈剩余可用内存 `≥ 700 MiB`。（`asr/src/decoder.rs:20,122-140`、`asr/src/ffi.rs:440-442,472-475`）
 
 - [ ] **同传改造步骤 5（大拆建主线）：双工双向 + 同传状态机**
-  1. 目标语方向配置化：`bridge.target_language`（`en` 默认 / `zh`），替代 `is_target_language` 硬编码；配对 `[[bridge.models]]` 按 `prompt_profile` 供不同方向提示词；qc 层按目标语种分派规则（中文输出用汉字数/字符比规则，不再套英文字母规则）。
+  1. [x] 目标语方向配置化：`bridge.target_language`（`en` 默认 / `zh`）控制原文直通、内置提示词和质检分派；自定义提示词仍由选中模型提供。
+     - 已完成：主机进程测试验证目标为 `zh` 时，英文原文请求模型并发布中文译文，中文原文直通。
   2. 流式 LLM 转正：`translate_with_timings` 插桩（已实现，env 门控）转为正式流式翻译通道；增量触发：ASR partial（带尾静音判定）先发增量译，final 到达后修订重播；字幕/播报记录词级到达时刻（tokens.jsonl 契约转正为 `bridge` 内建指标）。
   3. 播报选路：按目标语种选 TTS 声音/引擎（PocketTTS 无中文，zh 方向接 CosyVoice2 ONNX，见步骤 7）。
   - 验收：英文音频实时链首译词相对说话结束 `≤ 0.3 s`（增量触发口径）；修订后最终字幕与整句一次性翻译对拍语义一致；播报无碎片句逐条播放；qc 无语种误杀；`jetson-e2e.sh --language` 全过。
@@ -107,7 +108,8 @@
   - 验收：板端 RTF `≤ 0.5`（流式合成口径）；进程 RSS `≤ 1.5 GB`；首包（含 LLM 首 token）`≤ 400 ms`；克隆音色 MOS 主观不低于 PocketTTS 英文基线；canonical 并发最坏口径零 OOM。
   - 资产 `tts/CosyVoice2-0.5B`（4.16 GB 已入设备）；冒烟环境 `mozart-toolkit/cosy-env` + 仓库克隆保留作导出源。
 - [ ] **同传改造步骤 8：双向质检与术语表增强**
-  - qc 语种分派后补齐中文输出规则（汉字数下限、无英文字母不拒）；术语表在双向方向都注入（访谈场景“昇腾/海思/鲲鹏”等领域词）；ASR 听写错误（夕洋→夕阳）靠复核 + 术语表兜底，不改 qc。
+  - [x] 质检按目标语分派。英文规则不变；中文译文至少含一个汉字，沿用有效字符长度比上限，拦截复读、截断与源文阿拉伯数字缺失。数字核对接受等值汉字数字。
+  - [ ] 术语表双向注入（访谈场景“昇腾/海思/鲲鹏”等领域词）；ASR 听写错误（夕洋→夕阳）靠复核 + 术语表兜底，不改质检。
   - 验收：访谈样本 qc 误杀 `≤ 2%`（20261129 实测中→英 2%、英→中 100%）；领域词译名正确率抽查 ≥ 95%。
 
 ## 回归检查

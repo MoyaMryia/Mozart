@@ -13,7 +13,7 @@ use crate::preprocess::{self, Glossary};
 use crate::quality;
 use crate::state::{unix_ms, Queues, Shared, SpeechJob, TranslateJob};
 use crate::subtitles::SubtitleStore;
-use mozart_core::config::LLM_CONTEXT_WINDOW_MAX;
+use mozart_core::config::{TargetLanguage, LLM_CONTEXT_WINDOW_MAX};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
@@ -28,13 +28,13 @@ const RECV_POLL: Duration = Duration::from_millis(100);
 /// 降级原因：翻译重试耗尽（整句成功时解除；具体原因见最近失败原因字段）。
 pub const DEGRADED_TRANSLATE_FAILED: &str = "translation failed";
 
-/// 目标语（纯英文）判定：不含任何非 ASCII 字母（如中文/日文假名/韩文谚文/西里尔等）
-/// 且包含 ASCII 字母时直接放行，不经中译英 LLM。
-fn is_target_language(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic())
-        && text.chars().any(|c| c.is_ascii_alphabetic())
+/// 原文至少含一个目标文字，且不混入其他文字的字母。数字、空白和标点不影响直通。
+fn is_target_language(text: &str, target: TargetLanguage) -> bool {
+    match target {
+        TargetLanguage::En => text.chars().any(|c| c.is_ascii_alphabetic())
+            && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic()),
+        TargetLanguage::Zh => crate::checks::only_han_letters(text),
+    }
 }
 
 /// 翻译线程主循环：停止标志置位后退出，在途请求由客户端按停止标志放弃。
@@ -127,12 +127,13 @@ fn process_job(
     let text = preprocess::normalize_numbers(&job.text);
     let stats = shared.translate_stats();
     let started = Instant::now();
-    // 源文本身已是目标语（如多语种复核还原出的纯英文句）：直接落字幕并播报，不经中译英 LLM。
-    let trimmed_source = text.trim();
-    // 目标语方向插桩：MOZART_BRIDGE_TARGET=zh 时英文原文也走 LLM（默认 en：纯英文直通）。
-    // 配套需要 [[bridge.models]] 用 custom 提示词配置 en→zh；正式双向能力由 SPEC-05 待办接管。
-    let target_zh = std::env::var_os("MOZART_BRIDGE_TARGET").is_some_and(|v| v == "zh");
-    if !target_zh && is_target_language(trimmed_source) {
+    // 英文方向沿用数字归一化后的判定；中文直通保留原句中的汉字数字。
+    let target = shared.target_language;
+    let trimmed_source = match target {
+        TargetLanguage::En => text.trim(),
+        TargetLanguage::Zh => job.text.trim(),
+    };
+    if is_target_language(trimmed_source, target) {
         publish_and_enqueue(
             job,
             trimmed_source,
@@ -154,6 +155,7 @@ fn process_job(
         let attempt_started_ms = unix_ms();
         word_times.clear();
         let request = TranslateRequest {
+            target,
             text: &text,
             context: context.make_contiguous(),
             glossary: &matched_glossary,
@@ -212,6 +214,7 @@ fn process_job(
     }
     let mut final_content = completion.content.trim().to_string();
     let mut qc_result = quality::check(
+        target,
         &job.text,
         &final_content,
         completion.finish_reason.as_deref(),
@@ -222,6 +225,7 @@ fn process_job(
             stats.add_retry();
             // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常。
             let retry_request = TranslateRequest {
+                target,
                 text: &text,
                 context: &[],
                 glossary: &matched_glossary,
@@ -234,6 +238,7 @@ fn process_job(
                     }
                     final_content = retry_completion.content.trim().to_string();
                     qc_result = quality::check(
+                        target,
                         &job.text,
                         &final_content,
                         retry_completion.finish_reason.as_deref(),
@@ -841,6 +846,16 @@ mod tests {
     }
 
     #[test]
+    fn chinese_passthrough_requires_han_without_other_letters() {
+        for text in ["二十五", "天气：25 ℃。", "𠀀"] {
+            assert!(is_target_language(text, TargetLanguage::Zh), "{text}");
+        }
+        for text in ["hello", "今天 OK", "汉あ", "汉한", "汉Я", "123。"] {
+            assert!(!is_target_language(text, TargetLanguage::Zh), "{text}");
+        }
+    }
+
+    #[test]
     fn non_ascii_scripts_mixed_with_english_still_use_llm() {
         // 中文、日文假名、韩文谚文、西里尔字母夹杂 ASCII 均不得被误判为纯英文直通。
         for (idx, (source, reply)) in [
@@ -852,7 +867,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            assert!(!is_target_language(source), "不得直通：{source}");
+            assert!(!is_target_language(source, TargetLanguage::En), "不得直通：{source}");
             let fixture = Fixture::new(&format!("tr-mixed-{idx}"));
             let socket = fixture.dir.join("llama.sock");
             let mock = MockLlama::bind(&socket);

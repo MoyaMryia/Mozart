@@ -1257,6 +1257,41 @@ fn review_skipped_falls_back_to_online_final_once() {
 }
 
 #[test]
+fn chinese_target_translates_english_and_passes_through_chinese() {
+    let dir = run_dir("target-zh");
+    let asr = MockAsr::bind(&dir.join("asr-events.sock"));
+    let llama = MockLlama::bind(&dir.join("llama.sock"));
+    let (requests, server) = llama.spawn(vec![llama_ok("我买了十二本书。")]);
+    let mut child = spawn_bridge(&dir, "target_language = 'zh'\n");
+    let control = connect_control(&dir);
+    let conn = asr.accept();
+    conn.send_event(&event("final", "s", 1, "I bought 12 books."));
+    conn.send_event(&event("final", "s", 2, "一共十二本。"));
+    wait_until("两句中文译文发布", Duration::from_secs(5), || {
+        get_status(&control)["translated"] == 2
+    });
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let (_, body) = std::str::from_utf8(&requests[0]).unwrap().split_once("\r\n\r\n").unwrap();
+    let req: Value = serde_json::from_str(body).unwrap();
+    assert!(req["messages"][0]["content"].as_str().unwrap().contains("into Chinese"));
+    assert_eq!(req["messages"][1]["content"], "I bought 12 books.");
+    let lines = read_lines(&dir);
+    for (id, source, translation) in [
+        ("s:1", "I bought 12 books.", "我买了十二本书。"),
+        ("s:2", "一共十二本。", "一共十二本。"),
+    ] {
+        let line = lines.iter().find(|l| l["utterance_id"] == id && l["translation_status"] == "completed").unwrap();
+        assert_eq!(line["zh"], source);
+        assert_eq!(line["en"], translation);
+    }
+    sigterm(&child.0);
+    assert!(wait_exit(&mut child.0, Duration::from_secs(2)).success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hy_mt_profile_injects_glossary_context_and_passes_through_english() {
     let dir = run_dir("hymt-chain");
     let glossary = dir.join("glossary.json");

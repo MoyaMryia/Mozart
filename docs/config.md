@@ -212,6 +212,7 @@ path = "<资产根>/models/asr/<模型id>"
 | subtitles_path | path | ~/.local/state/mozart/subtitles.jsonl | — | S |
 | corrections_path | path | 空 | 可选显式纠错表；格式见下文 | S |
 | glossary_path | path | 空 | 可选翻译术语表；非空路径，格式见下文 | S |
+| target_language | enum | `en` | `en`（英文）或 `zh`（中文） | S |
 | translate_enabled | bool | true | — | R |
 | speech_enabled | bool | false | — | R |
 | llama_socket | string | llama.sock | 纯文件名 | S |
@@ -225,6 +226,8 @@ path = "<资产根>/models/asr/<模型id>"
 `corrections_path` 指向 JSON 对象文件，格式为 `{"原文":"改为"}`，键和值均为非空中文字符串。文件条目覆盖同键内置词条；未配置或文件不存在时使用内置表。非法内容使桥启动失败。路径加载时展开开头的 `~`。
 
 `glossary_path` 指向 JSON 对象文件，格式为 `{"中文术语":"英文译名"}`，键和值均为非空字符串。未配置或文件不存在时使用空表；非法内容使桥启动失败。中文键并入拼音同音纠错索引，命中词条作为翻译提示对注入支持术语的模型模板。路径加载时展开开头的 `~`。
+
+`target_language` 决定原文是否直通、内置翻译提示词的方向及译文质检规则。目标为 `zh` 时，含汉字且不含其他文字字母的原文直通，英文原文交给模型。自定义 `system_prompt` 或 `user_template` 须与目标语一致。字幕 JSONL 沿用原字段：`zh` 存原文，`en` 存译文。
 
 翻译模型解析与回退规则：
 
