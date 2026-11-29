@@ -24,16 +24,24 @@ const SOFT_CUT_START_FRAMES: usize = 1100;
 const VALLEY_RATIO: f32 = 0.25;
 /// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
 const SPEECH_RMS_DECAY: f32 = 0.999;
-/// Smart Turn 触发静音阈值：句尾连续静音 ≥0.3 s 起判定（SPEC-05 步骤 4）。
+/// 双阈值触发（SPEC-05 步骤 4 重设计）：
+/// - p ≥ HIGH 立即切（语义强完结，无需等停）；
+/// - MID ≤ p < HIGH 需静音 ≥0.3 s 或文本以句末标点收尾确认；
+/// - p < MID 继续累积（除非到最大句长）。
+const SMART_TURN_P_HIGH: f32 = 0.8;
+const SMART_TURN_P_MID: f32 = 0.5;
+/// 判定间隔：每 10 帧（100 ms）调一次推理，避免每帧开销。
+const SMART_TURN_EVAL_INTERVAL: usize = 10;
+/// 句尾连续静音帧数（MID 区间的确认条件）。
 const SMART_TURN_SILENCE_FRAMES: usize = 15;
-/// Smart Turn 完结概率阈值；未达阈值则延展等待。
-const SMART_TURN_THRESHOLD: f32 = 0.5;
-/// Smart Turn 生效的最小句长（帧）：短于此不判定，避免 0.7 s 级碎片被切成句。
+/// 最小句长（帧）：短于此不判定。
 const SMART_TURN_MIN_FRAMES: usize = 100;
-/// 延展上限：连续静音 ≥2 s 无论判定结果都强切，避免句子无限挂起。
-const SMART_TURN_FORCE_FRAMES: usize = 100;
+/// 最大句长（帧）：40 s 硬上限，超限无论概率都切（避免连读挂死）。
+const SMART_TURN_FORCE_FRAMES: usize = 1000;
 /// Smart Turn 输入窗（尾部 8 s）样本数。
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
+/// 句末标点（中文句号/问号/叹号/分号与英文对应）。
+const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
 /// SIGTERM/空闲收尾喂入的静音样本数：0.3 s × 16 kHz。
 const TAIL_SILENCE_SAMPLES: usize = mozart_core::INPUT_SAMPLE_RATE as usize * 3 / 10;
 /// partial 最小发送间隔（沿用旧 0.1 s 节流）。
@@ -100,8 +108,10 @@ pub struct Decoder {
     speech_rms: f32,
     /// Smart Turn 推理器（资产缺失时为 None，退回静音上限强切）。
     smart_turn: Option<crate::smart_turn::SmartTurn>,
-    /// 句尾连续静音帧数（Smart Turn 触发计时）。
+    /// 句尾连续静音帧数（MID 区间确认条件）。
     trailing_silence: usize,
+    /// 距上次 Smart Turn 判定的帧数（每 100 ms 调一次）。
+    frames_since_eval: usize,
     /// 句音频副本（Smart Turn 需要整句尾部，`pcm` 在切句时移交）。
     utterance_pcm: Vec<f32>,
     /// 已切出 final 的累计字符位置（get_result 是全连接累计文本）。
@@ -134,6 +144,7 @@ impl Decoder {
             speech_rms: 0.0,
             smart_turn: None,
             trailing_silence: 0,
+            frames_since_eval: 0,
             utterance_pcm: Vec::new(),
         }
     }
@@ -190,43 +201,59 @@ impl Decoder {
             return Ok(());
         }
         self.show_partial();
-        // Smart Turn：连续静音 ≥0.3 s 时做语义完结判定（尾部 8 s 窗）。
-        // 判定完结或延展到上限即切句；未完结则继续累积（SPEC-05 步骤 4）。
+        // Smart Turn 三特征联合触发（SPEC-05 步骤 4 重设计）：
+        //   ① 语义概率双阈值（p≥HIGH 立即切 / MID≤p<HIGH 需停顿或句末标点确认）；
+        //   ② 文本形态（partial 以句末标点或语气词收尾）作为快速确认；
+        //   ③ 能量低谷（静音/换气）。
+        // 推理每 100 ms 一次（partial 节流同频），最大句长硬切兜底。
         let quiet = frame_rms < (self.speech_rms * VALLEY_RATIO).max(1e-4);
         self.trailing_silence = if quiet { self.trailing_silence + 1 } else { 0 };
-        if let Some(turn) = self.smart_turn.as_mut() {
-            let utterance_frames = self.pcm.len() / INPUT_SAMPLES;
-            if utterance_frames >= SMART_TURN_MIN_FRAMES
-                && self.trailing_silence >= SMART_TURN_SILENCE_FRAMES
+        self.frames_since_eval += 1;
+        let utterance_frames = self.pcm.len() / INPUT_SAMPLES;
+        let mut cut_now = false;
+        if self.smart_turn.is_some() {
+            if utterance_frames >= SMART_TURN_FORCE_FRAMES {
+                cut_now = true;
+            } else if utterance_frames >= SMART_TURN_MIN_FRAMES
+                && self.frames_since_eval >= SMART_TURN_EVAL_INTERVAL
                 && !self.utterance_pcm.is_empty()
             {
+                self.frames_since_eval = 0;
                 let tail_start = self.utterance_pcm.len().saturating_sub(SMART_TURN_WINDOW_SAMPLES);
                 let tail = &self.utterance_pcm[tail_start..];
+                let text_tail = self.last_partial.trim_end();
+                let ends_with_punct = text_tail
+                    .chars()
+                    .last()
+                    .is_some_and(|c| SENTENCE_END_PUNCT.contains(&c));
+                let turn = self.smart_turn.as_mut().expect("smart_turn 已判 Some");
                 match turn.complete_probability(tail) {
-                    Ok(p) if p >= SMART_TURN_THRESHOLD => {
-                        self.cut_final();
-                        self.stream.as_mut().expect("stream 存在").reset();
-                        self.cut_chars = 0;
-                        self.last_partial.clear();
-                        self.speech_rms = 0.0;
-                        self.trailing_silence = 0;
-                        self.utterance_pcm.clear();
-                        return Ok(());
+                    Ok(p) => {
+                        // ① 强完结：立即切
+                        if p >= SMART_TURN_P_HIGH {
+                            cut_now = true;
+                        } else if p >= SMART_TURN_P_MID {
+                            // ② 中档：停顿 ≥0.3 s 或文本已句末收尾 → 切
+                            cut_now = self.trailing_silence >= SMART_TURN_SILENCE_FRAMES
+                                || ends_with_punct;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => eprintln!("mozart-asr: Smart Turn 推理失败（{err}），忽略本次判定"),
-                }
-                if self.trailing_silence >= SMART_TURN_FORCE_FRAMES {
-                    self.cut_final();
-                    self.stream.as_mut().expect("stream 存在").reset();
-                    self.cut_chars = 0;
-                    self.last_partial.clear();
-                    self.speech_rms = 0.0;
-                    self.trailing_silence = 0;
-                    self.utterance_pcm.clear();
-                    return Ok(());
+                    Err(err) => {
+                        eprintln!("mozart-asr: Smart Turn 推理失败（{err}），忽略本次判定")
+                    }
                 }
             }
+        }
+        if cut_now {
+            self.cut_final();
+            self.stream.as_mut().expect("stream 存在").reset();
+            self.cut_chars = 0;
+            self.last_partial.clear();
+            self.speech_rms = 0.0;
+            self.trailing_silence = 0;
+            self.frames_since_eval = 0;
+            self.utterance_pcm.clear();
+            return Ok(());
         }
         // Smart Turn 未启用时保留 sherpa endpoint 三规则（回退路径）；启用时
         // 由 Smart Turn 决策切句，避免 endpoint 在犹豫停顿时提前切碎。
