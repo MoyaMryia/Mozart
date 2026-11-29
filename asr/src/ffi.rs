@@ -425,9 +425,21 @@ mod sys {
     }
 }
 
+/// 流式 Zipformer 的各组件独立优先使用 int8 文件，缺失时沿用原文件名。
+#[cfg(any(has_sherpa, test))]
+pub(crate) fn zipformer_model_path(dir: &Path, component: &str) -> Result<std::path::PathBuf, String> {
+    let path = dir.join(format!("{component}-epoch-99-avg-1.onnx"));
+    let int8 = path.with_extension("int8.onnx");
+    match int8.try_exists() {
+        Ok(true) => Ok(int8),
+        Ok(false) => Ok(path),
+        Err(e) => Err(format!("检查模型文件失败：{}：{e}", int8.display())),
+    }
+}
+
 #[cfg(has_sherpa)]
 mod real {
-    use super::{sys, OfflineRecognizer, Recognizer, Stream};
+    use super::{sys, zipformer_model_path, OfflineRecognizer, Recognizer, Stream};
     use mozart_core::INPUT_SAMPLE_RATE;
     use std::ffi::{CStr, CString};
     use std::mem;
@@ -450,10 +462,9 @@ mod real {
         if model_dir.as_os_str().is_empty() {
             return Err("asr.model_dir 未配置，无法加载在线识别模型".to_string());
         }
-        // 模型文件名沿用旧 zipformer-zh-14M 目录布局。
-        let encoder = cstring_path(&model_dir.join("encoder-epoch-99-avg-1.onnx"))?;
-        let decoder = cstring_path(&model_dir.join("decoder-epoch-99-avg-1.onnx"))?;
-        let joiner = cstring_path(&model_dir.join("joiner-epoch-99-avg-1.onnx"))?;
+        let encoder = cstring_path(&zipformer_model_path(model_dir, "encoder")?)?;
+        let decoder = cstring_path(&zipformer_model_path(model_dir, "decoder")?)?;
+        let joiner = cstring_path(&zipformer_model_path(model_dir, "joiner")?)?;
         let tokens = cstring_path(&model_dir.join("tokens.txt"))?;
         let provider = CString::new("cpu").unwrap();
         let decoding = CString::new("greedy_search").unwrap();

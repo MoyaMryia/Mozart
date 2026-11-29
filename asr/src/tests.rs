@@ -40,6 +40,22 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn zipformer_prefers_int8_per_component() {
+    let dir = temp_dir("zipformer");
+    let encoder = dir.join("encoder-epoch-99-avg-1.int8.onnx");
+    let decoder = dir.join("decoder-epoch-99-avg-1.onnx");
+    let joiner = dir.join("joiner-epoch-99-avg-1.int8.onnx");
+    for path in [&encoder, &decoder, &joiner, &dir.join("encoder-epoch-99-avg-1.onnx")] {
+        std::fs::File::create(path).unwrap();
+    }
+
+    for (component, expected) in [("encoder", encoder), ("decoder", decoder), ("joiner", joiner)] {
+        assert_eq!(crate::ffi::zipformer_model_path(&dir, component).unwrap(), expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn frame(idx: u32) -> InputFrame {
     InputFrame {
         meta: FrameMeta {
