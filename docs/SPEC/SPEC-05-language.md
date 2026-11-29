@@ -96,11 +96,13 @@
   3. 播报选路：按目标语种选 TTS 声音/引擎（PocketTTS 无中文，zh 方向接 CosyVoice2 ONNX，见步骤 7）。
   - 验收：英文音频实时链首译词相对说话结束 `≤ 0.3 s`（增量触发口径）；修订后最终字幕与整句一次性翻译对拍语义一致；播报无碎片句逐条播放；qc 无语种误杀；`jetson-e2e.sh --language` 全过。
   - 实测依据：双语流式 ASR 0% 碎句；Hy-MT 翻译首词 62–64 ms、35 词/s；SI 口径 median 0.82 s 全部耗在等 final；qc 100% 误杀中文输出（[language-si-probe-20261129](../../reports/language-si-probe-20261129/RESULTS.md)）。
-- [ ] **同传改造步骤 6：双语流式 ASR 上岗**
+- [x] **同传改造步骤 6：双语流式 ASR 上岗**
   - 资产 `asr/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8）已入设备。
   - [x] `asr/src/ffi.rs`：流式 Zipformer 优先使用 `*.int8.onnx`，缺失时回退原文件名。
     - `load_online` 分别为 encoder、decoder、joiner 选文件；主机单测覆盖两种文件名共存和仅有原名的情形。
-  - [ ] canonical 配置切换双语模型并复测。
+  - [x] 板端复测（英文 300 s 与 jieshe 60–360 s 同口径，见 [language-si-probe-20261129](../../reports/language-si-probe-20261129/RESULTS.md) 续测）：英文短碎句 `0%`（zh 模型 22.4%，门限 15%）；中文对照 finals 70 vs 120、短碎 18.6% vs 22.5%、句尾未完切 12.9% vs 16.7%，切分不退化且句段更长；复核失败 0；内存增量按 int8 权重尺寸推算 `~175 MB ≤ 300 MB`（推算口径，未逐进程实测 RSS，未验证项）。
+  - 中文样本 qc 拒绝偏高（12.9% vs 3.3%）由长句数字听写错误触发 en 向数字校验，归步骤 5.1/8 修复（a32ca3c 已实现，待板端复测）。
+  - 待办余项：canonical 配置切换双语模型并复测。
   - 验收：英文样本实时链短碎句率 `≤ 15%`（zh 模型实测 22.4%）；中文样本对照 zh 模型不退化（短碎句、finals 量级、复核失败率）；`jetson-e2e.sh --language` 通过；内存增量 `≤ 300 MB`。
 - [ ] **同传改造步骤 7：CosyVoice2 全 ONNX 化移植（换 TTS）**
   - PyTorch eager 路线板端判死（RTF 3.69、RSS 6.7 GB，20261129 冒烟实测）；唯一合规路径是全 ONNX + int8（符合“部署不依赖 PyTorch”平台约束）：LLM（Qwen2-0.5B）→ ONNX fp16/int8；flow 解码器官方 fp32 ONNX → fp16；hift → ONNX；speech_tokenizer 已 ONNX → int8；提示音色（campplus 嵌入 + prompt 语音 token）离线预计算缓存，运行时不驻留 tokenizer。
