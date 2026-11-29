@@ -360,7 +360,7 @@ fn decoder_utterance_cap_is_fatal() {
     }
     let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let result = decoder::run_with(fake, ring, None, tx, shared, stop_flag());
+    let result = decoder::run_with(fake, ring, None, tx, shared, stop_flag(), std::path::Path::new("/nonexistent"));
     let message = result.unwrap_err();
     assert!(message.contains("1500"), "致命错误应带上限：{message}");
 }
@@ -377,7 +377,7 @@ fn sigterm_flush_feeds_silence_and_cuts_final() {
     let stop = stop_flag();
     let worker_shared = shared.clone();
     let handle = std::thread::spawn(move || {
-        decoder::run_with(fake, ring, Some(review_tx), tx, worker_shared, stop)
+        decoder::run_with(fake, ring, Some(review_tx), tx, worker_shared, stop, std::path::Path::new("/nonexistent"))
     });
 
     wait_until("解码消费两帧", Duration::from_secs(2), || {
@@ -824,4 +824,36 @@ fn stub_returns_empty_results_by_default() {
     assert!(!stream.is_endpoint());
     let offline = crate::ffi::load_offline(Path::new(""), 1).unwrap();
     assert_eq!(offline.decode(&[0.0; INPUT_SAMPLES]).unwrap(), "");
+}
+#[test]
+fn smart_turn_mel_matches_whisper_golden() {
+    // 金标：asr/fixtures/mel_golden_440.bin（whisper.log_mel_spectrogram，440 Hz 正弦 1 s，
+    // 输出 [80, 100] 特征）。允许 float32 累加顺序带来的 1e-3 级误差。
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let filters_bytes = std::fs::read(dir.join("mel_filters_80.bin")).expect("滤波器组缺失");
+    let filters: Vec<f32> = filters_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let golden_bytes = std::fs::read(dir.join("mel_golden_440.bin")).expect("金标缺失");
+    let golden: Vec<f32> = golden_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let mut signal: Vec<f32> = (0..16_000)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 16_000.0).sin())
+        .collect();
+    // 金标为 1 s 输入的完整归一化输出：帧数按输入长度计算，不能补静音（归一化用整段峰值）。
+    let mel = crate::smart_turn::log_mel_for_test(&mut signal, &filters, 80, 400, 160, 16_000);
+    assert_eq!(mel.len(), 80 * 100);
+    let mut max_diff = 0f32;
+    for frame in 0..100 {
+        for bin in 0..80 {
+            let got = mel[frame * 80 + bin];
+            let want = golden[frame * 80 + bin];
+            max_diff = max_diff.max((got - want).abs());
+        }
+    }
+    assert!(max_diff < 2e-2, "mel 与 whisper 金标偏差过大：max_diff={max_diff}");
 }

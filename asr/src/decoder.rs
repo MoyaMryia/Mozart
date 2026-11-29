@@ -24,6 +24,16 @@ const SOFT_CUT_START_FRAMES: usize = 1100;
 const VALLEY_RATIO: f32 = 0.25;
 /// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
 const SPEECH_RMS_DECAY: f32 = 0.999;
+/// Smart Turn 触发静音阈值：句尾连续静音 ≥0.3 s 起判定（SPEC-05 步骤 4）。
+const SMART_TURN_SILENCE_FRAMES: usize = 15;
+/// Smart Turn 完结概率阈值；未达阈值则延展等待。
+const SMART_TURN_THRESHOLD: f32 = 0.5;
+/// Smart Turn 生效的最小句长（帧）：短于此不判定，避免 0.7 s 级碎片被切成句。
+const SMART_TURN_MIN_FRAMES: usize = 100;
+/// 延展上限：连续静音 ≥2 s 无论判定结果都强切，避免句子无限挂起。
+const SMART_TURN_FORCE_FRAMES: usize = 100;
+/// Smart Turn 输入窗（尾部 8 s）样本数。
+const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 /// SIGTERM/空闲收尾喂入的静音样本数：0.3 s × 16 kHz。
 const TAIL_SILENCE_SAMPLES: usize = mozart_core::INPUT_SAMPLE_RATE as usize * 3 / 10;
 /// partial 最小发送间隔（沿用旧 0.1 s 节流）。
@@ -44,7 +54,7 @@ pub fn run(
     stop: &'static AtomicBool,
 ) -> Result<(), String> {
     let recognizer = ffi::load_online(&model_dir, threads)?;
-    run_with(recognizer, ring, review, events, shared, stop)
+    run_with(recognizer, ring, review, events, shared, stop, &model_dir)
 }
 
 /// 以给定识别器运行循环（测试注入假识别器）。
@@ -55,8 +65,14 @@ pub fn run_with(
     events: SyncSender<Event>,
     shared: Arc<Shared>,
     stop: &'static AtomicBool,
+    model_dir: &std::path::Path,
 ) -> Result<(), String> {
     let mut decoder = Decoder::new(recognizer, review, events, shared);
+    let turn_dir = crate::smart_turn::default_model_dir(&model_dir);
+    match crate::smart_turn::SmartTurn::load(&turn_dir, crate::smart_turn::default_dylib().as_deref()) {
+        Ok(turn) => decoder.smart_turn = Some(turn),
+        Err(err) => eprintln!("mozart-asr: Smart Turn 未启用（{err}），回退静音上限强切"),
+    }
     while !stop.load(Relaxed) {
         match ring.pop(Some(POP_POLL)) {
             Some(Inbox::Frame(frame)) => decoder.feed(frame)?,
@@ -82,6 +98,12 @@ pub struct Decoder {
     end_pts: u64,
     /// 语音参考 RMS（帧级慢速跟踪，用于低谷判定）。
     speech_rms: f32,
+    /// Smart Turn 推理器（资产缺失时为 None，退回静音上限强切）。
+    smart_turn: Option<crate::smart_turn::SmartTurn>,
+    /// 句尾连续静音帧数（Smart Turn 触发计时）。
+    trailing_silence: usize,
+    /// 句音频副本（Smart Turn 需要整句尾部，`pcm` 在切句时移交）。
+    utterance_pcm: Vec<f32>,
     /// 已切出 final 的累计字符位置（get_result 是全连接累计文本）。
     cut_chars: usize,
     last_partial: String,
@@ -110,6 +132,9 @@ impl Decoder {
             last_partial_emit: Instant::now(),
             finals: 0,
             speech_rms: 0.0,
+            smart_turn: None,
+            trailing_silence: 0,
+            utterance_pcm: Vec::new(),
         }
     }
 
@@ -129,6 +154,7 @@ impl Decoder {
             self.start_pts = Some(pts);
         }
         self.pcm.extend_from_slice(&pcm);
+        self.utterance_pcm.extend_from_slice(&pcm);
         self.end_pts = pts + FRAME_NS;
         {
             let stream = self.stream.as_mut().expect("stream 已在首包创建");
@@ -164,7 +190,49 @@ impl Decoder {
             return Ok(());
         }
         self.show_partial();
-        if self.stream.as_ref().expect("stream 存在").is_endpoint() {
+        // Smart Turn：连续静音 ≥0.3 s 时做语义完结判定（尾部 8 s 窗）。
+        // 判定完结或延展到上限即切句；未完结则继续累积（SPEC-05 步骤 4）。
+        let quiet = frame_rms < (self.speech_rms * VALLEY_RATIO).max(1e-4);
+        self.trailing_silence = if quiet { self.trailing_silence + 1 } else { 0 };
+        if let Some(turn) = self.smart_turn.as_mut() {
+            let utterance_frames = self.pcm.len() / INPUT_SAMPLES;
+            if utterance_frames >= SMART_TURN_MIN_FRAMES
+                && self.trailing_silence >= SMART_TURN_SILENCE_FRAMES
+                && !self.utterance_pcm.is_empty()
+            {
+                let tail_start = self.utterance_pcm.len().saturating_sub(SMART_TURN_WINDOW_SAMPLES);
+                let tail = &self.utterance_pcm[tail_start..];
+                match turn.complete_probability(tail) {
+                    Ok(p) if p >= SMART_TURN_THRESHOLD => {
+                        self.cut_final();
+                        self.stream.as_mut().expect("stream 存在").reset();
+                        self.cut_chars = 0;
+                        self.last_partial.clear();
+                        self.speech_rms = 0.0;
+                        self.trailing_silence = 0;
+                        self.utterance_pcm.clear();
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(err) => eprintln!("mozart-asr: Smart Turn 推理失败（{err}），忽略本次判定"),
+                }
+                if self.trailing_silence >= SMART_TURN_FORCE_FRAMES {
+                    self.cut_final();
+                    self.stream.as_mut().expect("stream 存在").reset();
+                    self.cut_chars = 0;
+                    self.last_partial.clear();
+                    self.speech_rms = 0.0;
+                    self.trailing_silence = 0;
+                    self.utterance_pcm.clear();
+                    return Ok(());
+                }
+            }
+        }
+        // Smart Turn 未启用时保留 sherpa endpoint 三规则（回退路径）；启用时
+        // 由 Smart Turn 决策切句，避免 endpoint 在犹豫停顿时提前切碎。
+        let sherpa_endpoint = self.smart_turn.is_none()
+            && self.stream.as_ref().expect("stream 存在").is_endpoint();
+        if sherpa_endpoint {
             self.cut_final();
             self.stream.as_mut().expect("stream 存在").reset();
             self.cut_chars = 0;
