@@ -1,0 +1,52 @@
+# CosyVoice2 板端混合 ONNX 流式压测
+
+日期：2026-11-29。结论：**CUDA 执行提供程序（EP）可用，但社区 Flow／HiFT 图不满足实时播报门限。** 缓存提示音色后，1,200 字输入跑完，实时因子（RTF）为 **6.27**，进程 RSS 峰值为 **6.59 GB**，热首包为 **11.41 s**。本轮门限分别为 0.5、2 GB；[SPEC-05 步骤 7](../../docs/SPEC/SPEC-05-language.md) 的最终 RSS 门限为 1.5 GB，首包门限为 400 ms。本轮没有切换 TTS 后端。
+
+## 对照结果
+
+| 路径 | 完成情况 | RTF | 热首包 | RSS |
+| --- | --- | ---: | ---: | ---: |
+| [历史 PyTorch 基线](../language-si-probe-20261129/RESULTS.md) | 原报告记录 21 块 | 均值 3.69 | 未单列 | 峰值 6.7 GB |
+| 混合 ONNX，提示前端常驻 | 第 4 段 CUDA OOM；已交付 3/15 段、9 块，23.92 s | 6.77（仅已交付部分） | 12.43 s | 至少 7.19 GB |
+| 混合 ONNX，提示预计算、块间回收显存 | 15/15 段、36 块，119.52 s | **6.27**（749.89 s / 119.52 s） | **11.41 s** | **6.59 GB** |
+
+常驻组与基线相同，按段传入完整文本并流式出音频。第 9 块在 161.98 s 到达；下一段 LLM 申请 142 MiB 时仅余 118.65 MiB。表中 RTF 不计失败等待，RSS 是已交付各块的最大读数，不是中断瞬间的高水位。9 块 RTF 依次为 `14.79, 6.54, 5.24, 12.51, 4.67, 5.69, 26.74, 4.67, 9.71`。
+
+预计算组用独立进程生成 248,373 字节的提示缓存（提示文本 token、语音 token、mel、说话人嵌入）。合成进程不驻留语音 tokenizer 或 campplus；文本仍在运行时编码。按基线前端切成 15 段，每段以 4 个字符为一片，通过生成器喂给官方 `inference_bistream`，不模拟翻译出词间隔。ORT 每块请求回收 GPU 内存池。两项内存改动与文本喂法同时改变，不能把两组差值单独归因于缓存。
+
+计时从热身结束后提交正式文本开始，至最后一块交付、生成器排空并完成 CUDA 同步为止。热首包含 LLM 首 token 与首块解码，不含加载和提示预计算。块 RTF 为相邻交付时间差除以本块音频时长；首块从提交开始计时。RSS 取合成进程生命周期高水位 `6,438,688 KiB`（6.14 GiB），正式生成期每 100 ms 采样的峰值为 `6,438,452 KiB`。
+
+| 正式块序号 | 预计算组逐块 RTF（交付顺序） |
+| --- | --- |
+| 1–12 | 13.58，6.52，5.28，6.43，211.85，5.90，20.47，4.46，5.69，6.66，7.91，9.16 |
+| 13–24 | 20.71，4.48，5.55，26.13，4.61，5.42，4.60，5.66，12.12，4.46，5.67，6.52 |
+| 25–36 | 76.84，4.46，5.39，4.46，5.45，9.56，4.46，5.52，4.46，6.28，4.46，7.07 |
+
+36 块 RTF 中位数为 5.68，算术均值为 15.23。第 5 块也是第 2 段的全部输出，仅 0.04 s，耗时 8.47 s。全文 RTF 用总时长计算，不把短块与长块等权。两组均未显示速度优势；历史基线记录的是含冷首块的均值，不能把 6.27 / 3.69 当作同口径加速比。
+
+## GPU、图接口与资产
+
+- 板端为 Jetson Orin Nano Super 8 GB；实查 `nvidia-l4t-core 39.2.0`、CUDA 13.2、TensorRT 10.16.2。测试时 `mozart-clocks.service` 为 `active`。本次运行 ONNX Runtime（ORT），没有构建 TensorRT 引擎。
+- `onnxruntime_gpu-1.32.0-cp312-cp312-manylinux_2_34_aarch64.whl` 可安装。先隔离安装压测，再将 `cosy-env` 的 CPU 包换为同一 GPU 轮子。默认环境不设 `PYTHONPATH` 即报告 CUDA、CPU 两个 EP；MatMul 输出与期望一致，ORT profile 将该节点标为 `CUDAExecutionProvider`。两张模型图也分别运行并返回有限值。语音 tokenizer 会话首选 CUDA，campplus 依官方前端指定 CPU；不据此声称整图零 CPU 节点。
+- [社区转换器](https://github.com/Lourdle/CosyVoiceForOnnx/tree/e8db66d2793fa766850621e06492f0b5dab9bc24) 只导出 Flow、HiFT 或组合图；无 LLM 导出和流式推理入口。上游移除了流式编码与缓存。Flow 的输入是生成 token、提示 token、提示 mel 和嵌入；浮点输入为 FP16，mel 输出为 FP32。`hift.onnx` 用 FP32 mel 进、FP32 波形出；上游没有 FP16 HiFT 导出选项。
+- 使用[官方 CosyVoice](https://github.com/FunAudioLLM/CosyVoice/tree/074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc) 的前端、PyTorch FP16 LLM 与 token 调度。每次重算当前 Flow 前缀；非末块扣除 3 个前视 token，只交付新增 mel。HiFT 使用前块最后 8 帧 mel，与上块保留的波形重叠渐变。这是流式交付适配，不是原生有状态 ONNX 解码。未加载 `flow.pt` 或 `hift.pt`。
+
+新增资产来源：[Lourdle/CosyVoice2-0.5B_ONNX](https://huggingface.co/Lourdle/CosyVoice2-0.5B_ONNX/tree/b15c9dbfd158ab9e3dcb82bd56f946e11283521f)。从 `hf-mirror.com` 下载，以下为成品目录 `~/mozart-assets/models/tts/CosyVoice2-0.5B/onnx/` 的校验值，与上游 LFS 一致。
+
+| 文件 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `flow_fp16.onnx` | 252075886 | `3099c392e6490341aae8061cb80f4cfb6256cc4b00aa7f0d9c6e1841f32f979a` |
+| `hift.onnx` | 83444804 | `994d07b050aa1d6cf2ae48b225e8da9b980db27fb7478a1141e312c91cf12b2d` |
+
+沿用模型目录的 `cosyvoice2.yaml`、`CosyVoice-BlankEN/`、`llm.pt`、`speech_tokenizer_v2.onnx`、`campplus.onnx`。板端证据目录为 `/tmp/mozart-cosy-probe-29/`：`ep-installed.log`、`resident.log`、`cached-measure.json`、`cached.log`。确认无其他测试后，在该目录运行 `bash bench.sh` 重跑常驻组，运行 `bash cached.sh bistream` 重跑预计算组；两脚本均在退出时恢复服务。
+
+## 下一步
+
+1. **速度先改 Flow。** 36 块的 Flow 调用占 579.88 s（总墙钟的 77%），HiFT 占 9.04 s。仅 Flow 调用就折合 RTF 4.85。首块的 11.41 s 中，Flow 占 9.42 s。优先导出保留流式掩码和状态的图，用相同 token 序列核对逐块 mel、波形衔接与耗时。ORT 对多个卷积报告 `running in Fallback mode`；应按节点 profile 判断是否改用 TensorRT estimator，不能把警告等同于整图退回 CPU。
+2. **内存保留提示预计算，再评估 LLM ONNX INT8 与 KV 缓存。** 完整组 RSS 仍比本轮预算多 4.59 GB；RTF 是门限的 12.55 倍。更换 LLM 后须按相同输入重测，不能用权重文件大小推算进程峰值。
+
+## 适用范围
+
+- 单板、单参考音 `/tmp/bria_15s.wav`（15 s）、单份廖恒访谈 `/tmp/transcript.txt`；按历史脚本去时间戳后取前 1,200 个字符。沿用 `cosy-env` 的 PyTorch 2.15.0+cu132、transformers 4.46.3 与 torchaudio 打桩。每组热身一轮、正式一轮；每块按 24 kHz 计时，检查非空、非静音和有限值。
+- 15/15 表示完成输入段数，不表示内容保真。第 2 段的极短输出已经表明，不能用音频时长或有限值判定文本读全。本轮没有带内容标注的对照音频和听评分；对齐文本覆盖并完成盲听后再比较音色与接缝。
+- 本轮不验证全 ONNX、真实翻译出词节奏或最坏并发：LLM 仍是 PyTorch，且单进程已超过预算；待有状态 Flow 和无 PyTorch 的后端独立过门限后，再做步骤 7 的整机验收。压测期间 `mozart.service` 已停止，结束后经 `sudo -n systemctl start mozart.service` 恢复并确认 `active`；未部署或修改 `~/mozart-runtime`、`tts/`。
