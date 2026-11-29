@@ -50,3 +50,40 @@
 - 单板、单参考音 `/tmp/bria_15s.wav`（15 s）、单份廖恒访谈 `/tmp/transcript.txt`；按历史脚本去时间戳后取前 1,200 个字符。沿用 `cosy-env` 的 PyTorch 2.15.0+cu132、transformers 4.46.3 与 torchaudio 打桩。每组热身一轮、正式一轮；每块按 24 kHz 计时，检查非空、非静音和有限值。
 - 15/15 表示完成输入段数，不表示内容保真。第 2 段的极短输出已经表明，不能用音频时长或有限值判定文本读全。本轮没有带内容标注的对照音频和听评分；对齐文本覆盖并完成盲听后再比较音色与接缝。
 - 本轮不验证全 ONNX、真实翻译出词节奏或最坏并发：LLM 仍是 PyTorch，且单进程已超过预算；待有状态 Flow 和无 PyTorch 的后端独立过门限后，再做步骤 7 的整机验收。压测期间 `mozart.service` 已停止，结束后经 `sudo -n systemctl start mozart.service` 恢复并确认 `active`；未部署或修改 `~/mozart-runtime`、`tts/`。
+
+## 第三轮：流式架构读码分析（20261129 续）
+
+读码对象：设备 `~/mozart-toolkit/CosyVoice`（官方仓库）`cosyvoice/flow/flow.py`、
+`flow/decoder.py`、`transformer/encoder.py`。
+
+### 架构事实（代码确认）
+
+1. CosyVoice2 用 `CausalMaskedDiffWithXvec.inference`：每块输入 = prompt token +
+   本块新增 token（不是全历史），`mel_len2 = h.shape[1] - prompt_feat.shape[1]`，
+   flow 的 estimator 每块输入尺寸为常量（prompt feat + 新帧）。
+2. encoder（conformer）支持流式 cache（`att_cache`/`cnn_cache`，encoder.py:188-209），
+   可导出为带 cache 的 ONNX。
+3. estimator（UNet1D，decoder.py:210 起）每块对「prompt+新帧」整段做全注意力
+   （`add_optional_chunk_mask(..., 0, 0, -1)` 无跨块 cache），输入常量 → 每块成本常量。
+4. 无显式 flow cache 参数（`feat, _ = self.decoder(...)`，cache 为 None）——
+   上一轮「前缀重算占 77%」的社区 ONNX 问题源于社区图把每块输入展平成全历史，
+   与官方 torch 实现不同。
+
+### 待解的劣化来源（决定下一优化方向）
+
+冒烟实测 RTF 随流增长（2.8→3.8→9.3）、RSS 单调增长（5.0→6.7 GB），但 flow 每块
+输入常量——增长点不在 flow。候选（按可能性）：
+
+a) LLM 跨块 KV 累积：CosyVoice2 全文一条连续 LLM 生成流，past_key_values 随总
+   token 数增长，逐 token 成本与显存缓涨；
+b) hift cache 或 overlap-add 状态累积；
+c) fp16 autocast 反复 cast 的碎片分配（RSS 波动 5.8↔6.4 GB 与之相符）。
+
+下一步：ORT/torch profiler 按 llm/flow/hift 分段计时 + 记录 `past_key_values`
+长度与 RSS 的相关性，定位后优化（KV 截断/量化为候选）。
+
+### 对步骤 7 的影响
+
+「带流式缓存的 flow 导出」命题撤销——flow 本身已按块常量成本设计；导出重点是
+encoder（带 conformer cache）+ estimator（静态形状）+ hift（带 cache），三者均
+为常规 ONNX 导出。RTF 门限 ≤ 0.5 是否可达取决于劣化源定位结果，暂不改门限。
