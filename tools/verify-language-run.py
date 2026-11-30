@@ -331,6 +331,7 @@ def evaluate_run(
     mode: str = "strict",
     is_short_response_suite: bool = False,
     repeat_dirs: list[Path] | None = None,
+    scope: str = "full",
 ) -> dict[str, Any]:
     if not run_dir.is_dir():
         raise InputError(f"产物目录不存在：{run_dir}")
@@ -651,23 +652,43 @@ def evaluate_run(
         startup_id_unique,
         f"startup_ids={all_startup_ids} (要求唯一非空)",
     )
-    add_gate(
-        "G0_broadcast_playout_policy",
-        "G0",
-        True,
-        playout_policy == "broadcast_only",
-        f"pre.playout_policy={playout_policy!r} (要求 'broadcast_only')",
-    )
-    add_gate(
-        "G0_output_mode_broadcast",
-        "G0",
-        True,
-        output_mode_applied == "broadcast" and output_mode_phase == "applied",
-        (
-            f"output_mode.applied={output_mode_applied!r}, phase={output_mode_phase!r} "
-            f"(要求 applied='broadcast' 且 phase='applied')"
-        ),
-    )
+    if scope == "subtitles":
+        # 只出字幕的范围：播报关闭、direct 模式，断言对象换成该范围应有的状态。
+        add_gate(
+            "G0_subtitles_playout_policy",
+            "G0",
+            True,
+            playout_policy == "realtime_only",
+            f"pre.playout_policy={playout_policy!r} (要求 'realtime_only')",
+        )
+        add_gate(
+            "G0_output_mode_direct",
+            "G0",
+            True,
+            output_mode_applied == "direct" and output_mode_phase == "applied",
+            (
+                f"output_mode.applied={output_mode_applied!r}, phase={output_mode_phase!r} "
+                f"(要求 applied='direct' 且 phase='applied')"
+            ),
+        )
+    else:
+        add_gate(
+            "G0_broadcast_playout_policy",
+            "G0",
+            True,
+            playout_policy == "broadcast_only",
+            f"pre.playout_policy={playout_policy!r} (要求 'broadcast_only')",
+        )
+        add_gate(
+            "G0_output_mode_broadcast",
+            "G0",
+            True,
+            output_mode_applied == "broadcast" and output_mode_phase == "applied",
+            (
+                f"output_mode.applied={output_mode_applied!r}, phase={output_mode_phase!r} "
+                f"(要求 applied='broadcast' 且 phase='applied')"
+            ),
+        )
     queue_detail = (
         f"translate_q={translate_queue_depth}, speech_q={speech_queue_depth}, "
         f"tts_q={tts_queue_depth}, tts.state={tts_state!r}, "
@@ -688,7 +709,7 @@ def evaluate_run(
             and asr_finals >= THRESHOLDS["min_asr_finals"]
             and bridge_translated >= THRESHOLDS["min_translated"]
             and subtitle_bilingual_finals >= THRESHOLDS["min_translated"]
-            and tts_synthesized >= THRESHOLDS["min_tts_synthesized"]
+            and (scope == "subtitles" or tts_synthesized >= THRESHOLDS["min_tts_synthesized"])
         ),
         (
             f"asr_finals={asr_finals} (>={THRESHOLDS['min_asr_finals']}), "
@@ -877,7 +898,9 @@ def evaluate_run(
         add_gate("G3_final_to_mt_p95", "G3", False, False, "缺少已完成翻译时间戳（received_at / translated_at）")
 
     # G4：播报回录有效能量与句间停顿
-    if pb_metrics is not None:
+    if pb_metrics is not None and scope == "subtitles":
+        pass
+    elif pb_metrics is not None:
         has_speech = pb_metrics["speech_spans_count"] >= 1
         add_gate(
             "G4_playback_non_silent",
@@ -912,6 +935,9 @@ def evaluate_run(
                 else "播报回录无有效语音段"
             ),
         )
+    elif scope == "subtitles":
+        # 只出字幕范围不做播报回录，G4 三项不适用。
+        pass
     else:
         add_gate("G4_playback_non_silent", "G4", True, False, "缺少播报回录文件（rec.raw / rec.wav）")
         add_gate("G4_max_abnormal_gap", "G4", False, False, "缺少播报回录文件")
@@ -1411,6 +1437,12 @@ def main() -> None:
         default="strict",
         help="门限级别：smoke 严卡链路健康并以 INFO/WARN 报告断句停顿；strict 要求 G0–G5 全部 PASS",
     )
+    ap.add_argument(
+        "--scope",
+        choices=("full", "subtitles"),
+        default="full",
+        help="核验范围：full 含播报链路；subtitles 只核字幕链路（播报关闭、direct 模式，G4 与 TTS 产物门不适用）",
+    )
     ap.add_argument("--short-response", action="store_true", help="标记短回应专项（豁免短碎句率门限）")
     ap.add_argument("--self-test", action="store_true", help="运行正反例自测验证全部门限有效性")
     args = ap.parse_args()
@@ -1429,6 +1461,7 @@ def main() -> None:
             mode=args.mode,
             is_short_response_suite=args.short_response,
             repeat_dirs=repeat_paths,
+            scope=args.scope,
         )
     except (InputError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

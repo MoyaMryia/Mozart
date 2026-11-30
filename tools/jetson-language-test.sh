@@ -553,7 +553,10 @@ if [ "$FINAL_STATUS_OK" -eq 1 ]; then
   fi
 
   echo "=== verify-language-run.py (mode=$VERIFY_MODE) ==="
-  python3 "$SCRIPT_DIR/verify-language-run.py" "$SMOKE_DIR" --mode "$VERIFY_MODE" --out-json "$VERIFY_JSON"
+  VERIFY_SCOPE="full"
+  [ "$SPEECH_ENABLED" = "true" ] || VERIFY_SCOPE="subtitles"
+  python3 "$SCRIPT_DIR/verify-language-run.py" "$SMOKE_DIR" --mode "$VERIFY_MODE" \
+    --scope "$VERIFY_SCOPE" --out-json "$VERIFY_JSON"
   VERIFY_RC=$?
   if [ "$VERIFY_RC" -eq 0 ]; then
     ok "verify-language-run.py (mode=$VERIFY_MODE) PASS"
