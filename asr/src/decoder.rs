@@ -303,8 +303,8 @@ pub struct Decoder {
     tuning: TurnTuning,
     /// 换气谷软切参数（默认关闭）。
     valley: ValleyTuning,
-    /// 待确认的谷候选：（帧号，该帧 RMS，局部凹陷是否成立）。
-    valley_candidate: Option<(usize, f32, bool)>,
+    /// 待确认的谷候选：（首个安静帧，最后安静帧，谷内最小 RMS，局部凹陷是否成立）。
+    valley_candidate: Option<(usize, usize, f32, bool)>,
     /// 近期帧 RMS 环，供局部凹陷比较。
     recent_rms: VecDeque<f32>,
     turn_available: bool,
@@ -608,6 +608,8 @@ impl Decoder {
     /// 切出当前增量为 final，发事件并把整句 PCM 移交复核。
     /// 切出 final。`reason` 标记触发路径（切分归因日志，SPEC-05 步骤 4）。
     /// 提前换气谷：8 s 起找「局部凹陷 + 连续保持 + 谷后回升」的谷。
+    /// 回升窗口从**最后一个安静帧**起算——换气停顿本身可能长达 0.5 s 以上，
+    /// 若按首个安静帧计时会把长停顿误判成「没有回升」而丢弃候选。
     /// 返回 Some 表示当前帧已确认回升，可以切；返回 None 表示继续累积。
     fn early_valley_cut(&mut self, frames: usize, frame_rms: f32) -> Option<&'static str> {
         if self.speech_rms <= 0.0 {
@@ -615,17 +617,22 @@ impl Decoder {
         }
         let quiet = frame_rms < self.valley.ratio * self.speech_rms;
         if frames >= self.valley.start_frames && quiet {
-            if self.valley_candidate.is_none() {
-                // 局部凹陷：谷值还要明显低于前 ref_frames 帧的中位数。
-                let dip_ok = if self.valley.ref_frames == 0 {
-                    true
-                } else {
-                    let mut window: Vec<f32> = self.recent_rms.iter().copied().collect();
-                    window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let median = window.get(window.len() / 2).copied().unwrap_or(0.0);
-                    median > 0.0 && frame_rms < self.valley.ratio * median
-                };
-                self.valley_candidate = Some((frames, frame_rms, dip_ok));
+            match self.valley_candidate {
+                Some((first, _, min_rms, dip_ok)) => {
+                    self.valley_candidate = Some((first, frames, min_rms.min(frame_rms), dip_ok));
+                }
+                None => {
+                    // 局部凹陷：谷值还要明显低于前 ref_frames 帧的中位数。
+                    let dip_ok = if self.valley.ref_frames == 0 {
+                        true
+                    } else {
+                        let mut window: Vec<f32> = self.recent_rms.iter().copied().collect();
+                        window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let median = window.get(window.len() / 2).copied().unwrap_or(0.0);
+                        median > 0.0 && frame_rms < self.valley.ratio * median
+                    };
+                    self.valley_candidate = Some((frames, frames, frame_rms, dip_ok));
+                }
             }
         }
         if self.valley.ref_frames > 0 {
@@ -634,17 +641,23 @@ impl Decoder {
                 self.recent_rms.pop_front();
             }
         }
-        let Some((candidate_frame, candidate_rms, dip_ok)) = self.valley_candidate else {
+        let Some((first_quiet, last_quiet, min_rms, dip_ok)) = self.valley_candidate else {
             return None;
         };
-        let elapsed = frames.saturating_sub(candidate_frame);
-        if !quiet && elapsed <= self.valley.hold_frames + self.valley.rebound_frames {
-            if dip_ok && frame_rms > VALLEY_EARLY_REBOUND_RATIO * candidate_rms {
-                return Some("soft_valley");
-            }
+        if quiet {
+            return None;
         }
-        // 窗口内没有回升：不是换气谷，丢弃候选继续找。
-        if !quiet && elapsed > self.valley.hold_frames + self.valley.rebound_frames {
+        let held = last_quiet - first_quiet + 1;
+        let elapsed = frames.saturating_sub(last_quiet);
+        if held >= self.valley.hold_frames
+            && elapsed <= self.valley.rebound_frames
+            && dip_ok
+            && frame_rms > VALLEY_EARLY_REBOUND_RATIO * min_rms
+        {
+            return Some("soft_valley");
+        }
+        // 回升窗口过期或谷太短：丢弃候选继续找。
+        if elapsed > self.valley.rebound_frames || held < self.valley.hold_frames {
             self.valley_candidate = None;
         }
         None

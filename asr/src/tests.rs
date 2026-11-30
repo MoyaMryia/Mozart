@@ -70,6 +70,9 @@ fn zipformer_prefers_int8_per_component() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 取证环境变量是进程级全局，相关用例必须串行，否则互相看到对方的文件。
+static TRACE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn frame_amp(idx: u32, amp: f32) -> InputFrame {
     let mut f = frame(idx);
     f.pcm = [amp; INPUT_SAMPLES];
@@ -1129,6 +1132,7 @@ fn smart_turn_mel_matches_whisper_golden() {
 
 #[test]
 fn early_valley_requires_rebound_and_is_off_by_default() {
+    let _env = TRACE_ENV_LOCK.lock().unwrap();
     use crate::decoder::ValleyTuning;
 
     // 关闭（默认）：8 s 处的低谷不触发软切，行为与旧实现一致。
@@ -1190,6 +1194,7 @@ fn early_valley_requires_rebound_and_is_off_by_default() {
 
 #[test]
 fn early_valley_ignores_quiet_without_rebound() {
+    let _env = TRACE_ENV_LOCK.lock().unwrap();
     use crate::decoder::ValleyTuning;
 
     // 谷后一直安静（没有回升）：不算换气谷，不得切出。
@@ -1211,4 +1216,40 @@ fn early_valley_ignores_quiet_without_rebound() {
         dec.feed(frame_amp(idx, 0.01)).unwrap();
     }
     assert_eq!(shared.status(0).finals, 0);
+}
+
+#[test]
+fn early_valley_confirms_after_a_long_pause() {
+    let _env = TRACE_ENV_LOCK.lock().unwrap();
+    use crate::decoder::ValleyTuning;
+
+    // 换气停顿长达 30 帧（0.6 s）：回升窗口必须从最后安静帧起算，否则会被丢弃。
+    let trace = std::env::temp_dir().join(format!("mozart-asr-longpause-{}", std::process::id()));
+    std::fs::remove_file(&trace).ok();
+    std::env::set_var("MOZART_ASR_TURN_TRACE", &trace);
+    let (fake, _) = FakeOnline::new(10_000);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::with_valley(
+        fake,
+        None,
+        events,
+        shared.clone(),
+        TurnTuning::default(),
+        ValleyTuning::early(),
+    );
+    for idx in 0..405 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 405..435 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    for idx in 435..445 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    std::env::remove_var("MOZART_ASR_TURN_TRACE");
+    assert_eq!(shared.status(0).finals, 1, "长停顿后的回升也应切出");
+    let body = std::fs::read_to_string(&trace).unwrap();
+    assert!(body.contains("\"reason\":\"soft_valley\""), "{body}");
+    std::fs::remove_file(&trace).ok();
 }
