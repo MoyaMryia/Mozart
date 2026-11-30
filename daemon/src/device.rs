@@ -278,8 +278,7 @@ fn jack_pcm(name: &str) -> Option<u32> {
 /// 读 APE mixer 路由，返回采集与播放各自接通的 PCM 设备号（ADMAIF 编号 - 1）。
 /// 打不开 mixer、没有 mux 控件或任一 mux 控件读取失败时返回 None，调用方按可见保留。
 fn read_routed(card: &str) -> Option<Routed> {
-    let mut mixer = Mixer::new(&format!("hw:CARD={card}"), false).ok()?;
-    mixer.load().ok()?;
+    let mixer = Mixer::new(&format!("hw:CARD={card}"), false).ok()?;
     let mut controls = Vec::new();
     for elem in mixer.iter() {
         let Some(selem) = Selem::new(elem) else { continue };
