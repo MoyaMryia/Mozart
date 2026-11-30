@@ -12,8 +12,8 @@ use mozart_core::ring::Ring;
 use mozart_core::{InputFrame, INPUT_SAMPLES};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 句音频缓冲上限（帧）：1500 帧 = 30 s，超过即进程退出（SPEC-05 兜底）。
@@ -43,6 +43,43 @@ const SMART_TURN_FORCE_FRAMES: usize = 500;
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 /// 句末标点（中文句号/问号/叹号/分号与英文对应）。
 const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
+
+/// Smart Turn 请求信箱：latest-value 语义。解码侧每 200 ms 覆盖写入最新尾部，
+/// 评估线程永远计算信箱中最新的一份，不再排队积压旧请求（实测判定滞后根因）。
+/// 配套 stop 位：解码侧放弃 Smart Turn 后置位，评估线程退出。
+pub(crate) type TurnMailbox = Arc<(Mutex<Option<(u64, Vec<f32>)>>, AtomicBool)>;
+
+/// 评估线程主体：独占推理器，循环取信箱最新尾部计算完结概率。
+/// 信箱空且未停则小睡轮询；结果通道断开（解码线程退出）即结束。
+pub fn spawn_turn_eval(
+    mut turn: crate::smart_turn::SmartTurn,
+    mailbox: TurnMailbox,
+    results: Sender<(u64, f32)>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || loop {
+        if mailbox.1.load(Relaxed) {
+            break;
+        }
+        let job = mailbox.0.lock().expect("Smart Turn 信箱锁").take();
+        let Some((gen, tail)) = job else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if let Ok(p) = turn.complete_probability(&tail) {
+            if results.send((gen, p)).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// 建信箱 + 结果通道，供 run() 装配评估线程。
+pub fn turn_channels() -> (TurnMailbox, (Sender<(u64, f32)>, Receiver<(u64, f32)>)) {
+    let mailbox: TurnMailbox = Arc::new((Mutex::new(None), AtomicBool::new(false)));
+    // 无界结果通道：解码侧逐帧排空且只留最新，最多积压 1–2 份。
+    let (results, rx) = mpsc::channel();
+    (mailbox, (results, rx))
+}
 /// SIGTERM/空闲收尾喂入的静音样本数：0.3 s × 16 kHz。
 const TAIL_SILENCE_SAMPLES: usize = mozart_core::INPUT_SAMPLE_RATE as usize * 3 / 10;
 /// partial 最小发送间隔（沿用旧 0.1 s 节流）。
@@ -87,19 +124,10 @@ pub fn run_with(
                 crate::smart_turn::SmartTurn::load(&turn_dir, Some(&dylib))
             }));
             match loaded {
-                Ok(Ok(mut turn)) => {
-                    let (turn_tx, requests) = mpsc::sync_channel::<(u64, Vec<f32>)>(2);
-                    let (results, turn_rx) = mpsc::channel::<(u64, f32)>();
-                    std::thread::spawn(move || {
-                        for (gen, tail) in requests {
-                            if let Ok(p) = turn.complete_probability(&tail) {
-                                if results.send((gen, p)).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                    decoder.enable_turn(turn_tx, turn_rx);
+                Ok(Ok(turn)) => {
+                    let (mailbox, (results, turn_rx)) = turn_channels();
+                    spawn_turn_eval(turn, mailbox.clone(), results);
+                    decoder.enable_turn(mailbox, turn_rx);
                 }
                 Ok(Err(err)) => {
                     eprintln!("mozart-asr: Smart Turn 未启用（{err}），回退 sherpa endpoint")
@@ -109,9 +137,9 @@ pub fn run_with(
                 ),
             }
         }
-        None => eprintln!(
-            "mozart-asr: 未设置 ORT_DYLIB_PATH，Smart Turn 关闭（回退 sherpa endpoint）"
-        ),
+        None => {
+            eprintln!("mozart-asr: 未设置 ORT_DYLIB_PATH，Smart Turn 关闭（回退 sherpa endpoint）")
+        }
     }
     while !stop.load(Relaxed) {
         match ring.pop(Some(POP_POLL)) {
@@ -138,7 +166,7 @@ pub struct Decoder {
     end_pts: u64,
     /// 语音参考 RMS（帧级慢速跟踪，用于低谷判定）。
     speech_rms: f32,
-    turn_tx: Option<SyncSender<(u64, Vec<f32>)>>,
+    turn_mailbox: Option<TurnMailbox>,
     turn_rx: Option<Receiver<(u64, f32)>>,
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
     utterance_gen: u64,
@@ -175,7 +203,7 @@ impl Decoder {
             last_partial_emit: Instant::now(),
             finals: 0,
             speech_rms: 0.0,
-            turn_tx: None,
+            turn_mailbox: None,
             turn_rx: None,
             utterance_gen: 0,
             turn_available: false,
@@ -184,10 +212,21 @@ impl Decoder {
         }
     }
 
-    pub(crate) fn enable_turn(&mut self, tx: SyncSender<(u64, Vec<f32>)>, rx: Receiver<(u64, f32)>) {
-        self.turn_tx = Some(tx);
+    pub(crate) fn enable_turn(&mut self, mailbox: TurnMailbox, rx: Receiver<(u64, f32)>) {
+        self.turn_mailbox = Some(mailbox);
         self.turn_rx = Some(rx);
         self.turn_available = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_pending_tail_len(&self) -> Option<usize> {
+        self.turn_mailbox
+            .as_ref()?
+            .0
+            .lock()
+            .expect("Smart Turn 信箱锁")
+            .as_ref()
+            .map(|(_, tail)| tail.len())
     }
 
     /// 仅返回本次排空结果队列中属于当前句代际的最新概率；
@@ -207,7 +246,9 @@ impl Decoder {
                 Err(TryRecvError::Empty) => return latest,
                 Err(TryRecvError::Disconnected) => {
                     self.turn_available = false;
-                    self.turn_tx = None;
+                    if let Some(mailbox) = self.turn_mailbox.take() {
+                        mailbox.1.store(true, Relaxed);
+                    }
                     self.turn_rx = None;
                     eprintln!("mozart-asr: Smart Turn 评估线程已退出，回退 sherpa endpoint");
                     return None;
@@ -285,12 +326,11 @@ impl Decoder {
                     self.frames_since_eval = 0;
                     let tail_start = self.pcm.len().saturating_sub(SMART_TURN_WINDOW_SAMPLES);
                     let tail = self.pcm[tail_start..].to_vec();
-                    // 队满跳过本次；线程退出由结果通道断开报告。
-                    let _ = self
-                        .turn_tx
-                        .as_ref()
-                        .expect("Smart Turn 已启用")
-                        .try_send((self.utterance_gen, tail));
+                    // latest-value：覆盖信箱中的旧请求；线程退出由结果通道断开报告。
+                    if let Some(mailbox) = self.turn_mailbox.as_ref() {
+                        *mailbox.0.lock().expect("Smart Turn 信箱锁") =
+                            Some((self.utterance_gen, tail));
+                    }
                 }
                 if let Some(p) = latest {
                     if p >= SMART_TURN_P_HIGH {
@@ -317,8 +357,8 @@ impl Decoder {
         }
         // Smart Turn 未启用时保留 sherpa endpoint 三规则（回退路径）；启用时
         // 由 Smart Turn 决策切句，避免 endpoint 在犹豫停顿时提前切碎。
-        let sherpa_endpoint = !self.turn_available
-            && self.stream.as_ref().expect("stream 存在").is_endpoint();
+        let sherpa_endpoint =
+            !self.turn_available && self.stream.as_ref().expect("stream 存在").is_endpoint();
         if sherpa_endpoint {
             self.cut_final("sherpa_endpoint");
             self.stream.as_mut().expect("stream 存在").reset();
@@ -354,7 +394,8 @@ impl Decoder {
         let text = stream.get_result();
         let delta: String = text.chars().skip(self.cut_chars).collect();
         let now = Instant::now();
-        if delta != self.last_partial && now.duration_since(self.last_partial_emit) >= PARTIAL_MIN_INTERVAL
+        if delta != self.last_partial
+            && now.duration_since(self.last_partial_emit) >= PARTIAL_MIN_INTERVAL
         {
             self.last_partial = delta.clone();
             self.last_partial_emit = now;
@@ -379,8 +420,15 @@ impl Decoder {
             return;
         };
         self.utterance_gen += 1;
+        // 切句即清空在途请求：评估上一句尾部是浪费的推理周期，结果也会被代际过滤。
+        if let Some(mailbox) = &self.turn_mailbox {
+            mailbox.0.lock().expect("Smart Turn 信箱锁").take();
+        }
         let frames = self.pcm.len() / INPUT_SAMPLES;
-        eprintln!("mozart-asr: cut reason={reason} frames={frames} silence={}", self.trailing_silence);
+        eprintln!(
+            "mozart-asr: cut reason={reason} frames={frames} silence={}",
+            self.trailing_silence
+        );
         let text = stream.get_result();
         let total = text.chars().count();
         // 贪心解码对已切前缀的罕见回退，防负切片（沿用旧实现）。

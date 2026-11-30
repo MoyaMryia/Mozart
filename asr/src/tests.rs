@@ -4,7 +4,9 @@
 //! 用例用互斥锁串行（同 pre 的纪律）。
 
 use crate::decoder::{self, Decoder, MAX_UTTERANCE_FRAMES};
-use crate::event::{Event, FINAL, PARTIAL, REFINED, REVIEW_COMPLETED, REVIEW_FAILED, REVIEW_SKIPPED};
+use crate::event::{
+    Event, FINAL, PARTIAL, REFINED, REVIEW_COMPLETED, REVIEW_FAILED, REVIEW_SKIPPED,
+};
 use crate::ffi::{OfflineRecognizer, Recognizer, Stream};
 use crate::output::{self, EventListener};
 use crate::receiver::{self, Inbox};
@@ -46,12 +48,24 @@ fn zipformer_prefers_int8_per_component() {
     let encoder = dir.join("encoder-epoch-99-avg-1.int8.onnx");
     let decoder = dir.join("decoder-epoch-99-avg-1.onnx");
     let joiner = dir.join("joiner-epoch-99-avg-1.int8.onnx");
-    for path in [&encoder, &decoder, &joiner, &dir.join("encoder-epoch-99-avg-1.onnx")] {
+    for path in [
+        &encoder,
+        &decoder,
+        &joiner,
+        &dir.join("encoder-epoch-99-avg-1.onnx"),
+    ] {
         std::fs::File::create(path).unwrap();
     }
 
-    for (component, expected) in [("encoder", encoder), ("decoder", decoder), ("joiner", joiner)] {
-        assert_eq!(crate::ffi::zipformer_model_path(&dir, component).unwrap(), expected);
+    for (component, expected) in [
+        ("encoder", encoder),
+        ("decoder", decoder),
+        ("joiner", joiner),
+    ] {
+        assert_eq!(
+            crate::ffi::zipformer_model_path(&dir, component).unwrap(),
+            expected
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -326,24 +340,23 @@ fn decoder_endpoint_cuts_final_and_submits_review() {
 }
 
 #[test]
-fn decoder_smart_turn_drops_full_requests_and_uses_only_newest_probability_once() {
+fn decoder_smart_turn_mailbox_keeps_only_latest_request_and_decides_per_frame() {
     let (fake, _) = FakeOnline::new(1);
     let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
     let mut dec = Decoder::new(fake, None, events, shared.clone());
-    let (tx, requests) = mpsc::sync_channel(2);
+    let mailbox = Arc::new((Mutex::new(None), AtomicBool::new(false)));
     let (results, rx) = mpsc::channel();
-    dec.enable_turn(tx, rx);
+    dec.enable_turn(mailbox, rx);
 
-    // 不消费请求：100、110 帧的请求入队，120 帧的请求跳过。
+    // 不消费信箱：每次投递覆盖旧请求，信箱只留最后一次（latest-value 语义）。
     for idx in 0..120 {
         dec.feed(frame(idx)).unwrap();
     }
-    let lengths: Vec<_> = requests.try_iter().map(|(_, tail)| tail.len()).collect();
-    assert_eq!(lengths, [100 * INPUT_SAMPLES, 110 * INPUT_SAMPLES]);
+    assert_eq!(dec.turn_pending_tail_len(), Some(120 * INPUT_SAMPLES));
     results.send((0, 0.9)).unwrap();
     results.send((0, 0.6)).unwrap();
-    dec.feed(frame(120)).unwrap(); // 只取中档概率，此时没有停顿。
+    dec.feed(frame(120)).unwrap(); // 只取最新概率（0.6），此时没有停顿。
     for idx in 121..136 {
         let mut quiet = frame(idx);
         quiet.pcm = [0.0; INPUT_SAMPLES];
@@ -363,9 +376,9 @@ fn decoder_smart_turn_disconnect_restores_endpoint_on_next_frame() {
     let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
     let mut dec = Decoder::new(fake, None, events, shared.clone());
-    let (tx, _requests) = mpsc::sync_channel(2);
+    let mailbox = Arc::new((Mutex::new(None), AtomicBool::new(false)));
     let (results, rx) = mpsc::channel();
-    dec.enable_turn(tx, rx);
+    dec.enable_turn(mailbox, rx);
     dec.feed(frame(0)).unwrap();
     assert_eq!(shared.status(0).finals, 0);
     drop(results);
@@ -408,7 +421,15 @@ fn decoder_utterance_cap_is_fatal() {
     }
     let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let result = decoder::run_with(fake, ring, None, tx, shared, stop_flag(), std::path::Path::new("/nonexistent"));
+    let result = decoder::run_with(
+        fake,
+        ring,
+        None,
+        tx,
+        shared,
+        stop_flag(),
+        std::path::Path::new("/nonexistent"),
+    );
     let message = result.unwrap_err();
     assert!(message.contains("1500"), "致命错误应带上限：{message}");
 }
@@ -425,7 +446,15 @@ fn sigterm_flush_feeds_silence_and_cuts_final() {
     let stop = stop_flag();
     let worker_shared = shared.clone();
     let handle = std::thread::spawn(move || {
-        decoder::run_with(fake, ring, Some(review_tx), tx, worker_shared, stop, std::path::Path::new("/nonexistent"))
+        decoder::run_with(
+            fake,
+            ring,
+            Some(review_tx),
+            tx,
+            worker_shared,
+            stop,
+            std::path::Path::new("/nonexistent"),
+        )
     });
 
     wait_until("解码消费两帧", Duration::from_secs(2), || {
@@ -628,9 +657,8 @@ fn review_drain_deadline_skips_remaining() {
     let shared = Arc::new(Shared::new("teststart".to_string()));
     let stop = stop_flag();
     let worker_shared = shared.clone();
-    let handle = std::thread::spawn(move || {
-        review::run_with(job_rx, Ok(fake), tx, worker_shared, stop)
-    });
+    let handle =
+        std::thread::spawn(move || review::run_with(job_rx, Ok(fake), tx, worker_shared, stop));
 
     job_tx.try_send(review_job(1)).unwrap();
     wait_until("首句开解码", Duration::from_secs(2), || {
@@ -649,7 +677,11 @@ fn review_drain_deadline_skips_remaining() {
         .collect();
     assert_eq!(
         statuses,
-        vec![(1, REVIEW_COMPLETED), (2, REVIEW_COMPLETED), (3, REVIEW_SKIPPED)]
+        vec![
+            (1, REVIEW_COMPLETED),
+            (2, REVIEW_COMPLETED),
+            (3, REVIEW_SKIPPED)
+        ]
     );
     assert_eq!(shared.status(0).review_skipped, 1);
 }
@@ -668,9 +700,8 @@ fn receiver_counts_rejects_and_idle_cuts() {
     let stop = stop_flag();
     let worker_shared = shared.clone();
     let worker_ring = ring.clone();
-    let handle = std::thread::spawn(move || {
-        receiver::run(socket, worker_ring, worker_shared, stop)
-    });
+    let handle =
+        std::thread::spawn(move || receiver::run(socket, worker_ring, worker_shared, stop));
 
     let sender = FrameSocket::<InputFrame>::connect(&path, 8).unwrap();
     sender.send(&frame(0)).unwrap();
@@ -741,9 +772,8 @@ fn receiver_ring_overflow_drops_oldest() {
     let stop = stop_flag();
     let worker_shared = shared.clone();
     let worker_ring = ring.clone();
-    let handle = std::thread::spawn(move || {
-        receiver::run(socket, worker_ring, worker_shared, stop)
-    });
+    let handle =
+        std::thread::spawn(move || receiver::run(socket, worker_ring, worker_shared, stop));
 
     // 无消费者：5 帧入容量 2 的环，丢最旧 3 帧。
     let sender = FrameSocket::<InputFrame>::connect(&path, 8).unwrap();
@@ -786,8 +816,14 @@ fn output_buffers_replays_and_drops_oldest() {
 
     // 桥未连接：final 入缓冲，partial 丢。
     tx.send(final_event(1)).unwrap();
-    tx.send(Event::partial("teststart", 2, "中间".to_string(), None, None))
-        .unwrap();
+    tx.send(Event::partial(
+        "teststart",
+        2,
+        "中间".to_string(),
+        None,
+        None,
+    ))
+    .unwrap();
     tx.send(final_event(2)).unwrap();
     std::thread::sleep(Duration::from_millis(150));
 
@@ -903,5 +939,8 @@ fn smart_turn_mel_matches_whisper_golden() {
             max_diff = max_diff.max((got - want).abs());
         }
     }
-    assert!(max_diff < 2e-2, "mel 与 whisper 金标偏差过大：max_diff={max_diff}");
+    assert!(
+        max_diff < 2e-2,
+        "mel 与 whisper 金标偏差过大：max_diff={max_diff}"
+    );
 }
