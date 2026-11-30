@@ -12,6 +12,8 @@
 #   BIN_DIR           部署二进制目录（默认 $REPO_DIR/target/debug）
 #   REPO_DIR          仓库目录（默认 $HOME/Mozart）
 #   SMOKE_DIR         产物目录（默认 /tmp/mozart-language-test）
+#   SPEECH_ENABLED    是否播报（默认 true）。设 false 时 startup_mode 改 direct、
+#                     speech_enabled=false，只出字幕不合成播报，用于隔离 TTS 的 CPU 争抢
 #   SAMPLE_M4A        真实语音样本（默认 $HOME/mozart-samples/jieshe.m4a）
 #   SS_S / T_S        截取起点与时长秒（默认 60 / 30）
 #   TAIL_SILENCE_S    播完语音后补喂的尾静音秒数（默认 2，须 >= 2）
@@ -41,6 +43,7 @@ BIN_DIR=${BIN_DIR:-$REPO_DIR/target/debug}
 SMOKE_DIR=${SMOKE_DIR:-/tmp/mozart-language-test}
 ASR_MODEL_DIR=${ASR_MODEL_DIR:-$ASSETS_DIR/models/asr/zipformer-zh-14M}
 TARGET_LANGUAGE=${TARGET_LANGUAGE:-en}
+SPEECH_ENABLED=${SPEECH_ENABLED:-true}
 SAMPLE_M4A=${SAMPLE_M4A:-$HOME/mozart-samples/jieshe.m4a}
 SS_S=${SS_S:-60}
 T_S=${T_S:-30}
@@ -276,9 +279,11 @@ ffmpeg -y -v error -ss "$SS_S" -t "$T_S" -i "$SAMPLE_M4A" -ar 48000 -ac 2 "$EXCE
   || fail_fast "ffmpeg 截取失败"
 
 # ---- 配置（broadcast 独占播报隔离 + 可扩展 [[bridge.models]] 契约） ----
+STARTUP_MODE="broadcast"
+[ "$SPEECH_ENABLED" = "true" ] || STARTUP_MODE="direct"
 cat > "$CFG" <<EOF
 [daemon]
-startup_mode = "broadcast"
+startup_mode = "$STARTUP_MODE"
 run_dir = "$RUN"
 rpc_timeout_ms = 2000
 start_timeout_ms = 30000
@@ -324,7 +329,7 @@ subtitles_path = "$SUB"
 target_language = "$TARGET_LANGUAGE"
 llama_model = "$LLAMA_MODEL"
 translate_enabled = true
-speech_enabled = true
+speech_enabled = $SPEECH_ENABLED
 EOF
   if [ -n "$GLOSSARY_PATH" ]; then
     echo "glossary_path = \"$GLOSSARY_PATH\"" >> "$CFG"
@@ -351,7 +356,7 @@ else
 subtitles_path = "$SUB"
 target_language = "$TARGET_LANGUAGE"
 translate_enabled = true
-speech_enabled = true
+speech_enabled = $SPEECH_ENABLED
 llama_model_id = "$LLAMA_MODEL_ID"
 EOF
   if [ -n "$GLOSSARY_PATH" ]; then
@@ -422,8 +427,10 @@ for m in $(seq 1 "$READY_TIMEOUT"); do
     APPLIED_MODE=$(jget "$SMOKE_DIR/st-ready.json" path output_mode.applied 2>/dev/null || true)
     PLAYOUT_POLICY=$(jget "$SMOKE_DIR/st-ready.json" path pre.playout_policy 2>/dev/null || true)
     MODE_PHASE=$(jget "$SMOKE_DIR/st-ready.json" path output_mode.phase 2>/dev/null || true)
-    if [ "$SPEECH" = "true" ] && [ "$APPLIED_MODE" = "broadcast" ] && \
-       [ "$PLAYOUT_POLICY" = "broadcast_only" ] && [ "$MODE_PHASE" = "applied" ]; then
+    PLAYOUT_OK=0
+    [ "$SPEECH_ENABLED" = "false" ] || [ "$PLAYOUT_POLICY" = "broadcast_only" ] && PLAYOUT_OK=1
+    if [ "$SPEECH" = "$SPEECH_ENABLED" ] && [ "$APPLIED_MODE" = "$STARTUP_MODE" ] && \
+       [ "$PLAYOUT_OK" = 1 ] && [ "$MODE_PHASE" = "applied" ]; then
       MODE_STABLE=$((MODE_STABLE + 1))
       if [ "$MODE_STABLE" -ge 2 ]; then
         MODE_READY=1
@@ -439,10 +446,12 @@ for m in $(seq 1 "$READY_TIMEOUT"); do
   sleep 1
 done
 
-assert_eq "output_mode.applied" "${APPLIED_MODE:-}" "broadcast"
+assert_eq "output_mode.applied" "${APPLIED_MODE:-}" "$STARTUP_MODE"
 assert_eq "output_mode.phase" "${MODE_PHASE:-}" "applied"
-assert_eq "pre.playout_policy" "${PLAYOUT_POLICY:-}" "broadcast_only"
-assert_eq "bridge.speech_enabled（状态隔离）" "${SPEECH:-}" "true"
+if [ "$SPEECH_ENABLED" = "true" ]; then
+  assert_eq "pre.playout_policy" "${PLAYOUT_POLICY:-}" "broadcast_only"
+fi
+assert_eq "bridge.speech_enabled（状态隔离）" "${SPEECH:-}" "$SPEECH_ENABLED"
 if [ "$MODE_READY" != 1 ]; then
   if [ -f "$SMOKE_DIR/st-ready.json" ]; then
     MODE_ERR=$(jget "$SMOKE_DIR/st-ready.json" path output_mode.last_error 2>/dev/null || true)
@@ -535,7 +544,9 @@ if [ "$FINAL_STATUS_OK" -eq 1 ]; then
   LLAMA_ON=$(jget "$SMOKE_DIR/st-final.json" path bridge.llama_connected 2>/dev/null || echo false)
   DELIVERED=$(jget "$SMOKE_DIR/st-final.json" path bridge.speech_delivered 2>/dev/null || echo 0)
   assert_eq "bridge llama_connected" "$LLAMA_ON" "true"
-  if [ "${DELIVERED:-0}" -ge 1 ]; then
+  if [ "$SPEECH_ENABLED" = "false" ]; then
+    ok "播报已关闭（speech_delivered=$DELIVERED，不计入门限）"
+  elif [ "${DELIVERED:-0}" -ge 1 ]; then
     ok "bridge speech_delivered=$DELIVERED"
   else
     bad "bridge speech_delivered=${DELIVERED:-0}（期望 ≥1）"
