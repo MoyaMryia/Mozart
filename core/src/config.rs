@@ -699,6 +699,9 @@ pub struct BridgeConfig {
     /// 翻译术语表文件（JSON {"中文术语":"英文译名"}）；加载时展开 `~`。
     pub glossary_path: Option<PathBuf>,
     pub target_language: TargetLanguage,
+    /// 碎片挂起毫秒数（SPEC-05 步骤 5.2）：>0 时内容不足的 final 先挂起，
+    /// 与后续句合并再翻译，避免半句被脑补后播报。0 = 关闭（默认，零行为变化）。
+    pub fragment_hold_ms: u64,
     /// 翻译开关的 TOML 基线。
     pub translate_enabled: bool,
     /// 播报开关的 TOML 基线。
@@ -725,6 +728,7 @@ impl Default for BridgeConfig {
             corrections_path: None,
             glossary_path: None,
             target_language: TargetLanguage::default(),
+            fragment_hold_ms: 0,
             translate_enabled: true,
             speech_enabled: false,
             llama_socket: "llama.sock".to_string(),

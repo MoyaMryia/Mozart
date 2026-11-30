@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// 停止标志：信号处理器与各线程共用。
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -162,9 +163,19 @@ fn run(cli: Cli) -> Result<(), String> {
         let queues = queues.clone();
         let store = store.clone();
         let retry_max = config.bridge.retry_max;
+        let config_fragment_hold = config.bridge.fragment_hold_ms;
         spawn_thread("mozart-bridge-translate", move || {
             stop_on_fatal(guard_panic(move || {
-                translate::run(queues, shared, store, llama, glossary, retry_max, &STOP)
+                translate::run(
+                    queues,
+                    shared,
+                    store,
+                    llama,
+                    glossary,
+                    retry_max,
+                    Duration::from_millis(config_fragment_hold),
+                    &STOP,
+                )
             }))
         })
         .map_err(|err| format!("启动翻译线程：{err}"))?

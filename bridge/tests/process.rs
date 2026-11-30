@@ -950,7 +950,10 @@ fn speech_stop_clears_pending_queue() {
     let control = connect_control(&dir);
     let conn = asr.accept();
 
-    for (seq, text) in ["甲", "乙", "丙"].into_iter().enumerate() {
+    // 完整句（含句末标点、内容足够长）：不触发碎片合并，专测队列机制。
+    for (seq, text) in ["第一句内容。", "第二句内容。", "第三句内容。"].into_iter()
+        .enumerate()
+    {
         conn.send_event(&event("final", "s", seq as u64 + 1, text));
     }
     wait_until("待播报队列积压", Duration::from_secs(5), || {
@@ -985,7 +988,10 @@ fn speech_clear_clears_pending_queue_and_keeps_enabled() {
     let control = connect_control(&dir);
     let conn = asr.accept();
 
-    for (seq, text) in ["甲", "乙", "丙"].into_iter().enumerate() {
+    // 完整句（含句末标点、内容足够长）：不触发碎片合并，专测队列机制。
+    for (seq, text) in ["第一句内容。", "第二句内容。", "第三句内容。"].into_iter()
+        .enumerate()
+    {
         conn.send_event(&event("final", "s", seq as u64 + 1, text));
     }
     wait_until("待播报队列积压", Duration::from_secs(5), || {
@@ -1069,7 +1075,7 @@ fn review_pending_waits_for_refined_and_broadcasts_once() {
     assert!(requests.lock().unwrap().is_empty());
     assert!(jobs.lock().unwrap().is_empty());
 
-    conn.send_event(&refined_event("a1b2c3d4", 1, "初版错字", "复核正文"));
+    conn.send_event(&refined_event("a1b2c3d4", 1, "初版错字", "复核后的完整正文。"));
     wait_until(
         "复核后单次翻译与播报完成",
         Duration::from_secs(5),
@@ -1087,7 +1093,7 @@ fn review_pending_waits_for_refined_and_broadcasts_once() {
     let text = String::from_utf8(requests[0].clone()).unwrap();
     let (_, body) = text.split_once("\r\n\r\n").unwrap();
     let value: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(value["messages"][1]["content"], "复核正文");
+    assert_eq!(value["messages"][1]["content"], "复核后的完整正文。");
 
     let jobs = jobs.lock().unwrap();
     assert_eq!(jobs.len(), 1);
@@ -1097,9 +1103,9 @@ fn review_pending_waits_for_refined_and_broadcasts_once() {
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["zh"], "初版错字");
     assert_eq!(lines[0]["translation_status"], "pending");
-    assert_eq!(lines[1]["zh"], "复核正文");
+    assert_eq!(lines[1]["zh"], "复核后的完整正文。");
     assert_eq!(lines[1]["refinement_status"], "completed");
-    assert_eq!(lines[2]["zh"], "复核正文");
+    assert_eq!(lines[2]["zh"], "复核后的完整正文。");
     assert_eq!(lines[2]["en"], "Reviewed.");
     assert_eq!(lines[2]["translation_status"], "completed");
 
@@ -1132,7 +1138,7 @@ fn reenabled_speech_does_not_broadcast_a_final_waiting_for_old_review() {
     call_ok(&control, ctl::BRIDGE_SPEECH_SET, 3, br#"{"enabled":false}"#);
     call_ok(&control, ctl::BRIDGE_SPEECH_SET, 4, br#"{"enabled":true}"#);
 
-    conn.send_event(&refined_event("a1b2c3d4", 1, "初版错字", "复核正文"));
+    conn.send_event(&refined_event("a1b2c3d4", 1, "初版错字", "复核后的完整正文。"));
     conn.send_event(&event("final", "a1b2c3d4", 2, "另一句新话"));
     wait_until(
         "旧句和新句都有译文，新句已受理播报",

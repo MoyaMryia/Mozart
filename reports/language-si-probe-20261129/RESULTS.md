@@ -214,3 +214,22 @@ dur_max 仍报 112 s 的原因已定位：该指标按 `audio_start_pts_ns`/`aud
 
 另：该段 ASR 文本退化（「会有1010到15年的…指法…」）仍是前面记录的 zipformer
 长句退化现象，根治在步骤 4 剩余的「软切时重置解码流」。
+
+## 步骤 5.2 首片：碎片合并状态机（20261129 深夜）
+
+`bridge/src/translate.rs` 新增碎片挂起/合并（配置 `[bridge].fragment_hold_ms`，
+**默认 0 = 关闭**，零行为变化）：
+
+- 规则：无句末标点且内容字符 < 3 的 final 先挂起；后续 final 到达后合并再翻译；
+  合并达 3 句或挂起超时（`fragment_hold_ms`）即冲刷，避免延迟无界；
+- 字幕落在最后一句 id，先前碎片标 `merged into following utterance` 说明去向；
+  关停时挂起碎片标 `fragment discarded at shutdown`（不丢字幕记录）；
+- 测试：新增 `fragment_classification_matches_observed_cases`（实测案例分类）+
+  队列机制测试改用完整句；bridge 165 + 21 全绿。
+
+### 诚实边界
+
+实测的幻觉案例「…完全听客户的是没有。」→ "completely ignore what the client
+says" 带句末标点且内容 12 字，本规则**拦不住**——该类由 ASR 侧 Smart Turn 语义
+切句从源头抑制（步骤 4 已实测短碎 0%/未完切 10%）。本片是截断型碎片的安全网，
+不是幻觉案例的直接修复；状态机的后续片（增量翻译 + 修订重播）才是。

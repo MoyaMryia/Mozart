@@ -45,23 +45,100 @@ pub fn run(
     client: LlamaClient,
     glossary: Glossary,
     retry_max: u32,
+    fragment_hold: Duration,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut context: VecDeque<ContextItem> = VecDeque::new();
+    let mut pending: Option<PendingFragment> = None;
     while !stop.load(Relaxed) {
         let job = match queues.recv_translate(RECV_POLL) {
             Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // 碎片挂起超时：无后续 final 就单独翻译，避免延迟无界。
+                if pending
+                    .as_ref()
+                    .is_some_and(|held| held.since.elapsed() >= fragment_hold)
+                {
+                    let held = pending.take().expect("pending 已判 Some");
+                    let last_id = held.ids.last().cloned().unwrap_or_default();
+                    for id in &held.ids[..held.ids.len() - 1] {
+                        store.publish_translation_skipped(
+                            id,
+                            "merged into following utterance",
+                            &shared,
+                        )?;
+                    }
+                    let job = TranslateJob {
+                        utterance_id: last_id,
+                        text: held.text,
+                        speech_generation: held.speech_generation,
+                    };
+                    process_job(
+                        &job,
+                        &queues,
+                        &shared,
+                        &store,
+                        &client,
+                        retry_max,
+                        &glossary,
+                        &mut context,
+                        stop,
+                    )?;
+                }
+                continue;
+            }
             // 字幕线程已退出（队列随进程销毁）。
             Err(RecvTimeoutError::Disconnected) => break,
         };
         // 入队后关闭翻译：只保留已发布的原文，标 skipped，不调 llama。
         if !shared.translate_enabled() {
+            if let Some(held) = pending.take() {
+                for id in &held.ids {
+                    store.publish_translation_skipped(id, "translate disabled", &shared)?;
+                }
+            }
             store.publish_translation_skipped(&job.utterance_id, "translate disabled", &shared)?;
             continue;
         }
+        // 碎片合并（SPEC-05 步骤 5.2）：半句先挂起，等后续 final 一起翻译，
+        // 避免语义不完整的碎片被模型脑补后播报。
+        let merged = match pending.take() {
+            Some(held) => {
+                let mut ids = held.ids;
+                ids.push(job.utterance_id.clone());
+                PendingFragment {
+                    text: format!("{}{}", held.text, job.text),
+                    speech_generation: held.speech_generation.or(job.speech_generation),
+                    ids,
+                    since: held.since,
+                }
+            }
+            None => PendingFragment {
+                ids: vec![job.utterance_id.clone()],
+                text: job.text.clone(),
+                speech_generation: job.speech_generation,
+                since: Instant::now(),
+            },
+        };
+        if !fragment_hold.is_zero()
+            && !is_translatable_now(&merged.text)
+            && merged.ids.len() < FRAGMENT_MAX_MERGE
+        {
+            pending = Some(merged);
+            continue;
+        }
+        // 翻译合并文本，字幕落在最后一句 id 上；先前碎片标 merged 说明去向。
+        let last_id = merged.ids.last().cloned().unwrap_or_default();
+        for id in &merged.ids[..merged.ids.len() - 1] {
+            store.publish_translation_skipped(id, "merged into following utterance", &shared)?;
+        }
+        let merged_job = TranslateJob {
+            utterance_id: last_id,
+            text: merged.text,
+            speech_generation: merged.speech_generation,
+        };
         process_job(
-            &job,
+            &merged_job,
             &queues,
             &shared,
             &store,
@@ -72,7 +149,47 @@ pub fn run(
             stop,
         )?;
     }
+    // 收尾：挂起的碎片按 skipped 记，不丢字幕。
+    if let Some(held) = pending {
+        for id in &held.ids {
+            store.publish_translation_skipped(id, "fragment discarded at shutdown", &shared)?;
+        }
+    }
     Ok(())
+}
+
+/// 碎片挂起阈值（SPEC-05 步骤 5.2 安全网）：无句末标点且内容字符低于此值的 final
+/// 先挂起，等后续句合并再翻译。带句末标点即视为识别器已给完结信号，直接翻译。
+/// 注意：实测的幻觉案例（「…完全听客户的是没有。」→ "completely ignore…"）带标点
+/// 且内容较长，本规则拦不住——那类由 ASR 侧 Smart Turn 语义切句从源头抑制
+/// （见 reports/language-si-probe-20261129 步骤 4 实测）。
+const FRAGMENT_MIN_CHARS: usize = 3;
+/// 足够长即视为完整句，不再等待。
+const FRAGMENT_COMPLETE_CHARS: usize = 16;
+/// 最多合并句数（防止无限挂起）。
+const FRAGMENT_MAX_MERGE: usize = 3;
+
+/// 句末标点（中文与英文）。
+const SENTENCE_END: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
+
+/// 挂起中的碎片句：暂不翻译，等后续 final 合并。
+struct PendingFragment {
+    /// 已合并的各句 utterance_id（首个为原文起始句）。
+    ids: Vec<String>,
+    text: String,
+    speech_generation: Option<crate::state::SpeechGeneration>,
+    /// 首句入队时刻：超过 FRAGMENT_HOLD_MAX 无后续即冲刷，避免延迟无界。
+    since: Instant,
+}
+
+/// 判断是否可直接翻译：以句末标点收尾且内容足够，或长度已达标。
+fn is_translatable_now(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let content = quality::content_char_count(trimmed);
+    if content >= FRAGMENT_COMPLETE_CHARS {
+        return true;
+    }
+    content >= FRAGMENT_MIN_CHARS && trimmed.chars().last().is_some_and(|c| SENTENCE_END.contains(&c))
 }
 
 /// 译文落盘（先于播报）、记入上下文历史并按代次入待播报队列。
@@ -387,6 +504,7 @@ mod tests {
                     client,
                     Glossary::empty(),
                     retry_max,
+                    Duration::ZERO,
                     &stop,
                 )
                 .unwrap()
@@ -1048,5 +1166,19 @@ mod tests {
             "translation has no alphanumeric content"
         );
         let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn fragment_classification_matches_observed_cases() {
+        // 实测触发幻觉的碎片：内容 5 字且无句末标点 → 判定不可立即翻译。
+        assert!(!is_translatable_now("如果你完全听客户的是没有"));
+        // 带句末标点且内容足够 → 立即翻译。
+        assert!(is_translatable_now("这两个脉络是它的纵向的脉络。"));
+        // 足够长即视为完整（无标点也放行，避免长句被无限挂起）。
+        assert!(is_translatable_now("这是一个没有任何标点但是内容足够长的完整表达"));
+        // 极短且无标点 → 挂起。
+        assert!(!is_translatable_now("你好"));
+        // 极短但带句末标点 → 立即翻译（识别器已给出完结信号）。
+        assert!(is_translatable_now("好的，明白了。"));
     }
 }
