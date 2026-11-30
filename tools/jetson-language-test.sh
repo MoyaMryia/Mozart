@@ -20,6 +20,8 @@
 #   DRAIN_TIMEOUT     等待全链路队列排空上限秒（默认 60；兼容旧 RESULT_TIMEOUT）
 #   ASR_MODEL_DIR     主识别模型目录（默认 $ASSETS_DIR/models/asr/zipformer-zh-14M）；
 #                     Smart Turn 按 model_dir 的同级 smart-turn-v3/ 解析，切换模型后仍生效
+#   TARGET_LANGUAGE   翻译目标语言 zh | en（默认 en，与 config.rs 的 BridgeConfig 默认一致）；
+#                     英文源转中文须显式设 zh，默认 en 时纯英文原文直通不调 LLM
 #   LLAMA_MODEL       翻译模型 GGUF（默认优先 Hy-MT3-1.8B，缺失回退 Qwen3.5-0.8B）
 #   LLAMA_MODEL_ID    模型注册 ID（默认取模型文件名去 .gguf）
 #   LLAMA_PROFILE     提示词模板：hy_mt | qwen_chat（默认按文件名自动判别）
@@ -38,6 +40,7 @@ REPO_DIR=${REPO_DIR:-$HOME/Mozart}
 BIN_DIR=${BIN_DIR:-$REPO_DIR/target/debug}
 SMOKE_DIR=${SMOKE_DIR:-/tmp/mozart-language-test}
 ASR_MODEL_DIR=${ASR_MODEL_DIR:-$ASSETS_DIR/models/asr/zipformer-zh-14M}
+TARGET_LANGUAGE=${TARGET_LANGUAGE:-en}
 SAMPLE_M4A=${SAMPLE_M4A:-$HOME/mozart-samples/jieshe.m4a}
 SS_S=${SS_S:-60}
 T_S=${T_S:-30}
@@ -318,6 +321,7 @@ if [ "$LLAMA_LEGACY_CONFIG" = "1" ]; then
 
 [bridge]
 subtitles_path = "$SUB"
+target_language = "$TARGET_LANGUAGE"
 llama_model = "$LLAMA_MODEL"
 translate_enabled = true
 speech_enabled = true
@@ -345,6 +349,7 @@ else
 
 [bridge]
 subtitles_path = "$SUB"
+target_language = "$TARGET_LANGUAGE"
 translate_enabled = true
 speech_enabled = true
 llama_model_id = "$LLAMA_MODEL_ID"
