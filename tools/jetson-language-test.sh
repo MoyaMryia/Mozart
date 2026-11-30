@@ -18,6 +18,8 @@
 #   CAP_SUB / PB_SUB  Loopback 子设备（默认 4 / 5）
 #   READY_TIMEOUT     等待六进程与 broadcast 模式稳定上限秒（默认 90）
 #   DRAIN_TIMEOUT     等待全链路队列排空上限秒（默认 60；兼容旧 RESULT_TIMEOUT）
+#   ASR_MODEL_DIR     主识别模型目录（默认 $ASSETS_DIR/models/asr/zipformer-zh-14M）；
+#                     Smart Turn 按 model_dir 的同级 smart-turn-v3/ 解析，切换模型后仍生效
 #   LLAMA_MODEL       翻译模型 GGUF（默认优先 Hy-MT3-1.8B，缺失回退 Qwen3.5-0.8B）
 #   LLAMA_MODEL_ID    模型注册 ID（默认取模型文件名去 .gguf）
 #   LLAMA_PROFILE     提示词模板：hy_mt | qwen_chat（默认按文件名自动判别）
@@ -35,6 +37,7 @@ ASSETS_DIR=${ASSETS_DIR:-${MOZART_ASSETS_DIR:-$HOME/mozart-assets}}
 REPO_DIR=${REPO_DIR:-$HOME/Mozart}
 BIN_DIR=${BIN_DIR:-$REPO_DIR/target/debug}
 SMOKE_DIR=${SMOKE_DIR:-/tmp/mozart-language-test}
+ASR_MODEL_DIR=${ASR_MODEL_DIR:-$ASSETS_DIR/models/asr/zipformer-zh-14M}
 SAMPLE_M4A=${SAMPLE_M4A:-$HOME/mozart-samples/jieshe.m4a}
 SS_S=${SS_S:-60}
 T_S=${T_S:-30}
@@ -178,7 +181,7 @@ done
 [ -x "$BIN_DIR/examples/rvc_stub" ] || fail_fast "缺 $BIN_DIR/examples/rvc_stub（部署会构建 examples）"
 [ -e "$ASSETS_DIR/lib/libsherpa-onnx-c-api.so" ] || fail_fast "缺 $ASSETS_DIR/lib/libsherpa-onnx-c-api.so"
 [ -x "$ASSETS_DIR/llama/llama-server" ] || fail_fast "缺 $ASSETS_DIR/llama/llama-server"
-[ -d "$ASSETS_DIR/models/asr/zipformer-zh-14M" ] || fail_fast "缺 ASR 模型"
+[ -d "$ASR_MODEL_DIR" ] || fail_fast "缺 ASR 模型目录 $ASR_MODEL_DIR"
 [ -d "$ASSETS_DIR/models/asr-review/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17" ] || fail_fast "缺复核模型"
 [ -d "$ASSETS_DIR/models/tts/sherpa-onnx-pocket-tts-int8-2026-01-26" ] || fail_fast "缺 TTS 模型"
 [ -e "$LLAMA_MODEL" ] || fail_fast "缺翻译模型 $LLAMA_MODEL"
@@ -301,7 +304,7 @@ output_socket = "rvc-out.sock"
 model_id = "demo"
 
 [asr]
-model_dir = "$ASSETS_DIR/models/asr/zipformer-zh-14M"
+model_dir = "$ASR_MODEL_DIR"
 review_model_dir = "$ASSETS_DIR/models/asr-review/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 
 [tts]
