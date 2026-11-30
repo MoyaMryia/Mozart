@@ -1,7 +1,6 @@
 # SPEC-12 文件链参数
 
 状态：讨论中。最后更新：2026-11-30。
-`[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-12-file-chain-params.md](archive/SPEC-12-file-chain-params.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 目的
 
@@ -17,7 +16,6 @@
 
 ## 已确认决策（摘要）
 
-> 全文条目与证据见 [archive/SPEC-12-file-chain-params.md](archive/SPEC-12-file-chain-params.md)。与归档冲突时以归档原文为准并回来修正本节。
 
 - 档位数值单一来源已落地：脚本读取 `tools/model/file_chain_tiers.json`，`--list-tiers` 打印，SETUP 只链接。
 - 共享特征引擎已构建部署（HuBERT 512000、RMVPE 3232）；30 s 文件实测 2 窗、峰值 4.47 GiB，无 ONNX 特征兜底。

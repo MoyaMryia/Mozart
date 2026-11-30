@@ -10,7 +10,7 @@
   这类可放宽到配置与数据文件；裸文件名无法与运行期产物区分，只认源码类扩展名。
 - 不参与判定：以 `/` `~` `http` 开头、含 `<` `>`（占位符）、含 `=`、被删除线包裹、
   纯目录引用、扩展名本身。
-- `reports/` 与 `docs/SPEC/archive/` 按各自最后一次提交的树校验存在性，不校验区间锚点。
+- `reports/` 按各自最后一次提交的树校验存在性，不校验区间锚点。
 
 区间锚点：`path:lo[-hi][,lo[-hi]]*@sha`
 - `sha` 必须等于这些区间内容最新的提交（按 `git blame` 判定）。
@@ -37,7 +37,7 @@ ANCHOR_RE = re.compile(
 BLAME_RE = re.compile(r"^([0-9a-f]{40}) \d+ \d+")
 
 # 证据类文档记录的是当时的事实，按各自提交时点校验。
-HISTORICAL = ("reports/", "docs/SPEC/archive/")
+HISTORICAL = ("reports/",)
 CODE_EXT = (".rs", ".cpp", ".hpp", ".cc", ".c", ".h", ".ts", ".tsx", ".vue", ".py", ".sh", ".md")
 DATA_EXT = (".toml", ".json", ".yaml", ".yml", ".txt", ".csv", ".wav", ".png", ".onnx", ".engine")
 

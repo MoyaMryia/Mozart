@@ -1,7 +1,6 @@
 # environment：环境管理（模型资产与工具链）
 
 状态：讨论中。最后更新：2026-11-30。待办记法见 [SPEC.md](SPEC.md)。
-`[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-10-env.md](archive/SPEC-10-env.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 目的
 
@@ -20,7 +19,6 @@
 
 ## 已确认决策（摘要）
 
-> 全文条目与证据见 [archive/SPEC-10-env.md](archive/SPEC-10-env.md)。与归档冲突时以归档原文为准并回来修正本节。
 
 - 模型存在性报错统一归推理层：daemon 不做存在预检，入队原样收模型 id，执行时 LoadModel 失败标 failed 带原因、队列继续。
 

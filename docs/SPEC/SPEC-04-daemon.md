@@ -1,7 +1,6 @@
 # daemon：入口与控制面
 
 状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
-`[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-04-daemon.md](archive/SPEC-04-daemon.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 职责
 
@@ -9,7 +8,6 @@
 
 ## 已确认决策（摘要）
 
-> 全文条目与证据见 [archive/SPEC-04-daemon.md](archive/SPEC-04-daemon.md)。与归档冲突时以归档原文为准并回来修正本节。
 
 - CLI 用 clap + serde_json 实现，`mozart-ctl` 独立 crate，与 daemon 共用 core 协议定义；网页适配器经控制 socket 接入，进程监管归 daemon（方案 1）。
 - CLI 普通请求、配置写入与启动停止的截止时间计算已提取为共用逻辑供适配器复用；保持现有 CLI 预算，不因增加 HTTP 层缩短控制请求时间。
