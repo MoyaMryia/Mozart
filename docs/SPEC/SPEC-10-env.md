@@ -42,9 +42,11 @@
 
 Python 脚本，居 `tools/model/`，直接调用。导出依赖 PyTorch，不能用 Rust 重写；编译是 trtexec 包装。
 
-- 导出 pth→onnx：`export_generator_onnx.py`、`export_generator_split_onnx.py`、`export_hubert_onnx.py`、`export_rmvpe_onnx.py`。`--rvc-source` 必填，指向 RVC 源码树。
-- 编译 onnx→engine：`build_dynamic_engines.py`、`build_realtime_engines.py`。trtexec 须在目标设备执行，引擎绑设备；路径可用 `TRTEXEC` 或 `--trtexec` 指定。
-- golden 对拍：`run_reference.py`、`run_streaming_reference.py`、`verify_golden.py`、`compare_streaming_quality.py`。`RVC_SOURCE` 环境变量必填。
+- 导出 pth→onnx：`export_generator_onnx.py`、`export_generator_split_onnx.py`、`export_hubert_onnx.py`、`export_rmvpe_onnx.py`、`export_sculptor_onnx.py`、`export_moss_codec_onnx.py`。`--rvc-source` 必填，指向 RVC 源码树。
+- 编译 onnx→engine：`build_dynamic_engines.py`、`build_realtime_engines.py`，trtexec 包装为 `trtexec.py`。trtexec 须在目标设备执行，引擎绑设备；路径可用 `TRTEXEC` 或 `--trtexec` 指定。
+- golden 对拍：`run_reference.py`、`run_streaming_reference.py`、`verify_golden.py`、`compare_streaming_quality.py`、`gate_compare.py`。`RVC_SOURCE` 环境变量必填。
+- 参数单一来源与档位：`realtime_chain_params.py` 及其自测 `test_realtime_chain_params.py` 读写 `realtime_chain_params.json`；文件链档位在 `file_chain_tiers.json`。
+- 导出环境与探针：`setup-export-env.sh` 装 PyTorch ARM64 与 trtexec 依赖；`moss_probe/` 放 MOSS 流式基准脚本，不入部署路径。
 - 资产路径全部参数化：RVC 源码树（`--rvc-source`/`RVC_SOURCE`）、基础特征模型（`--hubert-path`/`--rmvpe-path`）、目标权重、golden 参考均由调用方注入，脚本不写死。外部依赖清单见 [SETUP](../SETUP.md)。
 
 每模型只需编译自己的生成器（离线 1 个，实时再加 front/decoder 2 个）。特征引擎编译一次共享。
