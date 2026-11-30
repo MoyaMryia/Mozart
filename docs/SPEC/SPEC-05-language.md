@@ -1,6 +1,6 @@
 # language：语言服务
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
 `[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-05-language.md](archive/SPEC-05-language.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 方向
@@ -29,7 +29,7 @@
 - 识别服务独立进程，事件经 Unix SEQPACKET 发给字幕桥：识别服务监听，桥连接，一条消息一个 JSON 事件；事件 socket 默认 `asr-events.sock`（run_dir 下）。partial/final/refined 三种类型与现有字段沿用。桥的读循环只入队，不做慢活。（`asr/src/event.rs`、`bridge/src/events.rs`）
 - 事件新增识别启动号字段：识别服务每次启动生成一个随机编号，三种事件都携带；现有字段不变。（`asr/src/event.rs`）
 - 输出侧由独立输出线程独占事件连接：发送、重连、暂存补发；解码与复核线程只交付事件，不碰 socket。（`asr/src/output.rs`）
-- 桥断开期间 final/refined 存进有界内存队列，重连后按序补发；partial 直接丢。队列上限为新增参数，按几十句量级，设备上实测后定；超限丢最旧并计数。（`bridge/tests/process.rs:320`）
+- 桥断开期间 final/refined 存进有界内存队列，重连后按序补发；partial 直接丢。队列上限为新增参数，按几十句量级，设备上实测后定；超限丢最旧并计数。（`bridge/tests/process.rs:320@3537a8a`）
 - 生命周期归 daemon 监管，跟随 SPEC-04。SIGTERM 退出沿用旧行为：喂 0.3 s 静音切出最后 final，复核队列限时排空、剩余标 skipped。pre 断流由 1 s 空闲兜底切句；识别服务重启重新绑定输入 socket，损失进行中的半句。
 - 状态内容：收包数、拒收数、环形队列丢帧数、输出缓冲丢句数、final 数、复核 skipped/failed 数、最后收包时间、桥连接状态。经控制 socket 的 `GetStatus` 上报。（`asr/src/state.rs`）
 - 控制面：绑定 `asr.sock`（run_dir 下），daemon 连接；最小命令 `Hello` / `GetStatus`，信封见 SPEC-01。控制独立线程，只读原子计数，不碰解码热路径。配置读 `[asr]` 段，socket 路径相对 run_dir。（命令号 0x04xx）
@@ -58,19 +58,19 @@
 - 翻译模型用 llama-server（llama.cpp 的 C++ 服务程序）独立进程，不链库进 Rust，以隔离崩溃域、解耦构建；模型与启动参数经 `[bridge]` 的 `llama_model_id` 与 `[[bridge.models]]` 统一配置（兼容旧单键 `llama_model`），由 `Config::active_llm_model` 同时供给 daemon 启动参数与 bridge 提示词策略。llama-server 由 daemon 监管，跟随 SPEC-04。（`core/src/config.rs`、`daemon/src/supervisor.rs`、`bridge/src/http.rs`）
 - 传输用 Unix socket（llama-server 的 --host 填 .sock 路径），协议沿用其原生 HTTP（OpenAI /v1/chat/completions）。这是系统唯一保留 HTTP 协议之处：不重写第三方推理服务，传输层仍统一 Unix socket。板端需确认 llama-server 支持 --host .sock，不支持则重建 llama.cpp 或暂退 TCP 本机回环。（板端确认仍未做，保留退路）
 - Rust 桥当 HTTP 客户端（经 Unix socket 连接），负责推理之外的全部编排：预处理（同音字纠正、术语表、数字归一化）、质检、失败重试（最多 2 次）、上下文管理、落字幕、投递。llama-server 只做翻译推理，目标语由 `[bridge].target_language` 指定。（`bridge/src/http.rs`、`bridge/src/translate.rs`、`bridge/src/quality.rs`）
-- 同音字纠错（显式表）：显式纠错表搬成 Rust，有行为测试。（`bridge/src/preprocess.rs:13-26`、`bridge/tests/process.rs:395-427`）
+- 同音字纠错（显式表）：显式纠错表搬成 Rust，有行为测试。（`bridge/src/preprocess.rs:13-26@cfd6c26`、`bridge/tests/process.rs:395-427@b0d9669`）
 - 同音字纠错（术语同音索引，拼音匹配、词频过滤）：术语表生成无声调拼音索引，识别文本中与术语同音、写法不同的 2–4 字中文片段换成术语写法；词频不低于 10 的真词不替换。拼音用 pinyin crate 逐字 plain 读音（与 pypinyin 同源，ü 归一化为 v），词频表内嵌 jieba 的 2–4 字高频子集。先显式表、后拼音索引，接入翻译预处理与字幕原文纠错。（`bridge/src/preprocess.rs`、`bridge/data/word_freq.txt`）
 - 第一版整句才翻译（未开复核在 `final` 触发，开启复核待 `refined` 触发）；提前断句（stable_clauses）与可选断句模型推迟到第一版之后，见 FUTURE。
 
 ### 播报投递
 
-- [x] 投递队列为有界内存队列，不落盘；队满丢最旧并计数，容量为新增参数、板端实测后定。桥里在途队列（待翻译、待播报）均放内存，落盘的是字幕存档与运行时状态文件（见 SPEC-04）。桥崩溃重启丢失在途播报，不补播旧句；译文存档不受影响（见字幕桥，先于投递写入 subtitles.jsonl）。（`bridge/tests/process.rs:572`）
+- [x] 投递队列为有界内存队列，不落盘；队满丢最旧并计数，容量为新增参数、板端实测后定。桥里在途队列（待翻译、待播报）均放内存，落盘的是字幕存档与运行时状态文件（见 SPEC-04）。桥崩溃重启丢失在途播报，不补播旧句；译文存档不受影响（见字幕桥，先于投递写入 subtitles.jsonl）。（`bridge/tests/process.rs:572@3537a8a`）
 - [x] 播报 TTS 为独立 Rust 进程，链 sherpa-onnx 的 TTS 库（C/C++ 接口），不链进桥，以隔离崩溃域、解耦构建；由 daemon 监管，跟随 SPEC-04。桥把合格译文发给 TTS 进程，TTS 用参考音色合成，流式喂给 pre 播放（合成一段播一段，沿用旧低延迟路径），不走变声。播报经变声用同一目标音色见 FUTURE。进程形态、不走变声与流式直播均已落地：生成回调每解码一段 PCM 即经有界通道交输出线程按固定单调网格推进 20 ms 节拍发帧（`tts/src/synth.rs`、`tts/src/ffi.rs`、`tts/src/output.rs`），流式合成句内跨段保持单调不增的归一化增益以消除段间音量跳升。首段音频仍须等整句 LM 阶段完成（PocketTTS v1.13.6：LM 整句批处理、解码逐段回调），解码阶段与播放重叠。
 - [x] TTS 逐段重采样保留跨回调插值状态，只有整句结束才延展最后一采样；整句时长按整数样本计。该契约针对重采样，不改变句内增益策略。
 - [x] 翻译质检按字母与数字计字符比，单字符原文允许短词组扩展。测试同时覆盖正常短句、标点变化和过长拒绝；其余质检不变。
-- [x] 播报音频采样率：v1 不走变声，TTS 合成后重采样到播放采样率直接喂 pre 播；经变声输出（FUTURE）时在 TTS 进程内重采样到 16 kHz 契约帧喂 RVC，RVC 输入统一 16 kHz。重采样为纯算术、逐块进行，延迟可忽略；算法沿用旧实现。（v1 路径 24k→48k；16 kHz 分支为 FUTURE 死代码 `tts/src/resample.rs:32-33`）
+- [x] 播报音频采样率：v1 不走变声，TTS 合成后重采样到播放采样率直接喂 pre 播；经变声输出（FUTURE）时在 TTS 进程内重采样到 16 kHz 契约帧喂 RVC，RVC 输入统一 16 kHz。重采样为纯算术、逐块进行，延迟可忽略；算法沿用旧实现。（v1 路径 24k→48k；16 kHz 分支为 FUTURE 死代码 `tts/src/resample.rs:32-33@78b9e5f`）
 - [x] 桥到 TTS 接口走 Unix socket + 自有协议（定长头 + JSON），不用 HTTP：TTS 为自有 Rust 进程，区别于第三方 llama-server。任务通道默认 `tts-jobs.sock`（run_dir 下），TTS 绑定、桥连接。命令号 0x06xx（任务 0x0610/停止 0x0612）。应答已改标准信封：type 回显请求号、体 status/code/reason/data、utterance_id 放 data（见 SPEC-01）。
-- [ ] 桥发参考音色参数：桥只发 text + utterance_id（`bridge/src/speech.rs:119-123`）；`voice_params` 仅校验不生效（`tts/src/jobs.rs:6`），音色走配置 reference_wav。注：按句切换音色取决于 TTS 模型能力（当前 sherpa-onnx 固定参考音频），非纯接线问题；v1 单音色不受影响，通道预留待模型支持时接通。
+- [ ] 桥发参考音色参数：桥只发 text + utterance_id（`bridge/src/speech.rs:119-123@b0d9669`）；`voice_params` 仅校验不生效（`tts/src/jobs.rs:6@2b5fcd6`），音色走配置 reference_wav。注：按句切换音色取决于 TTS 模型能力（当前 sherpa-onnx 固定参考音频），非纯接线问题；v1 单音色不受影响，通道预留待模型支持时接通。
 - TTS 控制面：绑定 `tts.sock`（run_dir 下），daemon 连接；命令 `Hello` / `GetStatus`，信封见 SPEC-01。`GetStatus` 带合成成功/失败数、是否合成中、模型加载状态、任务队列深度、最近错误。配置读 `[tts]` 段，socket 路径相对 run_dir。（`tts/src/control.rs`、`tts/src/state.rs`）
 - 第一版播报原速播放；灵活变速（按时长比例与积压反馈选 1.0–1.5 倍速、保留音高）推迟见 FUTURE。拉伸 DSP 用现成 C 库 libmozart-tempo，控制逻辑与时长模型待启用时搬 Rust。
 
@@ -79,7 +79,7 @@
 - 在字幕桥为播报许可引入代次。桥首次处理句末 `final` 时绑定播报资格；等待复核、翻译、投递或重连时不重新获得资格。关停后重新开启不得从桥投递旧代任务，旧句仍更新文字字幕。专项回归覆盖待复核、翻译在途和投递重连（`bridge/tests/process.rs`、`bridge/src/translate.rs`、`bridge/src/speech.rs`）。
 - 将播报代次扩展到 TTS 任务、音频输出和 pre 准入。使用同机单调时钟令牌 `issued_ns` 标识桥播报代次；停止建立 `cutoff_ns`，小于截止令牌的任务与帧不得通过，即使延迟到达。严格停止应答等待 TTS 安装截止值及 pre 播放线程处理帧边界。已提交给 ALSA 的尾音自然播完，不以应答宣称声学静音。TTS 和 pre 使用 `frame.h` 的同版播报线包，不能混用旧 `OutputFrame` 发送端。实测与范围见[本机联调报告](../../reports/speech-fence-20261123/RESULTS.md)。
 
-- 复核后再翻译播报：开启复核（`refinement_status = pending`）时，`final` 仅落盘原文字幕不入翻译队列；待 `refined`（`completed` / `failed` / `skipped`）到达后才以最终原文触发单次翻译与 TTS 播报（含终态复核状态校验、空 PCM 防挂起与替换时清理旧纠错字段）。复核未开启（`disabled`）时直接在 `final` 触发一次，消除同一句重复翻译播报两次的问题。（`bridge/src/subtitles.rs`、`asr/src/decoder.rs:216`、`bridge/tests/process.rs`）
+- 复核后再翻译播报：开启复核（`refinement_status = pending`）时，`final` 仅落盘原文字幕不入翻译队列；待 `refined`（`completed` / `failed` / `skipped`）到达后才以最终原文触发单次翻译与 TTS 播报（含终态复核状态校验、空 PCM 防挂起与替换时清理旧纠错字段）。复核未开启（`disabled`）时直接在 `final` 触发一次，消除同一句重复翻译播报两次的问题。（`bridge/src/subtitles.rs`、`asr/src/decoder.rs:216@c20c36b`、`bridge/tests/process.rs`）
 - 复核丢失后有界收敛：等待到 30 s 单调时限后标记复核跳过，用在线原文继续文字翻译且不补播。桥重启从存档尾部最多 1 MiB、128 条最近 final 按最高修订恢复；仍未决的复核立即标记中断，已完成不重放，迟到复核不覆盖结果。超出读取范围记日志；无法翻译时标明原因。
 - 字幕常驻与播报解耦：默认 `bridge.speech_enabled = false`、`bridge.translate_enabled = true`；由 `SetOutputMode` 切换时不关闭识别和翻译字幕，`translate_enabled` 跨模式切换保持持久，仅 `broadcast` 模式启用 TTS。用户单独关闭翻译是独立设置，不由模式切换改写。`broadcast` 在无播报帧时静音，不回落到直通输出。验收见[模式往返报告](../../reports/speech-fence-20261123/RESULTS.md)。
 - [ ] 端到端 STS 选型边界：8 GB Jetson 端侧暂不以本地端到端中译英 STS 替换现有 `ASR + LLM + TTS` 管线（受限于统一内存与流式生态）；后续若引入云端 STS，仅作为翻译播报模式的可选在线后端，本地管线保留为离线默认兜底。
@@ -87,7 +87,7 @@
 - [x] 翻译模型切换至特化小模型与质检误杀修复（步骤 2）：在 `core/src/config.rs` 新增可扩展多模型配置 `[[bridge.models]]`、`llama_model_id`、`glossary_path` 与 `PromptProfile`（`qwen_chat` / `hy_mt` / `custom`，兼容旧 `llama_model`），`daemon/src/supervisor.rs` 按选中模型传递 `-m`、`-c`、`--cache-ram` 等参数；`bridge/src/http.rs` 实现按模板构建请求及术语表、滑动上下文注入；同步完成四项修复——`preprocess::eval_number` 与 `checks.rs` 对齐中文口语省位数字、默认 `max_tokens` 放宽至 `256`、`quality::check` 对英文高频虚词豁免总次数同时保留任意词连续 `>= 3` 次复读拦截、`translate.rs` 对纯 ASCII 英文复核原文直通放行并在有实质变化（去上下文或非零温度）时执行 1 次质检重试；已同步 `docs/config.md`。Jetson 板端已将运行配置切换至 `Hy-MT3-1.8B`（`Q4_K_M`，`hy_mt` 模板、`-c 1024 --cache-ram 64`、`context_window = 2`），7 服务含实时流式 RVC 并发运行 `degraded = []`、`MemAvailable = 1069 MiB`，`jetson-e2e.sh --language` 实测 `11/12` 终句通过、零崩溃零回退。（`core/src/config.rs`、`daemon/src/supervisor.rs`、`bridge/src/{http,preprocess,checks,quality,translate,subtitles,main}.rs`、`docs/config.md`）
 - [x] 复核纯标点拦截、无字母数字内容跳过与质检上限调整：`asr/src/review.rs` 复用 `decoder::has_text_content`，将纯标点复核标为 `failed` 并保留在线原文；`bridge/src/subtitles.rs` 复用 `quality::content_char_count`，对无字母数字的 `final` 落盘后直接标记翻译 `skipped`（保持 `sub_finals >= finals`），对无字母数字的 `refined_text` 保留在线原文并记录 `failed` 与原因，同时透传 `refinement_error`；`bridge/src/quality.rs` 对无字母数字译文直接返回 `translation has no alphanumeric content`，并将 `MAX_LENGTH_RATIO` 由 `5.0` 调至 `6.5`（放行正常中译英短句与术语长句扩展）。主机单测与 `tools/ci-local.sh rust/lint/repo` 已通过；未验证项：Jetson 板端实机复测（阻塞原因：尚未部署本次改动至设备；解除条件：部署后运行 `tools/jetson-e2e.sh --language` 验证）。（`asr/src/{decoder,review,tests}.rs`、`bridge/src/{quality,subtitles,translate}.rs`）
 - [ ] TTS 合成与播放解耦消除句间空白（步骤 3）：已完成代码实现与主机验证——`tts/src/synth.rs` 拆分 `synth` 合成线程与常驻 `playback_loop` 播放线程（在 `std::thread::scope` 内独占 `FrameWriter`），引入容量为 `1` 的 `PrefetchSlot` 并在播放当前句的同时预合成下一句 PocketTTS LM 与解码阶段，`SEG_BUFFER` 调至 `32` 使预合成短句可完整解码；`tts/src/state.rs` 新增 `in_flight` 原子计数并统一 `SeqCst` 发布顺序，保证仅当合成、预合成槽与播放全部收敛后 `state` 才回落 `"idle"`，同时保持 `TTS_JOB_STOP` / `SIGTERM` 中止契约；弹性变速播放（`libmozart-tempo`）本步未启用，视板端积压实测决定。待验证勾选项：部署至 Jetson 运行 `tools/jetson-e2e.sh --language` 与连续播报实测，确认超过 `1.5 s` 的异常空白占比 `≤ 10%`、单次最大空白 `≤ 2.5 s`、`tts.skipped == 0`。（`tts/src/synth.rs`、`tts/src/state.rs`）
-- [ ] 双工断句与长句软切升级（步骤 4）：取消 `asr/src/decoder.rs` 句音频缓冲满 `700` 帧（`14 s`）直接退出重启的做法，改为连续说话超过 `8 s` 后借小换气或声音低谷安全软切并重置解码流；启用板端 `sherpa-onnx` 原生内置的 `Silero VAD v5` 将纯底噪挡在识别缓冲之外；在 `mozart-asr` 接入轻量端侧轮次结束模型 `Smart Turn v3`（约 `8 MB` INT8 ONNX），以短静音（约 `300 ms`）初判加未完结动态延展窗口替代固定 `rule2 = 0.6 s` 单阈值切句；外放双讲场景后续再衔接 `SPEC-02` 的回声消除（WebRTC AEC3）。验收：同音频 3 轮重放句数波动 `≤ 8%`、切分边界重合度 `≥ 85%`、短碎句率与句尾未完切率均 `≤ 15%`、超过 `15 s` 连续语音零重启零丢句、全栈剩余可用内存 `≥ 700 MiB`。（`asr/src/decoder.rs:20,122-140`、`asr/src/ffi.rs:440-442,472-475`）
+- [ ] 双工断句与长句软切升级（步骤 4）：取消 `asr/src/decoder.rs` 句音频缓冲满 `700` 帧（`14 s`）直接退出重启的做法，改为连续说话超过 `8 s` 后借小换气或声音低谷安全软切并重置解码流；启用板端 `sherpa-onnx` 原生内置的 `Silero VAD v5` 将纯底噪挡在识别缓冲之外；在 `mozart-asr` 接入轻量端侧轮次结束模型 `Smart Turn v3`（约 `8 MB` INT8 ONNX），以短静音（约 `300 ms`）初判加未完结动态延展窗口替代固定 `rule2 = 0.6 s` 单阈值切句；外放双讲场景后续再衔接 `SPEC-02` 的回声消除（WebRTC AEC3）。验收：同音频 3 轮重放句数波动 `≤ 8%`、切分边界重合度 `≥ 85%`、短碎句率与句尾未完切率均 `≤ 15%`、超过 `15 s` 连续语音零重启零丢句、全栈剩余可用内存 `≥ 700 MiB`。（`asr/src/decoder.rs:20,122-140@ac0ac7c`、`asr/src/ffi.rs:440-442,472-475@700d503`）
 
 - [ ] **同传改造步骤 5（大拆建主线）：双工双向 + 同传状态机**
   1. [x] 目标语方向配置化：`bridge.target_language`（`en` 默认 / `zh`）控制原文直通、内置提示词和质检分派；自定义提示词仍由选中模型提供。
@@ -113,7 +113,7 @@
   - CosyVoice2 判死（20261129 实测）：PyTorch eager RTF 3.69/RSS 6.7 GB，流式随流劣化（RTF 2.8→9.3）；
     社区混合 ONNX RTF 6.27（无流式缓存）；架构上 flow estimator 无跨块缓存，全 ONNX 化收益不确定。资产与环境保留备查。
   - 新目标 MOSS-TTS-Nano（0.1B、48 kHz 双声道、20 语种、原生流式、Apache 2.0、零样本克隆；权重已入设备 `tts/MOSS-TTS-Nano/`）：
-    1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 `modeling_moss_audio_tokenizer.py` 实际结构适配导出脚本。
+    1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 MOSS 模型仓库的 modeling_moss_audio_tokenizer.py 实际结构适配导出脚本。
     2. ort 流式运行时压测（prefill/decode_step 口径）：目标 CPU RTF `≤ 0.5`、RSS `≤ 800 MB`、首包 `≤ 400 ms`（12.5 Hz token 流 + RVQ16）。
     3. [ ] 纯 Rust `tts/` 接入 ONNX Runtime、SentencePiece、紧凑 KV 与逐帧 codec；启动时编码参考 WAV，按配置切换引擎。用金标核对分词，在板端记录中文合成结果、耗时及 RSS。
   - [ ] CUDA 核心独占探针：半精度权重与 KV 合计 ≤ 1 GB，按克隆文本分块长跑 ≥ 180 s 音频；采样峰值 RSS ≤ 2 GB、首块后波动 ≤ 10%、稳态 RTF ≤ 0.5。同 RNG 对照 fp32，记录帧分歧与 PCM 抽查结果。

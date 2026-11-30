@@ -103,7 +103,7 @@ tokenizer 88 MB（`tts/MOSS-TTS-Nano/`），仓库克隆 `~/mozart-toolkit/MOSS-
 | torch CUDA fp16（4.7 s 音频） | 26.1 s | ~3.4（去载入） |
 
 判断：torch 全文合成模式不实时；官方部署路径是 ONNX 流式运行时
-（`ort_cpu_runtime.py`，导出图即 `prefill`/`local_cached_step`/`decode_step`
+（设备侧的 ort_cpu_runtime.py，导出图即 `prefill`/`local_cached_step`/`decode_step`
 三段式真流式设计——TTS 半边导出已在本机成功）。
 
 ### 阻塞点（精确）
@@ -118,7 +118,7 @@ tokenizer 88 MB（`tts/MOSS-TTS-Nano/`），仓库克隆 `~/mozart-toolkit/MOSS-
 ### 下一步
 
 适配导出脚本到已发布 Nano tokenizer 的真实结构（读
-`modeling_moss_audio_tokenizer.py` 的 causal transformer 实际参数来源），导出
+上游仓库的 modeling_moss_audio_tokenizer.py 的 causal transformer 实际参数来源），导出
 tokenizer ONNX 后即可用官方 ort 流式运行时压测（prefill/decode_step 口径），
 再决定 RTF/RSS 是否达标与 Rust 对接方式。CosyVoice2 资产与环境保留不删。
 
@@ -186,7 +186,7 @@ runtime 对 decode_step 的 KV 喂入协议（当前基准里 past 随帧增长�
 ## 第八轮：静态重导出达成，卡在 KV 容量协议（20261129 19:25）
 
 完成：
-1. `export_moss_tts_browser_onnx.py` 去掉 dynamic_axes（batch/seq/past 全定长），
+1. 上游仓库的 export_moss_tts_browser_onnx.py 去掉 dynamic_axes（batch/seq/past 全定长），
    `--sample-seq-len 400 --sample-past-len 800` 重导出至 `/tmp/moss-onnx/tts-static/`，
    全图无动态维（代码确认）。
 2. onnxsim 折叠：decode_step 1974→861、frame 3368→1572、prefill 2050→856。
@@ -311,7 +311,7 @@ RSS / GB
 
 修复记录：astra 导出图缺 `moss_probe_kv=prefix-plus-current-v1` 协议 metadata
 （export_compact.py 未持久化），已用 onnx metadata 补丁临时修复——需回灌
-`export_compact.py` 上游。
+设备侧的 export_compact.py 上游。
 
 反面数据点（同日早些）：canonical + **第二套完整 AI 栈**（语言测试栈自带
 llama-server/asr/tts）并发 → 31 次进程 OOM 重启、available 低谷 309 MB。
@@ -320,7 +320,7 @@ llama-server/asr/tts）并发 → 31 次进程 OOM 重启、available 低谷 309
 
 ## 第十三轮：codec（Audio-Tokenizer）ONNX 导出收尾（20261129 深夜）
 
-官方仓库只提供 TTS 半边导出（`export_moss_tts_browser_onnx.py` 读 TTS 的
+官方仓库只提供 TTS 半边导出（上游仓库的 export_moss_tts_browser_onnx.py 读 TTS 的
 `config.gpt2_config`），codec 旁路无脚本。新写 `tools/model/export_moss_codec_onnx.py`
 按已发布 checkpoint 真实结构（`encoder`/`quantizer`/`decoder` 三段）导出：
 
@@ -397,7 +397,7 @@ Python 编排（子进程 + 帧管道），避免在 Rust 内重写 SP/KV/图管
 
 ## 第十六轮：Rust MOSS 的 KV 协议修正（20261129 深夜）
 
-对照 `tools/model/moss_probe/compact_pipeline.py`（astra 验证 RTF 0.29、240 帧
+对照 ~~`tools/model/moss_probe/compact_pipeline.py`~~（astra 验证 RTF 0.29、240 帧
 逐帧一致）修正两处硬错：
 
 1. **prefill 全局 hidden 取行错误**：原实现取第 0 行，正确应取**最后一个有效行**

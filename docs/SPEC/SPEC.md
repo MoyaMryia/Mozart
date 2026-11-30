@@ -1,6 +1,6 @@
 # SPEC 索引
 
-状态：讨论中。最后更新：2026-11-27。
+状态：讨论中。最后更新：2026-11-28。
 
 ## 总体
 
@@ -109,7 +109,7 @@
 - 2026-11-24：输出帧固定尺寸不变，显式区分有效样本与补零。实时 RVC 欠载由 pre 淡变，文件末帧不发布填充样本；旧推理代次不能再提交音频或静音。
 - 2026-11-24：补齐部署稳定化与停机加固待办（待实现）：板端 Rust 构建改用 `--release`，收紧部署健康检查并核对 `[web].allowed_origins` 缺失告警；本机按需运行 `npm ci`、部署后清理历史备份快照（保留最近 `3` 份）、修正 `deploy.json` 的增量/全量记录；停栈 `pgrep` 增重试缓冲，`poller` 关停快速退出并放宽 `mozart-ctl down` 停机时限（SPEC-04、SPEC-09）。
 - 2026-11-24：登记部署与运行侧锁机制、断网恢复及接口收口待办（待实现）：部署锁改为绑定会话自动释放的 `flock` 且仅源码回退必要时清缓存；`core` 长超时表补齐 `DAEMON_MODEL_USE` 与 `DAEMON_FILE_SUBMIT`、`daemon.sock` 队列扩至 `64`；Web 侧补齐 `mode`/`device use` 映射、配置缓存与前端按需刷新；修复前端写锁 SSE 竞态并将幂等写操作改为刷新后自动解锁、SSE 改指数退避、`accept()` 去 `panic!`、字幕优化回放并补齐上传超时额度回收路径（SPEC-04、SPEC-06、SPEC-09）。
-- 2026-11-24：按方案 1 落地 Web 生命周期收口：`mozart-web-adapter` 已纳入 `daemon` `Supervisor`（`Role::Web`）统一监管并移除独立 `tools/web-service.sh`，新增 `DAEMON_SERVICES_START` / `DAEMON_SERVICES_STOP`（`0x0123` / `0x0124`）控制音频与 AI 业务子服务组启停（保持 `daemon` 与网页在线），整机完全关停保留给 `mozart-ctl down`；`web-adapter` 同步移除 `--ctl-bin` / `--ready-file` 与 `mozart-ctl` 子进程调起，`deploy-jetson.sh` 合入单一 `ctl down`/`up` 部署流（SPEC-04、SPEC-06、SPEC-09）。
+- 2026-11-24：按方案 1 落地 Web 生命周期收口：`mozart-web-adapter` 已纳入 `daemon` `Supervisor`（`Role::Web`）统一监管并移除独立 ~~`tools/web-service.sh`~~，新增 `DAEMON_SERVICES_START` / `DAEMON_SERVICES_STOP`（`0x0123` / `0x0124`）控制音频与 AI 业务子服务组启停（保持 `daemon` 与网页在线），整机完全关停保留给 `mozart-ctl down`；`web-adapter` 同步移除 `--ctl-bin` / `--ready-file` 与 `mozart-ctl` 子进程调起，`deploy-jetson.sh` 合入单一 `ctl down`/`up` 部署流（SPEC-04、SPEC-06、SPEC-09）。
 - 2026-11-24：Web 默认监听改为 `0.0.0.0:8080`（默认 `allowed_origins` 同步带 `:8080`），保留手动低端口 `cap_net_bind_service` 兼容；部署启动运行时不再额外注入 shell `LD_LIBRARY_PATH`，运行期环境变量收口至 `[process.env]`；`run_dir/logs` 由 `ctl` 与 `daemon` 统一收敛为 `0700`；`upload_dir` 首次创建规范为 `0700`，拒绝不安全现有目录时报错打印具体路径与权限/原因（SPEC-04、SPEC-06、SPEC-09）。
 
 - 2026-11-23：将已下发直通与实时 RVC 租约归还分开；实时停流未确认时保留租约。新增统一输出模式命令、播报停止屏障与 ASR 复核有界收尾；本机证据见输出模式转移表。文件终态与租约归还分开，pre 按模式独占选源；配置了模型时默认启动实时变声。

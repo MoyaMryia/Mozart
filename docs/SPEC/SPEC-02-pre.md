@@ -1,6 +1,6 @@
 # pre：音频前端
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-28。
 `[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-02-pre.md](archive/SPEC-02-pre.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 边界
@@ -21,26 +21,26 @@
 
 - 采集输出原生格式块；DSP 归预处理。
 - 采集到 DSP 使用 core 的环形队列。
-- 处理阶段顺序沿用旧实现；禁用阶段直接跳过。（禁用降噪跳过全部计算：`dsp/src/lib.rs:88-93`）
+- 处理阶段顺序沿用旧实现；禁用阶段直接跳过。（禁用降噪跳过全部计算：`dsp/src/lib.rs:88-93@d48fcfa`）
 - 直出与变声切换用显式状态机；参数入口校验一次。（`pre/src/route.rs`）
-- DSP 用 Rust 重写，逐阶段与旧输出对拍。第一版覆盖全部阶段：80 Hz 高通、WOLA 谱降噪、gate、AGC、limiter、FIR 3:1 降采样与 VAD；对拍夹具由旧 C 核心离线生成，小型 PCM 放 `tests/fixtures/` 并在 `.gitignore` 白名单。（`dsp/src/golden.rs:128-344`，夹具 `tests/fixtures/dsp/` 共 11 项）
-- DSP 抽成独立共享 crate：pre 实时链路与 daemon 离线文件降噪共用同一实现，不做两套；逐阶段对拍口径不变。（`pre/Cargo.toml:9`、`daemon/Cargo.toml:11`）
+- DSP 用 Rust 重写，逐阶段与旧输出对拍。第一版覆盖全部阶段：80 Hz 高通、WOLA 谱降噪、gate、AGC、limiter、FIR 3:1 降采样与 VAD；对拍夹具由旧 C 核心离线生成，小型 PCM 放 `tests/fixtures/` 并在 `.gitignore` 白名单。（`dsp/src/golden.rs:128-344@d48fcfa`，夹具 `tests/fixtures/dsp/` 共 11 项）
+- DSP 抽成独立共享 crate：pre 实时链路与 daemon 离线文件降噪共用同一实现，不做两套；逐阶段对拍口径不变。（`pre/Cargo.toml:9@78143e0`、`daemon/Cargo.toml:11@78143e0`）
 - 采集与播放设备名、数据面 socket 路径等部署配置经 `--config` 读取；daemon 拉起 pre 时传同一配置路径。
 - `[pre]` 配置段键：`capture_device`、`playback_device`（默认 `default`）、`capture_queue_frames`（采集→DSP 环容量，默认 8，1..=1024）、`capture_gain_db`（软件前级数字增益，默认 `0.0`，`-24.0..=24.0` dB，R 类运行时键）、`capture_file`（测试采集文件路径，默认不设置）、`consumers`（消费者列表，见下条分发；未设置回退 rvc+asr）。（`core/src/config.rs` PreConfig）
 - 文件采集源（测试注入）：`capture_file` 设置后，采集线程读 WAV 文件替代 ALSA 采集，播放仍走 ALSA；用于无麦克风环境的离线对拍，下游 DSP 与分发链路不变。文件契约：PCM16（format tag 1，不含 WAVE_FORMAT_EXTENSIBLE）、48000 Hz、至少 1 声道，取首声道（与设备采集取 FL 一致）；启动时入口校验一次，不合契约报错退出，由 daemon 退避重启。按实时节拍每 20 ms 发射一帧，文件播完循环；`frame_idx` 与 `pts_ns` 语义与设备采集一致。`GetStatus` 的采集设备名报告文件路径。换文件与换设备一样由重启生效，不做在线命令。（`pre/src/file_capture.rs`）
 - `[pre.dsp]` 配置段键：`denoise`（降噪总开关，默认 `true`，沿用旧 main.c 代码默认）、`backend`（可选降噪后端，缺省有 `[enhance]` 时取 `ulunas`、否则 `wola`；通过 `core/src/denoise.rs` 目录注册扩展）、`gate`、`agc`、`limiter`（整形级开关，默认 `false`）。禁用降噪时跳过降噪计算，48 kHz 主干无发射延迟、置信度恒 0 且 16 kHz 打包由统一 `resolve_vad` 按主干可闻度驱动能量型 VAD（修复此前 `conf = 0` 导致 `vad_flag` 恒 0 的问题）；禁用整形级时逐位恒等跳过。（`core/src/config.rs`、`core/src/denoise.rs`、`dsp/src/lib.rs`）
-- WOLA 谱降噪流式合同（旧实现实测口径）：960 样本定块首块发射 896、其后每块 960；发射流滞后输入流 64 样本，处理级对首块缺口补零保持 20 ms 帧节拍（旧 dsp.c wrapper 语义）。旧注释的“192 样本发射延迟”指 64 样本 hop 的完整重建跨度（frame 128 + hop 64）。（`dsp/src/lib.rs:84-107`、`dsp/src/noise_suppressor.rs:96-114`）
+- WOLA 谱降噪流式合同（旧实现实测口径）：960 样本定块首块发射 896、其后每块 960；发射流滞后输入流 64 样本，处理级对首块缺口补零保持 20 ms 帧节拍（旧 dsp.c wrapper 语义）。旧注释的“192 样本发射延迟”指 64 样本 hop 的完整重建跨度（frame 128 + hop 64）。（`dsp/src/lib.rs:84-107@d48fcfa`、`dsp/src/noise_suppressor.rs:96-114@0c2239f`）
 - 整形级作用于 WOLA 发射样本（旧 dsp.c enhance 次序：NS 发射后、补零前）；参数固定为旧实现出厂默认，无配置键。
-- 16 kHz 打包：主干 960 对齐帧经 33 抽头 FIR 3:1 降采样为 320 样本契约帧，FIR 历史跨帧连续；InputFrame 的 meta 时间轴与主干帧同窗。`pts_ns` 取采集时间戳（frame.h 语义）；`frame_idx` 为打包序号（旧 `++frame_idx`，从 1 起；旧 main.c 打包时刻改写 pts 的做法不沿用）。（`dsp/src/decimator.rs:9-58`）
-- AI 支路发送：处理线程对每帧主干恒定发送 InputFrame 到 rvc `input_socket`，不随路由停发（旧 main.c「AI 路径永不停」）。唯一例外是文件接管：`SetFileMode{active:true}` 期间 rvc 支路停发，把 `input_socket` 让给 daemon 的文件数据面（SPEC-03 复用 + 状态门控交接），避免实时帧污染整段攒帧；`active:false` 恢复恒发。asr 识别支路不受文件接管影响，始终恒发。rvc AI 支路（发送 + 绑 `output_socket`）受 daemon 权威断言门控（SPEC-04 单一权威）：pre 启动/重启后未断言则静默，收到首个 `SetFileMode` 才激活，不单边绑定/恒发，杜绝重启无条件 reclaim 孤儿化 daemon 绑定；断言先置 `file_mode` 再置断言标志，避免激活窗口抢发实时帧。非阻塞发送，过载与对端不在一律丢弃计数；pre 对 input_socket 惰性建链——对端后起不阻塞 pre 启动，未建链期发送丢弃计数，对端就绪后自动接通。（`pre/src/ai.rs:19,57-108,170-217`）
-- AI 支路接收：pre 经门控断言后惰性绑定 `output_socket` 收 OutputFrame，应用层接收环 8 帧（4–8 确认范围取上沿）满丢最旧计数；播放线程 rvc 路由取该环、缺帧补零续流，direct 路由逐帧排空该环并按帧计数。文件接管期间接收线程释放 `output_socket` 绑定（daemon 接管同一 socket），交还时重绑恢复接收；释放/重绑经握手标志确认，控制命令在释放完成后才应答（见 SPEC-03「切换时交接绑定」）。（`pre/src/ai.rs:177,196-208`、`pre/src/state.rs:247-265`）
-- `consumer_drops` 口径：键随 `[[pre.consumers]]` 列表动态生成，每个消费者报告输入发送丢弃；名为 `rvc` 的消费者额外聚合输出链路——`rvc` = 输入发送丢弃 + 输出坏包丢弃 + 接收环满丢弃（链路异常计数，恒发下应接近 0），`rvc.skipped` = direct 路由期间丢弃的输出帧（设计内丢弃，对应旧 `skipped_replies`，direct 下随回显持续增长属正常）；`tts` 为播报链路固定键。尺寸不符计数是坏包丢弃的子集，控制线程首次发现时把原因写进 `last_error`（守卫定义见 SPEC-01）。（`pre/src/state.rs` Shared::status、`pre/src/control.rs:75-91`）
-- 路由与静音淡变为 10 ms（480 样本）线性增益；direct↔rvc 两个方向对称：先淡出完成再切源，帧内过零保持零增益，下一帧新源从零淡入，消除切换单样本跳变；静音为淡到零并保持。（`pre/src/route.rs:62-78`、`pre/tests/route.rs:234-249`）
+- 16 kHz 打包：主干 960 对齐帧经 33 抽头 FIR 3:1 降采样为 320 样本契约帧，FIR 历史跨帧连续；InputFrame 的 meta 时间轴与主干帧同窗。`pts_ns` 取采集时间戳（frame.h 语义）；`frame_idx` 为打包序号（旧 `++frame_idx`，从 1 起；旧 main.c 打包时刻改写 pts 的做法不沿用）。（`dsp/src/decimator.rs:9-58@49bdd8e`）
+- AI 支路发送：处理线程对每帧主干恒定发送 InputFrame 到 rvc `input_socket`，不随路由停发（旧 main.c「AI 路径永不停」）。唯一例外是文件接管：`SetFileMode{active:true}` 期间 rvc 支路停发，把 `input_socket` 让给 daemon 的文件数据面（SPEC-03 复用 + 状态门控交接），避免实时帧污染整段攒帧；`active:false` 恢复恒发。asr 识别支路不受文件接管影响，始终恒发。rvc AI 支路（发送 + 绑 `output_socket`）受 daemon 权威断言门控（SPEC-04 单一权威）：pre 启动/重启后未断言则静默，收到首个 `SetFileMode` 才激活，不单边绑定/恒发，杜绝重启无条件 reclaim 孤儿化 daemon 绑定；断言先置 `file_mode` 再置断言标志，避免激活窗口抢发实时帧。非阻塞发送，过载与对端不在一律丢弃计数；pre 对 input_socket 惰性建链——对端后起不阻塞 pre 启动，未建链期发送丢弃计数，对端就绪后自动接通。（`pre/src/ai.rs:19,57-108,170-217@b0d9669`）
+- AI 支路接收：pre 经门控断言后惰性绑定 `output_socket` 收 OutputFrame，应用层接收环 8 帧（4–8 确认范围取上沿）满丢最旧计数；播放线程 rvc 路由取该环、缺帧补零续流，direct 路由逐帧排空该环并按帧计数。文件接管期间接收线程释放 `output_socket` 绑定（daemon 接管同一 socket），交还时重绑恢复接收；释放/重绑经握手标志确认，控制命令在释放完成后才应答（见 SPEC-03「切换时交接绑定」）。（`pre/src/ai.rs:177,196-208@d8ef383`、`pre/src/state.rs:247-265@3443fd6`）
+- `consumer_drops` 口径：键随 `[[pre.consumers]]` 列表动态生成，每个消费者报告输入发送丢弃；名为 `rvc` 的消费者额外聚合输出链路——`rvc` = 输入发送丢弃 + 输出坏包丢弃 + 接收环满丢弃（链路异常计数，恒发下应接近 0），`rvc.skipped` = direct 路由期间丢弃的输出帧（设计内丢弃，对应旧 `skipped_replies`，direct 下随回显持续增长属正常）；`tts` 为播报链路固定键。尺寸不符计数是坏包丢弃的子集，控制线程首次发现时把原因写进 `last_error`（守卫定义见 SPEC-01）。（`pre/src/state.rs` Shared::status、`pre/src/control.rs:75-91@4518efb`）
+- 路由与静音淡变为 10 ms（480 样本）线性增益；direct↔rvc 两个方向对称：先淡出完成再切源，帧内过零保持零增益，下一帧新源从零淡入，消除切换单样本跳变；静音为淡到零并保持。（`pre/src/route.rs:62-78,231-334@cde09f4`）
 - 分发：音频进程按配置消费者列表逐个 Unix socket 发送；一个消费者一个 socket，背压互不影响。`[[pre.consumers]]` 声明 name/socket/file_mode_affected（缺省 false 恒发）；未设置回退 rvc+asr 两支路，socket 沿用 `[rvc]/[asr]` 的 input_socket（rvc 受文件接管影响、asr 不受）。入口校验名字唯一、socket 唯一且纯文件名，"tts" 与含点名为保留键。（`core/src/config.rs` PreConsumerConfig/Config::pre_consumers、`pre/src/ai.rs` Sender、`pre/src/main.rs` process_thread）
 - 扬声器仲裁的执行归音频进程（淡变、设备写入）；策略（何时切、切到哪、静音与否）由 daemon 下发。直出、变声、翻译播报共用播放设备。
 - 音频进程不做控制决策，不管理其他进程生命周期；只执行 daemon 下发的路由与模式指令。
 - 直出分支取在降采样前，用 48 kHz 主干；AI 支路降采样到 16 kHz。
-- 数据面过载：非阻塞发送，丢弃计数；对端排队上限由发送方 connect 侧 `SO_SNDBUF` 按 4–8 帧执行——Linux AF_UNIX 数据报流控只按发送方发送缓冲记账，接收方 `SO_RCVBUF` 不约束发送方（bind 侧 `SO_RCVBUF` 保留设置但不参与流控）。（`core/src/dgram.rs:174-182`、`pre/src/ai.rs:26`）
+- 数据面过载：非阻塞发送，丢弃计数；对端排队上限由发送方 connect 侧 `SO_SNDBUF` 按 4–8 帧执行——Linux AF_UNIX 数据报流控只按发送方发送缓冲记账，接收方 `SO_RCVBUF` 不约束发送方（bind 侧 `SO_RCVBUF` 保留设置但不参与流控）。（`core/src/dgram.rs:174-182@d8ef383`、`pre/src/ai.rs:26@f908007`）
 - 数据面 socket 命名与方向：`input_socket`（默认 `rvc-in.sock`）由 rvc 绑定收输入帧；`output_socket`（默认 `rvc-out.sock`）由 pre 绑定收输出帧；配置键在 `[rvc]`，路径相对 run_dir。（`core/src/config.rs`）
 - Socket 路径在 `/run/mozart/` 下；对端重启后重连（惰性建链）。（`pre/src/ai.rs`）
 - 锁文件防重复实例：`run_dir/pre.lock` 独占锁，与 daemon 的 `daemon.lock` 同一模式（std 文件锁）；配置解析后、socket 绑定与 ALSA 打开前拿锁，拿不到报错退出，锁持有到进程退出。（`pre/src/main.rs`）
@@ -125,12 +125,12 @@
 
 - [x] 播放连续性：按有效样本数区别后端补零，缺样淡出、恢复淡入；短帧保持原采样率比例。变声与直出取帧等待上限 20 ms（`FRAME_MS`）；采播缓冲均请求 `period × 4 + 960 × 2` 样本，播放起播阈值为两帧契约帧（上限夹到实际缓冲）。`rvc_playout_gap_frames` 与 ALSA 的 `playback_underruns` 分开报告。单测覆盖完整缺帧、恢复、短帧与抖动等待。
 
-- [x] 禁用降噪时跳过全部计算。（`dsp/src/lib.rs:88-93`）
-- [x] 淡变逻辑加重入保护，参数做边界校验。（`pre/src/route.rs:72-75`）
+- [x] 禁用降噪时跳过全部计算。（`dsp/src/lib.rs:88-93@d48fcfa`）
+- [x] 淡变逻辑加重入保护，参数做边界校验。（`pre/src/route.rs:72-75@cde09f4`）
 - [x] 拆开旧单体主程序。（pre 与 dsp 分 crate）
-- [x] 实时原生多采样率（播放端）：播放采样率固定 48 kHz，不按流协商。`BoundaryResampler` 在播放线程入口把模型原生帧重采样到 48 kHz，只取 `valid_samples` 有效段；`sample_rate` 48000 且 `valid_samples` 960 时直通。覆盖 32k/40k/48k 与运行中切率。主条见 SPEC-03。（`pre/src/playback.rs:85-137,198-209`，单测 `:400-478`）
-- [x] `BoundaryResampler` 实时线程约束：栈数组进出，无锁、无阻塞、无分配，播放循环前预创建。采样率变化时以新帧首样本重置插值历史；缺帧与切回 direct 时 reset 清零。（`pre/src/playback.rs:103-136,155,195,205`）
-- [x] 播放设备必须给到 48 kHz：`set_rate_near` 返回值不等于 48000 即报错退出，由 daemon 退避重启。设备不支持 48 kHz 时不在播放侧改率。（`pre/src/alsa_stream.rs:46-51`）
+- [x] 实时原生多采样率（播放端）：播放采样率固定 48 kHz，不按流协商。`BoundaryResampler` 在播放线程入口把模型原生帧重采样到 48 kHz，只取 `valid_samples` 有效段；`sample_rate` 48000 且 `valid_samples` 960 时直通。覆盖 32k/40k/48k 与运行中切率。主条见 SPEC-03。（`pre/src/playback.rs:85-137,198-209@d2e9667`，单测 `:400-478`）
+- [x] `BoundaryResampler` 实时线程约束：栈数组进出，无锁、无阻塞、无分配，播放循环前预创建。采样率变化时以新帧首样本重置插值历史；缺帧与切回 direct 时 reset 清零。（`pre/src/playback.rs:103-136,155,195,205@d2e9667`）
+- [x] 播放设备必须给到 48 kHz：`set_rate_near` 返回值不等于 48000 即报错退出，由 daemon 退避重启。设备不支持 48 kHz 时不在播放侧改率。（`pre/src/alsa_stream.rs:46-51@8197e1e`）
 - [x] 播报分时取帧与切换淡变：`Speaker::Broadcast` 连续发帧期以 4 ms 微抖动等待吸收 TTS 跨进程唤醒抖动，进入 `holdoff` 空窗与实时态立即退回零等待，由 ALSA 写定拍以防抽干硬件缓冲；`Realtime ↔ Broadcast` 切换做 10 ms（`FADE_SAMPLES`）线性淡变；播报期隔离 `Router` 淡变并重置 `BoundaryResampler` 插值历史。（`pre/src/playback.rs`）
 - [x] 音频设备热切换（`PRE_SET_DEVICE` `0x0208`）：采集与播放线程在循环边界支持热替换 ALSA PCM 句柄，先试打开新设备再关旧句柄，失败保留旧设备继续运行并回错；切 `capture` 时清空半帧采集缓冲、触发处理线程重置 WOLA 降噪状态（UL-UNAS 同步随 `capture_epoch` 重置）并拒绝 `capture_file` 模式；切 `playback` 时首帧执行 10 ms 线性淡入消杂音；支持 `--effective-capture-device` / `--effective-playback-device` 供崩溃自愈沿用临时设备；物理拔线仍按 `Fatal` 退出。（`pre/src/state.rs`、`pre/src/control.rs`、`pre/src/capture.rs`、`pre/src/playback.rs`、`pre/tests/set_device.rs`；板端通过 `snd-aloop` 跨子设备通音及 USB 麦打开验证，真实扬声器切口主观听感未验证——阻塞原因：无物理扬声器实听环境，解除条件：接物理扬声器热切 `playback` 并人工试听切口有无爆音）
 - [x] 扬声器主模式门控：`PRE_SET_PLAYOUT` 在播放帧边界确认策略。托管播报模式只输出 TTS，空窗补零；托管实时变声与直出模式不播放 TTS。pre 受监管重启时静音待断言，旧命令退出托管后恢复原分时。

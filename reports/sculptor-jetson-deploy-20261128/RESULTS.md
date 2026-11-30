@@ -22,7 +22,7 @@
 
 ## 过程记录
 
-- `build-isolated.sh` 的进程预检查与 systemd 托管 daemon 冲突（`mozart-enhance` 常驻导致预检查必然拒绝）；本次绕过脚本，手动执行等价步骤：systemctl stop → cargo/cmake 构建 → 安装隔离 bin → 测试 → systemctl start。脚本适配 systemd 留待后续。
+- 设备侧的 build-isolated.sh 的进程预检查与 systemd 托管 daemon 冲突（`mozart-enhance` 常驻导致预检查必然拒绝）；本次绕过脚本，手动执行等价步骤：systemctl stop → cargo/cmake 构建 → 安装隔离 bin → 测试 → systemctl start。脚本适配 systemd 留待后续。
 - `frieren-v2-40k` 板端实时前端资产不健康：`rmvpe-realtime.onnx` 的外部数据 `rmvpe-realtime.onnx.data` 缺失、`hubert-realtime.onnx` 无配套 `[1,44800]` TRT engine。根因：共享前端以符号链接指入 qiqi 目录，但配对的 `.engine` 与 `.data` 未随链接。已修复：frieren 目录补三个符号链接；复测 MM（frieren 为 A 模型）9/9 PASS，frieren 40k 实时块 avg `71.7 ms`（静音流，样本 3 块）、零丢帧零错误，sculptor 双模型生效。
 - MM 模型目录为符号链接集，运行期间增删资产目录文件不会反映到链接集，需重建符号链接。
 

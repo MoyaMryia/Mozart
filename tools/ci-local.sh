@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 本地与 CI 共用的检查命令。依赖安装留在 workflow 中。
-#   tools/ci-local.sh <repo|lint|native|rust|adapter|web> 运行一个阶段
+#   tools/ci-local.sh <repo|lint|docs|native|rust|adapter|web> 运行一个阶段
 #   tools/ci-local.sh --staged                        提交前检查，pre-commit hook 调用
 #   tools/ci-local.sh all                             依次运行全部阶段
 set -euo pipefail
@@ -49,6 +49,12 @@ stage_repo() {
 
 stage_lint() {
     bash tools/lint.sh "$@"
+}
+
+# 引用失效最常见的成因是代码改了文件名而文档没跟着改，所以每次提交都跑，不按路径触发。
+# 它读工作区，不做 require_clean：否则每次提交都要求整份 docs/ 无未暂存改动。
+stage_docs() {
+    python3 tools/check-docs.py
 }
 
 stage_native() {
@@ -131,6 +137,7 @@ run_stage() {
     case "$1" in
         repo) stage_repo ;;
         lint) stage_lint ;;
+        docs) stage_docs ;;
         native) stage_native ;;
         rust) stage_rust ;;
         adapter) stage_adapter ;;
@@ -147,6 +154,7 @@ staged() {
     base=HEAD
     git rev-parse -q --verify HEAD >/dev/null || base=
     stage_lint --staged ${base:+--base-ref "$base"}
+    stage_docs
 
     local name paths
     for name in native rust web; do
@@ -166,6 +174,6 @@ staged() {
 
 case "${1:---staged}" in
     --staged) staged ;;
-    all) for s in repo lint native rust web; do echo "== $s ==" >&2; run_stage "$s"; done ;;
+    all) for s in repo lint docs native rust web; do echo "== $s ==" >&2; run_stage "$s"; done ;;
     *) run_stage "$1" ;;
 esac

@@ -1,6 +1,6 @@
 # web：控制台与 HTTP API
 
-状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-11-27。
+状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-11-28。
 `[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-06-web.md](archive/SPEC-06-web.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 适配器作为独立进程连接 daemon 控制 socket；本机入口仍包括
@@ -262,7 +262,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 
 - 默认监听 `0.0.0.0:8080`，默认 `allowed_origins` 同步带 `:8080`；手动低端口保留 `cap_net_bind_service` 兼容路径，孤儿保护缺口见第一节。
 - 上传目录首次创建并规范叶目录为 `0700`；不安全的现有目录拒绝且不修改其权限，启动报错打印具体路径与实际权限/原因。
-- 适配器归 `daemon` 统一监管（方案 1）：移除独立 `tools/web-service.sh` 与 `--ctl-bin`/`--ready-file` 及子进程 CLI 调起，启停透传 `DAEMON_SERVICES_START`/`DAEMON_SERVICES_STOP`。
+- 适配器归 `daemon` 统一监管（方案 1）：移除独立 ~~`tools/web-service.sh`~~ 与 `--ctl-bin`/`--ready-file` 及子进程 CLI 调起，启停透传 `DAEMON_SERVICES_START`/`DAEMON_SERVICES_STOP`。
 - Rust 检查显式构建 daemon、ctl 和协议桩；适配器集成测试取 Cargo 正式产物路径，不依据测试可执行文件所在目录。
 - 部署回滚恢复原先不存在的源码目录；Web 服务状态查询不修改运行目录权限。
 - Web 后端与部署改动已迁移到当前主线，保留增强和 ASR 修复；资源读取失败后的写入限制与未知结果确认已修复并补前端回归，未知写入不重试。

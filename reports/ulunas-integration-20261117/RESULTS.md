@@ -64,7 +64,7 @@ C++ 使用 `jetson-release`，Rust 使用 debug；ONNX Runtime 1.28.2 CPU、单�
 pre 使用文件节拍注入，播放设备为 ALSA `null`。
 真实增强、pre、RVC 和 ASR 共同运行；探针不是替代推理的协议桩。
 
-最终 `final-verify.sh` 返回 0，11 个阶段全部通过：
+最终 设备侧的 final-verify.sh 返回 0，11 个阶段全部通过：
 
 1. 真实 pre、增强和 ASR 就绪。
 2. 实时 RVC 产生实际输出帧。

@@ -49,7 +49,7 @@ EN 退化 +0.2 dB（在 bocchi FP16 历史 +0.12 dB 同档），ZH 反而改善�
 - canonical（bocchi，共享前端指向 qiqi）随本次换装前端也变 FP16，预计单块再降约 10 ms；
   重启后 `daemon/pre/rvc` 探活正常（rvc idle、无错误）。canonical 上的块耗时与听感未复测。
 - 未验证项：net 延迟（`startup_delay_ms` 可再下调的余量约 10–15 ms）物理回录；60 s 长跑。
-- 遗留：micro 基准 `tests/bench_f0_stage.cpp`（本地工作副本，未入库——如保留需补 CTest 注册与说明）。
+- 遗留：micro 基准 tests/bench_f0_stage.cpp（本地工作副本，未入库——如保留需补 CTest 注册与说明）。
 
 ## 适用范围
 

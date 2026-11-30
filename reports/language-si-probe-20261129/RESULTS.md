@@ -129,7 +129,7 @@ E1（rule2 0.6→1.0 s、rule3 12→24 s、缓冲上限 14→30 s，`ffi.rs`/`de
 ## Smart Turn v3 判别力验证（20261129 深夜，步骤 4 前置确认）
 
 模型：onnx-community/smart-turn-v3-ONNX（8.6 MB int8，未 gated），已入
-`asr/smart-turn-v3/model_quantized.onnx`。输入 `[1, 80, 800]`（whisper 80 mel ×
+`~/mozart-assets/models/asr/smart-turn-v3/model_quantized.onnx`。输入 `[1, 80, 800]`（whisper 80 mel ×
 8 s @100 fps，尾部静音填充），输出 logits → sigmoid = 完结概率。
 
 验证口径修正：首轮用「截断 70%」造伪半句标签判别反相（30%）——截断常落在

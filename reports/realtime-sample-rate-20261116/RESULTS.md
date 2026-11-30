@@ -35,7 +35,7 @@
 ## 适用范围
 
 - 配置：本文是公开资料调研与实现边界界定，不含本机或板端测量，无音频样本、无计时起止点。第 4 节按已落地代码核对，覆盖 Mozart `core` / `pre` / `rvc` / `daemon`。
-- 样本数：引用 5 处公开来源（RVC CLI 文档、Issue #1565、`realtime_gui.py`、Linux Audio 讨论、ALSA 采样率说明）；无统计样本，完成率不适用。
+- 样本数：引用 5 处公开来源（RVC CLI 文档、Issue #1565、realtime_gui.py、Linux Audio 讨论、ALSA 采样率说明）；无统计样本，完成率不适用。
 - 已验证（板端实测，2026-11-17）：`tools/jetson-e2e.sh --realtime-mm --file --preset` 全过（实时多模型 9 场景、文件链 9、预设 8），含 48 kHz↔40 kHz 跨采样率 `model use`、overlap 定值拒绝、40 kHz 文件链输出 48 kHz 单声道。
 - 已验证（本机实测，2026-11-17 overlap 锁定与验收修复后）：`tools/ci-local.sh all` 通过，native 10 个 C++ 用例全过（含 32k/40k/48k 几何对拍与流式用例），Rust 647 项、Python 工具链 7 项全过。板端未跑。
 - 未验证项：32 kHz 模型板端实时（本轮设备只有 40 kHz 与 48 kHz 模型）、实时延迟 P95/显存/连续性/长跑稳定性、`model use` 切换接缝听感与音质主观评价。已验证的板端冒烟范围与解除条件见 [SPEC-03 板端条目](../../docs/SPEC/SPEC-03-rvc.md)。

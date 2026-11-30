@@ -10,7 +10,7 @@
 
 #### 翻译
 
-- [x] 同音字纠错与旧实现逐条对拍：对拍夹具入本仓 `tests/fixtures/preprocess/homophones.json`，由旧 `tools/tests/test_homophones.py` 用例经旧 `homophones.correct` 实际运行提取，bridge 逐条断言文本与替换记录一致。（质检对拍旧 `test_translation_checks.py` 另由 `bridge/src/checks.rs` 内联测试覆盖。）
+- [x] 同音字纠错与旧实现逐条对拍：对拍夹具入本仓 `tests/fixtures/preprocess/homophones.json`，由旧 旧实现仓库的 tools/tests/test_homophones.py 用例经旧 `homophones.correct` 实际运行提取，bridge 逐条断言文本与替换记录一致。（质检对拍旧 旧实现仓库的 test_translation_checks.py 另由 `bridge/src/checks.rs` 内联测试覆盖。）
 
 ### 回归检查
 

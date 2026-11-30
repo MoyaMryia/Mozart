@@ -1,6 +1,6 @@
 # 模型预设（preset）
 
-状态：已实现（2026-11-16；2026-11-17 扩 `model use` 写回 `model_id` 边界）。待办记法见 [SPEC.md](SPEC.md)。
+状态：已实现（2026-11-16；2026-11-17 扩 `model use` 写回 `model_id` 边界）。待办记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-24。
 `[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-11-preset.md](archive/SPEC-11-preset.md)，本文件保留关键决策摘要、活跃待办与契约。
 
 ## 目的
