@@ -394,3 +394,36 @@ Python 编排（子进程 + 帧管道），避免在 Rust 内重写 SP/KV/图管
 且 240 帧数值一致）重写 `step_global` 的缓冲搬运。
 
 已入库可回退（`engine = "pocket"` 默认，MOSS 路径不影响现有服务）。
+
+## 第十六轮：Rust MOSS 的 KV 协议修正（20261129 深夜）
+
+对照 `tools/model/moss_probe/compact_pipeline.py`（astra 验证 RTF 0.29、240 帧
+逐帧一致）修正两处硬错：
+
+1. **prefill 全局 hidden 取行错误**：原实现取第 0 行，正确应取**最后一个有效行**
+   （`hidden[(valid-1)*H .. valid*H]`）；prefill 输出实为 `[1, 256, 768]`。
+2. **KV 搬运方式错误**：原实现把 present 尾部 cap 行整体拷回 past（等于滚动窗口）；
+   正确协议是 present 的**末槽**（行 `cap`）承载本帧新 K/V，只搬到 past 的逻辑位置
+   `valid+step`，有效前缀由 `past_valid_lengths` 界定。
+3. 采样随机数由固定 0.5 改为逐帧 xorshift（固定值会退化为确定路径）。
+
+修正后板端实测（`MOSS_DEBUG=1` 逐帧打印）：
+```
+frame 0: cont=true tokens=[302,758,219,918] hidden0=0.7050
+frame 1: cont=true tokens=[681,40,222,951]  hidden0=0.6500
+frame 2: cont=true tokens=[929,207,181,270] hidden0=0.3994
+...（连续 8 帧以上，token 多样、hidden 演化）
+```
+**协议已正确**：不再首帧即 EOS，全局状态随帧演化。
+
+### 剩余两项（明确，非协议问题）
+
+1. **性能**：每步把 32 组 KV（496×12×64×2×12 ≈ 36 MB）整块上传 + `run()`，
+   实测约 5 s/帧（RTF ≫ 1）。需改为设备常驻 KV + IOBinding + CUDA Graph
+   （astra 的 Python 实现即此路线，RTF 0.29）——Rust `ort` rc.10 的 IOBinding
+   需用 `bind_input/bind_output` + 指针复用，是下一项工作。
+2. **输出帧记账**：合成侧连续产出多帧（debug 证实），但 `frames_out` 仅记 1、
+   收到 PCM 964 样本。疑与 synth 段通道/哨兵帧交互有关，需单独排查
+   （`tts/src/output.rs:148` `write_stream` 的段累积与 abort 路径）。
+
+已入库：`engine` 默认 pocket，MOSS 路径不影响现有服务。

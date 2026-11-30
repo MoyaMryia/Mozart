@@ -26,8 +26,9 @@ const SAMPLE_RATE: u32 = 48_000;
 const MAX_FRAMES: usize = 250;
 /// 参考音色 prompt 行数上限。
 const PROMPT_ROWS: usize = 100;
-/// 采样模板：固定温度/采样参数下的随机数（与 Python 基线一致的常量流）。
-const SAMPLE_U: f32 = 0.5;
+/// 采样随机数生成器状态初值（xorshift，逐帧变化；与 numpy 序列不逐位对齐，
+/// 但保证采样分布正确；逐位对拍需要复制 numpy 的 PCG64，列为后续项）。
+const SAMPLE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
 pub struct MossTts {
     state: RefCell<State>,
@@ -46,6 +47,8 @@ struct State {
     frame_done: i32,
     /// 全局 KV 缓冲（past/present 各 n_layers 组，形状 [1, cap, heads, dim]）。
     kv: Option<KvBuffers>,
+    /// 采样随机数状态（xorshift64）。
+    rng: u64,
 }
 
 /// decode 图的 past/present 缓冲（compact 协议：past 定长，present = past + 1）。
@@ -142,6 +145,7 @@ impl MossTts {
                 reference_codes: Vec::new(),
                 frame_done: 0,
                 kv: None,
+                rng: SAMPLE_SEED,
             }),
         })
     }
@@ -161,6 +165,17 @@ impl MossTts {
 }
 
 impl State {
+    /// 下一个 [0, 1) 随机数（xorshift64*）。
+    fn next_u(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 40) as f32) / (1u32 << 24) as f32
+    }
+
     /// 文本行（每 token 一行：首列 token，其余 pad）。
     fn text_rows(&self, ids: &[i32]) -> Vec<Vec<i32>> {
         ids.iter()
@@ -248,7 +263,10 @@ impl State {
             let (_, hidden) = outputs[0]
                 .try_extract_tensor::<f32>()
                 .map_err(|err| format!("prefill hidden：{err}"))?;
-            let hidden_vec = hidden[..hidden_size].to_vec();
+            // compact 协议：prefill 的 hidden 取**最后一个有效行**，不是第 0 行。
+            let last_row = seq.saturating_sub(1);
+            let hidden_vec =
+                hidden[last_row * hidden_size..(last_row + 1) * hidden_size].to_vec();
             // prefill 输出 present KV：写入 past 缓冲（有效前缀在头部，其余补零）
             for layer in 0..kv.layers {
                 for (kind_idx, kind) in ["key", "value"].iter().enumerate() {
@@ -276,6 +294,13 @@ impl State {
                 return Ok(());
             }
             let (cont, frame_tokens) = self.sample_frame(&global_hidden, &mut seen)?;
+            if std::env::var_os("MOSS_DEBUG").is_some() {
+                eprintln!(
+                    "frame {total_frames}: cont={cont} tokens={:?} hidden0={:.4}",
+                    &frame_tokens[..frame_tokens.len().min(4)],
+                    global_hidden.first().copied().unwrap_or(0.0)
+                );
+            }
             if !cont {
                 break;
             }
@@ -311,9 +336,11 @@ impl State {
             rep_mask,
         ))
         .map_err(|err| format!("frame mask：{err}"))?;
-        let asst_u = Tensor::from_array(([1usize], vec![SAMPLE_U]))
+        let asst = self.next_u();
+        let audio_vals: Vec<f32> = (0..self.meta.n_vq).map(|_| self.next_u()).collect();
+        let asst_u = Tensor::from_array(([1usize], vec![asst]))
             .map_err(|err| format!("assistant_random_u：{err}"))?;
-        let audio_u = Tensor::from_array(([1usize, self.meta.n_vq], vec![SAMPLE_U; self.meta.n_vq]))
+        let audio_u = Tensor::from_array(([1usize, self.meta.n_vq], audio_vals))
             .map_err(|err| format!("audio_random_u：{err}"))?;
         let outputs = self
             .frame
@@ -423,19 +450,23 @@ impl State {
             .try_extract_tensor::<f32>()
             .map_err(|err| format!("decode hidden：{err}"))?;
         let next_hidden = hidden[..self.meta.hidden_size].to_vec();
-        // 写回 present：present 形状 [1, cap+1, heads, dim]，滚动保留最新 cap 行
-        for (idx, layer) in (0..kv.layers).enumerate() {
-            for (kind_idx, kind) in ["key", "value"].iter().enumerate() {
-                let out_idx = 1 + layer * 2 + kind_idx;
-                let (_, present) = outputs[out_idx]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|err| format!("present {kind}_{layer}：{err}"))?;
-                let total = present.len();
-                let keep = cap * elem;
-                let target = &mut kv.past[layer * 2 + kind_idx];
-                // 保留最新 cap 行（丢最旧）
-                target.copy_from_slice(&present[total - keep..]);
-                let _ = &mut kv.present[layer * 2 + kind_idx];
+        // compact 协议：present 的**末槽**承载本帧新 K/V，写回 past 的逻辑位置
+        // (valid + step)。不整体滚动——有效前缀由 past_valid_lengths 界定。
+        let elem = kv.heads * kv.head_dim;
+        let cap = kv.capacity;
+        let write_pos = (base_valid + self.frame_done - 1) as usize;
+        if write_pos < cap {
+            for (idx, _layer) in (0..kv.layers).enumerate() {
+                for (kind_idx, kind) in ["key", "value"].iter().enumerate() {
+                    let out_idx = 1 + idx * 2 + kind_idx;
+                    let (_, present) = outputs[out_idx]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|err| format!("present {kind}_{idx}：{err}"))?;
+                    // present 形状 [1, cap+1, heads, dim]；末槽偏移 = cap * elem
+                    let src = &present[cap * elem..(cap + 1) * elem];
+                    let target = &mut kv.past[idx * 2 + kind_idx];
+                    target[write_pos * elem..(write_pos + 1) * elem].copy_from_slice(src);
+                }
             }
         }
         Ok(next_hidden)
