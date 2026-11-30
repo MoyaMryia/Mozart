@@ -8,11 +8,12 @@ use crate::ffi::{self, Recognizer, Stream};
 use crate::receiver::Inbox;
 use crate::review::ReviewJob;
 use crate::state::Shared;
+use mozart_core::config::AsrConfig;
 use mozart_core::ring::Ring;
 use mozart_core::{InputFrame, INPUT_SAMPLES};
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,7 @@ const VALLEY_RATIO: f32 = 0.25;
 const SPEECH_RMS_DECAY: f32 = 0.999;
 /// 双阈值触发（SPEC-05 步骤 4 重设计）：
 /// - p ≥ HIGH 立即切（语义强完结，无需等停）；
-/// - MID ≤ p < HIGH 需静音 ≥0.3 s 或文本以句末标点收尾确认；
+/// - MID ≤ p < HIGH 需连续静音达到阈值或文本以句末标点收尾确认；
 /// - p < MID 继续累积（除非到最大句长）。
 const SMART_TURN_P_HIGH: f32 = 0.8;
 const SMART_TURN_P_MID: f32 = 0.5;
@@ -45,6 +46,24 @@ const SMART_TURN_FORCE_FRAMES: usize = 500;
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 /// 句末标点（中文句号/问号/叹号/分号与英文对应）。
 const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
+
+/// 启动时确定的切分阈值。
+#[derive(Debug)]
+pub(crate) struct TurnTuning {
+    pub p_high: f32,
+    pub p_mid: f32,
+    pub mid_silence_frames: usize,
+}
+
+impl Default for TurnTuning {
+    fn default() -> Self {
+        Self {
+            p_high: SMART_TURN_P_HIGH,
+            p_mid: SMART_TURN_P_MID,
+            mid_silence_frames: SMART_TURN_SILENCE_FRAMES,
+        }
+    }
+}
 
 /// Smart Turn 请求信箱：latest-value 语义。解码侧每 200 ms 覆盖写入最新尾部，
 /// 评估线程永远计算信箱中最新的一份，不再排队积压旧请求（实测判定滞后根因）。
@@ -94,32 +113,29 @@ const FRAME_NS: u64 = mozart_core::FRAME_MS as u64 * 1_000_000;
 /// 解码线程入口：加载在线识别器后进入循环。加载失败返回致命错误。
 pub fn run(
     ring: Arc<Ring<Inbox>>,
-    model_dir: PathBuf,
-    threads: u32,
+    config: &AsrConfig,
+    tuning: TurnTuning,
     review: Option<SyncSender<ReviewJob>>,
     events: SyncSender<Event>,
     shared: Arc<Shared>,
     stop: &'static AtomicBool,
 ) -> Result<(), String> {
-    let recognizer = ffi::load_online(&model_dir, threads)?;
-    run_with(recognizer, ring, review, events, shared, stop, &model_dir)
+    let recognizer = ffi::load_online(&config.model_dir, config.threads)?;
+    let decoder = Decoder::new(recognizer, review, events, shared, tuning);
+    run_with(decoder, ring, stop, &config.model_dir)
 }
 
-/// 以给定识别器运行循环（测试注入假识别器）。
+/// 运行已装配的解码器（测试注入假识别器）。
 pub fn run_with(
-    recognizer: Box<dyn Recognizer>,
+    mut decoder: Decoder,
     ring: Arc<Ring<Inbox>>,
-    review: Option<SyncSender<ReviewJob>>,
-    events: SyncSender<Event>,
-    shared: Arc<Shared>,
     stop: &'static AtomicBool,
-    model_dir: &std::path::Path,
+    model_dir: &Path,
 ) -> Result<(), String> {
-    let mut decoder = Decoder::new(recognizer, review, events, shared);
     // Smart Turn 为可选增强：资产或 ORT 缺失时降级为 sherpa endpoint。
     // ort 在动态库版本不匹配时是 panic（非 Err），必须 catch_unwind 兜住，
     // 否则会打死整个 asr 进程（曾在版端实测到：误绑 sherpa 自带 ORT 1.19.2）。
-    let turn_dir = crate::smart_turn::default_model_dir(&model_dir);
+    let turn_dir = crate::smart_turn::default_model_dir(model_dir);
     match crate::smart_turn::default_dylib() {
         Some(dylib) => {
             let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -233,6 +249,7 @@ pub struct Decoder {
     turn_rx: Option<Receiver<(u64, f32)>>,
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
     utterance_gen: u64,
+    tuning: TurnTuning,
     turn_available: bool,
     turn_trace: Option<TurnTrace>,
     /// 句尾连续静音帧数（MID 区间确认条件）。
@@ -252,6 +269,7 @@ impl Decoder {
         review: Option<SyncSender<ReviewJob>>,
         events: SyncSender<Event>,
         shared: Arc<Shared>,
+        tuning: TurnTuning,
     ) -> Self {
         Self {
             recognizer,
@@ -270,6 +288,7 @@ impl Decoder {
             turn_mailbox: None,
             turn_rx: None,
             utterance_gen: 0,
+            tuning,
             turn_available: false,
             turn_trace: TurnTrace::from_env(),
             trailing_silence: 0,
@@ -413,10 +432,10 @@ impl Decoder {
                     }
                 }
                 if let Some(p) = latest {
-                    if p >= SMART_TURN_P_HIGH {
+                    if p >= self.tuning.p_high {
                         cut_reason = Some("st_p_high");
-                    } else if p >= SMART_TURN_P_MID {
-                        if self.trailing_silence >= SMART_TURN_SILENCE_FRAMES {
+                    } else if p >= self.tuning.p_mid {
+                        if self.trailing_silence >= self.tuning.mid_silence_frames {
                             cut_reason = Some("st_p_mid_silence");
                         } else if self.last_partial.trim_end().ends_with(SENTENCE_END_PUNCT) {
                             cut_reason = Some("st_p_mid_punct");

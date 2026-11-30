@@ -3,7 +3,7 @@
 //! 停止标志每用例独立（'static 泄漏），并行用例互不置位；操纵全局 STOP 的
 //! 用例用互斥锁串行（同 pre 的纪律）。
 
-use crate::decoder::{self, Decoder, MAX_UTTERANCE_FRAMES};
+use crate::decoder::{self, Decoder, TurnTuning, MAX_UTTERANCE_FRAMES};
 use crate::event::{
     Event, FINAL, PARTIAL, REFINED, REVIEW_COMPLETED, REVIEW_FAILED, REVIEW_SKIPPED,
 };
@@ -299,13 +299,115 @@ impl OfflineRecognizer for FakeOffline {
 // 解码线程
 // ---------------------------------------------------------------------------
 
+/// 注入当前用例的环境，不修改并行测试共用的进程环境。
+fn parse_turn_env(vars: &[(&str, &str)]) -> Result<(TurnTuning, bool), String> {
+    crate::parse_turn_tuning(|name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, v)| (*v).into())
+    })
+}
+
+#[test]
+fn turn_tuning_defaults_and_independent_overrides() {
+    let (defaults, overridden) = parse_turn_env(&[]).unwrap();
+    assert!(!overridden);
+    assert_eq!(
+        (defaults.p_high, defaults.p_mid, defaults.mid_silence_frames),
+        (0.8, 0.5, 15)
+    );
+    for (key, value, expected) in [
+        ("MOZART_ASR_TURN_P_HIGH", "1", (1.0, 0.5, 15)),
+        ("MOZART_ASR_TURN_P_MID", "0.8", (0.8, 0.8, 15)),
+        ("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "1", (0.8, 0.5, 1)),
+        ("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "200", (0.8, 0.5, 200)),
+        ("MOZART_ASR_TURN_P_HIGH", "0.8", (0.8, 0.5, 15)),
+    ] {
+        let (t, overridden) = parse_turn_env(&[(key, value)]).unwrap();
+        assert!(overridden);
+        assert_eq!((t.p_high, t.p_mid, t.mid_silence_frames), expected);
+    }
+}
+
+#[test]
+fn turn_tuning_rejects_invalid_overrides() {
+    for (key, value, range) in [
+        ("MOZART_ASR_TURN_P_HIGH", "1.5", "(0.0, 1.0]"),
+        ("MOZART_ASR_TURN_P_HIGH", "NaN", "(0.0, 1.0]"),
+        ("MOZART_ASR_TURN_P_MID", "0", "(0.0, 1.0]"),
+        ("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "0", "1..=200"),
+        ("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "201", "1..=200"),
+        ("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "", "1..=200"),
+    ] {
+        let err = parse_turn_env(&[(key, value)]).unwrap_err();
+        assert!(
+            err.contains(&format!("{key}={value:?}")) && err.contains(range),
+            "{err}"
+        );
+    }
+    let err = parse_turn_env(&[("MOZART_ASR_TURN_P_HIGH", "0.4")]).unwrap_err();
+    assert!(
+        err.contains("MOZART_ASR_TURN_P_MID=0.5") && err.contains("MOZART_ASR_TURN_P_HIGH=0.4"),
+        "{err}"
+    );
+}
+
+#[test]
+fn decoder_turn_overrides_change_cut_frame() {
+    // 无标点。相同概率下比较默认与覆盖：高阈值不等静音，中阈值等到指定帧数。
+    let cases = [
+        (None, 0.45, None),
+        (Some(("MOZART_ASR_TURN_P_MID", "0.4")), 0.45, Some(15)),
+        (None, 0.75, Some(15)),
+        (Some(("MOZART_ASR_TURN_P_HIGH", "0.7")), 0.75, Some(0)),
+        (
+            Some(("MOZART_ASR_TURN_MID_SILENCE_FRAMES", "8")),
+            0.75,
+            Some(8),
+        ),
+    ];
+    for (var, p, cut_after_quiet_frames) in cases {
+        let (tuning, _) = parse_turn_env(var.as_slice()).unwrap();
+        let (fake, _) = FakeOnline::new(usize::MAX);
+        let shared = Arc::new(Shared::new("teststart".to_string()));
+        let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+        let mut dec = Decoder::new(fake, None, tx, shared.clone(), tuning);
+        let (mailbox, (results, rx)) = decoder::turn_channels();
+        dec.enable_turn(mailbox, rx);
+        for idx in 0..99 {
+            dec.feed(frame(idx)).unwrap();
+        }
+        // 第 100 帧仍有声，随后是 15 帧静音。逐帧送入新概率，不复用旧结果。
+        for quiet_frames in 0..=15 {
+            let mut input = frame(99 + quiet_frames);
+            if quiet_frames > 0 {
+                input.pcm = [0.0; INPUT_SAMPLES];
+            }
+            results.send((0, p)).unwrap();
+            dec.feed(input).unwrap();
+            let expected = cut_after_quiet_frames.is_some_and(|n| quiet_frames >= n);
+            assert_eq!(
+                shared.status(0).finals,
+                u64::from(expected),
+                "{var:?}，静音 {quiet_frames} 帧"
+            );
+        }
+    }
+}
+
 #[test]
 fn decoder_endpoint_cuts_final_and_submits_review() {
     let (fake, _state) = FakeOnline::new(2);
     let (review_tx, review_rx) = mpsc::sync_channel::<ReviewJob>(2);
     let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, Some(review_tx), tx, shared.clone());
+    let mut dec = Decoder::new(
+        fake,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
 
     dec.feed(frame(0)).unwrap();
     dec.feed(frame(1)).unwrap(); // endpoint → 第 1 句
@@ -344,7 +446,7 @@ fn decoder_smart_turn_mailbox_keeps_only_latest_request_and_decides_per_frame() 
     let (fake, _) = FakeOnline::new(1);
     let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, None, events, shared.clone());
+    let mut dec = Decoder::new(fake, None, events, shared.clone(), TurnTuning::default());
     let mailbox = Arc::new((Mutex::new(None), AtomicBool::new(false)));
     let (results, rx) = mpsc::channel();
     dec.enable_turn(mailbox, rx);
@@ -451,7 +553,7 @@ fn decoder_smart_turn_disconnect_restores_endpoint_on_next_frame() {
     let (fake, _) = FakeOnline::new(1);
     let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, None, events, shared.clone());
+    let mut dec = Decoder::new(fake, None, events, shared.clone(), TurnTuning::default());
     let mailbox = Arc::new((Mutex::new(None), AtomicBool::new(false)));
     let (results, rx) = mpsc::channel();
     dec.enable_turn(mailbox, rx);
@@ -467,7 +569,7 @@ fn decoder_partial_throttled_and_deduplicated() {
     let (fake, _state) = FakeOnline::new(1000);
     let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, None, tx, shared);
+    let mut dec = Decoder::new(fake, None, tx, shared, TurnTuning::default());
 
     // 首帧距构造 ≥ 100 ms 才发 partial。
     std::thread::sleep(Duration::from_millis(110));
@@ -497,15 +599,8 @@ fn decoder_utterance_cap_is_fatal() {
     }
     let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let result = decoder::run_with(
-        fake,
-        ring,
-        None,
-        tx,
-        shared,
-        stop_flag(),
-        std::path::Path::new("/nonexistent"),
-    );
+    let dec = Decoder::new(fake, None, tx, shared, TurnTuning::default());
+    let result = decoder::run_with(dec, ring, stop_flag(), std::path::Path::new("/nonexistent"));
     let message = result.unwrap_err();
     assert!(message.contains("1500"), "致命错误应带上限：{message}");
 }
@@ -522,15 +617,14 @@ fn sigterm_flush_feeds_silence_and_cuts_final() {
     let stop = stop_flag();
     let worker_shared = shared.clone();
     let handle = std::thread::spawn(move || {
-        decoder::run_with(
+        let dec = Decoder::new(
             fake,
-            ring,
             Some(review_tx),
             tx,
             worker_shared,
-            stop,
-            std::path::Path::new("/nonexistent"),
-        )
+            TurnTuning::default(),
+        );
+        decoder::run_with(dec, ring, stop, std::path::Path::new("/nonexistent"))
     });
 
     wait_until("解码消费两帧", Duration::from_secs(2), || {
@@ -561,7 +655,7 @@ fn decoder_empty_pcm_finish_marks_review_disabled() {
     let (review_tx, review_rx) = mpsc::sync_channel::<ReviewJob>(2);
     let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, Some(review_tx), tx, shared);
+    let mut dec = Decoder::new(fake, Some(review_tx), tx, shared, TurnTuning::default());
 
     // 首帧 endpoint 切句并消耗掉所有句音频；随后喂静音收尾若再切出残余文本（空 PCM），
     // 不得发出 refinement_status = pending 的挂起事件。
@@ -587,7 +681,13 @@ fn review_queue_full_marks_skipped() {
     let (review_tx, review_rx) = mpsc::sync_channel::<ReviewJob>(2);
     let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
-    let mut dec = Decoder::new(fake, Some(review_tx), tx, shared.clone());
+    let mut dec = Decoder::new(
+        fake,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
 
     // 复核队列容量 2 且不消费：第 3 句队满标 skipped。
     for idx in 0..3 {

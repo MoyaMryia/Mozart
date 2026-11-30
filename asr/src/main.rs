@@ -18,6 +18,7 @@ mod state;
 mod tests;
 
 use clap::Parser;
+use decoder::TurnTuning;
 use mozart_core::config::Config;
 use mozart_core::dgram::FrameSocket;
 use mozart_core::ring::Ring;
@@ -25,6 +26,7 @@ use mozart_core::thread::{bind_socket, guard_panic, spawn_thread};
 use mozart_core::InputFrame;
 use receiver::Inbox;
 use state::Shared;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -88,7 +90,70 @@ fn join_threads(handles: Vec<(&'static str, JoinHandle<Result<(), String>>)>) ->
     mozart_core::thread::join_threads(&STOP, handles)
 }
 
+const TURN_P_HIGH: &str = "MOZART_ASR_TURN_P_HIGH";
+const TURN_P_MID: &str = "MOZART_ASR_TURN_P_MID";
+const TURN_SILENCE: &str = "MOZART_ASR_TURN_MID_SILENCE_FRAMES";
+
+/// 缺省项保留默认值；已设置的项（包括非 UTF-8 值）不得静默回退。
+fn turn_value<T: std::str::FromStr>(
+    name: &str,
+    raw: Option<OsString>,
+    default: T,
+    range: std::fmt::Arguments<'_>,
+    valid: impl FnOnce(&T) -> bool,
+) -> Result<T, String> {
+    let Some(raw) = raw else { return Ok(default) };
+    raw.to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(valid)
+        .ok_or_else(|| format!("{name}={raw:?} 不合法，合法范围：{range}"))
+}
+
+fn parse_turn_tuning(get: impl Fn(&str) -> Option<OsString>) -> Result<(TurnTuning, bool), String> {
+    let high = get(TURN_P_HIGH);
+    let mid = get(TURN_P_MID);
+    let silence = get(TURN_SILENCE);
+    let overridden = high.is_some() || mid.is_some() || silence.is_some();
+    let defaults = TurnTuning::default();
+    let (min, max) = (0.0, 1.0);
+    let probability = |name, raw, default| {
+        turn_value(name, raw, default, format_args!("({min:.1}, {max:.1}]"), |&p| {
+            p > min && p <= max
+        })
+    };
+    let p_high = probability(TURN_P_HIGH, high, defaults.p_high)?;
+    let p_mid = probability(TURN_P_MID, mid, defaults.p_mid)?;
+    if p_mid > p_high {
+        return Err(format!(
+            "{TURN_P_MID}={p_mid} 不合法，合法范围：({min}, {p_high}]（{TURN_P_HIGH}={p_high}）"
+        ));
+    }
+    let frames = 1..=200;
+    let mid_silence_frames = turn_value(
+        TURN_SILENCE,
+        silence,
+        defaults.mid_silence_frames,
+        format_args!("{frames:?}"),
+        |n| frames.contains(n),
+    )?;
+    Ok((
+        TurnTuning {
+            p_high,
+            p_mid,
+            mid_silence_frames,
+        },
+        overridden,
+    ))
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    let (tuning, overridden) = parse_turn_tuning(|name| std::env::var_os(name))?;
+    if overridden {
+        eprintln!(
+            "mozart-asr: Smart Turn 阈值覆盖 p_high={} p_mid={} mid_silence_frames={}",
+            tuning.p_high, tuning.p_mid, tuning.mid_silence_frames
+        );
+    }
     // 入口校验一次：[asr] 配置合法性在 Config::load 内完成。
     let config = Config::load(cli.config.as_deref()).map_err(|err| err.to_string())?;
     install_signal_handlers();
@@ -140,11 +205,10 @@ fn run(cli: Cli) -> Result<(), String> {
         let ring = ring.clone();
         let shared = shared.clone();
         let events = events_tx.clone();
-        let model_dir = config.asr.model_dir.clone();
-        let threads = config.asr.threads;
+        let asr_config = config.asr.clone();
         spawn_thread("mozart-asr-decode", move || {
             stop_on_fatal(guard_panic(move || {
-                decoder::run(ring, model_dir, threads, review_tx, events, shared, &STOP)
+                decoder::run(ring, &asr_config, tuning, review_tx, events, shared, &STOP)
             }))
         })
         .map_err(|err| format!("启动解码线程：{err}"))?
