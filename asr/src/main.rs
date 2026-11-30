@@ -95,6 +95,7 @@ const TURN_P_MID: &str = "MOZART_ASR_TURN_P_MID";
 const TURN_SILENCE: &str = "MOZART_ASR_TURN_MID_SILENCE_FRAMES";
 const VALLEY_EARLY: &str = "MOZART_ASR_VALLEY_EARLY";
 const VALLEY_RATIO_ENV: &str = "MOZART_ASR_VALLEY_RATIO";
+const VALLEY_DIP_RATIO_ENV: &str = "MOZART_ASR_VALLEY_DIP_RATIO";
 
 /// 缺省项保留默认值；已设置的项（包括非 UTF-8 值）不得静默回退。
 fn turn_value<T: std::str::FromStr>(
@@ -179,7 +180,16 @@ fn parse_valley_tuning(
         format_args!("(0.0, 1.0)"),
         |&r| r > 0.0 && r < 1.0,
     )?;
-    Ok((tuning, overridden))
+    let raw = get(VALLEY_DIP_RATIO_ENV);
+    let dip_overridden = raw.is_some();
+    tuning.dip_ratio = turn_value(
+        VALLEY_DIP_RATIO_ENV,
+        raw,
+        tuning.dip_ratio,
+        format_args!("(0.0, 1.0)"),
+        |&r| r > 0.0 && r < 1.0,
+    )?;
+    Ok((tuning, overridden || dip_overridden))
 }
 
 fn run(cli: Cli) -> Result<(), String> {

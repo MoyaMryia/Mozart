@@ -37,6 +37,10 @@ const VALLEY_EARLY_REBOUND_FRAMES: usize = 8;
 const VALLEY_EARLY_REF_FRAMES: usize = 50;
 /// 确认回升的倍数：谷后帧 RMS 超过谷值该倍数才算换了气。
 const VALLEY_EARLY_REBOUND_RATIO: f32 = 1.5;
+/// 凹陷比较阈值：谷值还需低于「前 1 s 帧 RMS 的 75 分位」的该比例。
+/// 与绝对阈值分离——离线实测（900 s 中文访谈）中 60/60 个硬切段都卡在
+/// 「低于前 1 s 中位数」这一条，改用 p75 参考并把比值放宽后谷切占比 31%→72%。
+const VALLEY_EARLY_DIP_RATIO: f32 = 0.45;
 /// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
 const SPEECH_RMS_DECAY: f32 = 0.999;
 /// 双阈值触发（SPEC-05 步骤 4 重设计）：
@@ -76,6 +80,7 @@ pub struct ValleyTuning {
     pub hold_frames: usize,
     pub rebound_frames: usize,
     pub ref_frames: usize,
+    pub dip_ratio: f32,
 }
 
 impl Default for ValleyTuning {
@@ -87,6 +92,7 @@ impl Default for ValleyTuning {
             hold_frames: 1,
             rebound_frames: 0,
             ref_frames: 0,
+            dip_ratio: VALLEY_EARLY_DIP_RATIO,
         }
     }
 }
@@ -101,6 +107,7 @@ impl ValleyTuning {
             hold_frames: VALLEY_EARLY_HOLD_FRAMES,
             rebound_frames: VALLEY_EARLY_REBOUND_FRAMES,
             ref_frames: VALLEY_EARLY_REF_FRAMES,
+            dip_ratio: VALLEY_EARLY_DIP_RATIO,
         }
     }
 }
@@ -626,10 +633,16 @@ impl Decoder {
                     let dip_ok = if self.valley.ref_frames == 0 {
                         true
                     } else {
+                        // 参考取 75 分位而非中位数：连续语音里中位数本身偏低，
+                        // 用中位数会把真实换气判成「不够深」。
                         let mut window: Vec<f32> = self.recent_rms.iter().copied().collect();
                         window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        let median = window.get(window.len() / 2).copied().unwrap_or(0.0);
-                        median > 0.0 && frame_rms < self.valley.ratio * median
+                        let reference = if window.is_empty() {
+                            0.0
+                        } else {
+                            window[(window.len() * 3) / 4]
+                        };
+                        reference > 0.0 && frame_rms < self.valley.dip_ratio * reference
                     };
                     self.valley_candidate = Some((frames, frames, frame_rms, dip_ok));
                 }
