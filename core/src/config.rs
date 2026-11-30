@@ -547,8 +547,14 @@ pub struct TtsConfig {
     /// 数据面：48 kHz 播报音频输出 socket（pre 绑定收帧播放，TTS 连接发送；
     /// v1 不走变声，经变声喂 RVC 见 FUTURE）。
     pub output_socket: String,
-    /// PocketTTS 模型目录。
+    /// 合成引擎：`pocket`（sherpa PocketTTS，默认）或 `moss`（MOSS-TTS-Nano ONNX）。
+    pub engine: TtsEngine,
+    /// PocketTTS 模型目录（engine=pocket 时必需）。
     pub model_dir: PathBuf,
+    /// MOSS ONNX 资产目录（engine=moss 时必需）：TTS 三图 + codec 三图。
+    pub moss_dir: PathBuf,
+    /// ORT 动态库路径（engine=moss 且 load-dynamic 时使用；空则按环境变量解析）。
+    pub ort_dylib: PathBuf,
     /// 音色参考 WAV 路径。
     pub reference_wav: PathBuf,
     /// sherpa-onnx 推理线程数。
@@ -566,6 +572,9 @@ impl Default for TtsConfig {
             output_socket: "tts-out.sock".to_string(),
             model_dir: PathBuf::new(),
             reference_wav: PathBuf::new(),
+            engine: TtsEngine::Pocket,
+            moss_dir: PathBuf::new(),
+            ort_dylib: PathBuf::new(),
             threads: 2,
             provider: "cpu".to_string(),
             queue_capacity: 8,
@@ -579,6 +588,17 @@ const LLM_CTX_SIZE_MIN: u32 = 256;
 const LLM_MAX_TOKENS_MIN: u32 = 16;
 const LLM_TEMPERATURE_MAX: f32 = 2.0;
 const LLM_REPEAT_PENALTY_MAX: f32 = 2.0;
+
+/// TTS 合成引擎选择（`[tts].engine`）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsEngine {
+    /// sherpa-onnx PocketTTS（离线、CPU、参考音色克隆）。
+    #[default]
+    Pocket,
+    /// MOSS-TTS-Nano ONNX 六图（自研编排，CUDA EP 流式）。
+    Moss,
+}
 
 /// 翻译提示词模板策略（[[bridge.models]].prompt_profile）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]

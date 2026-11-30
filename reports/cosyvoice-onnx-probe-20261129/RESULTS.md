@@ -340,3 +340,30 @@ llama-server/asr/tts）并发 → 31 次进程 OOM 重启、available 低谷 309
 
 至此 MOSS 全链六图齐备：TTS 三图（prefill/decode/frame，RTF 0.29）+ codec 三图。
 剩余：Rust `tts/` 后端对接与端到端首音延迟实测。
+
+## 第十四轮：Rust tts 后端对接的范围界定（20261129 深夜）
+
+已完成：`core/src/config.rs` 新增 `[tts].engine`（`pocket` 默认 / `moss`）+
+`moss_dir` + `ort_dylib` 三个键（编译通过，向后兼容）。
+
+评估结论（重要）：**Rust 侧完整 MOSS 后端是一个独立工程，不适合在收尾阶段
+草率实现**。草稿实现后主动撤回，原因：
+
+1. **分词**：MOSS 用 sentencepiece（`tokenizer.model`），Rust 需引入 SP 绑定
+   （`sentencepiece` crate 需 C++ 构建）或纯 Rust SP 实现——不是几行代码；
+2. **KV 协议**：`decode` 图要求 32 组 past KV 按 valid 位置喂入（compact 协议
+   `prefix-plus-current-v1`），需要与导出脚本严格对齐的缓冲管理，且 CUDA Graph
+   要求输入指针固定（环形写入）；
+3. **动态形状**：静态图 prefill seq 定长（400/256）、past 定长（800/496），
+   文本长度变化需填充与容量校验；
+4. **数值一致性**：Python 侧验证的是「帧序列逐帧一致」，Rust 重实现需再对拍一次。
+
+已验证可用的部分（Python 侧，可作为 Rust 实现的权威参考）：
+- 六图全部导出并验证（TTS 三图 RTF 0.29 + codec 三图流式 80 ms/帧）；
+- 完整驱动逻辑见 `tools/model/moss_probe/moss_cuda_pipeline.py`（astra 实现，
+  CUDA Graph + IOBinding + 紧凑 KV 协议）与 `cloud-asr/moss_cuda_pipeline.py`；
+- 全栈并存内存验收通过（available ≥1.16 GB，零 OOM）。
+
+建议路径（SPEC-05 步骤 7 剩余项）：Rust `tts/` 后端以 **sidecar 进程**形态接
+Python 编排（子进程 + 帧管道），避免在 Rust 内重写 SP/KV/图管理；待 Python 侧
+稳定后再评估纯 Rust 移植的收益。
