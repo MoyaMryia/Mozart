@@ -66,6 +66,12 @@ node_modules/
 # asr Smart Turn 金标夹具（whisper 80 mel 滤波器组 + 440 Hz 校验向量）：
 !asr/fixtures/mel_filters_80.bin
 !asr/fixtures/mel_golden_440.bin
+# MOSS 分词对拍：微型 Unigram 模型与设备 SentencePiece 的 token ID 金标。
+!tts/fixtures/mini-unigram.bin
+!tts/fixtures/sp-golden.json
+# 第十二轮紧凑模型元数据与上游提示模板金标（无权重）。
+!tts/fixtures/compact-meta.json
+!tts/fixtures/prompt-golden.json
 
 # output.bin 输出线包（长度取 kOutputPacketBytes：魔数 + 金标 meta + 采样率/有效样本 + 960 点递增 f32）
 !tests/fixtures/frame/output.bin

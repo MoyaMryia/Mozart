@@ -111,7 +111,7 @@
   - 新目标 MOSS-TTS-Nano（0.1B、48 kHz 双声道、20 语种、原生流式、Apache 2.0、零样本克隆；权重已入设备 `tts/MOSS-TTS-Nano/`）：
     1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 `modeling_moss_audio_tokenizer.py` 实际结构适配导出脚本。
     2. ort 流式运行时压测（prefill/decode_step 口径）：目标 CPU RTF `≤ 0.5`、RSS `≤ 800 MB`、首包 `≤ 400 ms`（12.5 Hz token 流 + RVQ16）。
-    3. 达标后 Rust `tts/` 新后端对接（onnxruntime），与 PocketTTS 并存可切换；克隆音色由 MOSS 直接出（bria 参考），或「普通音色 + RVC 变声」双方案择优。
+    3. [ ] 纯 Rust `tts/` 接入 ONNX Runtime、SentencePiece、紧凑 KV 与逐帧 codec；启动时编码参考 WAV，按配置切换引擎。用金标核对分词，在板端记录中文合成结果、耗时及 RSS。
   - [ ] CUDA 核心独占探针：半精度权重与 KV 合计 ≤ 1 GB，按克隆文本分块长跑 ≥ 180 s 音频；采样峰值 RSS ≤ 2 GB、首块后波动 ≤ 10%、稳态 RTF ≤ 0.5。同 RNG 对照 fp32，记录帧分歧与 PCM 抽查结果。
   - 验收：板端 CPU 实时流式 + RSS 预算 + canonical 最坏并发零 OOM；听感对比 PocketTTS。
   - 实测依据：[cosyvoice-onnx-probe-20261129](../../reports/cosyvoice-onnx-probe-20261129/RESULTS.md) 第四轮。

@@ -198,11 +198,16 @@ path = "<资产根>/models/asr/<模型id>"
 | 键 | 类型 | 默认 | 范围 | 类别 |
 | --- | --- | --- | --- | --- |
 | socket / jobs_socket / output_socket | string | tts.sock / tts-jobs.sock / tts-out.sock | 纯文件名 | S |
-| model_dir | path | 空 | — | S |
-| reference_wav | path | 空 | — | S |
+| engine | string | pocket | `pocket` 或 `moss`，启动失败不切换引擎 | S |
+| model_dir | path | 空 | PocketTTS 模型目录 | S |
+| moss_dir | path | 空 | `moss` 必填，紧凑模型资产目录 | S |
+| ort_dylib | path | 空 | MOSS 使用的 ONNX Runtime 动态库；空时按 `ORT_DYLIB_PATH` 或平台库名查找 | S |
+| reference_wav | path | 空 | MOSS 必填；使用前 2 s，至少 80 ms | S |
 | threads | int | 2 | ≥1 | S |
-| provider | string | cpu | 非空 | S |
+| provider | string | cpu | PocketTTS 沿用 sherpa 取值；MOSS 支持 `cpu`、`cuda` | S |
 | queue_capacity | int | 8 | ≥1 | S |
+
+`moss_dir` 同层放 `tokenizer.model`、`tts_browser_onnx_meta.json` 及其中指定的 `prefill`、`decode_step`、`local_fixed_sampled_frame` 三图。外置权重文件与图保持原相对位置。另放 `codec_encode.onnx`、`codec_decode_step.onnx`；流式合成不加载 `codec_decode_full.onnx`。可用符号链接组合现有资产，不必复制权重。`cuda` 需要带 CUDA 执行提供程序的 ORT。
 
 ### [bridge]
 

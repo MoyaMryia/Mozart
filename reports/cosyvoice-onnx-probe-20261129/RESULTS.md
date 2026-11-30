@@ -367,3 +367,30 @@ llama-server/asr/tts）并发 → 31 次进程 OOM 重启、available 低谷 309
 建议路径（SPEC-05 步骤 7 剩余项）：Rust `tts/` 后端以 **sidecar 进程**形态接
 Python 编排（子进程 + 帧管道），避免在 Rust 内重写 SP/KV/图管理；待 Python 侧
 稳定后再评估纯 Rust 移植的收益。
+
+## 第十五轮：纯 Rust MOSS 后端（20261129 深夜）
+
+实现 `tts/src/moss.rs`（约 560 行，纯 Rust，无 Python）：
+- 分词：`sentencepiece-rs` 0.2.2，与 Python sentencepiece **逐 id 对拍通过**
+  （「大家好，这是测试。」→ `[9890, 10364, 818, 7306, 10382]` 完全一致）；
+- 推理：`ort` 0.2.0-rc.10（load-dynamic），四图编排 prefill → frame → decode → codec_step；
+- 静态形状：prefill seq=256 定长填充 + attention_mask 置零、past 容量 496（均从
+  导出图实测读入 meta）；
+- 内部可变性用 `RefCell`（无 unsafe），重入显式报错；
+- 配置：`[tts].engine = "moss"` + `moss_dir` + `ort_dylib`，资产缺失 fail-closed。
+
+板端实测（`mozart-tts --config /tmp/moss-smoke.toml`）：
+| 项 | 结果 |
+| --- | --- |
+| 引擎加载 | ✅ `model_loaded: true`（ORT dylib + 四图 + 分词器全部就绪） |
+| 任务受理 | ✅ 标准信封 `{"status":"ok"}` |
+| 合成执行 | ✅ `synthesized: 1, failed: 0`（分词→prefill→frame→decode→codec 全链无异常） |
+| 音频输出 | ❌ 仅 `frames_out: 1`（80 ms）即 EOS——KV 滑动窗口协议数值不正确 |
+
+**剩余缺口（明确）**：KV 滚动语义。compact 协议要求「新 K/V 落物理末槽、注意力读
+有效前缀+末槽」，当前实现把 present 尾部 cap 行整体拷回 past，位置编码与有效长度
+口径不匹配，导致第一帧后即判 EOS。需对照
+`tools/model/moss_probe/moss_cuda_pipeline.py` 的逐行协议（astra 已验证 RTF 0.29
+且 240 帧数值一致）重写 `step_global` 的缓冲搬运。
+
+已入库可回退（`engine = "pocket"` 默认，MOSS 路径不影响现有服务）。
