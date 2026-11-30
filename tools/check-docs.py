@@ -251,13 +251,18 @@ def check_stamp(docs, fix):
             continue
         current = STAMP_RE.search(lines[head])
         committed = git("log", "-1", "--format=%cs", "--", doc).strip()
-        if current and committed and current.group(1) >= committed:
+        # 有未提交改动时必须写当天，否则提交后立刻变成「早于最后一次提交」。
+        dirty = bool(git("status", "--porcelain", "--", doc).strip())
+        if dirty:
+            if current and current.group(1) == want:
+                continue
+        elif current and committed and current.group(1) >= committed:
             continue
-        problems.append(
-            f"{doc}: 头部写 `{current.group(0) if current else '无最后更新'}`，"
-            f"早于该文件最后一次提交 {committed}，应为 `最后更新：{want}`"
-        )
         if not fix:
+            problems.append(
+                f"{doc}: 头部写 `{current.group(0) if current else '无最后更新'}`，"
+                f"早于该文件最后一次提交 {committed}，应为 `最后更新：{want}`"
+            )
             continue
         if current:
             lines[head] = lines[head].replace(current.group(0), f"最后更新：{want}")

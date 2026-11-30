@@ -1,6 +1,6 @@
 # SPEC-12 文件链参数
 
-状态：讨论中。最后更新：2026-11-24。
+状态：讨论中。最后更新：2026-11-30。
 `[x]` 条目详情已于 2026-11-24 移入 [archive/SPEC-12-file-chain-params.md](archive/SPEC-12-file-chain-params.md)，本文件保留契约、关键决策摘要与活跃待办。
 
 ## 目的
