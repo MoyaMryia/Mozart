@@ -258,6 +258,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: None,
+            provisional: false,
+            append: false,
         });
         let reply = dispatch(
             &message(ctl::BRIDGE_GET_STATUS, b""),

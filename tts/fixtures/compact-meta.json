@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "files": {
+    "prefill": "moss_tts_prefill.onnx",
+    "decode_step": "moss_tts_decode_step.onnx",
+    "local_decoder": "moss_tts_local_decoder.onnx",
+    "local_cached_step": "moss_tts_local_cached_step.onnx",
+    "local_fixed_sampled_frame": "moss_tts_local_fixed_sampled_frame.onnx"
+  },
+  "model_config": {
+    "n_vq": 16,
+    "row_width": 17,
+    "hidden_size": 768,
+    "global_layers": 12,
+    "global_heads": 12,
+    "head_dim": 64,
+    "local_layers": 1,
+    "local_heads": 12,
+    "local_head_dim": 64,
+    "vocab_size": 16384,
+    "audio_codebook_sizes": [
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024,
+      1024
+    ],
+    "audio_pad_token_id": 1024,
+    "pad_token_id": 3,
+    "im_start_token_id": 4,
+    "im_end_token_id": 5,
+    "audio_start_token_id": 6,
+    "audio_end_token_id": 7,
+    "audio_user_slot_token_id": 8,
+    "audio_assistant_slot_token_id": 9
+  }
+}

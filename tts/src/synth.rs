@@ -1,16 +1,16 @@
-//! 合成工作线程：从任务队列取句 → 文本预处理 → PocketTTS 流式合成（生成回调每段
+//! 合成工作线程：从任务队列取句 → 文本预处理 → 引擎流式合成（生成回调每段
 //! 交付 PCM）→ 逐段重采样 48 kHz → 经单句预合成槽 + 有界段通道交由常驻播放线程
 //! 按 20 ms 节拍发契约帧（边合成边播，且在播放当前句时提前合成下一句以消除句间空白；
 //! v1 不走变声，直接喂 pre 播放）。模型加载失败为致命错误（进程退出由 daemon 重启）；
 //! 单句合成失败计数并记录原因，不影响后续任务。SIGTERM 放弃在途合成、预合成槽与队列剩余。
 
-use crate::ffi::{self, Synthesizer};
+use crate::ffi::Synthesizer;
 use crate::jobs::Job;
 use crate::output::FrameWriter;
 use crate::resample::{Upsample2, TTS_NATIVE_SAMPLE_RATE};
 use crate::state::{Abort, Shared};
 use mozart_core::OUTPUT_SAMPLE_RATE;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Condvar, Mutex};
@@ -201,24 +201,6 @@ fn parse_wav(bytes: &[u8]) -> Result<ReferenceAudio, String> {
     })
 }
 
-/// 工作线程入口：加载引擎（失败致命）后进入服务循环。
-/// stop 为进程级 static 标志：真实 FFI 的生成回调跨 C 边界持有它。
-pub fn run(
-    jobs: Receiver<Job>,
-    model_dir: PathBuf,
-    threads: u32,
-    provider: String,
-    reference: Option<ReferenceAudio>,
-    writer: &mut FrameWriter,
-    shared: &Shared,
-    stop: &'static AtomicBool,
-) -> Result<(), String> {
-    let engine = ffi::load(&model_dir, threads, &provider)?;
-    shared.set_model_loaded(true);
-    run_with(jobs, engine.as_ref(), reference.as_ref(), writer, shared, stop);
-    Ok(())
-}
-
 enum SynthOutcome {
     Finished(usize),
     Failed(String),
@@ -314,7 +296,7 @@ fn synthesize_utterance(
     abort: &Abort<'_>,
     seg_tx: mpsc::SyncSender<Vec<f32>>,
 ) -> SynthOutcome {
-    let text = precondition(&job.text);
+    let text = engine.prepare_text(&job.text);
     let budget = duration_cap_samples(job.text.chars().count());
     let rate = engine.sample_rate();
     let upsample = match rate {
@@ -474,6 +456,7 @@ pub fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::state::Abort;
     use mozart_core::dgram::FrameSocket;
     use std::sync::mpsc;

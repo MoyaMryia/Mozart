@@ -12,6 +12,7 @@ mod ffi;
 mod output;
 mod receiver;
 mod review;
+mod smart_turn;
 mod state;
 #[cfg(test)]
 mod tests;

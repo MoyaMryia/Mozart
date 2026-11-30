@@ -1,6 +1,6 @@
 //! mozart-tts：播报合成进程（SPEC-05）。
-//! 线程结构：jobs（tts-jobs.sock SEQPACKET 收任务 → 有界队列）→ synth（PocketTTS
-//! 合成 + 24 kHz→48 kHz 重采样 + 契约帧输出 tts-out.sock）；控制线程独立服务 tts.sock。
+//! jobs 收任务入有界队列；synth 按配置用 PocketTTS 或 MOSS 交付合成段，播放线程
+//! 将 48 kHz 契约帧发往 tts-out.sock。控制线程独立服务 tts.sock。
 //! 计数全部原子，控制只读。v1 不走变声：pre 绑定 tts-out.sock 收帧播放，TTS 连接
 //! 发送，惰性建链，pre 未就绪时发送丢弃并计数。
 //! 停止：SIGTERM/SIGINT 置停止标志；放弃在途合成与队列剩余，在 daemon 2 s 宽限内退出。
@@ -8,6 +8,7 @@
 mod control;
 mod ffi;
 mod jobs;
+mod moss;
 mod output;
 mod resample;
 mod state;
@@ -108,14 +109,17 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     let synth_handle = {
         let shared = shared.clone();
-        let model_dir = config.tts.model_dir.clone();
-        let threads = config.tts.threads;
-        let provider = config.tts.provider.clone();
+        let tts = config.tts;
         spawn_thread("mozart-tts-synth", move || {
             stop_on_fatal(guard_panic(move || {
-                synth::run(
-                    tasks_rx, model_dir, threads, provider, reference, &mut writer, &shared, &STOP,
-                )
+                use mozart_core::config::TtsEngine;
+                let engine = match tts.engine {
+                    TtsEngine::Pocket => ffi::load(&tts.model_dir, tts.threads, &tts.provider)?,
+                    TtsEngine::Moss => moss::load(&tts, reference.as_ref())?,
+                };
+                shared.set_model_loaded(true);
+                synth::run_with(tasks_rx, engine.as_ref(), reference.as_ref(), &mut writer, &shared, &STOP);
+                Ok(())
             }))
         })
         .map_err(|err| format!("启动合成线程：{err}"))?

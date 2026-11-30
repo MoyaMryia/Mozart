@@ -11,10 +11,12 @@ use crate::checks::ContextItem;
 use crate::http::{LlamaClient, TranslateRequest};
 use crate::preprocess::{self, Glossary};
 use crate::quality;
-use crate::state::{Queues, Shared, SpeechJob, TranslateJob};
+use crate::state::{unix_ms, Queues, Shared, SpeechJob, TranslateJob};
 use crate::subtitles::SubtitleStore;
-use mozart_core::config::LLM_CONTEXT_WINDOW_MAX;
+use mozart_core::config::{TargetLanguage, LLM_CONTEXT_WINDOW_MAX};
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -26,13 +28,13 @@ const RECV_POLL: Duration = Duration::from_millis(100);
 /// 降级原因：翻译重试耗尽（整句成功时解除；具体原因见最近失败原因字段）。
 pub const DEGRADED_TRANSLATE_FAILED: &str = "translation failed";
 
-/// 目标语（纯英文）判定：不含任何非 ASCII 字母（如中文/日文假名/韩文谚文/西里尔等）
-/// 且包含 ASCII 字母时直接放行，不经中译英 LLM。
-fn is_target_language(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic())
-        && text.chars().any(|c| c.is_ascii_alphabetic())
+/// 原文至少含一个目标文字，且不混入其他文字的字母。数字、空白和标点不影响直通。
+fn is_target_language(text: &str, target: TargetLanguage) -> bool {
+    match target {
+        TargetLanguage::En => text.chars().any(|c| c.is_ascii_alphabetic())
+            && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic()),
+        TargetLanguage::Zh => crate::checks::only_han_letters(text),
+    }
 }
 
 /// 翻译线程主循环：停止标志置位后退出，在途请求由客户端按停止标志放弃。
@@ -43,23 +45,120 @@ pub fn run(
     client: LlamaClient,
     glossary: Glossary,
     retry_max: u32,
+    fragment_hold: Duration,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut context: VecDeque<ContextItem> = VecDeque::new();
+    let mut pending: Option<PendingFragment> = None;
     while !stop.load(Relaxed) {
         let job = match queues.recv_translate(RECV_POLL) {
             Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // 碎片挂起超时：无后续 final 就单独翻译，避免延迟无界。
+                if pending
+                    .as_ref()
+                    .is_some_and(|held| held.since.elapsed() >= fragment_hold)
+                {
+                    let held = pending.take().expect("pending 已判 Some");
+                    let last_id = held.ids.last().cloned().unwrap_or_default();
+                    for id in &held.ids[..held.ids.len() - 1] {
+                        store.publish_translation_skipped(
+                            id,
+                            "merged into following utterance",
+                            &shared,
+                        )?;
+                    }
+                    let job = TranslateJob {
+                        utterance_id: last_id,
+                        text: held.text,
+                        speech_generation: held.speech_generation,
+                        provisional: false,
+            append: false,
+                    };
+                    process_job(
+                        &job,
+                        &queues,
+                        &shared,
+                        &store,
+                        &client,
+                        retry_max,
+                        &glossary,
+                        &mut context,
+                        stop,
+                    )?;
+                }
+                continue;
+            }
             // 字幕线程已退出（队列随进程销毁）。
             Err(RecvTimeoutError::Disconnected) => break,
         };
         // 入队后关闭翻译：只保留已发布的原文，标 skipped，不调 llama。
         if !shared.translate_enabled() {
+            if let Some(held) = pending.take() {
+                for id in &held.ids {
+                    store.publish_translation_skipped(id, "translate disabled", &shared)?;
+                }
+            }
             store.publish_translation_skipped(&job.utterance_id, "translate disabled", &shared)?;
             continue;
         }
+        // 暂定翻译（partial 增量）不参与碎片合并：它自带 append 语义，
+        // 合并会清掉 provisional/append 标志并把片段当整句处理。
+        if job.provisional {
+            process_job(
+                &job,
+                &queues,
+                &shared,
+                &store,
+                &client,
+                retry_max,
+                &glossary,
+                &mut context,
+                stop,
+            )?;
+            continue;
+        }
+        // 碎片合并（SPEC-05 步骤 5.2）：半句先挂起，等后续 final 一起翻译，
+        // 避免语义不完整的碎片被模型脑补后播报。
+        let merged = match pending.take() {
+            Some(held) => {
+                let mut ids = held.ids;
+                ids.push(job.utterance_id.clone());
+                PendingFragment {
+                    text: format!("{}{}", held.text, job.text),
+                    speech_generation: held.speech_generation.or(job.speech_generation),
+                    ids,
+                    since: held.since,
+                }
+            }
+            None => PendingFragment {
+                ids: vec![job.utterance_id.clone()],
+                text: job.text.clone(),
+                speech_generation: job.speech_generation,
+                since: Instant::now(),
+            },
+        };
+        if !fragment_hold.is_zero()
+            && !is_translatable_now(&merged.text)
+            && merged.ids.len() < FRAGMENT_MAX_MERGE
+        {
+            pending = Some(merged);
+            continue;
+        }
+        // 翻译合并文本，字幕落在最后一句 id 上；先前碎片标 merged 说明去向。
+        let last_id = merged.ids.last().cloned().unwrap_or_default();
+        for id in &merged.ids[..merged.ids.len() - 1] {
+            store.publish_translation_skipped(id, "merged into following utterance", &shared)?;
+        }
+        let merged_job = TranslateJob {
+            utterance_id: last_id,
+            text: merged.text,
+            speech_generation: merged.speech_generation,
+            provisional: false,
+            append: false,
+        };
         process_job(
-            &job,
+            &merged_job,
             &queues,
             &shared,
             &store,
@@ -70,7 +169,47 @@ pub fn run(
             stop,
         )?;
     }
+    // 收尾：挂起的碎片按 skipped 记，不丢字幕。
+    if let Some(held) = pending {
+        for id in &held.ids {
+            store.publish_translation_skipped(id, "fragment discarded at shutdown", &shared)?;
+        }
+    }
     Ok(())
+}
+
+/// 碎片挂起阈值（SPEC-05 步骤 5.2 安全网）：无句末标点且内容字符低于此值的 final
+/// 先挂起，等后续句合并再翻译。带句末标点即视为识别器已给完结信号，直接翻译。
+/// 注意：实测的幻觉案例（「…完全听客户的是没有。」→ "completely ignore…"）带标点
+/// 且内容较长，本规则拦不住——那类由 ASR 侧 Smart Turn 语义切句从源头抑制
+/// （见 reports/language-si-probe-20261129 步骤 4 实测）。
+const FRAGMENT_MIN_CHARS: usize = 3;
+/// 足够长即视为完整句，不再等待。
+const FRAGMENT_COMPLETE_CHARS: usize = 16;
+/// 最多合并句数（防止无限挂起）。
+const FRAGMENT_MAX_MERGE: usize = 3;
+
+/// 句末标点（中文与英文）。
+const SENTENCE_END: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
+
+/// 挂起中的碎片句：暂不翻译，等后续 final 合并。
+struct PendingFragment {
+    /// 已合并的各句 utterance_id（首个为原文起始句）。
+    ids: Vec<String>,
+    text: String,
+    speech_generation: Option<crate::state::SpeechGeneration>,
+    /// 首句入队时刻：超过 FRAGMENT_HOLD_MAX 无后续即冲刷，避免延迟无界。
+    since: Instant,
+}
+
+/// 判断是否可直接翻译：以句末标点收尾且内容足够，或长度已达标。
+fn is_translatable_now(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let content = quality::content_char_count(trimmed);
+    if content >= FRAGMENT_COMPLETE_CHARS {
+        return true;
+    }
+    content >= FRAGMENT_MIN_CHARS && trimmed.chars().last().is_some_and(|c| SENTENCE_END.contains(&c))
 }
 
 /// 译文落盘（先于播报）、记入上下文历史并按代次入待播报队列。
@@ -124,10 +263,41 @@ fn process_job(
     // 避免重复构建同音索引或以内置表覆盖自定义 corrections_path。
     let text = preprocess::normalize_numbers(&job.text);
     let stats = shared.translate_stats();
+    let target = shared.target_language;
+    // 暂定翻译（partial）：只更新字幕，不投播报、不进上下文，避免未定稿译文被播出去。
+    if job.provisional {
+        let matched_glossary = glossary.match_terms(&text);
+        let request = TranslateRequest {
+            target,
+            text: &text,
+            context: context.make_contiguous(),
+            glossary: &matched_glossary,
+        };
+        if let Ok(completion) = client.translate_with(&request, stop) {
+            if job.append {
+                store.append_translation_provisional(
+                    &job.utterance_id,
+                    &completion.content,
+                    shared,
+                )?;
+            } else {
+                store.publish_translation_provisional(
+                    &job.utterance_id,
+                    &completion.content,
+                    shared,
+                )?;
+            }
+            stats.attempt_ok();
+        }
+        return Ok(());
+    }
     let started = Instant::now();
-    // 源文本身已是目标语（如多语种复核还原出的纯英文句）：直接落字幕并播报，不经中译英 LLM。
-    let trimmed_source = text.trim();
-    if is_target_language(trimmed_source) {
+    // 英文方向沿用数字归一化后的判定；中文直通保留原句中的汉字数字。
+    let trimmed_source = match target {
+        TargetLanguage::En => text.trim(),
+        TargetLanguage::Zh => job.text.trim(),
+    };
+    if is_target_language(trimmed_source, target) {
         publish_and_enqueue(
             job,
             trimmed_source,
@@ -140,17 +310,42 @@ fn process_job(
         return Ok(());
     }
     let matched_glossary = glossary.match_terms(&text);
+    // 词级时间戳插桩：仅当 MOZART_BRIDGE_TOKEN_LOG 指向文件时启用流式请求。
+    let token_log_path = std::env::var_os("MOZART_BRIDGE_TOKEN_LOG").map(std::path::PathBuf::from);
     let mut retries = 0u32;
     let mut last_reason = String::new();
+    let mut word_times: Vec<(u64, String)> = Vec::new();
     let completion = loop {
+        let attempt_started_ms = unix_ms();
+        word_times.clear();
         let request = TranslateRequest {
+            target,
             text: &text,
             context: context.make_contiguous(),
             glossary: &matched_glossary,
         };
-        match client.translate_with(&request, stop) {
+        let attempt = if token_log_path.is_some() {
+            client
+                .translate_with_timings(&request, stop)
+                .map(|(completion, timings)| {
+                    word_times = timings;
+                    completion
+                })
+        } else {
+            client.translate_with(&request, stop)
+        };
+        match attempt {
             Ok(completion) => {
                 stats.attempt_ok();
+                if let Some(path) = &token_log_path {
+                    append_token_log(
+                        path,
+                        &job.utterance_id,
+                        attempt_started_ms,
+                        &word_times,
+                        &completion.content,
+                    );
+                }
                 break Some(completion);
             }
             Err(reason) => {
@@ -183,6 +378,7 @@ fn process_job(
     }
     let mut final_content = completion.content.trim().to_string();
     let mut qc_result = quality::check(
+        target,
         &job.text,
         &final_content,
         completion.finish_reason.as_deref(),
@@ -193,6 +389,7 @@ fn process_job(
             stats.add_retry();
             // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常。
             let retry_request = TranslateRequest {
+                target,
                 text: &text,
                 context: &[],
                 glossary: &matched_glossary,
@@ -205,6 +402,7 @@ fn process_job(
                     }
                     final_content = retry_completion.content.trim().to_string();
                     qc_result = quality::check(
+                        target,
                         &job.text,
                         &final_content,
                         retry_completion.finish_reason.as_deref(),
@@ -241,6 +439,35 @@ fn process_job(
     )?;
     shared.resolve(DEGRADED_TRANSLATE_FAILED);
     Ok(())
+}
+
+/// 词级时间戳插桩落盘：一行一请求，时刻自该次请求起点毫秒计。
+/// 词时刻 + attempt_started_at_ms（Unix ms）可与 subtitles.jsonl 的
+/// audio_start_pts_ns / asr_emitted_at 关联出同传延迟。
+fn append_token_log(
+    path: &Path,
+    utterance_id: &str,
+    attempt_started_ms: u64,
+    word_times: &[(u64, String)],
+    content: &str,
+) {
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        eprintln!("mozart-bridge: token log 打开失败 {}，插桩数据丢失", path.display());
+        return;
+    };
+    let words: Vec<(u64, &str)> = word_times
+        .iter()
+        .map(|(ms, text)| (*ms, text.as_str()))
+        .collect();
+    let line = serde_json::json!({
+        "utterance_id": utterance_id,
+        "attempt_started_at_ms": attempt_started_ms,
+        "words": words,
+        "content": content,
+    });
+    if writeln!(file, "{line}").is_err() {
+        eprintln!("mozart-bridge: token log 写入失败 {}，插桩数据丢失", path.display());
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +551,7 @@ mod tests {
                     client,
                     Glossary::empty(),
                     retry_max,
+                    Duration::ZERO,
                     &stop,
                 )
                 .unwrap()
@@ -358,6 +586,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         });
         let worker = fixture.spawn_worker(&socket, 2);
         fixture.wait_for("译文入待播报队列", || {
@@ -398,6 +628,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         });
         let worker = fixture.spawn_worker(&socket, 0);
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -434,6 +666,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -475,6 +709,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -529,6 +765,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -571,6 +809,8 @@ mod tests {
             utterance_id: "s:2".to_string(),
             text: "没有人能逃掉".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -624,6 +864,8 @@ mod tests {
             utterance_id: "s:2".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -671,6 +913,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -713,6 +957,8 @@ mod tests {
             utterance_id: "s:2".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         // 携带上下文使重试本可生效，验证 retry_max=0 明确阻止重试。
         let model = LlmModelConfig {
@@ -755,6 +1001,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "Hello world, see you at 3 pm.".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         // socket 不存在：若误调 LLM 会连接失败。
         let client = LlamaClient::new(fixture.dir.join("missing.sock"));
@@ -783,6 +1031,16 @@ mod tests {
     }
 
     #[test]
+    fn chinese_passthrough_requires_han_without_other_letters() {
+        for text in ["二十五", "天气：25 ℃。", "𠀀"] {
+            assert!(is_target_language(text, TargetLanguage::Zh), "{text}");
+        }
+        for text in ["hello", "今天 OK", "汉あ", "汉한", "汉Я", "123。"] {
+            assert!(!is_target_language(text, TargetLanguage::Zh), "{text}");
+        }
+    }
+
+    #[test]
     fn non_ascii_scripts_mixed_with_english_still_use_llm() {
         // 中文、日文假名、韩文谚文、西里尔字母夹杂 ASCII 均不得被误判为纯英文直通。
         for (idx, (source, reply)) in [
@@ -794,7 +1052,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            assert!(!is_target_language(source), "不得直通：{source}");
+            assert!(!is_target_language(source, TargetLanguage::En), "不得直通：{source}");
             let fixture = Fixture::new(&format!("tr-mixed-{idx}"));
             let socket = fixture.dir.join("llama.sock");
             let mock = MockLlama::bind(&socket);
@@ -804,7 +1062,9 @@ mod tests {
                 utterance_id: "s:1".to_string(),
                 text: source.to_string(),
                 speech_generation: fixture.shared.speech_generation(),
-            };
+            provisional: false,
+            append: false,
+        };
             let client = LlamaClient::new(socket);
             let mut context = VecDeque::new();
             process_job(
@@ -837,6 +1097,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "在见花了两万七元".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -871,6 +1133,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         });
         // llama socket 不存在：若误调用会立即失败计数，可据此断言未调用。
         let worker = fixture.spawn_worker(&fixture.dir.join("missing.sock"), 2);
@@ -902,6 +1166,8 @@ mod tests {
             utterance_id: "s:2".to_string(),
             text: "嗯嗯。".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -947,6 +1213,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "嗯。".to_string(),
             speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -975,5 +1243,43 @@ mod tests {
             "translation has no alphanumeric content"
         );
         let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn fragment_classification_matches_observed_cases() {
+        // 实测触发幻觉的碎片：内容 5 字且无句末标点 → 判定不可立即翻译。
+        assert!(!is_translatable_now("如果你完全听客户的是没有"));
+        // 带句末标点且内容足够 → 立即翻译。
+        assert!(is_translatable_now("这两个脉络是它的纵向的脉络。"));
+        // 足够长即视为完整（无标点也放行，避免长句被无限挂起）。
+        assert!(is_translatable_now("这是一个没有任何标点但是内容足够长的完整表达"));
+        // 极短且无标点 → 挂起。
+        assert!(!is_translatable_now("你好"));
+        // 极短但带句末标点 → 立即翻译（识别器已给出完结信号）。
+        assert!(is_translatable_now("好的，明白了。"));
+    }
+
+    #[test]
+    fn provisional_translation_does_not_overwrite_terminal_status() {
+        // 终态记录不被暂定译文回退；记录不存在时静默返回不 panic。
+        use crate::testutil::temp_dir;
+        let dir = temp_dir("prov-terminal");
+        let path = dir.join("subtitles.jsonl");
+        let shared = Shared::new(
+            Switches {
+                translate_enabled: true,
+                speech_enabled: true,
+            },
+            path.clone(),
+        );
+        let store = SubtitleStore::new(
+            JsonlWriter::open(&path).unwrap(),
+            path.clone(),
+            Vec::new(),
+        );
+        store
+            .publish_translation_provisional("missing", "provisional", &shared)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

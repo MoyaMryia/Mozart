@@ -45,12 +45,18 @@ fn is_terminal_refinement(status: Option<&str>) -> bool {
     matches!(status, Some("completed" | "failed" | "skipped"))
 }
 
+/// partial 暂定翻译节流：文本增长字符数或最小间隔，二者满足其一即入队。
+const PROVISIONAL_GROWTH_CHARS: usize = 8;
+const PROVISIONAL_MIN_INTERVAL: Duration = Duration::from_millis(600);
+
 /// 翻译状态（沿用旧 translation_status 取值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TranslationStatus {
     Pending,
     Recognizing,
+    /// 暂定译文（partial 触发，仅字幕、不上播报；final 到达后被正式译文覆盖）。
+    Provisional,
     Completed,
     Failed,
     Skipped,
@@ -262,11 +268,14 @@ pub fn apply(
                 apply_source_corrections(&raw_text, corrections, terms);
             let is_final = event.kind == EventKind::Final;
             let received_at = now_ms as f64 / 1000.0;
+            // partial 不重置译文：暂定译文（provisional）需跨 partial 累积，
+            // 否则每次 partial 重建记录都会清空 en，增量追加失效。
+            let carried_en = previous.map(|record| record.en.clone()).unwrap_or_default();
             let record = SubtitleRecord {
                 seq: event.seq.unwrap_or_else(|| seq_from_utterance(&event.utterance_id)),
                 utterance_id: event.utterance_id.clone(),
                 zh,
-                en: String::new(),
+                en: carried_en,
                 asr_engine: event
                     .final_engine
                     .clone()
@@ -448,6 +457,8 @@ pub struct SubtitleStore {
     path: PathBuf,
     corrections: Vec<(String, String)>,
     terms: HashSet<String>,
+    /// partial 暂定翻译节流：(已入队字符数, 上次入队时刻)。
+    provisional_throttle: Mutex<std::collections::HashMap<String, (usize, Instant)>>,
 }
 
 impl SubtitleStore {
@@ -473,6 +484,7 @@ impl SubtitleStore {
             path,
             corrections,
             terms,
+            provisional_throttle: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -622,6 +634,109 @@ impl SubtitleStore {
         )
     }
 
+    /// partial 暂定翻译：**只取上次已译前缀之后的新增片段**，返回该片段。
+    ///
+    /// 每次只译新增（O(n) 总 token，而非每次重译全文的 O(n²)），结果追加到
+    /// 已有暂定译文；final 到达时以整句正式译文替换、修正拼接痕迹。
+    /// 节流：新增 ≥ PROVISIONAL_GROWTH_CHARS 字符或距上次 ≥ PROVISIONAL_MIN_INTERVAL。
+    fn take_provisional_delta(&self, utterance_id: &str, text: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut throttle = self
+            .provisional_throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = throttle.entry(utterance_id.to_string()).or_insert((0, now));
+        let total = text.chars().count();
+        let grown = total.saturating_sub(entry.0);
+        let elapsed = now.duration_since(entry.1);
+        if grown >= PROVISIONAL_GROWTH_CHARS || elapsed >= PROVISIONAL_MIN_INTERVAL {
+            let delta: String = text.chars().skip(entry.0).collect();
+            let trimmed = delta.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            *entry = (total, now);
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// 追加暂定译文片段（增量翻译）：把新片段接在已有暂定译文之后。
+    /// 终态记录不回退；final 到达后由正式整句译文覆盖。
+    pub fn append_translation_provisional(
+        &self,
+        utterance_id: &str,
+        fragment: &str,
+        shared: &Shared,
+    ) -> Result<(), String> {
+        let now = unix_ms();
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = records.get_mut(utterance_id) else {
+            return Ok(());
+        };
+        if matches!(
+            record.translation_status,
+            TranslationStatus::Completed | TranslationStatus::Failed | TranslationStatus::Skipped
+        ) {
+            return Ok(());
+        }
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            return Ok(());
+        }
+        if record.en.trim().is_empty() {
+            record.en = fragment.to_string();
+        } else {
+            // 中英混排段间补一个空格，避免词粘连。
+            record.en.push(' ');
+            record.en.push_str(fragment);
+        }
+        record.translation_status = TranslationStatus::Provisional;
+        record.translation_error = None;
+        record.revision += 1;
+        let snapshot = record.clone();
+        self.write_locked(&snapshot)?;
+        shared.set_last_write_unix_ms(now);
+        Ok(())
+    }
+
+    /// 暂定译文（partial 触发）：更新 en 与状态为 Provisional，不投播报。
+    /// final 到达后由 publish_translation 覆盖为正式译文（revision 递增）。
+    pub fn publish_translation_provisional(
+        &self,
+        utterance_id: &str,
+        translation: &str,
+        shared: &Shared,
+    ) -> Result<(), String> {
+        let now = unix_ms();
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = records.get_mut(utterance_id) else {
+            return Ok(());
+        };
+        // 终态记录不被暂定译文回退（已完成/已失败/已跳过一律不动）。
+        if matches!(
+            record.translation_status,
+            TranslationStatus::Completed | TranslationStatus::Failed | TranslationStatus::Skipped
+        ) {
+            return Ok(());
+        }
+        record.en = translation.to_string();
+        record.translation_status = TranslationStatus::Provisional;
+        record.translation_error = None;
+        record.revision += 1;
+        let snapshot = record.clone();
+        self.write_locked(&snapshot)?;
+        shared.set_last_write_unix_ms(now);
+        Ok(())
+    }
+
     fn publish_outcome(
         &self,
         utterance_id: &str,
@@ -715,6 +830,8 @@ fn try_enqueue_translation(
         utterance_id: utterance_id.to_string(),
         text: text.to_string(),
         speech_generation,
+        provisional: false,
+            append: false,
     };
     if queues.push_translate(job) {
         shared.resolve(DEGRADED_TRANSLATE_FULL);
@@ -746,6 +863,23 @@ fn process(
     let Some((record, ready_to_translate)) = store.apply_for_dispatch(&event, shared)? else {
         return Ok(());
     };
+    // partial 触发暂定翻译（只进字幕、不上播报）：节流后才入队。
+    if !ready_to_translate
+        && event.kind == EventKind::Partial
+        && shared.provisional_translate()
+        && shared.translate_enabled()
+    {
+        if let Some(delta) = store.take_provisional_delta(&record.utterance_id, &record.zh) {
+            let job = TranslateJob {
+                utterance_id: record.utterance_id.clone(),
+                text: delta,
+                speech_generation: None,
+                provisional: true,
+                append: true,
+            };
+            let _ = queues.push_translate(job);
+        }
+    }
     // 复核开启时等 refined 再入待翻译队列；复核关闭时在 final 入队；translate off 只发布原文。
     if ready_to_translate {
         let _ = try_enqueue_translation(
@@ -781,6 +915,39 @@ mod tests {
     }
     use crate::events::{parse, EventKind};
     use serde_json::{json, Value};
+
+    #[test]
+    fn provisional_append_marks_status_and_appends_text() {
+        let dir = crate::testutil::temp_dir("prov-append");
+        let path = dir.join("subtitles.jsonl");
+        let shared = Shared::new(
+            crate::state::Switches {
+                translate_enabled: true,
+                speech_enabled: false,
+            },
+            path.clone(),
+        );
+        let store = SubtitleStore::new(
+            JsonlWriter::open(&path).unwrap(),
+            path.clone(),
+            Vec::new(),
+        );
+        store
+            .apply_for_dispatch(&event(EventKind::Partial, 1, "今天"), &shared)
+            .unwrap();
+        let id = "a1b2c3d4:1";
+        store.append_translation_provisional(id, "Today", &shared).unwrap();
+        store.append_translation_provisional(id, "the weather", &shared).unwrap();
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let last = rows.last().unwrap();
+        assert_eq!(last["translation_status"], "provisional");
+        assert_eq!(last["en"], "Today the weather", "增量片段应追加而非覆盖");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn event(kind: EventKind, seq: u64, text: &str) -> Event {
         let kind_str = match kind {

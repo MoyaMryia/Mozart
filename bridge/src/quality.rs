@@ -1,17 +1,14 @@
-//! 译文质检编排（SPEC-05）：先过 v1 补充守卫（空/同源/长度比/整词重复），
-//! 再跑旧 translation_checks.py 全套（checks 模块）：数字丢失/重复/凭空大额、
-//! 价值改件数、还贷改借款、显式角色、未翻译中文、finish_reason=length 截断、
-//! 上下文重复、术语循环、凭空否定。拒绝即不投递播报，计数经 GetStatus 可查。
-//! 长度比与整词重复是 v1 补充规则（非旧质检），拦极端退化输出；数字/角色/否定
-//! 忠实度以旧全套为准。QC 驱动的增强提示词重试留 FUTURE，此处只拒绝并计数。
+//! 译文质检（SPEC-05）：共用空串、同源、长度比、整词复读、截断与上下文检查。
+//! 英文沿用旧质检；中文按汉字、重复片段和源文数字判定。拒绝原因经字幕可查。
 
 use crate::checks::{self, ContextItem};
+use mozart_core::config::TargetLanguage;
 use std::collections::HashMap;
 
 /// 译文/原文字符数比超过上限视为异常（v1 补充规则；放行正常中译英短句与术语长句扩展，
 /// 仍拦截上文泄漏与极端扩写）。
 pub const MAX_LENGTH_RATIO: f64 = 6.5;
-/// 译文/原文字符数比下限（含）以下视为异常（v1 补充规则）。
+/// 英文译文与原文字符数比的下限；中文短答以汉字下限判定。
 pub const MIN_LENGTH_RATIO: f64 = 0.1;
 // 允许单字符原文译成短词组，不放行长句。
 const MIN_SOURCE_CHARS_FOR_UPPER_RATIO: usize = 2;
@@ -20,7 +17,7 @@ pub const MAX_WORD_REPEATS: usize = 5;
 /// 任意词（含英文虚词）连续出现达到该次数视为退化复读（v1 补充规则）。
 pub const MAX_CONSECUTIVE_WORD_REPEATS: usize = 3;
 
-/// 统计文本中用于有效内容判定与长度比核算的字母或数字个数。
+/// 按 Unicode 字母与数字计数，包含汉字，排除标点和空白。
 pub fn content_char_count(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
 }
@@ -41,6 +38,7 @@ fn normalize_repeat_word(word: &str) -> String {
 /// 合格返回 Ok；拒绝返回原因（旧实现 "Translation rejected: ..." 格式）。
 /// source 为纠错后原文；finish_reason 来自 HTTP 响应；context 为先前句对。
 pub fn check(
+    target: TargetLanguage,
     source: &str,
     translation: &str,
     finish_reason: Option<&str>,
@@ -61,7 +59,9 @@ pub fn check(
     }
     let upper_base = source_chars.max(MIN_SOURCE_CHARS_FOR_UPPER_RATIO) as f64;
     let ratio = translated_chars as f64 / source_chars.max(1) as f64;
-    if translated_chars as f64 > MAX_LENGTH_RATIO * upper_base || ratio < MIN_LENGTH_RATIO {
+    if translated_chars as f64 > MAX_LENGTH_RATIO * upper_base
+        || (target == TargetLanguage::En && ratio < MIN_LENGTH_RATIO)
+    {
         return Err(format!("length ratio {ratio:.2} out of range"));
     }
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -95,12 +95,42 @@ pub fn check(
         }
     }
 
-    // 旧全套质检：逐项评估后合并原因（与旧 translate 同序）。
-    let mut reasons: Vec<String> = Vec::new();
-    let missing = checks::missing_numbers(source, trimmed);
+    let mut reasons = Vec::new();
+    let missing = match target {
+        TargetLanguage::En => checks::missing_numbers(source, trimmed),
+        TargetLanguage::Zh => checks::missing_numbers_in_chinese(source, trimmed),
+    };
     if !missing.is_empty() {
         reasons.push(format!("required numerals missing: {}", missing.join(", ")));
     }
+    match target {
+        TargetLanguage::En => english_fidelity_checks(source, trimmed, &mut reasons),
+        TargetLanguage::Zh => {
+            if !checks::contains_han(trimmed) {
+                reasons.push("no Chinese characters in Chinese output".to_string());
+            }
+            if checks::repeated_han_phrase(source, trimmed)? {
+                reasons.push("Chinese phrase repeated consecutively".to_string());
+            }
+        }
+    }
+    if finish_reason == Some("length") {
+        reasons.push("output token limit reached before completion".to_string());
+    }
+    if checks::context_repeated(source, trimmed, context) {
+        reasons.push("translation repeats a different previous source segment".to_string());
+    }
+    if target == TargetLanguage::En {
+        english_term_and_negation_checks(source, trimmed, &mut reasons);
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Translation rejected: {}", reasons.join("; ")))
+    }
+}
+
+fn english_fidelity_checks(source: &str, trimmed: &str, reasons: &mut Vec<String>) {
     let repeated = checks::repeated_numbers(source, trimmed);
     if !repeated.is_empty() {
         reasons.push(format!("unsupported repeated quantities: {}", repeated.join(", ")));
@@ -123,12 +153,9 @@ pub fn check(
     if checks::untranslated_chinese(trimmed) {
         reasons.push("untranslated Chinese in English output".to_string());
     }
-    if finish_reason == Some("length") {
-        reasons.push("output token limit reached before completion".to_string());
-    }
-    if checks::context_repeated(source, trimmed, context) {
-        reasons.push("translation repeats a different previous source segment".to_string());
-    }
+}
+
+fn english_term_and_negation_checks(source: &str, trimmed: &str, reasons: &mut Vec<String>) {
     let term_loops = checks::repeated_source_terms(source, trimmed);
     if !term_loops.is_empty() {
         let terms: Vec<&str> = term_loops.iter().map(|item| item.term.as_str()).collect();
@@ -140,11 +167,6 @@ pub fn check(
     if !negation.is_empty() {
         reasons.push(format!("added negation absent from the source: {}", negation.join(", ")));
     }
-    if reasons.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("Translation rejected: {}", reasons.join("; ")))
-    }
 }
 
 #[cfg(test)]
@@ -152,7 +174,59 @@ mod tests {
     use super::*;
 
     fn check_ok(source: &str, translation: &str) -> Result<(), String> {
-        check(source, translation, None, &[])
+        check(TargetLanguage::En, source, translation, None, &[])
+    }
+
+    #[test]
+    fn chinese_output_requires_han_but_allows_latin_terms() {
+        let zh = |s, t| check(TargetLanguage::Zh, s, t, None, &[]);
+        assert!(zh("Good evening!", "晚上好！").is_ok());
+        assert!(zh("Affirmative.", "是。").is_ok());
+        assert!(zh("Use the GPU.", "使用 GPU。").is_ok());
+        assert!(zh("Good evening!", "Hello!").unwrap_err().contains("no Chinese characters"));
+        assert!(zh("Go!", "这是一句过度扩写且完全无关的长译文。").unwrap_err().contains("length ratio"));
+    }
+
+    #[test]
+    fn chinese_output_preserves_source_numbers() {
+        let zh = |s, t| check(TargetLanguage::Zh, s, t, None, &[]);
+        for translation in ["买了 12 本书。", "买了十二本书。"] {
+            assert!(zh("Bought 12 books.", translation).is_ok(), "{translation}");
+        }
+        assert!(zh("3 items cost 12,000.", "三件共一万二千元。").is_ok());
+        for (source, translation) in [
+            ("From 1990 to 2020.", "从 1990 年到二〇二〇年。"),
+            ("3.50 in 2024", "二零二四年是三点五。"),
+            ("Dial 111.", "请拨一一一。"),
+            ("Meet at 5:30.", "五点三十分见。"),
+            ("Costs 3 million yuan.", "价格是三百万元。"),
+            ("Down to -5 degrees.", "降到零下五度。"),
+            ("Down to -5 degrees.", "降到－５度。"),
+            ("Pay 35,000 yuan.", "支付三点五万元。"),
+        ] {
+            assert_eq!(zh(source, translation), Ok(()), "{source} -> {translation}");
+        }
+        for (source, translation) in [
+            ("Costs 3 million yuan.", "价格是三元。"),
+            ("Down to -5 degrees.", "降到零上五度。"),
+            ("Pay 3, then pay 3 again.", "支付三元。"),
+        ] {
+            assert!(zh(source, translation).unwrap_err().contains("required numerals missing"));
+        }
+        for translation in ["买了书。", "买了 112 本书。", "买了二十本书。"] {
+            let err = zh("Bought 12 books.", translation).unwrap_err();
+            assert!(err.contains("required numerals missing: 12"), "{err}");
+        }
+    }
+
+    #[test]
+    fn chinese_output_blocks_repetition_and_truncation() {
+        for text in ["请等待等待等待。", "到了，到了，到了！"] {
+            let err = check(TargetLanguage::Zh, "Please wait.", text, None, &[]).unwrap_err();
+            assert!(err.contains("repeated"), "{err}");
+        }
+        let err = check(TargetLanguage::Zh, "Please wait.", "请稍候", Some("length"), &[]).unwrap_err();
+        assert!(err.contains("token limit"), "{err}");
     }
 
     #[test]
@@ -273,10 +347,10 @@ mod tests {
 
     #[test]
     fn rejects_truncation_by_finish_reason() {
-        let err = check("你好。", "Hello and", Some("length"), &[]).unwrap_err();
+        let err = check(TargetLanguage::En, "你好。", "Hello and", Some("length"), &[]).unwrap_err();
         assert!(err.contains("token limit"), "{err}");
         // finish_reason=stop 不触发截断。
-        assert!(check("你好。", "Hello.", Some("stop"), &[]).is_ok());
+        assert!(check(TargetLanguage::En, "你好。", "Hello.", Some("stop"), &[]).is_ok());
     }
 
     #[test]
@@ -308,7 +382,7 @@ mod tests {
             source: "最后的结果一定是输".to_string(),
             translation: "The result is a loss.".to_string(),
         }];
-        let err = check("没有人能逃掉这个循环", "The result is a loss.", None, &context).unwrap_err();
+        let err = check(TargetLanguage::En, "没有人能逃掉这个循环", "The result is a loss.", None, &context).unwrap_err();
         assert!(err.contains("repeats a different previous source"), "{err}");
     }
 

@@ -218,10 +218,11 @@ var D={
  llama:{bin:'llama-server (C++)',desc:'第三方翻译推理。内部 HTTP 使用 Unix socket；对外网页控制面由 daemon 监管的 mozart-web-adapter 提供。daemon 只管存活。',pts:[
   ['proto','HTTP 接口','llama.sock','<pre>POST /v1/chat/completions\n{model, messages[system,user], max_tokens:128,\n temperature:0,\n chat_template_kwargs:{enable_thinking:false}}\n→ choices[0].message.content + finish_reason</pre><p class="note">Qwen3.5 思考模型必须关 thinking，否则译文为空。</p>'],
   ['proto','模型参数','沿用旧','<p>Qwen3.5-0.8B Q4_K_M。-c 2048 -b 256 -ub 128 --cache-ram 128 -ngl 99 -np 1 -t 2 -tb 2 --host .sock --jinja。板端已确认支持。</p>']]},
- tts:{bin:'mozart-tts',desc:'Rust 独立进程 sherpa TTS。参考音色合成，v1 不走变声、48k 直喂 pre。',pts:[
+ tts:{bin:'mozart-tts',desc:'Rust 独立进程，按配置加载 PocketTTS 或 MOSS。参考音色合成，v1 不走变声、48k 直喂 pre。',pts:[
   ['thread','jobs','任务通道','<p>bind tts-jobs(定长头+JSON)。SUBMIT 回 submitted/skipped/failed；STOP 清队列+中止在途。有界队列队满拒收。</p>'],
   ['thread','synth','PocketTTS','<p>int8，参考 WAV 启动加载。num_steps5/speed1/silence_scale1/seed"42"。安全:非有限/peak&gt;4 拒、归一化、时长上限 min(45,max(4,len*0.35+2))。</p>'],
-  ['thread','resample+output','24k→48k','<p>线性插值升采样打包 OutputFrame；connect tts-out，20ms/帧节拍防溢出。经变声 16k 留 FUTURE。</p>'],
+  ['thread','synth','MOSS','<p>启动时分词器加载模型并由 codec 编码参考 WAV。逐句 prefill；逐帧采样、推进紧凑 KV 并解码为 48 kHz 单声道。</p>'],
+  ['thread','resample+output','48 kHz','<p>仅 PocketTTS 需线性插值升采样；两引擎共用预合成槽与播放线程打包 OutputFrame；connect tts-out，20ms/帧节拍防溢出。经变声 16k 留 FUTURE。</p>'],
   ['sock','tts.sock','bind 0x06xx','<table class="kv"><tr><td>0x0601/02</td><td>Hello/GetStatus</td></tr><tr><td>0x0610/11</td><td>JobSubmit/JobReply</td></tr><tr><td>0x0612</td><td>JobStop</td></tr></table>']]},
  sub:{bin:'subtitles.jsonl',desc:'字幕发布点与存档。持久本地存储，重启保留。推流方读文件。',pts:[
   ['file','路径','XDG','<p>默认 ~/.local/state/mozart/subtitles.jsonl，经 [bridge] subtitles_path 配置。v1 不轮转。</p>'],

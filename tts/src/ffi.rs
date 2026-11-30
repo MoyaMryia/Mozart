@@ -18,6 +18,10 @@ use std::path::Path;
 
 /// 离线合成器。synth 线程独占使用，跨线程移动需 Send。
 pub trait Synthesizer: Send {
+    /// 默认沿用 PocketTTS 的英文句末规则；多语引擎保留原始标点。
+    fn prepare_text(&self, text: &str) -> String {
+        crate::synth::precondition(text)
+    }
     /// 引擎原生输出采样率（Hz）。
     fn sample_rate(&self) -> u32;
     /// 流式合成整句文本：每产出一段原生采样率单声道 f32 PCM（[-1, 1]）调一次

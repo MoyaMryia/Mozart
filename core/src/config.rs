@@ -547,8 +547,14 @@ pub struct TtsConfig {
     /// 数据面：48 kHz 播报音频输出 socket（pre 绑定收帧播放，TTS 连接发送；
     /// v1 不走变声，经变声喂 RVC 见 FUTURE）。
     pub output_socket: String,
-    /// PocketTTS 模型目录。
+    /// 合成引擎：`pocket`（sherpa PocketTTS，默认）或 `moss`（MOSS-TTS-Nano ONNX）。
+    pub engine: TtsEngine,
+    /// PocketTTS 模型目录（engine=pocket 时必需）。
     pub model_dir: PathBuf,
+    /// MOSS ONNX 资产目录（engine=moss 时必需）：TTS 三图 + codec 三图。
+    pub moss_dir: PathBuf,
+    /// ORT 动态库路径（engine=moss 且 load-dynamic 时使用；空则按环境变量解析）。
+    pub ort_dylib: PathBuf,
     /// 音色参考 WAV 路径。
     pub reference_wav: PathBuf,
     /// sherpa-onnx 推理线程数。
@@ -566,6 +572,9 @@ impl Default for TtsConfig {
             output_socket: "tts-out.sock".to_string(),
             model_dir: PathBuf::new(),
             reference_wav: PathBuf::new(),
+            engine: TtsEngine::Pocket,
+            moss_dir: PathBuf::new(),
+            ort_dylib: PathBuf::new(),
             threads: 2,
             provider: "cpu".to_string(),
             queue_capacity: 8,
@@ -579,6 +588,17 @@ const LLM_CTX_SIZE_MIN: u32 = 256;
 const LLM_MAX_TOKENS_MIN: u32 = 16;
 const LLM_TEMPERATURE_MAX: f32 = 2.0;
 const LLM_REPEAT_PENALTY_MAX: f32 = 2.0;
+
+/// TTS 合成引擎选择（`[tts].engine`）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsEngine {
+    /// sherpa-onnx PocketTTS（离线、CPU、参考音色克隆）。
+    #[default]
+    Pocket,
+    /// MOSS-TTS-Nano ONNX 六图（自研编排，CUDA EP 流式）。
+    Moss,
+}
 
 /// 翻译提示词模板策略（[[bridge.models]].prompt_profile）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -657,6 +677,15 @@ impl LlmModelConfig {
     }
 }
 
+/// 字幕桥的翻译目标语言。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
 /// 字幕桥配置（语言链）：控制面、字幕落盘、翻译/播报开关与 llama-server 接入。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -669,6 +698,14 @@ pub struct BridgeConfig {
     pub corrections_path: Option<PathBuf>,
     /// 翻译术语表文件（JSON {"中文术语":"英文译名"}）；加载时展开 `~`。
     pub glossary_path: Option<PathBuf>,
+    pub target_language: TargetLanguage,
+    /// partial 暂定翻译开关（SPEC-05 步骤 5.2）：true 时 partial 触发字幕预译，
+    /// **只更新字幕、不投播报**。默认 false——实测开启后暂定请求抢占 llama 队列，
+    /// 正式译文 p50 由 1.3 s 恶化到 11 s（reports/language-si-probe-20261129）。
+    pub provisional_translate: bool,
+    /// 碎片挂起毫秒数（SPEC-05 步骤 5.2）：>0 时内容不足的 final 先挂起，
+    /// 与后续句合并再翻译，避免半句被脑补后播报。0 = 关闭（默认，零行为变化）。
+    pub fragment_hold_ms: u64,
     /// 翻译开关的 TOML 基线。
     pub translate_enabled: bool,
     /// 播报开关的 TOML 基线。
@@ -694,6 +731,9 @@ impl Default for BridgeConfig {
             subtitles_path: PathBuf::from("~/.local/state/mozart/subtitles.jsonl"),
             corrections_path: None,
             glossary_path: None,
+            target_language: TargetLanguage::default(),
+            provisional_translate: false,
+            fragment_hold_ms: 0,
             translate_enabled: true,
             speech_enabled: false,
             llama_socket: "llama.sock".to_string(),
@@ -2915,6 +2955,23 @@ mod tests {
         assert_eq!(config.process.bridge_bin, PathBuf::from("mozart-bridge"));
         assert_eq!(config.process.llama_bin, PathBuf::from("llama-server"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn bridge_target_language_is_validated_at_load() {
+        assert_eq!(BridgeConfig::default().target_language, TargetLanguage::En);
+        let dir = temp_config_dir("target-language");
+        let path = dir.join("mozart.toml");
+        for (value, target) in [("en", TargetLanguage::En), ("zh", TargetLanguage::Zh)] {
+            std::fs::write(&path, format!("[bridge]\ntarget_language = '{value}'")).unwrap();
+            assert_eq!(Config::load_from(Some(&path)).unwrap().bridge.target_language, target);
+        }
+        std::fs::write(&path, "[bridge]\ntarget_language = 'fr'").unwrap();
+        let err = Config::load_from(Some(&path)).unwrap_err().to_string();
+        for expected in ["target_language", "fr", "`en`", "`zh`"] {
+            assert!(err.contains(expected), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

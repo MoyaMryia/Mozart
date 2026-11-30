@@ -6,7 +6,7 @@
 //! 单请求总时限 REQUEST_TIMEOUT。
 
 use crate::checks::ContextItem;
-use mozart_core::config::{LlmModelConfig, PromptProfile};
+use mozart_core::config::{LlmModelConfig, PromptProfile, TargetLanguage};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -18,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// 翻译系统提示词（旧实现原文，subtitle_bridge.py SYSTEM_PROMPT）。
-pub const SYSTEM_PROMPT: &str = "Translate the Chinese utterance into English. \
-Return only the translation. Preserve names, years, numbers, negation and uncertainty exactly. \
+/// 双向翻译共用的忠实度要求。
+const TRANSLATION_RULES: &str = "Return only the translation. Preserve names, years, numbers, negation and uncertainty exactly. \
 Use Arabic numerals for years and large quantities. \
 Do not invent context, people, relationships or events. \
 Keep direct address as direct address, not a possession or a family relationship.";
@@ -39,6 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// 一次翻译请求的输入载荷：待译源文、历史上下文与命中的术语对。
 #[derive(Debug, Clone, Copy)]
 pub struct TranslateRequest<'a> {
+    pub target: TargetLanguage,
     pub text: &'a str,
     pub context: &'a [ContextItem],
     pub glossary: &'a [(String, String)],
@@ -48,6 +48,7 @@ impl<'a> TranslateRequest<'a> {
     #[cfg(test)]
     pub fn plain(text: &'a str) -> Self {
         Self {
+            target: TargetLanguage::En,
             text,
             context: &[],
             glossary: &[],
@@ -134,6 +135,24 @@ impl LlamaClient {
             stop,
         )?;
         parse_response(&raw)
+    }
+
+    /// 流式请求并记录词级到达时刻（MOZART_BRIDGE_TOKEN_LOG 插桩专用）。
+    /// 返回 Completion 与逐 token 译文片段的 (相对请求起点毫秒, 文本) 序列。
+    pub fn translate_with_timings(
+        &self,
+        request: &TranslateRequest<'_>,
+        stop: &AtomicBool,
+    ) -> Result<(Completion, Vec<(u64, String)>), String> {
+        let stream = connect_timeout(&self.socket, CONNECT_TIMEOUT)
+            .map_err(|err| format!("connect {}：{err}", self.socket.display()))?;
+        let (raw, timings) = exchange_timed(
+            &stream,
+            &build_request_stream_for(&self.model, request),
+            self.timeout,
+            stop,
+        )?;
+        parse_stream_response(&raw, &timings)
     }
 }
 
@@ -240,6 +259,8 @@ struct ChatRequestBody<'a> {
     repeat_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 fn serialize_f32_clean<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
@@ -298,19 +319,23 @@ fn render_template(template: &str, text: &str, context: &str, glossary: &str) ->
     out
 }
 
-fn build_hymt_prompt(text: &str, context: &str, glossary: &str) -> String {
+fn build_hymt_prompt(target: TargetLanguage, text: &str, context: &str, glossary: &str) -> String {
+    let language = match target {
+        TargetLanguage::En => "英文",
+        TargetLanguage::Zh => "中文",
+    };
     match (context.is_empty(), glossary.is_empty()) {
         (true, true) => format!(
-            "将以下文本翻译为英文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+            "将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
         ),
         (true, false) => format!(
-            "参考下面的翻译：\n{glossary}\n将以下文本翻译为英文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+            "参考下面的翻译：\n{glossary}\n将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
         ),
         (false, true) => format!(
-            "{context}\n参考上面的信息，把下面的文本翻译为英文，注意不需要翻译上文，也不要额外解释：\n{text}"
+            "{context}\n参考上面的信息，把下面的文本翻译为{language}，注意不需要翻译上文，也不要额外解释：\n{text}"
         ),
         (false, false) => format!(
-            "{context}\n参考上面的信息，并参考下面的翻译：\n{glossary}\n把下面的文本翻译为英文，注意不需要翻译上文，也不要额外解释：\n{text}"
+            "{context}\n参考上面的信息，并参考下面的翻译：\n{glossary}\n把下面的文本翻译为{language}，注意不需要翻译上文，也不要额外解释：\n{text}"
         ),
     }
 }
@@ -326,11 +351,18 @@ fn build_messages<'a>(
                 .system_prompt
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(SYSTEM_PROMPT);
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    let direction = match req.target {
+                        TargetLanguage::En => "Translate the Chinese utterance into English.",
+                        TargetLanguage::Zh => "Translate the English utterance into Chinese.",
+                    };
+                    Cow::Owned(format!("{direction} {TRANSLATION_RULES}"))
+                });
             vec![
                 ChatMessage {
                     role: "system",
-                    content: Cow::Borrowed(system),
+                    content: system,
                 },
                 ChatMessage {
                     role: "user",
@@ -343,7 +375,7 @@ fn build_messages<'a>(
             let glossary = format_glossary_lines(req.glossary);
             vec![ChatMessage {
                 role: "user",
-                content: Cow::Owned(build_hymt_prompt(req.text, &context, &glossary)),
+                content: Cow::Owned(build_hymt_prompt(req.target, req.text, &context, &glossary)),
             }]
         }
         PromptProfile::Custom => {
@@ -383,6 +415,19 @@ pub fn build_request(text: &str) -> Vec<u8> {
 
 /// 按模型配置与提示词策略构造 HTTP 请求报文。
 pub fn build_request_for(model: &LlmModelConfig, req: &TranslateRequest<'_>) -> Vec<u8> {
+    build_request_inner(model, req, None)
+}
+
+/// 流式插桩用：同报文但开启 SSE 流式响应（MOZART_BRIDGE_TOKEN_LOG 时专用）。
+fn build_request_stream_for(model: &LlmModelConfig, req: &TranslateRequest<'_>) -> Vec<u8> {
+    build_request_inner(model, req, Some(true))
+}
+
+fn build_request_inner(
+    model: &LlmModelConfig,
+    req: &TranslateRequest<'_>,
+    stream: Option<bool>,
+) -> Vec<u8> {
     let chat_template_kwargs = match model.prompt_profile {
         PromptProfile::QwenChat => Some(ChatTemplateKwargs {
             enable_thinking: model.enable_thinking.unwrap_or(false),
@@ -399,6 +444,7 @@ pub fn build_request_for(model: &LlmModelConfig, req: &TranslateRequest<'_>) -> 
         temperature: model.temperature,
         repeat_penalty: model.repeat_penalty,
         chat_template_kwargs,
+        stream,
     };
     let body = serde_json::to_vec(&payload).expect("request body is JSON-serializable");
     let mut request = format!(
@@ -421,10 +467,37 @@ fn exchange(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
+    exchange_inner(stream, request, timeout, stop, None).map(|(raw, _)| raw)
+}
+
+/// 同 exchange，但记录每次 read 到达时刻（自请求起点毫秒）与字节区间；
+/// 流式响应（无 Content-Length）依赖对端 Connection: close 收尾，不能用 response_complete 判完。
+fn exchange_timed(
+    mut stream: &UnixStream,
+    request: &[u8],
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(Vec<u8>, Vec<(u64, u64, usize)>), String> {
+    let mut timings = Vec::new();
+    let raw = exchange_inner(stream, request, timeout, stop, Some(&mut timings))?;
+    Ok(raw)
+}
+
+/// 非阻塞收发；`timings` 为 Some 时逐次 read 记录（到达毫秒，区间起点，长度），
+/// 为 None 时（默认非插桩路径）零额外开销且用 response_complete 判完。
+fn exchange_inner(
+    mut stream: &UnixStream,
+    request: &[u8],
+    timeout: Duration,
+    stop: &AtomicBool,
+    mut timings: Option<&mut Vec<(u64, u64, usize)>>,
+) -> Result<(Vec<u8>, Vec<(u64, u64, usize)>), String> {
     stream
         .set_nonblocking(true)
         .map_err(|err| format!("set_nonblocking：{err}"))?;
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let timed = timings.is_some();
 
     let mut written = 0;
     while written < request.len() {
@@ -447,11 +520,15 @@ fn exchange(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(t) = timings.as_mut() {
+                    t.push((started.elapsed().as_millis() as u64, response.len() as u64, n));
+                }
                 response.extend_from_slice(&chunk[..n]);
                 if response.len() > MAX_RESPONSE_BYTES {
                     return Err("response exceeds 1 MiB limit".to_string());
                 }
-                if response_complete(&response)? {
+                // 流式响应无 Content-Length，response_complete 对已收缓冲的每次扫描是 O(n²)，跳过。
+                if !timed && response_complete(&response)? {
                     break;
                 }
             }
@@ -462,7 +539,8 @@ fn exchange(
             Err(err) => return Err(format!("read：{err}")),
         }
     }
-    Ok(response)
+    let collected = timings.as_deref_mut().map(std::mem::take).unwrap_or_default();
+    Ok((response, collected))
 }
 
 fn check_wait(stop: &AtomicBool, deadline: Instant) -> Result<(), String> {
@@ -516,8 +594,15 @@ fn response_complete(response: &[u8]) -> Result<bool, String> {
     Ok(false)
 }
 
-/// 解析响应：状态码、分帧（Content-Length/chunked/关闭）、choices[0] 的正文与结束原因。
-pub fn parse_response(raw: &[u8]) -> Result<Completion, String> {
+/// 解析响应头：状态码、是否 chunked、正文起点。parse_response 与
+/// parse_stream_response 共用，限制只定义一处。
+struct ResponseHead {
+    code: u16,
+    chunked: bool,
+    body_start: usize,
+}
+
+fn parse_response_head(raw: &[u8]) -> Result<ResponseHead, String> {
     let head_end = find_subslice(raw, b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response: no header terminator".to_string())?;
     let head = std::str::from_utf8(&raw[..head_end])
@@ -529,21 +614,26 @@ pub fn parse_response(raw: &[u8]) -> Result<Completion, String> {
         .nth(1)
         .and_then(|token| token.parse().ok())
         .ok_or_else(|| format!("malformed status line: {status_line}"))?;
-    let body = &raw[head_end + 4..];
-    if code != 200 {
-        let snippet = String::from_utf8_lossy(&body[..body.len().min(120)]);
-        return Err(format!("HTTP {code}: {snippet}"));
-    }
     let chunked = lines.any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             name.trim().eq_ignore_ascii_case("transfer-encoding")
                 && value.to_ascii_lowercase().contains("chunked")
         })
     });
-    let body = if chunked {
-        decode_chunks(body)?
+    Ok(ResponseHead { code, chunked, body_start: head_end + 4 })
+}
+
+/// 解析响应：状态码、分帧（Content-Length/chunked/关闭）、choices[0] 的正文与结束原因。
+pub fn parse_response(raw: &[u8]) -> Result<Completion, String> {
+    let head = parse_response_head(raw)?;
+    if head.code != 200 {
+        let snippet = String::from_utf8_lossy(&raw[head.body_start..(raw.len()).min(head.body_start + 120)]);
+        return Err(format!("HTTP {}: {snippet}", head.code));
+    }
+    let body = if head.chunked {
+        decode_chunks(&raw[head.body_start..])?
     } else {
-        body.to_vec()
+        raw[head.body_start..].to_vec()
     };
     let value: Value = serde_json::from_slice(&body)
         .map_err(|err| format!("invalid response JSON: {err}"))?;
@@ -561,24 +651,105 @@ pub fn parse_response(raw: &[u8]) -> Result<Completion, String> {
 
 /// chunked 解码：尺寸行（十六进制，忽略扩展）+ 数据块，0 块结束（忽略尾部）。
 fn decode_chunks(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    decode_chunks_with_offsets(body).map(|(out, _)| out)
+}
+
+/// 同上，另返回映射表：(chunk 原始体起始偏移, 解码后起始偏移)，用于把解码流
+/// 中的事件位置映射回原始响应字节位置，再由调用侧映射回到达时刻。
+fn decode_chunks_with_offsets(body: &[u8]) -> Result<(Vec<u8>, Vec<(u64, usize)>), String> {
     let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    let mut rest = body;
     loop {
         let line_end =
-            find_subslice(body, b"\r\n").ok_or_else(|| "bad chunk size line".to_string())?;
-        let size_line = std::str::from_utf8(&body[..line_end])
+            find_subslice(rest, b"\r\n").ok_or_else(|| "bad chunk size line".to_string())?;
+        let size_line = std::str::from_utf8(&rest[..line_end])
             .map_err(|_| "chunk size line is not UTF-8".to_string())?;
         let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| format!("invalid chunk size: {size_line}"))?;
-        body = &body[line_end + 2..];
+        let data_start = rest.as_ptr() as u64 - body.as_ptr() as u64 + (line_end + 2) as u64;
+        rest = &rest[line_end + 2..];
         if size == 0 {
-            return Ok(out);
+            return Ok((out, offsets));
         }
-        if body.len() < size + 2 {
+        if rest.len() < size + 2 {
             return Err("truncated chunk body".to_string());
         }
-        out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        offsets.push((data_start, out.len()));
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
     }
+}
+
+/// 解析流式 SSE 响应：拼接 delta.content 为 Completion，逐 token 记录到达时刻。
+/// 时刻 = 携带该事件的原始响应字节区间对应的 read 到达毫秒（自请求起点计）；
+/// 映射不到区间的事件直接丢弃（不记假 0），让缺失自证。
+fn parse_stream_response(
+    raw: &[u8],
+    timings: &[(u64, u64, usize)],
+) -> Result<(Completion, Vec<(u64, String)>), String> {
+    let head = parse_response_head(raw)?;
+    if head.code != 200 {
+        let body = &raw[head.body_start..];
+        let snippet = String::from_utf8_lossy(&body[..body.len().min(120)]);
+        return Err(format!("HTTP {}: {snippet}", head.code));
+    }
+    let (decoded, offsets) = if head.chunked {
+        decode_chunks_with_offsets(&raw[head.body_start..])?
+    } else {
+        (raw[head.body_start..].to_vec(), vec![(0_u64, 0_usize)])
+    };
+
+    // 解码位置 -> 原始响应字节位置（body 起点计，加回头部长度）-> read 到达毫秒。
+    let body_base = head.body_start as u64;
+    let elapsed_at = |decoded_pos: usize| -> Option<u64> {
+        let raw_pos = offsets
+            .iter()
+            .rev()
+            .find(|(_, decoded_start)| *decoded_start <= decoded_pos)
+            .map(|(raw_start, decoded_start)| {
+                raw_start + body_base + (decoded_pos - decoded_start) as u64
+            })?;
+        timings
+            .iter()
+            .find(|(_, start, len)| raw_pos >= *start && raw_pos < start + *len as u64)
+            .map(|(elapsed, _, _)| *elapsed)
+    };
+
+    let mut content = String::new();
+    let mut finish_reason = None;
+    let mut words: Vec<(u64, String)> = Vec::new();
+    // 按行扫描：避免把 JSON 载荷内部的 "data: " 字面量误当事件起点；
+    // 行首不匹配前缀的行（含 "data:" 无空格变体）按 SSE 契约跳过。
+    let mut line_start = 0_usize;
+    while line_start < decoded.len() {
+        let line_end = find_subslice(&decoded[line_start..], b"\n")
+            .map(|rel| line_start + rel)
+            .unwrap_or(decoded.len());
+        let line = &decoded[line_start..line_end];
+        if line.starts_with(b"data: ") {
+            let payload = std::str::from_utf8(&line[6..])
+                .map_err(|_| "SSE line is not UTF-8".to_string())?
+                .trim();
+            if !(payload == "[DONE]" || payload.is_empty()) {
+                let value: Value = serde_json::from_str(payload)
+                    .map_err(|err| format!("bad SSE json：{err}"))?;
+                let delta =
+                    value["choices"][0]["delta"]["content"].as_str().unwrap_or("");
+                if !delta.is_empty() {
+                    if let Some(ms) = elapsed_at(line_start) {
+                        words.push((ms, delta.to_string()));
+                    }
+                    content.push_str(delta);
+                }
+                if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(reason.to_string());
+                }
+            }
+        }
+        line_start = line_end + 1;
+    }
+    Ok((Completion { content, finish_reason }, words))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -679,6 +850,14 @@ mod tests {
             ("纠错".to_string(), "error correction".to_string()),
         ];
 
+        let reverse = TranslateRequest {
+            target: TargetLanguage::Zh,
+            ..TranslateRequest::plain("Good night.")
+        };
+        let zh = parse_request_body(build_request_for(&model, &reverse));
+        assert_eq!(zh["messages"][0]["content"],
+            "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\nGood night.");
+
         // 1. 纯单句：无 system，无 chat_template_kwargs。
         let plain = parse_request_body(build_request_for(&model, &TranslateRequest::plain("你好")));
         assert!(plain.get("chat_template_kwargs").is_none());
@@ -694,6 +873,7 @@ mod tests {
         let gloss_only = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "量子计算需要纠错",
                 context: &[],
                 glossary: &glossary,
@@ -711,6 +891,7 @@ mod tests {
         let ctx_only = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "接下来怎么办",
                 context: &context,
                 glossary: &[],
@@ -728,6 +909,7 @@ mod tests {
         let both = parse_request_body(build_request_for(
             &model,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "量子计算需要纠错",
                 context: &context,
                 glossary: &glossary,
@@ -763,6 +945,7 @@ mod tests {
         let value = parse_request_body(build_request_for(
             &with_sys,
             &TranslateRequest {
+                target: TargetLanguage::En,
                 text: "含{glossary}的术语",
                 context: &context,
                 glossary: &glossary,
@@ -1015,5 +1198,34 @@ mod tests {
         assert!(err.contains("1 MiB"), "{err}");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_stream_response_maps_word_arrivals() {
+        // 两个 read 到达：chunk1 在第 100 ms，chunk2 在第 250 ms；每个 SSE 事件一个 chunk。
+        let sse1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
+        let sse2 = b"data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\ndata: [DONE]\n\n";
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut chunk1 = format!("{:x}\r\n", sse1.len()).into_bytes();
+        chunk1.extend_from_slice(sse1);
+        chunk1.extend_from_slice(b"\r\n");
+        let mut chunk2 = format!("{:x}\r\n", sse2.len()).into_bytes();
+        chunk2.extend_from_slice(sse2);
+        chunk2.extend_from_slice(b"\r\n");
+        let mut raw = head.clone();
+        let c1_start = raw.len();
+        raw.extend_from_slice(&chunk1);
+        let c2_start = raw.len();
+        raw.extend_from_slice(&chunk2);
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let timings = vec![
+            (100_u64, c1_start as u64, chunk1.len()),
+            (250_u64, c2_start as u64, chunk2.len()),
+        ];
+        let (completion, words) = parse_stream_response(&raw, &timings).unwrap();
+        assert_eq!(completion.content, "hello world");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0], (100, "hello ".to_string()));
+        assert_eq!(words[1], (250, "world".to_string()));
     }
 }

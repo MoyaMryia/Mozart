@@ -154,7 +154,10 @@ impl SpeechGate {
 
 pub struct Shared {
     pub subtitles_path: PathBuf,
+    pub target_language: mozart_core::config::TargetLanguage,
     translate_enabled: AtomicBool,
+    /// partial 暂定翻译开关（配置期决定，运行期不变）。
+    provisional_translate: AtomicBool,
     // 开关与一次非阻塞发送在同一把锁下串行。
     speech_generation: Mutex<SpeechGate>,
     subtitles_published: AtomicU64,
@@ -169,10 +172,21 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     pub fn new(switches: Switches, subtitles_path: PathBuf) -> Self {
+        Self::for_target(switches, subtitles_path, Default::default())
+    }
+
+    pub fn for_target(
+        switches: Switches,
+        subtitles_path: PathBuf,
+        target_language: mozart_core::config::TargetLanguage,
+    ) -> Self {
         Self {
             subtitles_path,
+            target_language,
             translate_enabled: AtomicBool::new(switches.translate_enabled),
+            provisional_translate: AtomicBool::new(false),
             speech_generation: Mutex::new(SpeechGate {
                 active: switches
                     .speech_enabled
@@ -193,6 +207,15 @@ impl Shared {
 
     pub fn translate_enabled(&self) -> bool {
         self.translate_enabled.load(Relaxed)
+    }
+
+    /// 设置 partial 暂定翻译开关（启动时按配置一次性写入）。
+    pub fn set_provisional_translate(&self, enabled: bool) {
+        self.provisional_translate.store(enabled, Relaxed);
+    }
+
+    pub fn provisional_translate(&self) -> bool {
+        self.provisional_translate.load(Relaxed)
     }
     pub fn speech_enabled(&self) -> bool {
         self.speech_generation().is_some()
@@ -348,6 +371,11 @@ pub struct TranslateJob {
     pub utterance_id: String,
     pub text: String,
     pub speech_generation: Option<SpeechGeneration>,
+    /// 暂定翻译（partial 触发）：只更新字幕，不投播报、不进上下文。
+    pub provisional: bool,
+    /// 暂定译文为**增量片段**：翻译结果追加到已有暂定译文之后（不覆盖）。
+    /// final 到达时以整句正式译文替换，修正拼接痕迹。
+    pub append: bool,
 }
 
 /// 待播报句：合格译文，投递线程消费。
@@ -637,17 +665,23 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: None,
+            provisional: false,
+            append: false,
         }));
         assert!(queues.push_translate(TranslateJob {
             utterance_id: "s:2".to_string(),
             text: "世界".to_string(),
             speech_generation: None,
+            provisional: false,
+            append: false,
         }));
         // 待翻译队满拒收。
         assert!(!queues.push_translate(TranslateJob {
             utterance_id: "s:3".to_string(),
             text: "满".to_string(),
             speech_generation: None,
+            provisional: false,
+            append: false,
         }));
         assert_eq!(queues.translate_depth(), 2);
 
@@ -703,6 +737,8 @@ mod tests {
             utterance_id: "s:1".to_string(),
             text: "你好".to_string(),
             speech_generation: None,
+            provisional: false,
+            append: false,
         }));
         assert_eq!(queues.translate_depth(), 1);
         let job = queues.recv_translate(Duration::from_millis(100)).unwrap();

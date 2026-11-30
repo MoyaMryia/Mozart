@@ -326,6 +326,61 @@ fn invalid_jobs_reply_failed_and_process_continues() {
 }
 
 #[test]
+fn moss_without_assets_never_uses_pocket_stub() {
+    for dir_key in ["", "moss_dir = '/nonexistent/mozart-moss-test'"] {
+        let dir = run_dir("missing-moss");
+        let mut child = spawn_tts(&dir, &format!("engine = 'moss'\n{dir_key}\n"));
+        assert!(!wait_exit(&mut child.0, Duration::from_secs(5)).success());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// 设备独占实测：通过真实任务 socket 提交，捕获输出 socket 而非引擎私有缓冲。
+#[test]
+#[ignore = "需设置 MOSS_SMOKE_DIR、MOSS_SMOKE_LIB、MOSS_SMOKE_REF 与 MOSS_SMOKE_WAV"]
+fn moss_chinese_wav() {
+    let env = |key| std::env::var(key).unwrap();
+    let dir = run_dir("moss");
+    let rx = FrameSocket::<SpeechFrame>::bind(&dir.join("tts-out.sock"), 32).unwrap();
+    let mut child = spawn_tts(&dir, &format!("engine='moss'\nmoss_dir={:?}\nort_dylib={:?}\nreference_wav={:?}\nprovider={:?}\n",
+        env("MOSS_SMOKE_DIR"), env("MOSS_SMOKE_LIB"), env("MOSS_SMOKE_REF"), std::env::var("MOSS_SMOKE_PROVIDER").unwrap_or_else(|_| "cpu".into())));
+    wait_sockets(&dir);
+    let ctl = Seqpacket::connect(&dir.join("tts.sock")).unwrap();
+    wait_until("MOSS 模型加载", Duration::from_secs(180), || get_status(&ctl)["model_loaded"] == true);
+    let jobs = Seqpacket::connect(&dir.join("tts-jobs.sock")).unwrap();
+    let start = Instant::now();
+    let reply = submit_job(&jobs, 1, &json!({"text":"你好，欢迎使用语音合成。", "utterance_id":"moss:1"}));
+    assert_eq!(reply["status"], "ok");
+    let mut samples = Vec::new();
+    let mut last = Duration::ZERO;
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(120));
+        match rx.recv(Some(Duration::from_millis(250))) {
+            Ok(frame) => {
+                last = start.elapsed();
+                if samples.is_empty() { eprintln!("首包 {last:?}"); }
+                let pcm = frame.frame.pcm;
+                samples.extend(pcm[..frame.frame.valid_samples as usize].iter().map(|v| (v * 32767.0) as i16));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                let status = get_status(&ctl);
+                assert_eq!(status["failed"], 0, "{status}");
+                assert_eq!(status["output_dropped"], 0);
+                if status["synthesized"] == 1 { break; }
+            }
+            Err(e) => panic!("接收播报帧：{e}"),
+        }
+    }
+    assert!(samples.len() >= 24000 && samples.iter().any(|x| x.unsigned_abs() > 100));
+    let rss = std::fs::read_to_string(format!("/proc/{}/status", child.0.id())).unwrap();
+    eprintln!("末包 {last:?}；样本数 {}；{}", samples.len(), rss.lines().find(|s| s.starts_with("VmHWM:")).unwrap());
+    write_wav(Path::new(&env("MOSS_SMOKE_WAV")), mozart_core::OUTPUT_SAMPLE_RATE, &samples);
+    sigterm(&child.0);
+    assert!(wait_exit(&mut child.0, Duration::from_secs(5)).success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn bad_reference_wav_fails_startup() {
     let dir = run_dir("badwav");
     std::fs::write(dir.join("ref.wav"), b"not a wav file").unwrap();

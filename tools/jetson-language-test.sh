@@ -360,6 +360,11 @@ EOF
   [ -n "$TOML_CACHE_RAM_MB" ] && echo "cache_ram_mb = $TOML_CACHE_RAM_MB" >> "$CFG"
   [ -n "$TOML_MAX_TOKENS" ] && echo "max_tokens = $TOML_MAX_TOKENS" >> "$CFG"
   [ -n "$TOML_CTX_WINDOW" ] && echo "context_window = $TOML_CTX_WINDOW" >> "$CFG"
+  # TOML 基本字符串转义（反斜杠、双引号），避免提示词含特殊字符时生成非法配置。
+  if [ -n "${LLAMA_SYSTEM_PROMPT:-}" ]; then
+    ESCAPED=$(printf '%s' "$LLAMA_SYSTEM_PROMPT" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    printf 'system_prompt = "%s"\n' "$ESCAPED" >> "$CFG"
+  fi
 
   echo "=== config ==="
   echo "  model=$LLAMA_MODEL (id=$LLAMA_MODEL_ID profile=$LLAMA_PROFILE legacy=0) verify_mode=$VERIFY_MODE"

@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// 停止标志：信号处理器与各线程共用。
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -83,10 +84,13 @@ fn run(cli: Cli) -> Result<(), String> {
             && std::env::var_os(mozart_core::speech::SUPERVISED_BRIDGE_BOOT_ENV).as_deref() != Some(std::ffi::OsStr::new("1")),
     };
 
-    let shared = Arc::new(Shared::new(
+    let shared = Arc::new(Shared::for_target(
         switches,
         config.bridge.subtitles_path.clone(),
+        config.bridge.target_language,
     ));
+    // partial 暂定翻译：配置期决定的静态开关。
+    shared.set_provisional_translate(config.bridge.provisional_translate);
     // 容量已由配置校验保证 ≥ 1。
     let queues = Arc::new(Queues::new(
         config.bridge.translate_queue_capacity as usize,
@@ -161,9 +165,19 @@ fn run(cli: Cli) -> Result<(), String> {
         let queues = queues.clone();
         let store = store.clone();
         let retry_max = config.bridge.retry_max;
+        let config_fragment_hold = config.bridge.fragment_hold_ms;
         spawn_thread("mozart-bridge-translate", move || {
             stop_on_fatal(guard_panic(move || {
-                translate::run(queues, shared, store, llama, glossary, retry_max, &STOP)
+                translate::run(
+                    queues,
+                    shared,
+                    store,
+                    llama,
+                    glossary,
+                    retry_max,
+                    Duration::from_millis(config_fragment_hold),
+                    &STOP,
+                )
             }))
         })
         .map_err(|err| format!("启动翻译线程：{err}"))?
