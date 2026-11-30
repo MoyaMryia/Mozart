@@ -89,6 +89,8 @@ fn run(cli: Cli) -> Result<(), String> {
         config.bridge.subtitles_path.clone(),
         config.bridge.target_language,
     ));
+    // partial 暂定翻译：配置期决定的静态开关。
+    shared.set_provisional_translate(config.bridge.provisional_translate);
     // 容量已由配置校验保证 ≥ 1。
     let queues = Arc::new(Queues::new(
         config.bridge.translate_queue_capacity as usize,

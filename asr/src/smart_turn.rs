@@ -205,14 +205,9 @@ pub fn default_model_dir(model_dir: &Path) -> PathBuf {
     model_dir.parent().unwrap_or(model_dir).join("smart-turn-v3")
 }
 
-/// ORT 动态库默认探测：环境变量优先，其次本地已知路径。
+/// ORT 动态库解析：**只**认环境变量 `ORT_DYLIB_PATH`。
+/// 不做路径猜测——猜测会绑定 LD_LIBRARY_PATH 里的旧 ORT（如 sherpa 自带
+/// 1.19.2），而 ort 2.0-rc.10 要求 1.22.x，版本不符时 ort 会 panic 打死进程。
 pub fn default_dylib() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(ORT_DYLIB_ENV) {
-        return Some(PathBuf::from(path));
-    }
-    let candidates = [
-        "/home/moyamryia/.local/lib/python3.10/site-packages/onnxruntime/capi/libonnxruntime.so",
-        "/home/moyamryia/mozart-toolkit/cosy-env/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+    std::env::var_os(ORT_DYLIB_ENV).map(PathBuf::from)
 }

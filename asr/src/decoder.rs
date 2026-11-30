@@ -77,10 +77,28 @@ pub fn run_with(
     model_dir: &std::path::Path,
 ) -> Result<(), String> {
     let mut decoder = Decoder::new(recognizer, review, events, shared);
+    // Smart Turn 为可选增强：资产或 ORT 缺失时降级为 sherpa endpoint。
+    // ort 在动态库版本不匹配时是 panic（非 Err），必须 catch_unwind 兜住，
+    // 否则会打死整个 asr 进程（曾在版端实测到：误绑 sherpa 自带 ORT 1.19.2）。
     let turn_dir = crate::smart_turn::default_model_dir(&model_dir);
-    match crate::smart_turn::SmartTurn::load(&turn_dir, crate::smart_turn::default_dylib().as_deref()) {
-        Ok(turn) => decoder.smart_turn = Some(turn),
-        Err(err) => eprintln!("mozart-asr: Smart Turn 未启用（{err}），回退静音上限强切"),
+    match crate::smart_turn::default_dylib() {
+        Some(dylib) => {
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::smart_turn::SmartTurn::load(&turn_dir, Some(&dylib))
+            }));
+            match loaded {
+                Ok(Ok(turn)) => decoder.smart_turn = Some(turn),
+                Ok(Err(err)) => {
+                    eprintln!("mozart-asr: Smart Turn 未启用（{err}），回退 sherpa endpoint")
+                }
+                Err(_) => eprintln!(
+                    "mozart-asr: Smart Turn 初始化 panic（ORT 版本不匹配？），回退 sherpa endpoint"
+                ),
+            }
+        }
+        None => eprintln!(
+            "mozart-asr: 未设置 ORT_DYLIB_PATH，Smart Turn 关闭（回退 sherpa endpoint）"
+        ),
     }
     while !stop.load(Relaxed) {
         match ring.pop(Some(POP_POLL)) {

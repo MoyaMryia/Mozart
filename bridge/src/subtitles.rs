@@ -45,12 +45,18 @@ fn is_terminal_refinement(status: Option<&str>) -> bool {
     matches!(status, Some("completed" | "failed" | "skipped"))
 }
 
+/// partial 暂定翻译节流：文本增长字符数或最小间隔，二者满足其一即入队。
+const PROVISIONAL_GROWTH_CHARS: usize = 8;
+const PROVISIONAL_MIN_INTERVAL: Duration = Duration::from_millis(600);
+
 /// 翻译状态（沿用旧 translation_status 取值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TranslationStatus {
     Pending,
     Recognizing,
+    /// 暂定译文（partial 触发，仅字幕、不上播报；final 到达后被正式译文覆盖）。
+    Provisional,
     Completed,
     Failed,
     Skipped,
@@ -448,6 +454,8 @@ pub struct SubtitleStore {
     path: PathBuf,
     corrections: Vec<(String, String)>,
     terms: HashSet<String>,
+    /// partial 暂定翻译节流：(已入队字符数, 上次入队时刻)。
+    provisional_throttle: Mutex<std::collections::HashMap<String, (usize, Instant)>>,
 }
 
 impl SubtitleStore {
@@ -473,6 +481,7 @@ impl SubtitleStore {
             path,
             corrections,
             terms,
+            provisional_throttle: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -622,6 +631,59 @@ impl SubtitleStore {
         )
     }
 
+    /// partial 暂定翻译的节流判定：文本较上次入队增长 ≥ PROVISIONAL_GROWTH_CHARS
+    /// 或距上次 ≥ PROVISIONAL_MIN_INTERVAL 才再入队，避免每 100 ms 一次翻译。
+    /// 返回 true 表示本次应入队。
+    fn should_enqueue_provisional(&self, utterance_id: &str, text: &str) -> bool {
+        let now = Instant::now();
+        let mut throttle = self
+            .provisional_throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = throttle.entry(utterance_id.to_string()).or_insert((0, now));
+        let grown = text.chars().count().saturating_sub(entry.0);
+        let elapsed = now.duration_since(entry.1);
+        if grown >= PROVISIONAL_GROWTH_CHARS || elapsed >= PROVISIONAL_MIN_INTERVAL {
+            *entry = (text.chars().count(), now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 暂定译文（partial 触发）：更新 en 与状态为 Provisional，不投播报。
+    /// final 到达后由 publish_translation 覆盖为正式译文（revision 递增）。
+    pub fn publish_translation_provisional(
+        &self,
+        utterance_id: &str,
+        translation: &str,
+        shared: &Shared,
+    ) -> Result<(), String> {
+        let now = unix_ms();
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = records.get_mut(utterance_id) else {
+            return Ok(());
+        };
+        // 终态记录不被暂定译文回退（已完成/已失败/已跳过一律不动）。
+        if matches!(
+            record.translation_status,
+            TranslationStatus::Completed | TranslationStatus::Failed | TranslationStatus::Skipped
+        ) {
+            return Ok(());
+        }
+        record.en = translation.to_string();
+        record.translation_status = TranslationStatus::Provisional;
+        record.translation_error = None;
+        record.revision += 1;
+        let snapshot = record.clone();
+        self.write_locked(&snapshot)?;
+        shared.set_last_write_unix_ms(now);
+        Ok(())
+    }
+
     fn publish_outcome(
         &self,
         utterance_id: &str,
@@ -715,6 +777,7 @@ fn try_enqueue_translation(
         utterance_id: utterance_id.to_string(),
         text: text.to_string(),
         speech_generation,
+        provisional: false,
     };
     if queues.push_translate(job) {
         shared.resolve(DEGRADED_TRANSLATE_FULL);
@@ -746,6 +809,21 @@ fn process(
     let Some((record, ready_to_translate)) = store.apply_for_dispatch(&event, shared)? else {
         return Ok(());
     };
+    // partial 触发暂定翻译（只进字幕、不上播报）：节流后才入队。
+    if !ready_to_translate
+        && event.kind == EventKind::Partial
+        && shared.provisional_translate()
+        && shared.translate_enabled()
+        && store.should_enqueue_provisional(&record.utterance_id, &record.zh)
+    {
+        let job = TranslateJob {
+            utterance_id: record.utterance_id.clone(),
+            text: record.zh.clone(),
+            speech_generation: None,
+            provisional: true,
+        };
+        let _ = queues.push_translate(job);
+    }
     // 复核开启时等 refined 再入待翻译队列；复核关闭时在 final 入队；translate off 只发布原文。
     if ready_to_translate {
         let _ = try_enqueue_translation(
