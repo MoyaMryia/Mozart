@@ -18,7 +18,7 @@ mod state;
 mod tests;
 
 use clap::Parser;
-use decoder::TurnTuning;
+use decoder::{TurnTuning, ValleyTuning};
 use mozart_core::config::Config;
 use mozart_core::dgram::FrameSocket;
 use mozart_core::ring::Ring;
@@ -93,6 +93,8 @@ fn join_threads(handles: Vec<(&'static str, JoinHandle<Result<(), String>>)>) ->
 const TURN_P_HIGH: &str = "MOZART_ASR_TURN_P_HIGH";
 const TURN_P_MID: &str = "MOZART_ASR_TURN_P_MID";
 const TURN_SILENCE: &str = "MOZART_ASR_TURN_MID_SILENCE_FRAMES";
+const VALLEY_EARLY: &str = "MOZART_ASR_VALLEY_EARLY";
+const VALLEY_RATIO_ENV: &str = "MOZART_ASR_VALLEY_RATIO";
 
 /// 缺省项保留默认值；已设置的项（包括非 UTF-8 值）不得静默回退。
 fn turn_value<T: std::str::FromStr>(
@@ -117,9 +119,13 @@ fn parse_turn_tuning(get: impl Fn(&str) -> Option<OsString>) -> Result<(TurnTuni
     let defaults = TurnTuning::default();
     let (min, max) = (0.0, 1.0);
     let probability = |name, raw, default| {
-        turn_value(name, raw, default, format_args!("({min:.1}, {max:.1}]"), |&p| {
-            p > min && p <= max
-        })
+        turn_value(
+            name,
+            raw,
+            default,
+            format_args!("({min:.1}, {max:.1}]"),
+            |&p| p > min && p <= max,
+        )
     };
     let p_high = probability(TURN_P_HIGH, high, defaults.p_high)?;
     let p_mid = probability(TURN_P_MID, mid, defaults.p_mid)?;
@@ -146,8 +152,50 @@ fn parse_turn_tuning(get: impl Fn(&str) -> Option<OsString>) -> Result<(TurnTuni
     ))
 }
 
+/// 换气谷软切开关：`MOZART_ASR_VALLEY_EARLY=1` 打开提前软切（默认关闭，行为不变）。
+/// 打开后可用 `MOZART_ASR_VALLEY_RATIO` 覆盖低谷阈值系数。
+fn parse_valley_tuning(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Result<(ValleyTuning, bool), String> {
+    let early = match get(VALLEY_EARLY) {
+        None => false,
+        Some(raw) => matches!(raw.to_str(), Some("1") | Some("true")),
+    };
+    if !early {
+        if let Some(raw) = get(VALLEY_EARLY) {
+            if !matches!(raw.to_str(), Some("0") | Some("false")) {
+                return Err(format!("{VALLEY_EARLY}={raw:?} 不合法，合法取值：0 | 1"));
+            }
+        }
+        return Ok((ValleyTuning::default(), false));
+    }
+    let mut tuning = ValleyTuning::early();
+    let raw = get(VALLEY_RATIO_ENV);
+    let overridden = raw.is_some();
+    tuning.ratio = turn_value(
+        VALLEY_RATIO_ENV,
+        raw,
+        tuning.ratio,
+        format_args!("(0.0, 1.0)"),
+        |&r| r > 0.0 && r < 1.0,
+    )?;
+    Ok((tuning, overridden))
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let (tuning, overridden) = parse_turn_tuning(|name| std::env::var_os(name))?;
+    let (valley, valley_overridden) = parse_valley_tuning(|name| std::env::var_os(name))?;
+    if valley.early {
+        eprintln!(
+            "mozart-asr: 换气谷提前软切已启用 start={} 帧 ratio={} hold={} 帧 rebound={} 帧 ref={} 帧{}",
+            valley.start_frames,
+            valley.ratio,
+            valley.hold_frames,
+            valley.rebound_frames,
+            valley.ref_frames,
+            if valley_overridden { "（阈值已覆盖）" } else { "" }
+        );
+    }
     if overridden {
         eprintln!(
             "mozart-asr: Smart Turn 阈值覆盖 p_high={} p_mid={} mid_silence_frames={}",
@@ -163,9 +211,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let ring = Arc::new(Ring::<Inbox>::new(config.asr.ring_capacity as usize));
 
     let listener = bind_socket(&cli.socket)?;
-    listener
-        .listen(4)
-        .map_err(|err| format!("listen：{err}"))?;
+    listener.listen(4).map_err(|err| format!("listen：{err}"))?;
     let input = FrameSocket::<InputFrame>::bind(
         &config.asr_input_socket(),
         config.asr.ring_capacity as usize,
@@ -208,7 +254,16 @@ fn run(cli: Cli) -> Result<(), String> {
         let asr_config = config.asr.clone();
         spawn_thread("mozart-asr-decode", move || {
             stop_on_fatal(guard_panic(move || {
-                decoder::run(ring, &asr_config, tuning, review_tx, events, shared, &STOP)
+                decoder::run(
+                    ring,
+                    &asr_config,
+                    tuning,
+                    valley,
+                    review_tx,
+                    events,
+                    shared,
+                    &STOP,
+                )
             }))
         })
         .map_err(|err| format!("启动解码线程：{err}"))?
@@ -256,10 +311,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // events_tx 的原始持有者在此释放：解码/复核退出后输出线程收到 Disconnected。
     drop(events_tx);
 
-    let mut handles = vec![
-        ("receiver", receiver_handle),
-        ("decoder", decoder_handle),
-    ];
+    let mut handles = vec![("receiver", receiver_handle), ("decoder", decoder_handle)];
     if let Some(handle) = review_handle {
         handles.push(("review", handle));
     }

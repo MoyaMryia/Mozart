@@ -70,6 +70,12 @@ fn zipformer_prefers_int8_per_component() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn frame_amp(idx: u32, amp: f32) -> InputFrame {
+    let mut f = frame(idx);
+    f.pcm = [amp; INPUT_SAMPLES];
+    f
+}
+
 fn frame(idx: u32) -> InputFrame {
     InputFrame {
         meta: FrameMeta {
@@ -1119,4 +1125,90 @@ fn smart_turn_mel_matches_whisper_golden() {
         max_diff < 2e-2,
         "mel 与 whisper 金标偏差过大：max_diff={max_diff}"
     );
+}
+
+#[test]
+fn early_valley_requires_rebound_and_is_off_by_default() {
+    use crate::decoder::ValleyTuning;
+
+    // 关闭（默认）：8 s 处的低谷不触发软切，行为与旧实现一致。
+    let (fake, _) = FakeOnline::new(10_000);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::with_valley(
+        fake,
+        None,
+        events,
+        shared.clone(),
+        TurnTuning::default(),
+        ValleyTuning::default(),
+    );
+    for idx in 0..405 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 405..411 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    for idx in 411..420 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0);
+
+    // 打开：同样的语音—换气—回升形状应在谷后回升时切出 soft_valley。
+    let trace = std::env::temp_dir().join(format!("mozart-asr-valley-{}", std::process::id()));
+    std::fs::remove_file(&trace).ok();
+    std::env::set_var("MOZART_ASR_TURN_TRACE", &trace);
+    let (fake, _) = FakeOnline::new(10_000);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::with_valley(
+        fake,
+        None,
+        events,
+        shared.clone(),
+        TurnTuning::default(),
+        ValleyTuning::early(),
+    );
+    for idx in 0..405 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 405..411 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    for idx in 411..421 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    std::env::remove_var("MOZART_ASR_TURN_TRACE");
+    assert_eq!(shared.status(0).finals, 1, "谷后回升应切出一句");
+    let body = std::fs::read_to_string(&trace).unwrap();
+    assert!(
+        body.contains("\"reason\":\"soft_valley\""),
+        "切分原因应为 soft_valley：{body}"
+    );
+    std::fs::remove_file(&trace).ok();
+}
+
+#[test]
+fn early_valley_ignores_quiet_without_rebound() {
+    use crate::decoder::ValleyTuning;
+
+    // 谷后一直安静（没有回升）：不算换气谷，不得切出。
+    let (fake, _) = FakeOnline::new(10_000);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::with_valley(
+        fake,
+        None,
+        events,
+        shared.clone(),
+        TurnTuning::default(),
+        ValleyTuning::early(),
+    );
+    for idx in 0..405 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 405..470 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0);
 }

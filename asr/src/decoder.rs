@@ -11,6 +11,7 @@ use crate::state::Shared;
 use mozart_core::config::AsrConfig;
 use mozart_core::ring::Ring;
 use mozart_core::{InputFrame, INPUT_SAMPLES};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -25,6 +26,17 @@ pub const MAX_UTTERANCE_FRAMES: usize = 1500;
 const SOFT_CUT_START_FRAMES: usize = 1100;
 /// 低谷阈值系数：帧 RMS 低于「语音参考 RMS」的该比例视为换气/停顿低谷。
 const VALLEY_RATIO: f32 = 0.25;
+/// 提前软切起始帧（8 s）：离线判定 46/46 个 10 s 硬切段在 8–10 s 内存在严格换气谷
+/// （见 reports/language-si-probe-20261129）。仅在 `ValleyTuning.early` 打开时生效。
+const VALLEY_EARLY_START_FRAMES: usize = 400;
+/// 谷必须连续保持的帧数（4 帧 = 80 ms）。
+const VALLEY_EARLY_HOLD_FRAMES: usize = 4;
+/// 谷后回升的观察窗口（8 帧 = 160 ms）。
+const VALLEY_EARLY_REBOUND_FRAMES: usize = 8;
+/// 局部凹陷参考窗口（50 帧 = 1 s）。
+const VALLEY_EARLY_REF_FRAMES: usize = 50;
+/// 确认回升的倍数：谷后帧 RMS 超过谷值该倍数才算换了气。
+const VALLEY_EARLY_REBOUND_RATIO: f32 = 1.5;
 /// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
 const SPEECH_RMS_DECAY: f32 = 0.999;
 /// 双阈值触发（SPEC-05 步骤 4 重设计）：
@@ -53,6 +65,44 @@ pub(crate) struct TurnTuning {
     pub p_high: f32,
     pub p_mid: f32,
     pub mid_silence_frames: usize,
+}
+
+/// 换气谷软切参数。默认关闭，行为与旧实现一致（22 s 起、单帧低谷即切）。
+#[derive(Clone, Copy)]
+pub struct ValleyTuning {
+    pub early: bool,
+    pub start_frames: usize,
+    pub ratio: f32,
+    pub hold_frames: usize,
+    pub rebound_frames: usize,
+    pub ref_frames: usize,
+}
+
+impl Default for ValleyTuning {
+    fn default() -> Self {
+        Self {
+            early: false,
+            start_frames: SOFT_CUT_START_FRAMES,
+            ratio: VALLEY_RATIO,
+            hold_frames: 1,
+            rebound_frames: 0,
+            ref_frames: 0,
+        }
+    }
+}
+
+impl ValleyTuning {
+    /// 开关打开时用离线判定得到的严格判据参数。
+    pub fn early() -> Self {
+        Self {
+            early: true,
+            start_frames: VALLEY_EARLY_START_FRAMES,
+            ratio: VALLEY_RATIO,
+            hold_frames: VALLEY_EARLY_HOLD_FRAMES,
+            rebound_frames: VALLEY_EARLY_REBOUND_FRAMES,
+            ref_frames: VALLEY_EARLY_REF_FRAMES,
+        }
+    }
 }
 
 impl Default for TurnTuning {
@@ -115,13 +165,14 @@ pub fn run(
     ring: Arc<Ring<Inbox>>,
     config: &AsrConfig,
     tuning: TurnTuning,
+    valley: ValleyTuning,
     review: Option<SyncSender<ReviewJob>>,
     events: SyncSender<Event>,
     shared: Arc<Shared>,
     stop: &'static AtomicBool,
 ) -> Result<(), String> {
     let recognizer = ffi::load_online(&config.model_dir, config.threads)?;
-    let decoder = Decoder::new(recognizer, review, events, shared, tuning);
+    let decoder = Decoder::with_valley(recognizer, review, events, shared, tuning, valley);
     run_with(decoder, ring, stop, &config.model_dir)
 }
 
@@ -250,6 +301,12 @@ pub struct Decoder {
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
     utterance_gen: u64,
     tuning: TurnTuning,
+    /// 换气谷软切参数（默认关闭）。
+    valley: ValleyTuning,
+    /// 待确认的谷候选：（帧号，该帧 RMS，局部凹陷是否成立）。
+    valley_candidate: Option<(usize, f32, bool)>,
+    /// 近期帧 RMS 环，供局部凹陷比较。
+    recent_rms: VecDeque<f32>,
     turn_available: bool,
     turn_trace: Option<TurnTrace>,
     /// 句尾连续静音帧数（MID 区间确认条件）。
@@ -271,6 +328,24 @@ impl Decoder {
         shared: Arc<Shared>,
         tuning: TurnTuning,
     ) -> Self {
+        Self::with_valley(
+            recognizer,
+            review,
+            events,
+            shared,
+            tuning,
+            ValleyTuning::default(),
+        )
+    }
+
+    pub fn with_valley(
+        recognizer: Box<dyn Recognizer>,
+        review: Option<SyncSender<ReviewJob>>,
+        events: SyncSender<Event>,
+        shared: Arc<Shared>,
+        tuning: TurnTuning,
+        valley: ValleyTuning,
+    ) -> Self {
         Self {
             recognizer,
             stream: None,
@@ -289,6 +364,9 @@ impl Decoder {
             turn_rx: None,
             utterance_gen: 0,
             tuning,
+            valley,
+            valley_candidate: None,
+            recent_rms: VecDeque::with_capacity(VALLEY_EARLY_REF_FRAMES + 1),
             turn_available: false,
             turn_trace: TurnTrace::from_env(),
             trailing_silence: 0,
@@ -396,9 +474,20 @@ impl Decoder {
                 0
             };
         }
-        if frames >= SOFT_CUT_START_FRAMES
+        if self.valley.early {
+            if let Some(reason) = self.early_valley_cut(frames, frame_rms) {
+                self.cut_final(reason);
+                self.stream.as_mut().expect("stream 存在").reset();
+                self.cut_chars = 0;
+                self.last_partial.clear();
+                self.speech_rms = 0.0;
+                self.valley_candidate = None;
+                self.recent_rms.clear();
+                return Ok(());
+            }
+        } else if frames >= self.valley.start_frames
             && self.speech_rms > 0.0
-            && frame_rms < self.speech_rms * VALLEY_RATIO
+            && frame_rms < self.speech_rms * self.valley.ratio
         {
             self.cut_final("soft_valley");
             self.stream.as_mut().expect("stream 存在").reset();
@@ -518,6 +607,49 @@ impl Decoder {
 
     /// 切出当前增量为 final，发事件并把整句 PCM 移交复核。
     /// 切出 final。`reason` 标记触发路径（切分归因日志，SPEC-05 步骤 4）。
+    /// 提前换气谷：8 s 起找「局部凹陷 + 连续保持 + 谷后回升」的谷。
+    /// 返回 Some 表示当前帧已确认回升，可以切；返回 None 表示继续累积。
+    fn early_valley_cut(&mut self, frames: usize, frame_rms: f32) -> Option<&'static str> {
+        if self.speech_rms <= 0.0 {
+            return None;
+        }
+        let quiet = frame_rms < self.valley.ratio * self.speech_rms;
+        if frames >= self.valley.start_frames && quiet {
+            if self.valley_candidate.is_none() {
+                // 局部凹陷：谷值还要明显低于前 ref_frames 帧的中位数。
+                let dip_ok = if self.valley.ref_frames == 0 {
+                    true
+                } else {
+                    let mut window: Vec<f32> = self.recent_rms.iter().copied().collect();
+                    window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let median = window.get(window.len() / 2).copied().unwrap_or(0.0);
+                    median > 0.0 && frame_rms < self.valley.ratio * median
+                };
+                self.valley_candidate = Some((frames, frame_rms, dip_ok));
+            }
+        }
+        if self.valley.ref_frames > 0 {
+            self.recent_rms.push_back(frame_rms);
+            while self.recent_rms.len() > self.valley.ref_frames {
+                self.recent_rms.pop_front();
+            }
+        }
+        let Some((candidate_frame, candidate_rms, dip_ok)) = self.valley_candidate else {
+            return None;
+        };
+        let elapsed = frames.saturating_sub(candidate_frame);
+        if !quiet && elapsed <= self.valley.hold_frames + self.valley.rebound_frames {
+            if dip_ok && frame_rms > VALLEY_EARLY_REBOUND_RATIO * candidate_rms {
+                return Some("soft_valley");
+            }
+        }
+        // 窗口内没有回升：不是换气谷，丢弃候选继续找。
+        if !quiet && elapsed > self.valley.hold_frames + self.valley.rebound_frames {
+            self.valley_candidate = None;
+        }
+        None
+    }
+
     fn cut_final(&mut self, reason: &str) {
         let Some(stream) = self.stream.as_ref() else {
             return;
