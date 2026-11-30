@@ -1176,10 +1176,10 @@ fn early_valley_requires_rebound_and_is_off_by_default() {
     for idx in 0..405 {
         dec.feed(frame_amp(idx, 0.25)).unwrap();
     }
-    for idx in 405..411 {
+    for idx in 405..425 {
         dec.feed(frame_amp(idx, 0.01)).unwrap();
     }
-    for idx in 411..421 {
+    for idx in 425..435 {
         dec.feed(frame_amp(idx, 0.25)).unwrap();
     }
     std::env::remove_var("MOZART_ASR_TURN_TRACE");

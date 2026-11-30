@@ -29,8 +29,10 @@ const VALLEY_RATIO: f32 = 0.25;
 /// 提前软切起始帧（8 s）：离线判定 46/46 个 10 s 硬切段在 8–10 s 内存在严格换气谷
 /// （见 reports/language-si-probe-20261129）。仅在 `ValleyTuning.early` 打开时生效。
 const VALLEY_EARLY_START_FRAMES: usize = 400;
-/// 谷必须连续保持的帧数（4 帧 = 80 ms）。
-const VALLEY_EARLY_HOLD_FRAMES: usize = 4;
+/// 谷必须连续保持的帧数（15 帧 = 0.3 s）。中文句末停顿一般在 0.3 s 以上，
+/// 句内换气更短；板端用云端 ASR 逐切点复核：保持 4 帧时切点仅 3/10 落在句子
+/// 边界，保持 15 帧时升到 8/10。
+const VALLEY_EARLY_HOLD_FRAMES: usize = 15;
 /// 谷后回升的观察窗口（8 帧 = 160 ms）。
 const VALLEY_EARLY_REBOUND_FRAMES: usize = 8;
 /// 局部凹陷参考窗口（50 帧 = 1 s）。
@@ -40,7 +42,7 @@ const VALLEY_EARLY_REBOUND_RATIO: f32 = 1.5;
 /// 凹陷比较阈值：谷值还需低于「前 1 s 帧 RMS 的 75 分位」的该比例。
 /// 与绝对阈值分离——离线实测（900 s 中文访谈）中 60/60 个硬切段都卡在
 /// 「低于前 1 s 中位数」这一条，改用 p75 参考并把比值放宽后谷切占比 31%→72%。
-const VALLEY_EARLY_DIP_RATIO: f32 = 0.45;
+const VALLEY_EARLY_DIP_RATIO: f32 = 0.2;
 /// 语音参考 RMS 的衰减系数（帧级慢速跟踪，避免底噪漂移误判）。
 const SPEECH_RMS_DECAY: f32 = 0.999;
 /// 双阈值触发（SPEC-05 步骤 4 重设计）：
@@ -552,10 +554,14 @@ impl Decoder {
         }
         // Smart Turn 未启用时保留 sherpa endpoint 三规则（回退路径）；启用时
         // 由 Smart Turn 决策切句，避免 endpoint 在犹豫停顿时提前切碎。
+        // 谷切开启时兜底上限必须独立生效：谷判据变严后单句可能长时间等不到谷，
+        // 而段音频缓冲 30 s 上限是致命退出（本地实测曾因此打死 ASR 进程）。
+        let valley_force = self.valley.early && frames >= SMART_TURN_FORCE_FRAMES;
         let sherpa_endpoint =
             !self.turn_available && self.stream.as_ref().expect("stream 存在").is_endpoint();
-        if sherpa_endpoint {
-            self.cut_final("sherpa_endpoint");
+        if valley_force || sherpa_endpoint {
+            let reason = if valley_force { "st_force" } else { "sherpa_endpoint" };
+            self.cut_final(reason);
             self.stream.as_mut().expect("stream 存在").reset();
             self.cut_chars = 0;
             self.last_partial.clear();
