@@ -365,9 +365,85 @@ fn decoder_smart_turn_mailbox_keeps_only_latest_request_and_decides_per_frame() 
     assert_eq!(shared.status(0).finals, 0); // 后来的静音不复用旧概率。
     results.send((0, 0.6)).unwrap();
     let mut quiet = frame(136);
-    quiet.pcm = [0.0; INPUT_SAMPLES];
+    quiet.pcm = [0.03125; INPUT_SAMPLES];
     dec.feed(quiet).unwrap();
     assert_eq!(shared.status(0).finals, 1);
+
+    // 迟到的上一句结果不能污染新句；最后一帧没有触发切句，靠输入结束收尾。
+    results.send((0, 1.0)).unwrap();
+    dec.feed(frame(137)).unwrap();
+    dec.finish_utterance();
+    assert_eq!(shared.status(0).finals, 2);
+}
+
+#[test]
+fn decoder_turn_trace_is_opt_in_and_appends_jsonl() {
+    let dir = temp_dir("turn-trace");
+    let path = dir.join("cuts.jsonl");
+    // 只在子进程设置环境变量，其他并行用例的 Decoder 不会打开本文件。
+    let run = |trace_path: Option<&Path>| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(&dir).args([
+            "--exact",
+            "tests::decoder_smart_turn_mailbox_keeps_only_latest_request_and_decides_per_frame",
+            "--nocapture",
+        ]);
+        cmd.env_remove("MOZART_ASR_TURN_TRACE");
+        if let Some(path) = trace_path {
+            cmd.env("MOZART_ASR_TURN_TRACE", path);
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let cuts: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("mozart-asr: cut reason="))
+            .collect();
+        assert_eq!(
+            cuts,
+            [
+                "mozart-asr: cut reason=st_p_mid_silence frames=137 silence=16",
+                "mozart-asr: cut reason=input_finished frames=1 silence=0",
+            ]
+        );
+        stderr
+    };
+    run(None);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // 目录不能作为追加文件打开；两次切句都成功，且只报告一次打开失败。
+    assert_eq!(run(Some(&dir)).matches("无法打开切句取证文件").count(), 1);
+
+    std::fs::write(&path, "{}\n").unwrap();
+    run(Some(&path));
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], serde_json::json!({}));
+    let row = &rows[1];
+    assert_eq!(row["reason"], "st_p_mid_silence");
+    assert_eq!(row["frames"], 137);
+    assert_eq!(row["dur_s"], 2.74);
+    assert_eq!(row["p_last"], 0.6_f32 as f64);
+    assert_eq!(row["p_min"], 0.6_f32 as f64);
+    assert_eq!(row["p_max"], 0.9_f32 as f64);
+    assert_eq!(row["trailing_silence"], 16);
+    assert_eq!(row["silence_s"], 0.32);
+    assert_eq!(row["cut_rms"], 0.03125);
+    let speech_rms = row["speech_rms"].as_f64().unwrap();
+    assert!(speech_rms > 0.03125 && speech_rms <= 0.25);
+    assert!((row["rms_ratio"].as_f64().unwrap() - 0.03125 / speech_rms).abs() < 1e-6);
+    assert_eq!(row["text_chars"], 3);
+    let tail = &rows[2];
+    assert_eq!(tail["reason"], "input_finished");
+    assert_eq!(tail["frames"], 1);
+    assert_eq!(tail["trailing_silence"], 0);
+    for key in ["p_last", "p_min", "p_max", "cut_rms", "rms_ratio"] {
+        assert_eq!(tail.get(key), Some(&serde_json::Value::Null), "{key}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

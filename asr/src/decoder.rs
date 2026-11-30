@@ -10,6 +10,8 @@ use crate::review::ReviewJob;
 use crate::state::Shared;
 use mozart_core::ring::Ring;
 use mozart_core::{InputFrame, INPUT_SAMPLES};
+use std::fs::File;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
@@ -153,6 +155,67 @@ pub fn run_with(
     Ok(())
 }
 
+/// 仅在启用取证时累计；不参与切句决策。
+#[derive(Default)]
+struct TurnTraceStats {
+    turn_p_last: Option<f32>,
+    turn_p_min: Option<f32>,
+    turn_p_max: Option<f32>,
+    last_frame_rms: Option<f32>,
+    trailing_silence: usize,
+}
+
+struct TurnTrace {
+    file: File,
+    stats: TurnTraceStats,
+}
+
+impl TurnTrace {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("MOZART_ASR_TURN_TRACE")?;
+        match File::options().create(true).append(true).open(&path) {
+            Ok(file) => Some(Self {
+                file,
+                stats: TurnTraceStats::default(),
+            }),
+            Err(err) => {
+                eprintln!("mozart-asr: 无法打开切句取证文件 {path:?}：{err}");
+                None
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        reason: &str,
+        frames: usize,
+        speech_rms: f32,
+        delta: &str,
+    ) -> std::io::Result<()> {
+        let stats = &self.stats;
+        let frame_s = mozart_core::FRAME_MS as f64 / 1000.0;
+        let row = serde_json::json!({
+            "reason": reason,
+            "frames": frames,
+            "dur_s": frames as f64 * frame_s,
+            "trailing_silence": stats.trailing_silence,
+            "p_last": stats.turn_p_last,
+            "p_min": stats.turn_p_min,
+            "p_max": stats.turn_p_max,
+            "silence_s": stats.trailing_silence as f64 * frame_s,
+            "cut_rms": stats.last_frame_rms,
+            "speech_rms": speech_rms,
+            "rms_ratio": stats.last_frame_rms.and_then(|rms| (speech_rms != 0.0).then(|| rms / speech_rms)),
+            "text_chars": delta.chars().count(),
+        });
+        let mut line = row.to_string();
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.stats = TurnTraceStats::default();
+        Ok(())
+    }
+}
+
 /// 解码状态机。feed/finish_utterance 公开供单元测试直接驱动。
 pub struct Decoder {
     recognizer: Box<dyn Recognizer>,
@@ -171,6 +234,7 @@ pub struct Decoder {
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
     utterance_gen: u64,
     turn_available: bool,
+    turn_trace: Option<TurnTrace>,
     /// 句尾连续静音帧数（MID 区间确认条件）。
     trailing_silence: usize,
     /// 距上次尝试投递 Smart Turn 评估的帧数。
@@ -207,6 +271,7 @@ impl Decoder {
             turn_rx: None,
             utterance_gen: 0,
             turn_available: false,
+            turn_trace: TurnTrace::from_env(),
             trailing_silence: 0,
             frames_since_eval: 0,
         }
@@ -240,6 +305,12 @@ impl Decoder {
             match rx.try_recv() {
                 Ok((result_gen, p)) => {
                     if result_gen == gen {
+                        if let Some(trace) = &mut self.turn_trace {
+                            let stats = &mut trace.stats;
+                            stats.turn_p_last = Some(p);
+                            stats.turn_p_min = Some(stats.turn_p_min.map_or(p, |min| min.min(p)));
+                            stats.turn_p_max = Some(stats.turn_p_max.map_or(p, |max| max.max(p)));
+                        }
                         latest = Some(p);
                     }
                 }
@@ -296,6 +367,16 @@ impl Decoder {
                 "句音频缓冲超过 {MAX_UTTERANCE_FRAMES} 帧（30 s）上限，进程退出"
             ));
         }
+        let quiet = frame_rms < (self.speech_rms * VALLEY_RATIO).max(1e-4);
+        if let Some(trace) = &mut self.turn_trace {
+            trace.stats.last_frame_rms = Some(frame_rms);
+            // 取证按句计数，包含可能触发软切的当前帧。
+            trace.stats.trailing_silence = if quiet {
+                trace.stats.trailing_silence + 1
+            } else {
+                0
+            };
+        }
         if frames >= SOFT_CUT_START_FRAMES
             && self.speech_rms > 0.0
             && frame_rms < self.speech_rms * VALLEY_RATIO
@@ -313,7 +394,6 @@ impl Decoder {
         //   ② 文本形态（partial 以句末标点或语气词收尾）作为快速确认；
         //   ③ 能量低谷（静音/换气）。
         // 按帧数投递评估，每帧取新结果，最大句长硬切兜底。
-        let quiet = frame_rms < (self.speech_rms * VALLEY_RATIO).max(1e-4);
         self.trailing_silence = if quiet { self.trailing_silence + 1 } else { 0 };
         self.frames_since_eval += 1;
         let latest = self.poll_turn();
@@ -381,6 +461,10 @@ impl Decoder {
             stream.input_finished();
             stream.decode();
         }
+        // 收尾静音不是输入帧，没有切点帧 RMS。
+        if let Some(trace) = &mut self.turn_trace {
+            trace.stats.last_frame_rms = None;
+        }
         self.cut_final("input_finished");
         self.stream = None;
         self.shared.set_decoding(false);
@@ -437,6 +521,12 @@ impl Decoder {
         }
         let delta: String = text.chars().skip(self.cut_chars).collect();
         let delta = delta.trim().to_string();
+        if let Some(trace) = &mut self.turn_trace {
+            if let Err(err) = trace.record(reason, frames, self.speech_rms, &delta) {
+                eprintln!("mozart-asr: 切句取证写入失败，停止取证：{err}");
+                self.turn_trace = None;
+            }
+        }
         self.cut_chars = total;
         self.last_partial.clear();
         let start_pts = self.start_pts;
