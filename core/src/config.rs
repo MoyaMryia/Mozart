@@ -700,8 +700,8 @@ pub struct BridgeConfig {
     pub glossary_path: Option<PathBuf>,
     pub target_language: TargetLanguage,
     /// partial 暂定翻译开关（SPEC-05 步骤 5.2）：true 时 partial 触发字幕预译，
-    /// **只更新字幕、不投播报**。默认 false——实测开启后暂定请求抢占 llama 队列，
-    /// 正式译文 p50 由 1.3 s 恶化到 11 s（reports/language-si-probe-20261129）。
+    /// 只更新字幕、不投播报。默认 false；增量追加版实测 p50 1083 ms，
+    /// 与基线 949 ms 同档（reports/language-si-probe-20261129）。
     pub provisional_translate: bool,
     /// 碎片挂起毫秒数（SPEC-05 步骤 5.2）：>0 时内容不足的 final 先挂起，
     /// 与后续句合并再翻译，避免半句被脑补后播报。0 = 关闭（默认，零行为变化）。

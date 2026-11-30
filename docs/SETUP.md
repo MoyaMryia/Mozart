@@ -37,7 +37,7 @@
 └── out/                      # 手工测试输出
 
 ~/mozart-assets/              # 成品资产与工具链依赖（只读）
-├── lib/                      # sherpa、libmozart_aec3 等共享库
+├── lib/                      # sherpa、libmozart_aec3、ort/libonnxruntime.so 等共享库
 ├── llama/                    # llama-server 与 .so
 ├── RVC/                      # 上游 RVC 源码树（导出/golden 的 --rvc-source）
 └── models/
@@ -67,6 +67,8 @@
 - `~/mozart-runtime` 是唯一运行实例；配置只改 `mozart.toml`。
 - 9 个程序为 `mozart-daemon`、`mozart-ctl`、`mozart-pre`、`mozart-enhance`、`mozart-rvc`、`mozart-asr`、`mozart-tts`、`mozart-bridge` 和 `mozart-web-adapter`（由 `daemon` 统一监管，无独立启动脚本）。
 - `~/mozart-assets` 只读；例外是各 RVC 模型目录内的 `presets/`，由 daemon 写入模型预设（SPEC-11）。其余测试只写 `/tmp/mozart-*` 与 `~/mozart-runtime/{run,state,out}`。
+- 当前在役资产示例：`models/asr/` 下流式主模型与复核模型；`models/asr/smart-turn-v3/` 为可选语义断句模型，经 `ORT_DYLIB_PATH` 环境变量指向 `lib/ort/libonnxruntime.so` 加载推理库（只认环境变量，不猜路径）；`models/tts/` 下 PocketTTS 与 MOSS 紧凑资产（`[tts].engine` 切换）。
+- 仓外资产以实际部署为准；双语 zipformer 等备用模型放置同层，不影响默认加载。
 - 历史实验目录只放 `~/mozart-archive/legacy/`；旧报告中的路径视为历史记录。
 
 ## 隔离开发例外

@@ -32,7 +32,7 @@
 
 ### 2.1 依赖方向
 
-core 是最底层的公共契约和传输库，不依赖别的组件。pre、daemon、rvc 都只依赖 core。
+core 是最底层的公共契约和传输库，不依赖别的组件。pre、daemon、rvc、asr、tts、bridge、web-adapter 都只依赖 core。
 
 daemon 负责生命周期和控制命令，但不碰音频数据路径。它通过进程间通信指挥 pre 和 rvc，不产生链接依赖。这样控制面出问题，不至于直接把音频链路拖垮。
 
@@ -40,7 +40,7 @@ daemon 的[输出模式状态机](MODE-TRANSITIONS.md)编排停播、路由和�
 
 `mozart-web-adapter` 托管 Vue、HTTP 和 SSE，进程由 `daemon` 统一监管，控制面通过同一个 daemon 协议操作。停业务服务（`system/down`）只停音频与 AI 子进程、不停 `daemon` 与页面；上传保留与字幕恢复由适配器管理，不让浏览器直接编排推理和播放。
 
-推理放在独立 C++ 进程中。可选的 `mozart-enhance` 增强 RVC／ASR 共用的 16 kHz 输入，daemon 管生命周期，pre 的普通线程经有界队列调用。48 kHz 直通不经过该模型。它崩了，采集和播放不会一起消失。推理这层也能独立替换实现，比如换 ONNX Runtime 或 TensorRT，不需要动 Rust 运行时。
+推理放在独立 C++ 进程中。可选的 `mozart-enhance` 增强 RVC／ASR 共用的 16 kHz 输入，daemon 管生命周期，pre 的普通线程经有界队列调用。48 kHz 直通不经过该模型。它崩了，采集和播放不会一起消失。推理这层也能独立替换实现，比如换 ONNX Runtime 或 TensorRT，不需要动 Rust 运行时；语言链的可选增强走同样思路：ASR 的 Smart Turn 语义断句（独立 ONNX 模型，缺失即回退原断句）、TTS 的引擎切换（`[tts].engine`，PocketTTS／MOSS）都是配置位而非硬编码。
 
 ### 2.2 扩展点
 
