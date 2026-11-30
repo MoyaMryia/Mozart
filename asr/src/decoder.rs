@@ -647,7 +647,7 @@ impl Decoder {
         if quiet {
             return None;
         }
-        let held = last_quiet - first_quiet + 1;
+        let held = last_quiet.saturating_sub(first_quiet) + 1;
         let elapsed = frames.saturating_sub(last_quiet);
         if held >= self.valley.hold_frames
             && elapsed <= self.valley.rebound_frames
@@ -663,11 +663,19 @@ impl Decoder {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn cut_for_test(&mut self, reason: &str) {
+        self.cut_final(reason);
+    }
+
     fn cut_final(&mut self, reason: &str) {
         let Some(stream) = self.stream.as_ref() else {
             return;
         };
         self.utterance_gen += 1;
+        // 切句即清空谷候选：帧号在下一句从头开始，陈旧候选会让帧号相减下溢（曾致 ASR 崩溃重启）。
+        self.valley_candidate = None;
+        self.recent_rms.clear();
         // 切句即清空在途请求：评估上一句尾部是浪费的推理周期，结果也会被代际过滤。
         if let Some(mailbox) = &self.turn_mailbox {
             mailbox.0.lock().expect("Smart Turn 信箱锁").take();

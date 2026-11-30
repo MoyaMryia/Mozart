@@ -1253,3 +1253,40 @@ fn early_valley_confirms_after_a_long_pause() {
     assert!(body.contains("\"reason\":\"soft_valley\""), "{body}");
     std::fs::remove_file(&trace).ok();
 }
+
+#[test]
+fn early_valley_state_does_not_leak_across_utterances() {
+    use crate::decoder::ValleyTuning;
+
+    // 回归：谷候选若跨句残留，下一句帧号从头开始会让帧号相减下溢，曾导致 ASR 崩溃重启。
+    let (fake, _) = FakeOnline::new(10_000);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::with_valley(
+        fake,
+        None,
+        events,
+        shared.clone(),
+        TurnTuning::default(),
+        ValleyTuning::early(),
+    );
+    // 第一句：建立谷候选后直接手工切句（模拟 st_force 路径绕过谷切分支）。
+    for idx in 0..405 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 405..415 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    dec.cut_for_test("st_force");
+    // 第二句：帧号从 0 重新开始，若候选残留会 panic。
+    for idx in 0..420 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    for idx in 420..430 {
+        dec.feed(frame_amp(idx, 0.01)).unwrap();
+    }
+    for idx in 430..440 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    assert!(shared.status(0).finals >= 1);
+}
