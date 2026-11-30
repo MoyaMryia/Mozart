@@ -96,6 +96,13 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 
 ## 变更记录
 
+只做索引：一行写日期、对象与动词，不复述方案内容；换方案的理亏写在提交说明正文里。
+取全文用 `git log -S <关键词>` 或 `git log --follow <文件>`。
+
+- 2026-11-30：TTS 接入纯 Rust MOSS 合成后端，引擎按 `[tts].engine` 切换（`git log -S moss_dir`）。
+- 2026-11-30：翻译新增暂定翻译与碎片合并，两个 S 类键入 `[bridge]`（`git log -S fragment_hold_ms`）。
+- 2026-11-30：ASR 接入 Smart Turn v3 轮次结束模型（`git log -S smart_turn`）。
+- 2026-11-29：TTS 引擎换型定在 MOSS-TTS-Nano，音频不再经 C++ 合成路径（`git log -S MOSS-TTS-Nano`）。
 - 2026-11-30：取消 SPEC 归档副本与 `[~]` 标记，本目录只写现行；查法见「历史」（2026-11-24 的归档落地细节见 `git log --grep=归档`）。
 - 2026-11-27：新增麦克风增益与前端「麦克风调校」折叠栏（SPEC-02 / SPEC-04 / SPEC-06 / `docs/config.md`）：后端接入硬件 ALSA Mixer 实时采集增益与 AGC 开关（`DAEMON_MIC_MIXER_SET` `0x0125` / `PRE_SET_MIC_MIXER` `0x020C` / `PUT /api/v1/devices/capture-mixer`，无控件显式报不支持）以及软件前置数字增益 `[pre].capture_gain_db`（`-24..=24 dB`，`PRE_SET_CAPTURE_GAIN` `0x020B`，R 类即时生效、`--effective-capture-gain-db` 自愈沿用），`PreStatus` 补全 `dsp`/`capture_gain_db`/`mic_mixer` 快照，网页设备面板折叠抽屉集中提供削波告警、双级增益滑块与 `pre.dsp.*` 四开关；主机测试已覆盖，Jetson 实机未验证项及阻塞/解除条件见 `SPEC-02`。
 - 2026-11-27：`pre` 启动允许缺失采集或播放设备降级待机（记录 `last_error` 并允许同设备名热切重试，双侧活跃后清除启动打开报错，解除未接麦/扬声器导致的循环重启与部署健康阻塞）；主机集成测试已通过，Jetson 实机验证记录于 `SPEC-02`（SPEC-02）。
