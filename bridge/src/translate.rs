@@ -267,11 +267,15 @@ fn process_job(
     // 暂定翻译（partial）：只更新字幕，不投播报、不进上下文，避免未定稿译文被播出去。
     if job.provisional {
         let matched_glossary = glossary.match_terms(&text);
+        // 续译模式：携带已累积暂定译文，模型只译新增片段并与之衔接，
+        // 消除残句独立重译产生的半词拼接（压测问题 2）。
+        let accumulated = store.current_provisional_en(&job.utterance_id);
         let request = TranslateRequest {
             target,
             text: &text,
             context: context.make_contiguous(),
             glossary: &matched_glossary,
+            continuation: accumulated.as_deref(),
         };
         if let Ok(completion) = client.translate_with(&request, stop) {
             if job.append {
@@ -323,6 +327,7 @@ fn process_job(
             text: &text,
             context: context.make_contiguous(),
             glossary: &matched_glossary,
+            continuation: None,
         };
         let attempt = if token_log_path.is_some() {
             client
@@ -393,6 +398,7 @@ fn process_job(
                 text: &text,
                 context: &[],
                 glossary: &matched_glossary,
+                continuation: None,
             };
             match client.translate_with(&retry_request, stop) {
                 Ok(retry_completion) => {
