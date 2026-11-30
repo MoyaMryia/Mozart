@@ -21,7 +21,7 @@ const PEAK_MARGIN: f32 = 8.0;
 /// ort 动态库环境变量（load-dynamic 模式必需）。
 pub const ORT_DYLIB_ENV: &str = "ORT_DYLIB_PATH";
 
-/// Smart Turn 推理器。decoder 单线程持有，非 Send 要求场景。
+/// Smart Turn 推理器。加载后移交评估线程独占。
 pub struct SmartTurn {
     session: ort::session::Session,
     filters: Vec<f32>, // [MEL_BINS * STFT_BINS] 行主序（金标导出）

@@ -326,6 +326,54 @@ fn decoder_endpoint_cuts_final_and_submits_review() {
 }
 
 #[test]
+fn decoder_smart_turn_drops_full_requests_and_uses_only_newest_probability_once() {
+    let (fake, _) = FakeOnline::new(1);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(fake, None, events, shared.clone());
+    let (tx, requests) = mpsc::sync_channel(2);
+    let (results, rx) = mpsc::channel();
+    dec.enable_turn(tx, rx);
+
+    // 不消费请求：100、110 帧的请求入队，120 帧的请求跳过。
+    for idx in 0..120 {
+        dec.feed(frame(idx)).unwrap();
+    }
+    let lengths: Vec<_> = requests.try_iter().map(|(_, tail)| tail.len()).collect();
+    assert_eq!(lengths, [100 * INPUT_SAMPLES, 110 * INPUT_SAMPLES]);
+    results.send((0, 0.9)).unwrap();
+    results.send((0, 0.6)).unwrap();
+    dec.feed(frame(120)).unwrap(); // 只取中档概率，此时没有停顿。
+    for idx in 121..136 {
+        let mut quiet = frame(idx);
+        quiet.pcm = [0.0; INPUT_SAMPLES];
+        dec.feed(quiet).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0); // 后来的静音不复用旧概率。
+    results.send((0, 0.6)).unwrap();
+    let mut quiet = frame(136);
+    quiet.pcm = [0.0; INPUT_SAMPLES];
+    dec.feed(quiet).unwrap();
+    assert_eq!(shared.status(0).finals, 1);
+}
+
+#[test]
+fn decoder_smart_turn_disconnect_restores_endpoint_on_next_frame() {
+    let (fake, _) = FakeOnline::new(1);
+    let (events, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(fake, None, events, shared.clone());
+    let (tx, _requests) = mpsc::sync_channel(2);
+    let (results, rx) = mpsc::channel();
+    dec.enable_turn(tx, rx);
+    dec.feed(frame(0)).unwrap();
+    assert_eq!(shared.status(0).finals, 0);
+    drop(results);
+    dec.feed(frame(1)).unwrap();
+    assert_eq!(shared.status(0).finals, 1);
+}
+
+#[test]
 fn decoder_partial_throttled_and_deduplicated() {
     let (fake, _state) = FakeOnline::new(1000);
     let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
