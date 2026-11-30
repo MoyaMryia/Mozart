@@ -317,3 +317,26 @@ RSS / GB
 llama-server/asr/tts）并发 → 31 次进程 OOM 重启、available 低谷 309 MB。
 结论：单机并存上限 = canonical 一套 AI 栈 + MOSS 一条流；测试栈须隔离子设备
 且不与其并发压测内存。
+
+## 第十三轮：codec（Audio-Tokenizer）ONNX 导出收尾（20261129 深夜）
+
+官方仓库只提供 TTS 半边导出（`export_moss_tts_browser_onnx.py` 读 TTS 的
+`config.gpt2_config`），codec 旁路无脚本。新写 `tools/model/export_moss_codec_onnx.py`
+按已发布 checkpoint 真实结构（`encoder`/`quantizer`/`decoder` 三段）导出：
+
+| 图 | 大小 | IO |
+| --- | --- | --- |
+| `codec_encode.onnx` | 77.4 MB | 波形 `[1,2,N]` @48 kHz → codes `[1,16,T]` |
+| `codec_decode_full.onnx` | 44.9 MB | codes `[1,16,T]` → 波形 `[1,2,N]` |
+| `codec_decode_step.onnx` | 44.9 MB | codes `[1,16,1]` → 波形 `[1,2,3840]`（80 ms/帧） |
+
+板端验证（2 s 440+660 Hz 立体声往返）：
+- encode→decode 重建 RMS 0.219（原 0.283），平均绝对误差 0.170（RVQ16 有损，量级合理）；
+- 单帧流式解码连续 4 帧各出 3840 样本（80 ms），**真流式可用**，无需整段。
+
+实现要点：`MossAudioTokenizerEncoderOutput.audio_codes` 为 `[C,B,T]`，wrapper 转
+`[B,C,T]` 与 runtime 口径一致；`DecoderOutput.audio` 为波形；torch 2.9+ 新 exporter
+对动态轴不稳，用 `dynamo=False`（旧 TorchScript，与官方导出脚本一致）。
+
+至此 MOSS 全链六图齐备：TTS 三图（prefill/decode/frame，RTF 0.29）+ codec 三图。
+剩余：Rust `tts/` 后端对接与端到端首音延迟实测。
