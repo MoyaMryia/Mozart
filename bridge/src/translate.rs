@@ -73,6 +73,7 @@ pub fn run(
                         text: held.text,
                         speech_generation: held.speech_generation,
                         provisional: false,
+            append: false,
                     };
                     process_job(
                         &job,
@@ -99,6 +100,22 @@ pub fn run(
                 }
             }
             store.publish_translation_skipped(&job.utterance_id, "translate disabled", &shared)?;
+            continue;
+        }
+        // 暂定翻译（partial 增量）不参与碎片合并：它自带 append 语义，
+        // 合并会清掉 provisional/append 标志并把片段当整句处理。
+        if job.provisional {
+            process_job(
+                &job,
+                &queues,
+                &shared,
+                &store,
+                &client,
+                retry_max,
+                &glossary,
+                &mut context,
+                stop,
+            )?;
             continue;
         }
         // 碎片合并（SPEC-05 步骤 5.2）：半句先挂起，等后续 final 一起翻译，
@@ -138,6 +155,7 @@ pub fn run(
             text: merged.text,
             speech_generation: merged.speech_generation,
             provisional: false,
+            append: false,
         };
         process_job(
             &merged_job,
@@ -256,7 +274,19 @@ fn process_job(
             glossary: &matched_glossary,
         };
         if let Ok(completion) = client.translate_with(&request, stop) {
-            store.publish_translation_provisional(&job.utterance_id, &completion.content, shared)?;
+            if job.append {
+                store.append_translation_provisional(
+                    &job.utterance_id,
+                    &completion.content,
+                    shared,
+                )?;
+            } else {
+                store.publish_translation_provisional(
+                    &job.utterance_id,
+                    &completion.content,
+                    shared,
+                )?;
+            }
             stats.attempt_ok();
         }
         return Ok(());
@@ -557,6 +587,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         });
         let worker = fixture.spawn_worker(&socket, 2);
         fixture.wait_for("译文入待播报队列", || {
@@ -598,6 +629,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         });
         let worker = fixture.spawn_worker(&socket, 0);
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -635,6 +667,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -677,6 +710,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -732,6 +766,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -775,6 +810,7 @@ mod tests {
             text: "没有人能逃掉".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -829,6 +865,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -877,6 +914,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -920,6 +958,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         // 携带上下文使重试本可生效，验证 retry_max=0 明确阻止重试。
         let model = LlmModelConfig {
@@ -963,6 +1002,7 @@ mod tests {
             text: "Hello world, see you at 3 pm.".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         // socket 不存在：若误调 LLM 会连接失败。
         let client = LlamaClient::new(fixture.dir.join("missing.sock"));
@@ -1023,6 +1063,7 @@ mod tests {
                 text: source.to_string(),
                 speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
             let client = LlamaClient::new(socket);
             let mut context = VecDeque::new();
@@ -1057,6 +1098,7 @@ mod tests {
             text: "在见花了两万七元".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();
@@ -1092,6 +1134,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         });
         // llama socket 不存在：若误调用会立即失败计数，可据此断言未调用。
         let worker = fixture.spawn_worker(&fixture.dir.join("missing.sock"), 2);
@@ -1124,6 +1167,7 @@ mod tests {
             text: "嗯嗯。".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -1170,6 +1214,7 @@ mod tests {
             text: "嗯。".to_string(),
             speech_generation: fixture.shared.speech_generation(),
             provisional: false,
+            append: false,
         };
         let client = LlamaClient::new(socket);
         let mut context = VecDeque::new();

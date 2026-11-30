@@ -373,6 +373,9 @@ pub struct TranslateJob {
     pub speech_generation: Option<SpeechGeneration>,
     /// 暂定翻译（partial 触发）：只更新字幕，不投播报、不进上下文。
     pub provisional: bool,
+    /// 暂定译文为**增量片段**：翻译结果追加到已有暂定译文之后（不覆盖）。
+    /// final 到达时以整句正式译文替换，修正拼接痕迹。
+    pub append: bool,
 }
 
 /// 待播报句：合格译文，投递线程消费。
@@ -663,12 +666,14 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: None,
             provisional: false,
+            append: false,
         }));
         assert!(queues.push_translate(TranslateJob {
             utterance_id: "s:2".to_string(),
             text: "世界".to_string(),
             speech_generation: None,
             provisional: false,
+            append: false,
         }));
         // 待翻译队满拒收。
         assert!(!queues.push_translate(TranslateJob {
@@ -676,6 +681,7 @@ mod tests {
             text: "满".to_string(),
             speech_generation: None,
             provisional: false,
+            append: false,
         }));
         assert_eq!(queues.translate_depth(), 2);
 
@@ -732,6 +738,7 @@ mod tests {
             text: "你好".to_string(),
             speech_generation: None,
             provisional: false,
+            append: false,
         }));
         assert_eq!(queues.translate_depth(), 1);
         let job = queues.recv_translate(Duration::from_millis(100)).unwrap();

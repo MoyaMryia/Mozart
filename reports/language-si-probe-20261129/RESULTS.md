@@ -260,3 +260,29 @@ says" 带句末标点且内容 12 字，本规则**拦不住**——该类由 AS
 另修一个板端致命问题：Smart Turn 在 ORT 版本不匹配时 ort 会 **panic**（非 Err），
 曾导致 asr 进程崩溃、链路 24 次重启。现在 `default_dylib` 只认 `ORT_DYLIB_PATH`
 （不猜路径），且加载用 `catch_unwind` 兜住 panic → 降级回 sherpa endpoint。
+
+## 步骤 5.2 第三片：暂定翻译改增量追加（20261129 深夜）
+
+上一版暂定翻译每次 partial **重译全文**（O(n²)）：22 句 final 发出 187 次请求、
+正式译文 p50 从 0.95 s 恶化到 11 s。改为**只译新增片段并追加**（O(n)）：
+
+- `take_provisional_delta`：按已译前缀截取新增文本，节流（新增 ≥8 字符或 ≥600 ms）；
+- `append_translation_provisional`：结果追加到记录 `en`（不再覆盖）；
+- final 到达时以整句正式译文替换，修正拼接痕迹；
+- 修正两处阻塞缺陷：① partial 重建记录会清空 `en`（改为携带上一条 en）；
+  ② `run()` 的碎片合并路径无条件重置 `provisional: false`（暂定任务改为绕过合并）。
+
+板端实测（同 180 s 访谈口径）：
+
+| 配置 | finals | 翻译请求 | mt p50 | 判定 |
+| --- | --- | --- | --- | --- |
+| 暂定关闭（默认） | 26 | 23 | 949 ms | 基线 |
+| 全文重译（首版） | 22 | 187 | 11078 ms | ✗ |
+| **增量追加（本片，开启）** | 23 | 21 + 173 暂定 | **1083 ms** | ✓ 仅 +14% |
+
+字幕演进实录（同一句）：暂定逐段累积
+「Maybe they're all six or seven.」→「…hours」→「…The above」→「…Use magnetic field on」，
+final 以整句「It's probably a usage duration of six or seven hours or more, right?」替换。
+
+已知代价：暂定片段是直译拼接（语序生硬），final 覆盖后修正；不播报、不进上下文。
+默认仍为关闭（`provisional_translate = false`），需在配置中显式开启。
