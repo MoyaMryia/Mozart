@@ -42,6 +42,9 @@ pub struct TranslateRequest<'a> {
     pub text: &'a str,
     pub context: &'a [ContextItem],
     pub glossary: &'a [(String, String)],
+    /// 续译模式：同一句已累积的目标语译文；请求只译新增片段并与之衔接。
+    /// None 表示整句独立翻译（正式译文路径）。
+    pub continuation: Option<&'a str>,
 }
 
 impl<'a> TranslateRequest<'a> {
@@ -52,6 +55,7 @@ impl<'a> TranslateRequest<'a> {
             text,
             context: &[],
             glossary: &[],
+            continuation: None,
         }
     }
 }
@@ -341,6 +345,26 @@ fn build_hymt_prompt(target: TargetLanguage, text: &str, context: &str, glossary
 }
 
 fn build_messages<'a>(
+    model: &'a LlmModelConfig,
+    req: &TranslateRequest<'a>,
+) -> Vec<ChatMessage<'a>> {
+    use std::borrow::Cow;
+    let mut messages = build_messages_base(model, req);
+    if let Some(acc) = req.continuation {
+        // 续译模式：说明已有译文，要求只译新增并与已有内容衔接，不重复。
+        for msg in messages.iter_mut() {
+            if msg.role == "user" {
+                msg.content = Cow::Owned(format!(
+                    "这句翻译尚未结束。已输出的译文：\n{acc}\n请只翻译下面的新增片段，                     与已有译文自然衔接，不要重复已有内容，不要额外解释：\n{msg_text}",
+                    msg_text = msg.content
+                ));
+            }
+        }
+    }
+    messages
+}
+
+fn build_messages_base<'a>(
     model: &'a LlmModelConfig,
     req: &TranslateRequest<'a>,
 ) -> Vec<ChatMessage<'a>> {
@@ -822,6 +846,28 @@ mod tests {
     }
 
     #[test]
+    fn continuation_mode_wraps_user_message_with_accumulated_text() {
+        let model = LlmModelConfig {
+            id: "hymt".to_string(),
+            path: PathBuf::from("/models/hymt.gguf"),
+            prompt_profile: PromptProfile::HyMt,
+            ..LlmModelConfig::default()
+        };
+        let req = TranslateRequest {
+            continuation: Some("Maybe they're all six or seven."),
+            ..TranslateRequest::plain("个小时")
+        };
+        let body = parse_request_body(build_request_for(&model, &req));
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("Maybe they're all six or seven."),
+            "续译提示词应携带已累积译文：{content}"
+        );
+        assert!(content.contains("个小时"), "应携带新增片段：{content}");
+        assert!(content.contains("尚未结束"), "应说明续译语义：{content}");
+    }
+
+    #[test]
     fn hy_mt_builds_single_user_prompts_for_all_modes() {
         let model = LlmModelConfig {
             id: "hymt".to_string(),
@@ -877,6 +923,7 @@ mod tests {
                 text: "量子计算需要纠错",
                 context: &[],
                 glossary: &glossary,
+                continuation: None,
             },
         ));
         assert!(gloss_only.get("chat_template_kwargs").is_none());
@@ -895,6 +942,7 @@ mod tests {
                 text: "接下来怎么办",
                 context: &context,
                 glossary: &[],
+                continuation: None,
             },
         ));
         assert!(ctx_only.get("chat_template_kwargs").is_none());
@@ -913,6 +961,7 @@ mod tests {
                 text: "量子计算需要纠错",
                 context: &context,
                 glossary: &glossary,
+                continuation: None,
             },
         ));
         assert!(both.get("chat_template_kwargs").is_none());
@@ -949,6 +998,7 @@ mod tests {
                 text: "含{glossary}的术语",
                 context: &context,
                 glossary: &glossary,
+                continuation: None,
             },
         ));
         assert!(value.get("chat_template_kwargs").is_none());
