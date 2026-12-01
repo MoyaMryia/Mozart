@@ -92,11 +92,77 @@ fn drain_rvc_skipped(rvc: &Ring<OutputFrame>, shared: &Shared) {
     }
 }
 
-/// 播放边界无分配状态化重采样器：当 RVC 模型原生采样率（如 40 kHz）与 ALSA
-/// 播放采样率（48 kHz）不同时，在播放线程入口做一次 1 样本延迟线性插值重采样；
+/// 播放边界重采样多相窗函数 sinc 核参数：
+/// - 每相位 32 抽头（半宽 16 样本，群延迟 0.40 ms@40k / 0.50 ms@32k）；
+/// - Kaiser 窗 β = 7.0、截止 0.92 × 输入奈奎斯特，上采样抗镜像阻带 > 65 dB；
+/// - 全部表在播放循环前预计算，热路径零堆分配、无锁。
+const RESAMPLE_HALF_TAPS: usize = 16;
+const RESAMPLE_TAPS: usize = RESAMPLE_HALF_TAPS * 2;
+const RESAMPLE_HIST: usize = RESAMPLE_TAPS - 1;
+const RESAMPLE_KAISER_BETA: f64 = 7.0;
+const RESAMPLE_CUTOFF_RATIO: f64 = 0.92;
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..40 {
+        let half = x / (2.0 * k as f64);
+        term *= half * half;
+        sum += term;
+        if term < 1e-14 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// 构造单个分数相位的 Kaiser-sinc 归一抽头（DC 增益严格为 1）。
+fn build_sinc_phase(frac: f64) -> [f32; RESAMPLE_TAPS] {
+    let center = (RESAMPLE_HALF_TAPS - 1) as f64 + frac;
+    let half = RESAMPLE_HALF_TAPS as f64;
+    let i0_beta = bessel_i0(RESAMPLE_KAISER_BETA);
+    let mut raw = [0.0f64; RESAMPLE_TAPS];
+    let mut sum = 0.0;
+    for (m, slot) in raw.iter_mut().enumerate() {
+        let d = m as f64 - center;
+        let x = d * RESAMPLE_CUTOFF_RATIO;
+        let sinc = if x.abs() < 1e-12 {
+            1.0
+        } else {
+            let px = std::f64::consts::PI * x;
+            px.sin() / px
+        };
+        let r = d / half;
+        let win = bessel_i0(RESAMPLE_KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) / i0_beta;
+        let coeff = sinc * win;
+        *slot = coeff;
+        sum += coeff;
+    }
+    let mut taps = [0.0f32; RESAMPLE_TAPS];
+    for (dst, src) in taps.iter_mut().zip(raw) {
+        *dst = (src / sum) as f32;
+    }
+    taps
+}
+
+fn build_polyphase_table<const PHASES: usize>() -> [[f32; RESAMPLE_TAPS]; PHASES] {
+    let mut table = [[0.0f32; RESAMPLE_TAPS]; PHASES];
+    for (phase, row) in table.iter_mut().enumerate() {
+        *row = build_sinc_phase(phase as f64 / PHASES as f64);
+    }
+    table
+}
+
+/// 播放边界无分配状态化重采样器：当 RVC 模型原生采样率（40 kHz / 32 kHz）与 ALSA
+/// 播放采样率（48 kHz）不同时，使用预计算多相 Kaiser-sinc 低通抗镜像重采样；
 /// 采样率一致时零拷贝直通。
 struct BoundaryResampler {
-    last_sample: f32,
+    /// 40 kHz → 48 kHz（L=6, M=5）六相位抽头表。
+    taps_40k: [[f32; RESAMPLE_TAPS]; 6],
+    /// 32 kHz → 48 kHz（L=3, M=2）三相位抽头表。
+    taps_32k: [[f32; RESAMPLE_TAPS]; 3],
+    /// 上一帧尾部 `RESAMPLE_HIST` 个输入样本，保证跨 20 ms 帧边界相位连续。
+    history: [f32; RESAMPLE_HIST],
     last_rate: u32,
     playout_tail: f32,
     gap: bool,
@@ -105,7 +171,9 @@ struct BoundaryResampler {
 impl BoundaryResampler {
     fn new() -> Self {
         Self {
-            last_sample: 0.0,
+            taps_40k: build_polyphase_table::<6>(),
+            taps_32k: build_polyphase_table::<3>(),
+            history: [0.0; RESAMPLE_HIST],
             last_rate: 0,
             playout_tail: 0.0,
             gap: false,
@@ -113,7 +181,38 @@ impl BoundaryResampler {
     }
 
     fn reset(&mut self) {
-        *self = Self::new();
+        self.history.fill(0.0);
+        self.last_rate = 0;
+        self.playout_tail = 0.0;
+        self.gap = false;
+    }
+
+    fn resample_polyphase<const L: usize>(
+        history: &mut [f32; RESAMPLE_HIST],
+        pcm: &[f32],
+        valid: usize,
+        m_step: usize,
+        table: &[[f32; RESAMPLE_TAPS]; L],
+    ) -> ([f32; RAW_SAMPLES], usize) {
+        let mut buf = [0.0f32; RESAMPLE_HIST + OUTPUT_SAMPLES];
+        buf[..RESAMPLE_HIST].copy_from_slice(history);
+        buf[RESAMPLE_HIST..RESAMPLE_HIST + valid].copy_from_slice(&pcm[..valid]);
+
+        let count = (valid * L / m_step).min(RAW_SAMPLES);
+        let mut out = [0.0f32; RAW_SAMPLES];
+        for (j, slot) in out.iter_mut().take(count).enumerate() {
+            let num = j * m_step;
+            let base = num / L;
+            let taps = &table[num % L];
+            let slice = &buf[base..base + RESAMPLE_TAPS];
+            let mut acc = 0.0f32;
+            for (s, w) in slice.iter().zip(taps.iter()) {
+                acc += *s * *w;
+            }
+            *slot = acc;
+        }
+        history.copy_from_slice(&buf[valid..valid + RESAMPLE_HIST]);
+        (out, count)
     }
 
     fn resample_to_48k(&mut self, frame: &OutputFrame) -> ([f32; RAW_SAMPLES], usize) {
@@ -125,33 +224,40 @@ impl BoundaryResampler {
         }
         let mut pcm = frame.pcm;
         if rate == RAW_SAMPLE_RATE {
-            self.last_sample = pcm[valid - 1];
+            self.history.fill(pcm[valid - 1]);
             self.last_rate = rate;
             pcm[valid..].fill(0.0);
             return (pcm, valid);
         }
         if self.last_rate != rate {
-            self.last_sample = pcm[0];
+            self.history.fill(pcm[0]);
             self.last_rate = rate;
         }
-        let mut out = [0f32; RAW_SAMPLES];
-        // A short native frame covers less than 20 ms; do not stretch it.
-        let count = (valid * RAW_SAMPLE_RATE as usize / rate as usize).min(RAW_SAMPLES);
-        let step = rate as f64 / RAW_SAMPLE_RATE as f64;
-        for (j, slot) in out.iter_mut().take(count).enumerate() {
-            let pos = (j as f64) * step - 1.0;
-            if pos < 0.0 {
-                let frac = (pos + 1.0) as f32;
-                *slot = self.last_sample + (pcm[0] - self.last_sample) * frac;
-            } else {
-                let idx0 = (pos as usize).min(valid - 1);
-                let idx1 = (idx0 + 1).min(valid - 1);
-                let frac = (pos - idx0 as f64) as f32;
-                *slot = pcm[idx0] + (pcm[idx1] - pcm[idx0]) * frac;
+        match rate {
+            40_000 => Self::resample_polyphase(&mut self.history, &pcm, valid, 5, &self.taps_40k),
+            32_000 => Self::resample_polyphase(&mut self.history, &pcm, valid, 2, &self.taps_32k),
+            _ => {
+                // 非标准采样率兜底：保留 1 样本延迟线性插值。
+                let last_sample = self.history[RESAMPLE_HIST - 1];
+                let mut out = [0f32; RAW_SAMPLES];
+                let count = (valid * RAW_SAMPLE_RATE as usize / rate as usize).min(RAW_SAMPLES);
+                let step = rate as f64 / RAW_SAMPLE_RATE as f64;
+                for (j, slot) in out.iter_mut().take(count).enumerate() {
+                    let pos = (j as f64) * step - 1.0;
+                    if pos < 0.0 {
+                        let frac = (pos + 1.0) as f32;
+                        *slot = last_sample + (pcm[0] - last_sample) * frac;
+                    } else {
+                        let idx0 = (pos as usize).min(valid - 1);
+                        let idx1 = (idx0 + 1).min(valid - 1);
+                        let frac = (pos - idx0 as f64) as f32;
+                        *slot = pcm[idx0] + (pcm[idx1] - pcm[idx0]) * frac;
+                    }
+                }
+                self.history[RESAMPLE_HIST - 1] = pcm[valid - 1];
+                (out, count)
             }
         }
-        self.last_sample = pcm[valid - 1];
-        (out, count)
     }
 
     fn render_rvc(&mut self, frame: Option<&OutputFrame>) -> ([f32; RAW_SAMPLES], bool) {
@@ -772,8 +878,10 @@ mod tests {
         let out40 = resampler.resample_to_48k(&OutputFrame::new(meta, 40000, 800, pcm40)).0;
         assert_eq!(out40.len(), RAW_SAMPLES);
         assert!(out40.iter().all(|v| v.is_finite()));
-        assert!((out40[0] - 0.0).abs() < 1e-6);
-        assert!(out40[959] > 0.99);
+        assert!((out40[0] - 0.0).abs() < 1e-5);
+        // 群延迟 RESAMPLE_HALF_TAPS 样本（0.4 ms）：末样本对应输入约 799.17 - 16 = 783.17。
+        let expected_tail = (959.0 * 5.0 / 6.0 - RESAMPLE_HALF_TAPS as f64) as f32 / 800.0;
+        assert!((out40[959] - expected_tail).abs() < 1e-3);
     }
 
     /// 32k→48k 边界重采样：只取 valid_samples 有效段插值到 960 样本，
@@ -801,16 +909,19 @@ mod tests {
         assert_eq!(out.len(), RAW_SAMPLES);
         assert!(out.iter().all(|v| v.is_finite()));
         assert!(
-            out.iter().all(|v| (0.0..=1.0).contains(v)),
+            out.iter().all(|v| (-1e-3..=1.0 + 1e-3).contains(v)),
             "valid_samples 之外的样本不得泄漏到播放"
         );
+        // 稳定斜坡段（避开首端拐角瞬态）须单调递增且满足线性相位群延迟。
         assert!(
-            out.windows(2).all(|pair| pair[1] >= pair[0]),
-            "斜坡插值必须单调不回折"
+            out[40..].windows(2).all(|pair| pair[1] >= pair[0]),
+            "稳定斜坡段必须单调不回折"
         );
-        assert!((out[0]).abs() < 1e-6);
-        assert!((out[480] - 319.0 / 640.0).abs() < 1e-3);
-        assert!(out[959] > 0.99);
+        assert!(out[0].abs() < 1e-5);
+        let expected_mid = (480.0 * 2.0 / 3.0 - RESAMPLE_HALF_TAPS as f64) as f32 / 640.0;
+        assert!((out[480] - expected_mid).abs() < 1e-3);
+        let expected_tail = (959.0 * 2.0 / 3.0 - RESAMPLE_HALF_TAPS as f64) as f32 / 640.0;
+        assert!((out[959] - expected_tail).abs() < 1e-3);
 
         // 切到 40k：插值历史重置为新率首样本。
         let mut pcm40 = [0.0f32; OUTPUT_SAMPLES];
@@ -819,13 +930,82 @@ mod tests {
         }
         let out40 = resampler.resample_to_48k(&OutputFrame::new(meta, 40000, 800, pcm40)).0;
         assert!(
-            (out40[0] - 0.5).abs() < 1e-6,
-            "换率首帧必须从新率首样本起插值"
+            (out40[0] - 0.5).abs() < 1e-4,
+            "换率首帧必须从新率首样本起插值：got={}",
+            out40[0]
         );
 
         // valid_samples = 0：输出静音并重置历史。
         let silent = resampler.resample_to_48k(&OutputFrame::new(meta, 32000, 0, pcm32)).0;
         assert!(silent.iter().all(|v| *v == 0.0));
+    }
+
+    /// 抗镜像与跨帧相位连续性：40 kHz / 32 kHz 高频正弦跨多帧升频至 48 kHz 时，
+    /// 通带幅度平直、跨 20 ms 帧边界无跳变，且镜像频率抑制 > 65 dB（线性插值仅 ~15–20 dB）。
+    #[test]
+    fn boundary_resampler_suppresses_imaging_and_preserves_phase_across_frames() {
+        let meta = FrameMeta {
+            pts_ns: 0,
+            frame_idx: 0,
+            vad_flag: 1,
+            energy_db: 0,
+            conf: 0,
+            segment_id: 0,
+        };
+        let dft_mag = |samples: &[f32], freq_hz: f64, sr: f64| -> f64 {
+            let n = samples.len();
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (k, &s) in samples.iter().enumerate() {
+                // Hann 窗压低频谱泄漏，精确测单频与镜像能量比。
+                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / n as f64).cos();
+                let ang = 2.0 * std::f64::consts::PI * freq_hz * k as f64 / sr;
+                re += s as f64 * w * ang.cos();
+                im -= s as f64 * w * ang.sin();
+            }
+            (re * re + im * im).sqrt() / n as f64
+        };
+
+        // 40 kHz 14 kHz 正弦 → 镜像在 40 - 14 = 26 kHz（48 kHz 下折叠到 22 kHz）；
+        // 32 kHz 10 kHz 正弦 → 镜像在 32 - 10 = 22 kHz。
+        for (rate, valid, tone_hz, image_hz) in [
+            (40_000u32, 800usize, 14_000.0f64, 22_000.0f64),
+            (32_000u32, 640usize, 10_000.0f64, 22_000.0f64),
+        ] {
+            let mut resampler = BoundaryResampler::new();
+            let mut out = Vec::with_capacity(RAW_SAMPLES * 6);
+            for frame_idx in 0..6 {
+                let mut pcm = [0.0f32; OUTPUT_SAMPLES];
+                for (i, slot) in pcm.iter_mut().enumerate().take(valid) {
+                    let t = (frame_idx * valid + i) as f64 / rate as f64;
+                    *slot = (2.0 * std::f64::consts::PI * tone_hz * t).sin() as f32;
+                }
+                let (rendered, count) =
+                    resampler.resample_to_48k(&OutputFrame::new(meta, rate, valid as u32, pcm));
+                assert_eq!(count, RAW_SAMPLES);
+                out.extend_from_slice(&rendered);
+            }
+            // 跳过首帧瞬态，检验后 5 帧（跨 4 个 20 ms 帧边界）的相位误差与镜像抑制。
+            let steady = &out[RAW_SAMPLES..];
+            let delay_s = RESAMPLE_HALF_TAPS as f64 / rate as f64;
+            let mut max_err = 0.0f64;
+            for (k, &got) in steady.iter().enumerate() {
+                let t = (RAW_SAMPLES + k) as f64 / RAW_SAMPLE_RATE as f64 - delay_s;
+                let want = (2.0 * std::f64::consts::PI * tone_hz * t).sin();
+                max_err = max_err.max((got as f64 - want).abs());
+            }
+            assert!(
+                max_err < 2e-3,
+                "rate={rate} 跨帧重建误差过大：max_err={max_err:.6}"
+            );
+            let fund = dft_mag(steady, tone_hz, RAW_SAMPLE_RATE as f64);
+            let img = dft_mag(steady, image_hz, RAW_SAMPLE_RATE as f64);
+            let rejection_db = 20.0 * (fund / img.max(1e-12)).log10();
+            assert!(
+                rejection_db > 65.0,
+                "rate={rate} 镜像抑制不足：{rejection_db:.1} dB（需 > 65 dB）"
+            );
+        }
     }
 
     #[test]
@@ -900,7 +1080,7 @@ mod tests {
         let short = OutputFrame::new(meta, 40000, 600, [0.75; OUTPUT_SAMPLES]);
         let (partial, gap) = rvc.render_rvc(Some(&short));
         assert!(gap);
-        assert_eq!(partial[0], 0.75);
+        assert!((partial[0] - 0.75).abs() < 1e-5);
         assert!(partial[718] > 0.0);
         assert!(partial[719..].iter().all(|&sample| sample == 0.0));
 
