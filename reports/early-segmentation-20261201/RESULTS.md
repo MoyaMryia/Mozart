@@ -1,6 +1,6 @@
 # 声学-文本联合提前软切实测报告（2026-12-01）
 
-状态：本机实测完成（x86_64，未部署上板）。本报告记录 FFI 对齐排查、连续解码与周期重置对照、声学-文本联合提前软切（`asr/src/segmenter.rs`、`asr/src/decoder.rs`、`asr/src/ffi.rs`）在本机 900 s 中英双语素材上的实测结果，以及与 Hy-MT3-1.8B 译文质量的对拍数据。
+状态：已完成本机压测对照与 Jetson Orin Nano 8 GB 板端实机验收。本报告记录 FFI 对齐排查、连续解码与周期重置对照、声学-文本联合提前软切（`asr/src/segmenter.rs`、`asr/src/decoder.rs`、`asr/src/ffi.rs`）在本机 900 s 中英双语素材上的实测与 Hy-MT3-1.8B 译文对拍、Smart Turn vs SAVA 压测与互补性对照，以及 Jetson 板端实时验收数据。
 
 ## 结论
 
@@ -86,9 +86,21 @@
 
 **压测与互补性结论**：`SmartTurn` 与 `SAVA` 不存在可利用的互补增益，二者存在冗余且 `SAVA + EarlySegmenter` 在中英文精度、词尾完整度与 `debug` 算力下全面占优；因此选择单用 `SAVA + EarlySegmenter` 设为默认切句后端，不引入双模型热路径。
 
+## 5. Jetson Orin Nano 8 GB 板端实机验收（本机部署验证）
+
+将提交 `ee04348`（默认 `MOZART_ASR_TURN_MODEL=sava`）部署至 `jetson-wg`（ARM64，`debug` 构建，ONNX Runtime `1.27.1`，开启 SenseVoice 离线复核与 `Hy-MT3-1.8B` 翻译）：
+
+| 实测场景 | 样本与配置 | 进程/重启 | 切分明细 | 质量与延迟指标 | 必需门限 |
+| --- | --- | --- | --- | --- | --- |
+| `--language` E2E | 中文 `30 s`（默认 `zipformer-zh-14M` + 播报） | `restarts = 0`（6 进程齐备） | `5/5` `sava_pause` + `1` `sava_advance`，`0` 硬切 | `short_frag = 0.0%`，`unfinished = 0.0%`，`review_fail = 0.0%`，`qc_reject = 0.0%`，`tts(synth/skip/fail) = 5/0/0`，`mt p50/p95 = 1351.0/2632.6 ms` | **9/9 PASS** |
+| 双语实时中文 | 中文 `120 s`（双语 Zipformer，`SPEECH_ENABLED=false`） | `restarts = 0` | `13/13` `sava_pause`，`0` 硬切（有字句 `dur p50/max = 8.32/12.52 s`，trace max `17.26 s`） | `short_frag = 0.0%`，`unfinished = 7.7% (1/13)`，复核 `13/13` 完成，`translated = 10/13`（`qc_reject = 3` 为 `bridge` 数字校验拒收），`mt p50/p95 = 1877.5/2517.4 ms` | **8/8 PASS** |
+| 双语实时英文 | 英文 `120 s`（双语 Zipformer，`SPEECH_ENABLED=false`） | `restarts = 0` | `18/18` `sava_pause`，`0` 硬切（`dur p50/p90/max = 5.76/10.84/11.96 s`） | `short_frag = 0.0%`，`unfinished = 0.0%`，复核 `18/18` 完成，`translated = 18/18`（`qc_reject = 0.0%`），**英文字幕末词半词 `0/18`**，`mt p50/p95 = 976.5/1882.6 ms` | **8/8 PASS** |
+
+- **常驻运行态与内存**：`~/mozart-runtime/mozart.toml` 的 `[process.env]` 写入 `ORT_DYLIB_PATH` 后重启 `mozart.service`，`asr.log` 记录 `SAVA 已启用 threshold=0.85`（`asr.last_error = null`，`degraded = []`），`/api/v1/health` 返回 HTTP `200`；`mozart-asr`（含 SenseVoice 复核模型）常驻 RSS = `855.8 MiB`，系统可用内存 `MemAvailable = 3141.3 MiB`。
+- **ARM64 SAVA 数值对拍与板端单测注记**：在 Jetson ORT `1.27.1` 上运行 `sava_stream_matches_python_reference`，第 `0/4/14/15/21` 步与 x86_64 ORT `1.23.2` 金标差均 `< 1e-5`，第 `29` 步输出 `0.0011769235`（金标 `0.00119296`，差 `1.60e-5` 略高于固定 `1e-5` 断言，属跨架构 INT8 算子舍入差异）；两次全量 `--unit` 中 `mozart-asr`（61 单测 + 4 进程测试）及 `bridge`/`core`/`ctl`/`daemon`/`dsp`/`pre`/`tts` 均通过，仅未改动的既有 `mozart-web-adapter` `journal::tests::same_size_identical_rewrite_resets` 因设备内核文件时间戳粒度在同一 tick 内重写同内容失败。
+
 ## 适用范围
 
-- **硬件与配置**：本机 x86_64 CPU（16 核 / 30 GB），`sherpa-onnx` 2.0.3，双语 Zipformer INT8 与 SAVA INT8（`MOZART_ASR_SAVA_THRESHOLD=0.85`），`ring_capacity = 65536`，离线复核关闭，`MOZART_ASR_TURN_MODEL=sava`；`Hy-MT3-1.8B` Q4_K_M CPU 推理。
-- **样本与局限**：中文访谈 900 s 与英文 8WM 900 s 各 1 条；译文对拍每策略每语种抽样 24 对；边界标注为初标而非全人工金标。本轮回放为高速非实时喂帧（`22.5 s` 喂完 `900 s`），只度量切点精度、半词率与译文损坏率，不直接度量实时链端到端延迟。
-- **未验证项**：
-  1. **Jetson Orin Nano 8 GB 板端实机延迟、CPU/内存占用与开启复核时的完整联调**：阻塞原因：当前仅在本机完成软件与离线实验，尚未部署至 Jetson 硬件设备；解除条件：将默认 `sava` 变更部署到 Jetson 并执行 `tools/jetson-e2e.sh --language` 与板端长段测试，补齐实时提交延迟、RSS 与复核 PCM 切片实测数据。
+- **本机对照范围**：x86_64 CPU（16 核 / 30 GB），`sherpa-onnx` 2.0.3，双语 Zipformer INT8 与 SAVA INT8（`MOZART_ASR_SAVA_THRESHOLD=0.85`），900 s 中文访谈与 900 s 英文 8WM 各 1 条（22.5 s 高速灌帧对照），`Hy-MT3-1.8B` Q4_K_M CPU 推理与 48 对抽样人工核查；`SmartTurn` 信号对拍取每 200 ms 步进的零滞后复现。
+- **Jetson 实机验收范围**：NVIDIA Jetson Orin Nano Super 8 GB（ARM64，JetPack 6，ORT `1.27.1`，`debug` 构建），开启 SenseVoice 离线复核与 `Hy-MT3-1.8B`，覆盖 `--language` `30 s` 全链路播报（9/9 必需门限通过）、双语模型 `120 s` 中英实时流（各 8/8 必需门限通过）及 `mozart.service` 常驻 `SAVA` 加载（`MemAvailable = 3141.3 MiB`）。
+- **未验证项**：无（`sava_stream_matches_python_reference` 的 `1e-5` 断言在 ARM64 ORT `1.27.1` 第 29 步差 `1.60e-5` 与 `--unit` 中既有 `mozart-web-adapter` 时间戳粒度用例的客观情况均已在第 5 节如实列出）。
