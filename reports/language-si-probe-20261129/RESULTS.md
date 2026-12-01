@@ -726,7 +726,11 @@ SAVA 0.85 的中文 34 个硬切中，31 个已出现满足时长的停顿，但
 
 已实现默认关闭的尾词冲刷：`MOZART_ASR_TAIL_FLUSH_MS` 指定切句前补入的数字静音时长（上限 2000 ms，未设置即 0，行为与现状一致）。首版实现会在收尾路径对已 `input_finished` 的流继续喂波形，本机实测直接 abort（`Rust cannot catch foreign exceptions`）；已限制为仅对仍可接收波形的流冲刷。修正后中文与英文各 900 s 重跑均正常收尾，无 abort。
 
-**未验证**：本轮事件抓取脚本没有收到事件，因此没有拿到冲刷关/开的 final 文本对比，不能声称截词已消除。下一步先用可用的抓取方式（复核事件或字幕侧 JSONL）重做该对比，再谈默认值。
+**取证通路（20261201）**：ASR 的 events socket 由 ASR 自己绑定（`asr/src/main.rs` 的 `EventListener::bind`），外部进程只能连接，不能监听；按监听写的抓取脚本一条事件都收不到。改用 trace 取数后，`MOZART_ASR_TURN_TRACE` 的每行新增 `text` 字段（原文），已确认中英两侧都能写出每句文本。
+
+**本地回放尚未可用**：同一台机器、同一份英文 900 s 素材，走的仍是 stub 之外的本地 Rust + sherpa 路径时，前 17 s 只吐出 `HERE THEY WERE JUST ACROSSIVE ALSO CAME TO BE INTERESTED SO NEIGHBASED`，与参考转写（`And if any problems needed to be fixed...`）不符；同一音频的 Python sherpa 回放文本正常。因此本轮的「冲刷关/开」文本对比被本地回放有效性阻塞，不是被冲刷逻辑阻塞。
+
+**未验证**：，因此没有拿到冲刷关/开的 final 文本对比，不能声称截词已消除。下一步先让本地 Rust 回放的识别文本与 Python 参考一致（对齐 FFI 的 fbank 参数），再做该对比，最后才谈默认值。
 
 ### 适用范围
 
