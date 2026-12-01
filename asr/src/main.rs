@@ -229,21 +229,30 @@ fn parse_turn_backend(
 ) -> Result<(TurnBackend, bool), String> {
     let model = get(TURN_MODEL);
     let threshold = get(SAVA_THRESHOLD);
-    match model.as_deref().map(|raw| raw.to_str()) {
-        Some(Some("sava")) => {
-            if valley.early {
-                return Err(format!("{TURN_MODEL}=sava 与 {VALLEY_EARLY}=1 不能同时使用"));
-            }
-            let threshold = turn_value(
-                SAVA_THRESHOLD,
-                threshold,
-                SAVA_DEFAULT_THRESHOLD,
-                format_args!("(0.0, 1.0]"),
-                |&p| p > 0.0 && p <= 1.0,
-            )?;
-            Ok((TurnBackend::Sava(threshold), false))
+    let parse_sava = |explicit, threshold| {
+        if valley.early {
+            let prefix = if explicit {
+                format!("{TURN_MODEL}=sava")
+            } else {
+                format!("默认 {TURN_MODEL}=sava")
+            };
+            return Err(format!(
+                "{prefix} 与 {VALLEY_EARLY}=1 不能同时使用（需显式设 {TURN_MODEL}=smart-turn）"
+            ));
         }
-        None | Some(Some("smart-turn")) => {
+        let threshold = turn_value(
+            SAVA_THRESHOLD,
+            threshold,
+            SAVA_DEFAULT_THRESHOLD,
+            format_args!("(0.0, 1.0]"),
+            |&p| p > 0.0 && p <= 1.0,
+        )?;
+        Ok((TurnBackend::Sava { threshold, explicit }, false))
+    };
+    match model.as_deref().map(|raw| raw.to_str()) {
+        None => parse_sava(false, threshold),
+        Some(Some("sava")) => parse_sava(true, threshold),
+        Some(Some("smart-turn")) => {
             if threshold.is_some() {
                 return Err(format!("{SAVA_THRESHOLD} 仅适用于 {TURN_MODEL}=sava"));
             }
@@ -281,7 +290,7 @@ fn run(cli: Cli) -> Result<(), String> {
             "mozart-asr: Smart Turn 阈值覆盖 p_high={} p_mid={} mid_silence_frames={}",
             tuning.p_high, tuning.p_mid, tuning.mid_silence_frames
         ),
-        TurnBackend::Sava(_) if [TURN_P_HIGH, TURN_P_MID, TURN_SILENCE].iter().any(|name| std::env::var_os(name).is_some()) => {
+        TurnBackend::Sava { .. } if [TURN_P_HIGH, TURN_P_MID, TURN_SILENCE].iter().any(|name| std::env::var_os(name).is_some()) => {
             eprintln!("mozart-asr: SAVA 模式不使用 Smart Turn 阈值覆盖");
         }
         _ => {}
@@ -444,7 +453,7 @@ mod cli_tests {
     }
 
     #[test]
-    fn turn_backend_defaults_to_smart_turn_and_accepts_sava_override() {
+    fn turn_backend_defaults_to_sava_and_accepts_smart_turn_override() {
         let valley = ValleyTuning::default();
         let parse = |vars: &[(&str, &str)]| {
             parse_turn_backend(
@@ -452,25 +461,75 @@ mod cli_tests {
                 &valley,
             )
         };
-        assert!(matches!(parse(&[]).unwrap(), (TurnBackend::SmartTurn(_), false)));
-        assert!(matches!(parse(&[(TURN_MODEL, "smart-turn")]).unwrap(), (TurnBackend::SmartTurn(_), false)));
-        let (TurnBackend::Sava(default), _) = parse(&[(TURN_MODEL, "sava")]).unwrap() else {
-            panic!("应选择 SAVA");
+        let (
+            TurnBackend::Sava {
+                threshold: default_th,
+                explicit: default_exp,
+            },
+            default_overridden,
+        ) = parse(&[]).unwrap()
+        else {
+            panic!("默认应选择 SAVA");
         };
-        assert_eq!(default, SAVA_DEFAULT_THRESHOLD);
-        let (TurnBackend::Sava(threshold), _) = parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, "0.9")]).unwrap() else {
-            panic!("应选择 SAVA");
+        assert_eq!(default_th, SAVA_DEFAULT_THRESHOLD);
+        assert!(!default_exp);
+        assert!(!default_overridden);
+
+        let (
+            TurnBackend::Sava {
+                threshold: default_custom,
+                explicit: false,
+            },
+            false,
+        ) = parse(&[(SAVA_THRESHOLD, "0.9")]).unwrap()
+        else {
+            panic!("默认 SAVA 应接受阈值覆盖");
         };
-        assert_eq!(threshold, 0.9);
+        assert_eq!(default_custom, 0.9);
+
+        let (
+            TurnBackend::Sava {
+                threshold: explicit_th,
+                explicit: true,
+            },
+            false,
+        ) = parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, "0.9")]).unwrap()
+        else {
+            panic!("显式选择 SAVA 应标记 explicit=true");
+        };
+        assert_eq!(explicit_th, 0.9);
+
+        assert!(matches!(
+            parse(&[(TURN_MODEL, "smart-turn")]).unwrap(),
+            (TurnBackend::SmartTurn(_), false)
+        ));
         for raw in ["0", "NaN", "1.01"] {
-            assert!(parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, raw)]).unwrap_err().contains(SAVA_THRESHOLD));
+            assert!(parse(&[(SAVA_THRESHOLD, raw)])
+                .unwrap_err()
+                .contains(SAVA_THRESHOLD));
+            assert!(parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, raw)])
+                .unwrap_err()
+                .contains(SAVA_THRESHOLD));
         }
-        assert!(parse(&[(SAVA_THRESHOLD, "0.9")]).is_err());
+        assert!(parse(&[(TURN_MODEL, "smart-turn"), (SAVA_THRESHOLD, "0.9")]).is_err());
         assert!(parse(&[(TURN_MODEL, "unknown")]).unwrap_err().contains(TURN_MODEL));
+        assert!(parse_turn_backend(|_| None, &ValleyTuning::early())
+            .unwrap_err()
+            .contains(VALLEY_EARLY));
         assert!(parse_turn_backend(
             |name| (name == TURN_MODEL).then(|| OsString::from("sava")),
             &ValleyTuning::early(),
-        ).unwrap_err().contains(VALLEY_EARLY));
+        )
+        .unwrap_err()
+        .contains(VALLEY_EARLY));
+        assert!(matches!(
+            parse_turn_backend(
+                |name| (name == TURN_MODEL).then(|| OsString::from("smart-turn")),
+                &ValleyTuning::early(),
+            )
+            .unwrap(),
+            (TurnBackend::SmartTurn(_), false)
+        ));
     }
 
     #[test]

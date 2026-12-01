@@ -231,6 +231,12 @@ fn stub_process_control_counters_and_clean_exit() {
     assert_eq!(status["startup_id"], startup_id);
     assert_eq!(status["frames_received"], 0);
     assert_eq!(status["bridge_connected"], false);
+    assert!(
+        status["last_error"]
+            .as_str()
+            .is_some_and(|err| err.contains("SAVA 未启用")),
+        "默认缺资产回退应可经状态接口查询原因：{status}"
+    );
 
     // 桥连接事件面：状态翻转为已连接。
     let events = EventClient::connect(&dir.join("asr-events.sock"));

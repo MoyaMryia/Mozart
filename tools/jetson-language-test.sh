@@ -21,7 +21,7 @@
 #   READY_TIMEOUT     等待六进程与 broadcast 模式稳定上限秒（默认 90）
 #   DRAIN_TIMEOUT     等待全链路队列排空上限秒（默认 60；兼容旧 RESULT_TIMEOUT）
 #   ASR_MODEL_DIR     主识别模型目录（默认 $ASSETS_DIR/models/asr/zipformer-zh-14M）；
-#                     Smart Turn 按 model_dir 的同级 smart-turn-v3/ 解析，切换模型后仍生效
+#                     SAVA 按 model_dir 同级 sava/ 解析（默认启用），smart-turn-v3/ 仅作回退可选
 #   TARGET_LANGUAGE   翻译目标语言 zh | en（默认 en，与 config.rs 的 BridgeConfig 默认一致）；
 #                     英文源转中文须显式设 zh，默认 en 时纯英文原文直通不调 LLM
 #   LLAMA_MODEL       翻译模型 GGUF（默认优先 Hy-MT3-1.8B，缺失回退 Qwen3.5-0.8B）
@@ -66,6 +66,9 @@ VERIFY_JSON=$SMOKE_DIR/verify.json
 unset MOZART_ASR_STUB MOZART_ASR_STUB_TEXT MOZART_TTS_STUB
 export LD_LIBRARY_PATH="$ASSETS_DIR/lib:$ASSETS_DIR/llama${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MOZART_LLAMA_BIN="$ASSETS_DIR/llama/llama-server"
+if [ -z "${ORT_DYLIB_PATH:-}" ] && [ -e "$ASSETS_DIR/lib/ort/libonnxruntime.so" ]; then
+  export ORT_DYLIB_PATH="$ASSETS_DIR/lib/ort/libonnxruntime.so"
+fi
 # 运行时状态与桥开关存档独立到本次产物目录：语言链路以 TOML 为基线
 # （startup_mode=broadcast、speech_enabled=true），不继承设备全局状态改动。
 export MOZART_STATE_DIR="$SMOKE_DIR/state"

@@ -80,7 +80,7 @@ const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';',
 #[derive(Debug)]
 pub(crate) enum TurnBackend {
     SmartTurn(TurnTuning),
-    Sava(f32),
+    Sava { threshold: f32, explicit: bool },
 }
 
 /// 启动时确定的 Smart Turn 切分阈值。
@@ -205,23 +205,66 @@ pub fn run(
             enable_smart_turn(&mut decoder, &config.model_dir);
             decoder
         }
-        TurnBackend::Sava(threshold) => {
-            let dylib = crate::smart_turn::default_dylib()
-                .ok_or_else(|| "SAVA 需要设置 ORT_DYLIB_PATH".to_string())?;
-            let path = sava::model_path(&config.model_dir);
-            // 解码线程入口的 guard_panic 捕获 ORT 初始化或运行 panic，并保留原始错误。
-            let model = Sava::load(&path, &dylib)?;
-            eprintln!(
-                "mozart-asr: SAVA 已启用 threshold={threshold} model={}",
-                path.display()
-            );
+        TurnBackend::Sava {
+            threshold,
+            explicit,
+        } => {
             let mut decoder =
                 Decoder::new(recognizer, review, events, shared, TurnTuning::default());
-            decoder.enable_sava(Box::new(model), threshold);
+            enable_sava_backend(&mut decoder, &config.model_dir, threshold, explicit)?;
             decoder
         }
     };
     run_with(decoder, ring, stop)
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+fn enable_sava_backend(
+    decoder: &mut Decoder,
+    model_dir: &Path,
+    threshold: f32,
+    explicit: bool,
+) -> Result<(), String> {
+    let ort_env = crate::smart_turn::ORT_DYLIB_ENV;
+    let reason = match crate::smart_turn::default_dylib() {
+        None => format!("SAVA 需要设置 {ort_env}"),
+        Some(dylib) => {
+            let path = sava::model_path(model_dir);
+            // 解码线程与默认路径需兜住 ORT 初始化 panic，避免缺少或版本不符时打死进程。
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Sava::load(&path, &dylib)
+            }));
+            match loaded {
+                Ok(Ok(model)) => {
+                    eprintln!(
+                        "mozart-asr: SAVA 已启用 threshold={threshold} model={}",
+                        path.display()
+                    );
+                    decoder.enable_sava(Box::new(model), threshold);
+                    return Ok(());
+                }
+                Ok(Err(err)) => err,
+                Err(payload) => format!(
+                    "SAVA 初始化 panic（ORT 版本不匹配？）：{}",
+                    panic_text(&payload)
+                ),
+            }
+        }
+    };
+    if explicit {
+        return Err(reason);
+    }
+    let fallback = format!("SAVA 未启用（{reason}），回退 sherpa endpoint");
+    decoder.shared.set_last_error(&fallback);
+    eprintln!("mozart-asr: {fallback}");
+    Ok(())
 }
 
 fn enable_smart_turn(decoder: &mut Decoder, model_dir: &Path) {
