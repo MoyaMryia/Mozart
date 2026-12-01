@@ -24,7 +24,7 @@ use mozart_core::config::Config;
 use mozart_core::dgram::FrameSocket;
 use mozart_core::ring::Ring;
 use mozart_core::thread::{bind_socket, guard_panic, spawn_thread};
-use mozart_core::InputFrame;
+use mozart_core::{InputFrame, INPUT_SAMPLE_RATE};
 use receiver::Inbox;
 use state::Shared;
 use std::ffi::OsString;
@@ -100,6 +100,12 @@ const TURN_SILENCE: &str = "MOZART_ASR_TURN_MID_SILENCE_FRAMES";
 const VALLEY_EARLY: &str = "MOZART_ASR_VALLEY_EARLY";
 const VALLEY_RATIO_ENV: &str = "MOZART_ASR_VALLEY_RATIO";
 const VALLEY_DIP_RATIO_ENV: &str = "MOZART_ASR_VALLEY_DIP_RATIO";
+/// 切句前补数字静音、继续解码的时长，用于把尚未吐出的尾词冲刷出来。
+const TAIL_FLUSH_ENV: &str = "MOZART_ASR_TAIL_FLUSH_MS";
+/// 未设置时的默认值：0 表示保持原行为。
+const TAIL_FLUSH_DEFAULT_MS: u32 = 0;
+/// 上限：超过 2 s 只会拖慢字幕，不会改善识别。
+const TAIL_FLUSH_MAX_MS: u32 = 2000;
 
 /// 缺省项保留默认值；已设置的项（包括非 UTF-8 值）不得静默回退。
 fn turn_value<T: std::str::FromStr>(
@@ -196,6 +202,26 @@ fn parse_valley_tuning(
     Ok((tuning, overridden || dip_overridden))
 }
 
+fn parse_tail_flush(get: impl Fn(&str) -> Option<OsString>) -> Result<usize, String> {
+    let per_ms = INPUT_SAMPLE_RATE as usize / 1000;
+    match get(TAIL_FLUSH_ENV) {
+        None => Ok(TAIL_FLUSH_DEFAULT_MS as usize * per_ms),
+        Some(raw) => {
+            let text = raw
+                .to_str()
+                .ok_or_else(|| format!("{TAIL_FLUSH_ENV} 不是合法 UTF-8"))?;
+            let ms: u32 = text
+                .trim()
+                .parse()
+                .map_err(|_| format!("{TAIL_FLUSH_ENV}={text:?} 不是整数毫秒"))?;
+            if ms > TAIL_FLUSH_MAX_MS {
+                return Err(format!("{TAIL_FLUSH_ENV}={ms} 超过上限 {TAIL_FLUSH_MAX_MS} ms"));
+            }
+            Ok(ms as usize * per_ms)
+        }
+    }
+}
+
 fn parse_turn_backend(
     get: impl Fn(&str) -> Option<OsString>,
     valley: &ValleyTuning,
@@ -230,6 +256,14 @@ fn parse_turn_backend(
 fn run(cli: Cli) -> Result<(), String> {
     let (valley, valley_overridden) = parse_valley_tuning(|name| std::env::var_os(name))?;
     let (turn, overridden) = parse_turn_backend(|name| std::env::var_os(name), &valley)?;
+    let tail_flush = parse_tail_flush(|name| std::env::var_os(name))?;
+    decoder::set_tail_flush(tail_flush);
+    if tail_flush > 0 {
+        eprintln!(
+            "mozart-asr: 切句尾词冲刷已启用 {} ms",
+            tail_flush / (INPUT_SAMPLE_RATE as usize / 1000)
+        );
+    }
     if valley.early {
         eprintln!(
             "mozart-asr: 换气谷提前软切已启用 start={} 帧 ratio={} hold={} 帧 rebound={} 帧 ref={} 帧{}",
@@ -436,6 +470,23 @@ mod cli_tests {
             |name| (name == TURN_MODEL).then(|| OsString::from("sava")),
             &ValleyTuning::early(),
         ).unwrap_err().contains(VALLEY_EARLY));
+    }
+
+    #[test]
+    fn tail_flush_defaults_off_and_validates_range() {
+        let parse = |vars: &[(&str, &str)]| {
+            parse_tail_flush(
+                |name| vars.iter().find(|(key, _)| *key == name).map(|(_, val)| OsString::from(val)),
+            )
+        };
+        // 未设置时为 0，保持原有切句行为。
+        assert_eq!(parse(&[]).unwrap(), 0);
+        assert_eq!(parse(&[(TAIL_FLUSH_ENV, "0")]).unwrap(), 0);
+        assert_eq!(parse(&[(TAIL_FLUSH_ENV, "800")]).unwrap(), 800 * 16);
+        assert_eq!(parse(&[(TAIL_FLUSH_ENV, "2000")]).unwrap(), 2000 * 16);
+        assert!(parse(&[(TAIL_FLUSH_ENV, "2001")]).unwrap_err().contains(TAIL_FLUSH_ENV));
+        assert!(parse(&[(TAIL_FLUSH_ENV, "abc")]).unwrap_err().contains(TAIL_FLUSH_ENV));
+        assert!(parse(&[(TAIL_FLUSH_ENV, "-1")]).unwrap_err().contains(TAIL_FLUSH_ENV));
     }
 
     #[test]

@@ -346,6 +346,15 @@ impl TurnTrace {
     }
 }
 
+/// 切句前的尾词冲刷静音长度（样本数）。入口在 `main.rs` 校验后写入；
+/// 默认 0，保持原有切句行为。
+static TAIL_FLUSH_SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 设置切句前的尾词冲刷长度（样本数，16 kHz）。0 关闭。
+pub fn set_tail_flush(samples: usize) {
+    TAIL_FLUSH_SAMPLES.store(samples, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 解码状态机。feed/finish_utterance 公开供单元测试直接驱动。
 pub struct Decoder {
     recognizer: Box<dyn Recognizer>,
@@ -646,7 +655,11 @@ impl Decoder {
         if self.stream.is_none() {
             return;
         }
-        let silence = [0f32; TAIL_SILENCE_SAMPLES];
+        // 收尾静音同样承担冲刷尾词的职责：启用冲刷时用配置长度，否则沿用 0.3 s。
+        let tail = TAIL_FLUSH_SAMPLES
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(TAIL_SILENCE_SAMPLES);
+        let silence = vec![0f32; tail];
         {
             let stream = self.stream.as_mut().expect("stream 存在");
             stream.accept_waveform(&silence);
@@ -764,6 +777,19 @@ impl Decoder {
     }
 
     fn cut_final(&mut self, reason: &str) {
+        // 切点落在词中时，识别器往往还差若干帧才吐出尾词（本地实测英文
+        // 190.76 s 切点只吐出 `I PULLED THE MO`）。默认 0 不改变原行为；
+        // 由 `MOZART_ASR_TAIL_FLUSH_MS` 打开时，先补数字静音继续解码再取文本。
+        // 收尾路径已经喂过 `input_finished`，再喂波形会让识别器抛 C++ 异常
+        // （本地实测直接 abort），所以只在流仍可接收波形时冲刷。
+        let flush = TAIL_FLUSH_SAMPLES.load(std::sync::atomic::Ordering::Relaxed);
+        if flush > 0 && reason != "input_finished" {
+            if let Some(stream) = self.stream.as_mut() {
+                let silence = vec![0f32; flush];
+                stream.accept_waveform(&silence);
+                stream.decode();
+            }
+        }
         let Some(stream) = self.stream.as_ref() else {
             return;
         };
