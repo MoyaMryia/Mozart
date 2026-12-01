@@ -15,6 +15,7 @@
 
 import argparse
 import json
+import math
 import sys
 import wave
 
@@ -28,10 +29,12 @@ ALIGN_SPAN = 700  # 偏移搜索范围（帧）
 
 
 def load_frame_rms(path: str) -> np.ndarray:
-    fmt = wave.open(path)
-    rate = fmt.getframerate()
-    channels = fmt.getnchannels()
-    raw = np.frombuffer(fmt.readframes(fmt.getnframes()), dtype="<i2")
+    with wave.open(path) as fmt:
+        rate = fmt.getframerate()
+        channels = fmt.getnchannels()
+        if rate < SAMPLE_RATE or rate % SAMPLE_RATE != 0:
+            raise ValueError(f"不支持的采样率 {rate} Hz（需为 {SAMPLE_RATE} Hz 的整数倍）")
+        raw = np.frombuffer(fmt.readframes(fmt.getnframes()), dtype="<i2")
     pcm = raw.astype(np.float32).reshape(-1, channels).mean(axis=1) / 32768.0
     factor = rate // SAMPLE_RATE
     if factor > 1:
@@ -42,7 +45,8 @@ def load_frame_rms(path: str) -> np.ndarray:
 
 
 def load_segments(path: str) -> list[dict]:
-    rows = [json.loads(line) for line in open(path, encoding="utf-8")]
+    with open(path, encoding="utf-8") as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
     segments, start = [], 0
     for row in rows:
         segments.append(
@@ -70,7 +74,7 @@ def quiet_run_before(rms: np.ndarray, index: int, reference: float) -> int:
     return count
 
 
-def estimate_offset(rms: np.ndarray, segments: list[dict]) -> tuple[int, float]:
+def estimate_offset(rms: np.ndarray, segments: list[dict]) -> tuple[int, float | None]:
     """用 trailing_silence 游程匹配估计偏移，返回（偏移帧数，平均游程误差）。"""
     best_offset, best_error = 0, None
     for offset in range(-ALIGN_SPAN, ALIGN_SPAN + 1):
@@ -115,15 +119,18 @@ def first_valley(
     min_offset_frames: int = 400,
 ) -> int | None:
     """严格换气谷：绝对低 + 相对前 1 s 凹陷 + 谷后回升，且连续 hold 帧保持低。"""
-    start = min(lo + min_offset_frames, max(lo, hi - hold_frames - 1))
-    end = min(hi, len(rms) - rebound_frames - 1)
+    start = max(1, min(lo + min_offset_frames, max(lo, hi - hold_frames - 1)))
+    end = min(hi, len(rms) - hold_frames - rebound_frames + 1)
     for index in range(start, end):
         if any(rms[index + j] >= dip_ratio * speech_rms for j in range(hold_frames)):
             continue
         reference = float(np.median(rms[max(0, index - 50) : index]))
         if reference <= 0 or rms[index] >= dip_ratio * reference:
             continue
-        after = float(rms[index + hold_frames : index + hold_frames + rebound_frames].max())
+        after_window = rms[index + hold_frames : index + hold_frames + rebound_frames]
+        if after_window.size == 0:
+            continue
+        after = float(after_window.max())
         if after < 1.5 * max(float(rms[index]), 1e-9):
             continue
         return index
@@ -138,19 +145,27 @@ def main() -> int:
 
     rms = load_frame_rms(args.audio)
     segments = load_segments(args.trace)
+    if not segments:
+        print("trace 为空，没有可分析的切句记录。", file=sys.stderr)
+        return 1
     offset, offset_error = estimate_offset(rms, segments)
+    if offset_error is None:
+        print("偏移估计失败：音频与 trace 重叠段不足。", file=sys.stderr)
+        return 1
     correlation, points = alignment_correlation(rms, segments, offset)
     print(
         f"音频 {len(rms)} 帧（{len(rms) * 0.02:.0f} s），trace 累计 {segments[-1]['hi']} 帧，"
         f"偏移 {offset} 帧（游程误差 {offset_error:.2f}）"
     )
     print(f"对齐校验：cut_rms 相关 r={correlation:.3f}（{points} 点）")
-    if correlation < 0.9:
+    if math.isnan(correlation) or correlation < 0.9:
         print("对齐未通过：谷统计不可信，先用同一份音频与 trace 重跑回放。", file=sys.stderr)
         return 1
 
     forced = [seg for seg in segments if seg["reason"] == "st_force"]
     print(f"st_force 段 {len(forced)} 个（占比 {len(forced) / len(segments):.0%}）")
+    if not forced:
+        return 0
     for dip_ratio, rebound, hold in ((0.25, 8, 4), (0.25, 12, 6), (0.15, 8, 4), (0.35, 8, 4)):
         hits = []
         for seg in forced:
