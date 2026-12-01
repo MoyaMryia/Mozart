@@ -337,6 +337,8 @@ impl TurnTrace {
             "speech_rms": speech_rms,
             "rms_ratio": stats.last_frame_rms.and_then(|rms| (speech_rms != 0.0).then(|| rms / speech_rms)),
             "text_chars": delta.chars().count(),
+            // 取证需要原文：只在 MOZART_ASR_TURN_TRACE 指向文件时写出。
+            "text": delta,
         });
         let mut line = row.to_string();
         line.push('\n');
