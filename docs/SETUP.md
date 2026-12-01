@@ -236,7 +236,9 @@ uv run tools/jetson-audio.py <SSH目标> --runtime-dir ~/my-runtime --config ~/m
 
 HuBERT/RMVPE 所有 v2 模型共用，放一处，其余模型引用，不每份复制。文件名约定与自动发现规则见 [config.md](config.md) 与 [SPEC-03](SPEC/SPEC-03-rvc.md)；`[rvc]` 的 `hubert_path` 等显式指向共享目录。换模型只换生成器，特征引擎不动。
 
-### 其他资产
+#`MOZART_ASR_TAIL_FLUSH_MS` 控制切句前补入的数字静音时长，用于把尚未吐出的尾词冲刷出来。未设置时为 0，保持原有行为；上限 2000 ms，非法值启动即报错退出。
+
+## 其他资产
 
 `~/mozart-assets/models/` 下另有 `asr/`、`asr-review/`、`tts/`、`llm/`，供语言链（识别、播报、翻译）使用。
 
