@@ -242,9 +242,9 @@ HuBERT/RMVPE 所有 v2 模型共用，放一处，其余模型引用，不每份
 
 `~/mozart-assets/models/` 下另有 `asr/`、`asr-review/`、`tts/`、`llm/`，供语言链（识别、播报、翻译）使用。
 
-**SAVA 本地试验**：从 [Binu30/sava-onnx 的固定版本](https://huggingface.co/Binu30/sava-onnx/tree/23b9a54d4cd6a5aba4090cd7c9029dbbc655f40f) 取得 `sava_streaming_int8.onnx`。用 SHA-256 `c8b4c6278697086bc0e71bc117625a3876c9d0202022c1dc2533e4ec30dc6503` 核对文件。将文件放入 `[asr].model_dir` 的同级 `sava/` 目录。`ORT_DYLIB_PATH` 指向兼容 ONNX Runtime API 22 的动态库。本机对拍使用 1.23.2。
+**SAVA 默认切句模型**：从 [Binu30/sava-onnx 的固定版本](https://huggingface.co/Binu30/sava-onnx/tree/23b9a54d4cd6a5aba4090cd7c9029dbbc655f40f) 取得 `sava_streaming_int8.onnx`。用 SHA-256 `c8b4c6278697086bc0e71bc117625a3876c9d0202022c1dc2533e4ec30dc6503` 核对文件。将文件放入 `[asr].model_dir` 的同级 `sava/` 目录。`ORT_DYLIB_PATH` 指向兼容 ONNX Runtime API 22 的动态库。本机对拍使用 1.23.2。
 
-设置 `MOZART_ASR_TURN_MODEL=sava` 启用。`MOZART_ASR_SAVA_THRESHOLD` 可覆盖默认试验值 `0.85`，合法范围为 `(0.0, 1.0]`。不要同时设置 `MOZART_ASR_VALLEY_EARLY=1`。退出试验时清除 SAVA 的两个环境变量并重启 ASR，恢复原有切分策略。
+`MOZART_ASR_TURN_MODEL` 默认取 `sava`（缺 `ORT_DYLIB_PATH` 或模型文件时记录原因并回退 `sherpa endpoint`）；显式设 `MOZART_ASR_TURN_MODEL=sava` 时缺资产直接报错退出。`MOZART_ASR_SAVA_THRESHOLD` 可覆盖默认值 `0.85`，合法范围为 `(0.0, 1.0]`。不要在默认 `sava` 模式下设置 `MOZART_ASR_VALLEY_EARLY=1`；如需切回 Smart Turn v3，设置 `MOZART_ASR_TURN_MODEL=smart-turn` 并重启 ASR。
 
 对拍时，将 `SAVA_TEST_MODEL` 指向上述模型文件。在已设置 `ORT_DYLIB_PATH` 的终端运行：
 
