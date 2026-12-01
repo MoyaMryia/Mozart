@@ -73,12 +73,12 @@ def write(path, text):
 
 
 def tree_for(doc):
-    """证据类文档返回其最后一次提交时的路径集合；现行文档返回 None，表示读工作区。"""
+    """证据类文档返回其最后一次提交时的路径集合；未提交的新文档及现行文档返回 None（读工作区）。"""
     if not doc.startswith(HISTORICAL):
         return None
     if doc not in _TREES:
         sha = git("log", "-1", "--format=%H", "--", doc).strip()
-        _TREES[doc] = set(git("ls-tree", "-r", "--name-only", sha).splitlines()) if sha else set()
+        _TREES[doc] = set(git("ls-tree", "-r", "--name-only", sha).splitlines()) if sha else None
     return _TREES[doc]
 
 
@@ -176,7 +176,7 @@ def check_refs(docs, fix):
                     resolved = exists_in(part, doc, tree, dirs, names)
                     if resolved is False:
                         bad.append(f"{doc}:{lineno}: 引用不存在的路径 `{part}`")
-                    elif resolved and parsed and tree is None:
+                    elif resolved and parsed and not doc.startswith(HISTORICAL):
                         anchors.append((doc, lineno, part, parse_ranges(parsed.group("ranges")), parsed.group("sha")))
 
     requests = []
