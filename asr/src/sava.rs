@@ -31,6 +31,24 @@ pub(crate) fn model_path(asr_dir: &Path) -> PathBuf {
         .join("sava/sava_streaming_int8.onnx")
 }
 
+/// 40 ms 轮次概率源。生产实现是 `Sava`；测试注入脚本化概率以驱动切句状态机。
+pub(crate) trait TurnModel: Send {
+    /// 推进一帧；每两次 20 ms 调用完成一次 40 ms 推理，返回该模型帧的列 0 概率。
+    fn push(&mut self, frame: &[f32; INPUT_SAMPLES]) -> Result<Option<f32>, String>;
+    /// 清空模型状态与未凑齐的半帧。
+    fn reset(&mut self);
+}
+
+impl TurnModel for Sava {
+    fn push(&mut self, frame: &[f32; INPUT_SAMPLES]) -> Result<Option<f32>, String> {
+        Sava::push(self, frame)
+    }
+
+    fn reset(&mut self) {
+        Sava::reset(self)
+    }
+}
+
 impl Sava {
     pub fn load(path: &Path, dylib: &Path) -> Result<Self, String> {
         if !dylib.is_file() {

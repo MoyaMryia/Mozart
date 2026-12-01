@@ -7,7 +7,7 @@ use crate::decoder::{self, Decoder, TurnTuning, MAX_UTTERANCE_FRAMES};
 use crate::event::{
     Event, FINAL, PARTIAL, REFINED, REVIEW_COMPLETED, REVIEW_FAILED, REVIEW_SKIPPED,
 };
-use crate::ffi::{OfflineRecognizer, Recognizer, Stream};
+use crate::ffi::{OfflineRecognizer, Recognizer, Stream, TokenPiece};
 use crate::output::{self, EventListener};
 use crate::receiver::{self, Inbox};
 use crate::review::{self, ReviewJob};
@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FRAME_NS: u64 = mozart_core::FRAME_MS as u64 * 1_000_000;
+use crate::decoder::FRAME_NS;
 
 /// 每用例独立的停止标志：run_with 系列要求 &'static，泄漏换取隔离。
 fn stop_flag() -> &'static AtomicBool {
@@ -678,6 +678,262 @@ fn decoder_empty_pcm_finish_marks_review_disabled() {
     assert_eq!(finals[1].refinement_status.as_deref(), Some("disabled"));
     assert_eq!(review_rx.try_recv().unwrap().final_event.seq, 1);
     assert!(review_rx.try_recv().is_err());
+}
+
+// ---------------------------------------------------------------------------
+// SAVA 连续软切
+// ---------------------------------------------------------------------------
+
+/// 脚本化 token 流：喂满 `at` 帧后吐出该 token；reset 与吐出的 token 都计数。
+struct ScriptedRecognizer {
+    script: Arc<Vec<(usize, String, f32)>>,
+    resets: Arc<AtomicU64>,
+}
+
+struct ScriptedStream {
+    script: Arc<Vec<(usize, String, f32)>>,
+    resets: Arc<AtomicU64>,
+    fed: usize,
+    released: usize,
+}
+
+impl Recognizer for ScriptedRecognizer {
+    fn create_stream(&self) -> Box<dyn Stream> {
+        Box::new(ScriptedStream {
+            script: self.script.clone(),
+            resets: self.resets.clone(),
+            fed: 0,
+            released: 0,
+        })
+    }
+}
+
+impl Stream for ScriptedStream {
+    fn accept_waveform(&mut self, _samples: &[f32]) {
+        self.fed += 1;
+        while self.released < self.script.len() && self.script[self.released].0 <= self.fed {
+            self.released += 1;
+        }
+    }
+    fn decode(&mut self) {}
+    fn get_result(&self) -> String {
+        self.get_result_tokens().text
+    }
+    fn get_result_tokens(&self) -> crate::ffi::StreamResult {
+        let tokens: Vec<TokenPiece> = self.script[..self.released]
+            .iter()
+            .map(|(_, text, ts)| TokenPiece {
+                text: text.clone(),
+                timestamp_s: *ts,
+            })
+            .collect();
+        let text: String = tokens.iter().map(|token| token.text.as_str()).collect();
+        crate::ffi::StreamResult { text, tokens }
+    }
+    fn reset(&mut self) {
+        self.resets.fetch_add(1, Relaxed);
+        self.fed = 0;
+        self.released = 0;
+    }
+    fn is_endpoint(&self) -> bool {
+        false
+    }
+    fn input_finished(&mut self) {}
+}
+
+/// 脚本化 SAVA：每两次 20 ms 调用推进一个 40 ms 模型帧并返回固定概率。
+struct ScriptedTurn {
+    probability: f32,
+    pushes: usize,
+}
+
+impl crate::sava::TurnModel for ScriptedTurn {
+    fn push(&mut self, _frame: &[f32; INPUT_SAMPLES]) -> Result<Option<f32>, String> {
+        self.pushes += 1;
+        Ok(self.pushes.is_multiple_of(2).then_some(self.probability))
+    }
+    fn reset(&mut self) {}
+}
+
+/// 组装 sava 模式的解码器：脚本化 token 流 + 固定概率 + 复核队列。
+fn sava_decoder(
+    script: &[(usize, &str, f32)],
+    probability: f32,
+) -> (
+    Decoder,
+    Arc<Shared>,
+    Arc<AtomicU64>,
+    Receiver<Event>,
+    Receiver<ReviewJob>,
+) {
+    let resets = Arc::new(AtomicU64::new(0));
+    let recognizer: Box<dyn Recognizer> = Box::new(ScriptedRecognizer {
+        script: Arc::new(
+            script
+                .iter()
+                .map(|(at, text, ts)| (*at, text.to_string(), *ts))
+                .collect(),
+        ),
+        resets: resets.clone(),
+    });
+    let (review_tx, review_rx) = mpsc::sync_channel::<ReviewJob>(4);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(
+        recognizer,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
+    dec.enable_sava(
+        Box::new(ScriptedTurn {
+            probability,
+            pushes: 0,
+        }),
+        0.85,
+    );
+    (dec, shared, resets, rx, review_rx)
+}
+
+/// 喂帧直到句数达到 `finals`；超过 `frames` 帧仍未达到即失败。
+fn feed_until_final(
+    dec: &mut Decoder,
+    shared: &Shared,
+    frames: u32,
+    finals: u64,
+    amp: impl Fn(u32) -> f32,
+) {
+    for idx in 0..frames {
+        dec.feed(frame_amp(idx, amp(idx))).unwrap();
+        if shared.status(0).finals >= finals {
+            return;
+        }
+    }
+    panic!("等待第 {finals} 个 final 超时");
+}
+
+#[test]
+fn sava_soft_cut_keeps_the_stream_and_slices_pcm_by_token_timestamp() {
+    // 0.54 s 静音后触发，前瞻窗口到期时切在最后一个 token 的末尾（0.74 s → 第 37 帧）。
+    let script = [
+        (8, "你", 0.1),
+        (18, "好", 0.3),
+        (28, "世", 0.5),
+        (38, "界", 0.7),
+        (150, "下一", 2.9),
+    ];
+    let (mut dec, shared, resets, rx, review_rx) = sava_decoder(&script, 1.0);
+    feed_until_final(
+        &mut dec,
+        &shared,
+        200,
+        1,
+        |idx| {
+            if idx < 80 {
+                0.25
+            } else {
+                0.0
+            }
+        },
+    );
+
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].text, "你好世界");
+    // 切点 0.74 s → 0..36 帧归本句。
+    assert_eq!(finals[0].audio_start_pts_ns, Some(0));
+    assert_eq!(finals[0].audio_end_pts_ns, Some(37 * FRAME_NS));
+    let job = review_rx.try_recv().unwrap();
+    assert_eq!(job.pcm.len(), 37 * INPUT_SAMPLES);
+    // 软切不立即复位连续流：识别器上下文与 SAVA 状态都保留。
+    assert_eq!(resets.load(Relaxed), 0);
+
+    // 切句后的 partial 只含未提交增量，不重复已切文本。
+    for idx in 80..145 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(110));
+    for idx in 145..160 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    let events = events_now(&rx);
+    let partials: Vec<&Event> = events.iter().filter(|e| e.kind == PARTIAL).collect();
+    assert_eq!(
+        partials.last().map(|event| event.text.as_str()),
+        Some("下一"),
+        "切句后的 partial 只含未提交增量"
+    );
+}
+
+#[test]
+fn sava_cut_defers_to_the_word_end_when_a_fragment_arrives() {
+    // MOTHER 之后在静音期间补出 BOARD：切点顺延到整个词结束。
+    let script = [
+        (47, " I", 1.2),
+        (52, " PULLED", 1.4),
+        (57, " THE", 1.6),
+        (105, " MOTHER", 2.0),
+        (140, "BOARD", 2.06),
+    ];
+    let (mut dec, shared, resets, rx, review_rx) = sava_decoder(&script, 1.0);
+    feed_until_final(&mut dec, &shared, 200, 1, |idx| {
+        if idx < 105 {
+            0.25
+        } else {
+            0.0
+        }
+    });
+
+    let events = events_now(&rx);
+    let final_event = events.iter().find(|e| e.kind == FINAL).expect("应有 final");
+    assert_eq!(final_event.text, "I PULLED THE MOTHERBOARD");
+    // 切点顺延到 2.10 s → 第 105 帧，不落在 MOTHER 之后（第 102 帧）。
+    assert_eq!(final_event.audio_end_pts_ns, Some(105 * FRAME_NS));
+    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 105 * INPUT_SAMPLES);
+    assert_eq!(resets.load(Relaxed), 0);
+}
+
+#[test]
+fn sava_pure_silence_advances_at_the_cap_without_cutting() {
+    let (mut dec, shared, resets, rx, _review_rx) = sava_decoder(&[], 0.0);
+    // 20 s 上限到点前移段起点，不发空 final，也不触发 30 s 缓冲致命退出。
+    for idx in 0..1200 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0);
+    assert!(resets.load(Relaxed) >= 1, "前移后应复位连续流");
+    let events = events_now(&rx);
+    assert!(events.iter().all(|e| e.kind != FINAL));
+}
+
+#[test]
+fn sava_finish_utterance_flushes_remaining_tokens_and_pcm() {
+    let script = [(1, "你", 0.1), (4, "好", 0.3), (7, "世", 0.5)];
+    let (mut dec, shared, _, rx, review_rx) = sava_decoder(&script, 0.0);
+    for idx in 0..50 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    dec.finish_utterance();
+
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].text, "你好世");
+    assert_eq!(finals[0].audio_end_pts_ns, Some(50 * FRAME_NS));
+    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 50 * INPUT_SAMPLES);
+    assert_eq!(shared.status(0).state, "idle");
+
+    // 收尾后再喂帧会重建流，token 游标从零开始。
+    dec.feed(frame_amp(50, 0.25)).unwrap();
+    dec.finish_utterance();
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1);
+    // 新流从脚本帧 0 重新计数：一帧输入加一次收尾静音只吐出「你」。
+    assert_eq!(finals[0].text, "你");
+    assert_eq!(finals[0].audio_start_pts_ns, Some(50 * FRAME_NS));
 }
 
 // ---------------------------------------------------------------------------

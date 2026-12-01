@@ -4,11 +4,27 @@
 //! 此时编译 `real` 模块（真实 FFI）。未设置时编译 `stub` 模块：在线识别返回空文本、
 //! endpoint 恒 false，离线复核返回空文本，供本机无库构建与测试。
 //!
-//! 结构体布局逐字段对应 sherpa-onnx v1.13.6 `sherpa-onnx/c-api/c-api.h`；
+//! 结构体布局对应 sherpa-onnx v2.0.3 的 `sherpa-onnx/c-api/c-api.h`。
 //! 配置结构体先零初始化再填所需字段，未用字段保持零值（C API 约定）。
 //! 句柄与结果对象的释放经 Drop 完成（对应 C API 的 Destroy 系列）。
 
 use std::path::Path;
+
+/// 一条解码 token 与它在当前流中的音频起点。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenPiece {
+    /// token 文本；句首 token 由识别器带空格或 `▁` 标记。
+    pub text: String,
+    /// 相对当前流起点的秒数；流复位后从零重新累计。
+    pub timestamp_s: f32,
+}
+
+/// 当前流的累计文本与逐 token 时间戳。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamResult {
+    pub text: String,
+    pub tokens: Vec<TokenPiece>,
+}
 
 /// 流式识别的一条解码流。解码线程独占使用，跨线程移动需 Send。
 pub trait Stream: Send {
@@ -18,6 +34,13 @@ pub trait Stream: Send {
     fn decode(&mut self);
     /// 当前累计识别文本（全连接，含已切前缀）。
     fn get_result(&self) -> String;
+    /// 当前累计文本与逐 token 时间戳。默认只给文本；不提供时间戳的实现返回空 tokens。
+    fn get_result_tokens(&self) -> StreamResult {
+        StreamResult {
+            text: self.get_result(),
+            tokens: Vec::new(),
+        }
+    }
     /// endpoint 后重置解码状态，保留识别器前端。
     fn reset(&mut self);
     /// 是否触发 endpoint。
@@ -329,6 +352,11 @@ mod sys {
         pub cohere_transcribe: SherpaOnnxOfflineCohereTranscribeModelConfig,
     }
     #[repr(C)]
+    pub struct SherpaOnnxOfflineCtcFstDecoderConfig {
+        pub graph: *const c_char,
+        pub max_active: c_int,
+    }
+    #[repr(C)]
     pub struct SherpaOnnxOfflineRecognizerConfig {
         pub feat_config: SherpaOnnxFeatureConfig,
         pub model_config: SherpaOnnxOfflineModelConfig,
@@ -341,7 +369,19 @@ mod sys {
         pub rule_fars: *const c_char,
         pub blank_penalty: f32,
         pub hr: SherpaOnnxHomophoneReplacerConfig,
+        pub ctc_fst_decoder_config: SherpaOnnxOfflineCtcFstDecoderConfig,
     }
+
+    // 64 位 C ABI：即使不使用 CTC，创建离线识别器时 C 库也会读取尾部配置。
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        use std::mem::{offset_of, size_of};
+        assert!(size_of::<SherpaOnnxOnlineRecognizerConfig>() == 272);
+        assert!(size_of::<SherpaOnnxOfflineRecognizerConfig>() == 624);
+        assert!(offset_of!(SherpaOnnxOfflineRecognizerConfig, ctc_fst_decoder_config) == 608);
+        assert!(offset_of!(SherpaOnnxOfflineCtcFstDecoderConfig, max_active) == 8);
+    };
+
     #[repr(C)]
     pub struct SherpaOnnxOfflineRecognizerResult {
         pub text: *const c_char,
@@ -439,7 +479,9 @@ pub(crate) fn zipformer_model_path(dir: &Path, component: &str) -> Result<std::p
 
 #[cfg(has_sherpa)]
 mod real {
-    use super::{sys, zipformer_model_path, OfflineRecognizer, Recognizer, Stream};
+    use super::{
+        sys, zipformer_model_path, OfflineRecognizer, Recognizer, Stream, StreamResult, TokenPiece,
+    };
     use mozart_core::INPUT_SAMPLE_RATE;
     use std::ffi::{CStr, CString};
     use std::mem;
@@ -586,9 +628,54 @@ mod real {
             // SAFETY: 句柄有效；结果对象用后释放。
             unsafe {
                 let result = sys::SherpaOnnxGetOnlineStreamResult(self.recognizer, self.stream);
-                let text = CStr::from_ptr((*result).text).to_string_lossy().into_owned();
+                if result.is_null() {
+                    return String::new();
+                }
+                let text = if (*result).text.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr((*result).text).to_string_lossy().into_owned()
+                };
                 sys::SherpaOnnxDestroyOnlineRecognizerResult(result);
                 text
+            }
+        }
+        fn get_result_tokens(&self) -> StreamResult {
+            // SAFETY: 句柄有效；结果对象在拷贝完成、Destroy 之前有效。
+            // tokens_arr 指向 count 个 C 字符串，timestamps 指向 count 个 f32。
+            unsafe {
+                let result = sys::SherpaOnnxGetOnlineStreamResult(self.recognizer, self.stream);
+                if result.is_null() {
+                    return StreamResult {
+                        text: String::new(),
+                        tokens: Vec::new(),
+                    };
+                }
+                let text = if (*result).text.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr((*result).text)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let count = (*result).count.max(0) as usize;
+                let texts = (*result).tokens_arr;
+                let stamps = (*result).timestamps;
+                let mut tokens = Vec::with_capacity(count);
+                if !texts.is_null() && !stamps.is_null() {
+                    for i in 0..count {
+                        let piece = *texts.add(i);
+                        if piece.is_null() {
+                            break;
+                        }
+                        tokens.push(TokenPiece {
+                            text: CStr::from_ptr(piece).to_string_lossy().into_owned(),
+                            timestamp_s: *stamps.add(i),
+                        });
+                    }
+                }
+                sys::SherpaOnnxDestroyOnlineRecognizerResult(result);
+                StreamResult { text, tokens }
             }
         }
         fn reset(&mut self) {

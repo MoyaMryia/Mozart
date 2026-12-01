@@ -13,6 +13,7 @@ mod output;
 mod receiver;
 mod review;
 mod sava;
+mod segmenter;
 mod smart_turn;
 mod state;
 #[cfg(test)]
