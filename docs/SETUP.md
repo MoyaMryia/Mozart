@@ -1,6 +1,6 @@
 # Jetson 开发环境与部署
 
-最后更新：2026-11-22。本文是 Jetson 目录、资产、部署与测试的唯一权威。
+最后更新：2026-12-01。本文是 Jetson 目录、资产、部署与测试的唯一权威。
 连接方式不在仓库记录；部署时用参数或 `MOZART_JETSON` 提供 SSH 目标。
 资产分层与工具链的设计规范见 [SPEC/SPEC-10-env.md](SPEC/SPEC-10-env.md)，TOML 字段见 [config.md](config.md)。
 
@@ -239,6 +239,16 @@ HuBERT/RMVPE 所有 v2 模型共用，放一处，其余模型引用，不每份
 ### 其他资产
 
 `~/mozart-assets/models/` 下另有 `asr/`、`asr-review/`、`tts/`、`llm/`，供语言链（识别、播报、翻译）使用。
+
+**SAVA 本地试验**：从 [Binu30/sava-onnx 的固定版本](https://huggingface.co/Binu30/sava-onnx/tree/23b9a54d4cd6a5aba4090cd7c9029dbbc655f40f) 取得 `sava_streaming_int8.onnx`。用 SHA-256 `c8b4c6278697086bc0e71bc117625a3876c9d0202022c1dc2533e4ec30dc6503` 核对文件。将文件放入 `[asr].model_dir` 的同级 `sava/` 目录。`ORT_DYLIB_PATH` 指向兼容 ONNX Runtime API 22 的动态库。本机对拍使用 1.23.2。
+
+设置 `MOZART_ASR_TURN_MODEL=sava` 启用。`MOZART_ASR_SAVA_THRESHOLD` 可覆盖默认试验值 `0.85`，合法范围为 `(0.0, 1.0]`。不要同时设置 `MOZART_ASR_VALLEY_EARLY=1`。退出试验时清除 SAVA 的两个环境变量并重启 ASR，恢复原有切分策略。
+
+对拍时，将 `SAVA_TEST_MODEL` 指向上述模型文件。在已设置 `ORT_DYLIB_PATH` 的终端运行：
+
+```sh
+cargo test -p mozart-asr sava_stream_matches_python_reference -- --ignored
+```
 
 ## 运行配置
 
