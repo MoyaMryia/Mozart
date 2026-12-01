@@ -6,11 +6,11 @@ use mozart_core::ctl::{self, Seqpacket};
 use mozart_core::dgram::FrameSocket;
 use mozart_core::{FrameMeta, InputFrame, INPUT_SAMPLES};
 use serde_json::Value;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,8 @@ fn run_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 写配置并拉起进程；stub_text 控制在线 stub 的注入文本。
-fn spawn_asr(dir: &Path, review_model_dir: &str, stub_text: Option<&str>) -> ChildGuard {
+/// 写配置并准备启动命令；stub_text 控制在线 stub 的注入文本。
+fn asr_command(dir: &Path, review_model_dir: &str, stub_text: Option<&str>) -> Command {
     let config = dir.join("mozart.toml");
     std::fs::write(
         &config,
@@ -57,11 +57,17 @@ fn spawn_asr(dir: &Path, review_model_dir: &str, stub_text: Option<&str>) -> Chi
         .env_remove("MOZART_CONFIG")
         .env_remove("MOZART_RUN_DIR")
         .env_remove("MOZART_ASR_STUB_TEXT")
+        .env_remove("MOZART_ASR_TURN_MODEL")
+        .env_remove("MOZART_ASR_SAVA_THRESHOLD")
         .env("MOZART_ASR_STUB", "1");
     if let Some(text) = stub_text {
         command.env("MOZART_ASR_STUB_TEXT", text);
     }
-    ChildGuard(command.spawn().expect("启动 mozart-asr"))
+    command
+}
+
+fn spawn_asr(dir: &Path, review_model_dir: &str, stub_text: Option<&str>) -> ChildGuard {
+    ChildGuard(asr_command(dir, review_model_dir, stub_text).spawn().expect("启动 mozart-asr"))
 }
 
 fn wait_until(what: &str, timeout: Duration, pred: impl Fn() -> bool) {
@@ -188,6 +194,23 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
         assert!(Instant::now() < deadline, "SIGTERM 后未在时限内退出");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn explicitly_selected_sava_fails_without_ort_library() {
+    let dir = run_dir("sava-no-ort");
+    let mut child = ChildGuard(asr_command(&dir, "", None)
+        .env("MOZART_ASR_TURN_MODEL", "sava")
+        .env_remove("MOZART_ASR_VALLEY_EARLY")
+        .env_remove("ORT_DYLIB_PATH")
+        .stderr(Stdio::piped())
+        .spawn().unwrap());
+    let status = wait_exit(&mut child.0, Duration::from_secs(5));
+    let mut stderr = String::new();
+    child.0.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("SAVA 需要设置 ORT_DYLIB_PATH"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

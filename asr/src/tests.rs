@@ -609,7 +609,7 @@ fn decoder_utterance_cap_is_fatal() {
     let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new("teststart".to_string()));
     let dec = Decoder::new(fake, None, tx, shared, TurnTuning::default());
-    let result = decoder::run_with(dec, ring, stop_flag(), std::path::Path::new("/nonexistent"));
+    let result = decoder::run_with(dec, ring, stop_flag());
     let message = result.unwrap_err();
     assert!(message.contains("1500"), "致命错误应带上限：{message}");
 }
@@ -633,7 +633,7 @@ fn sigterm_flush_feeds_silence_and_cuts_final() {
             worker_shared,
             TurnTuning::default(),
         );
-        decoder::run_with(dec, ring, stop, std::path::Path::new("/nonexistent"))
+        decoder::run_with(dec, ring, stop)
     });
 
     wait_until("解码消费两帧", Duration::from_secs(2), || {

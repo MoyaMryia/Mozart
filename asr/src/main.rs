@@ -12,13 +12,14 @@ mod ffi;
 mod output;
 mod receiver;
 mod review;
+mod sava;
 mod smart_turn;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use clap::Parser;
-use decoder::{TurnTuning, ValleyTuning};
+use decoder::{TurnBackend, TurnTuning, ValleyTuning};
 use mozart_core::config::Config;
 use mozart_core::dgram::FrameSocket;
 use mozart_core::ring::Ring;
@@ -90,6 +91,9 @@ fn join_threads(handles: Vec<(&'static str, JoinHandle<Result<(), String>>)>) ->
     mozart_core::thread::join_threads(&STOP, handles)
 }
 
+const TURN_MODEL: &str = "MOZART_ASR_TURN_MODEL";
+const SAVA_THRESHOLD: &str = "MOZART_ASR_SAVA_THRESHOLD";
+const SAVA_DEFAULT_THRESHOLD: f32 = 0.85;
 const TURN_P_HIGH: &str = "MOZART_ASR_TURN_P_HIGH";
 const TURN_P_MID: &str = "MOZART_ASR_TURN_P_MID";
 const TURN_SILENCE: &str = "MOZART_ASR_TURN_MID_SILENCE_FRAMES";
@@ -192,9 +196,40 @@ fn parse_valley_tuning(
     Ok((tuning, overridden || dip_overridden))
 }
 
+fn parse_turn_backend(
+    get: impl Fn(&str) -> Option<OsString>,
+    valley: &ValleyTuning,
+) -> Result<(TurnBackend, bool), String> {
+    let model = get(TURN_MODEL);
+    let threshold = get(SAVA_THRESHOLD);
+    match model.as_deref().map(|raw| raw.to_str()) {
+        Some(Some("sava")) => {
+            if valley.early {
+                return Err(format!("{TURN_MODEL}=sava 与 {VALLEY_EARLY}=1 不能同时使用"));
+            }
+            let threshold = turn_value(
+                SAVA_THRESHOLD,
+                threshold,
+                SAVA_DEFAULT_THRESHOLD,
+                format_args!("(0.0, 1.0]"),
+                |&p| p > 0.0 && p <= 1.0,
+            )?;
+            Ok((TurnBackend::Sava(threshold), false))
+        }
+        None | Some(Some("smart-turn")) => {
+            if threshold.is_some() {
+                return Err(format!("{SAVA_THRESHOLD} 仅适用于 {TURN_MODEL}=sava"));
+            }
+            let (tuning, overridden) = parse_turn_tuning(get)?;
+            Ok((TurnBackend::SmartTurn(tuning), overridden))
+        }
+        Some(_) => Err(format!("{TURN_MODEL}={model:?} 不合法，合法取值：smart-turn | sava")),
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
-    let (tuning, overridden) = parse_turn_tuning(|name| std::env::var_os(name))?;
     let (valley, valley_overridden) = parse_valley_tuning(|name| std::env::var_os(name))?;
+    let (turn, overridden) = parse_turn_backend(|name| std::env::var_os(name), &valley)?;
     if valley.early {
         eprintln!(
             "mozart-asr: 换气谷提前软切已启用 start={} 帧 ratio={} hold={} 帧 rebound={} 帧 ref={} 帧{}",
@@ -206,11 +241,15 @@ fn run(cli: Cli) -> Result<(), String> {
             if valley_overridden { "（阈值已覆盖）" } else { "" }
         );
     }
-    if overridden {
-        eprintln!(
+    match &turn {
+        TurnBackend::SmartTurn(tuning) if overridden => eprintln!(
             "mozart-asr: Smart Turn 阈值覆盖 p_high={} p_mid={} mid_silence_frames={}",
             tuning.p_high, tuning.p_mid, tuning.mid_silence_frames
-        );
+        ),
+        TurnBackend::Sava(_) if [TURN_P_HIGH, TURN_P_MID, TURN_SILENCE].iter().any(|name| std::env::var_os(name).is_some()) => {
+            eprintln!("mozart-asr: SAVA 模式不使用 Smart Turn 阈值覆盖");
+        }
+        _ => {}
     }
     // 入口校验一次：[asr] 配置合法性在 Config::load 内完成。
     let config = Config::load(cli.config.as_deref()).map_err(|err| err.to_string())?;
@@ -267,7 +306,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 decoder::run(
                     ring,
                     &asr_config,
-                    tuning,
+                    turn,
                     valley,
                     review_tx,
                     events,
@@ -367,6 +406,36 @@ mod cli_tests {
         assert!(Cli::try_parse_from(["mozart-asr"]).is_err());
         assert!(Cli::try_parse_from(["mozart-asr", "--socket"]).is_err());
         assert!(Cli::try_parse_from(["mozart-asr", "--socket", "s", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn turn_backend_defaults_to_smart_turn_and_accepts_sava_override() {
+        let valley = ValleyTuning::default();
+        let parse = |vars: &[(&str, &str)]| {
+            parse_turn_backend(
+                |name| vars.iter().find(|(key, _)| *key == name).map(|(_, val)| OsString::from(val)),
+                &valley,
+            )
+        };
+        assert!(matches!(parse(&[]).unwrap(), (TurnBackend::SmartTurn(_), false)));
+        assert!(matches!(parse(&[(TURN_MODEL, "smart-turn")]).unwrap(), (TurnBackend::SmartTurn(_), false)));
+        let (TurnBackend::Sava(default), _) = parse(&[(TURN_MODEL, "sava")]).unwrap() else {
+            panic!("应选择 SAVA");
+        };
+        assert_eq!(default, SAVA_DEFAULT_THRESHOLD);
+        let (TurnBackend::Sava(threshold), _) = parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, "0.9")]).unwrap() else {
+            panic!("应选择 SAVA");
+        };
+        assert_eq!(threshold, 0.9);
+        for raw in ["0", "NaN", "1.01"] {
+            assert!(parse(&[(TURN_MODEL, "sava"), (SAVA_THRESHOLD, raw)]).unwrap_err().contains(SAVA_THRESHOLD));
+        }
+        assert!(parse(&[(SAVA_THRESHOLD, "0.9")]).is_err());
+        assert!(parse(&[(TURN_MODEL, "unknown")]).unwrap_err().contains(TURN_MODEL));
+        assert!(parse_turn_backend(
+            |name| (name == TURN_MODEL).then(|| OsString::from("sava")),
+            &ValleyTuning::early(),
+        ).unwrap_err().contains(VALLEY_EARLY));
     }
 
     #[test]

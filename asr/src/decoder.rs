@@ -7,6 +7,7 @@ use crate::event::{deliver, Event, REVIEW_SKIPPED};
 use crate::ffi::{self, Recognizer, Stream};
 use crate::receiver::Inbox;
 use crate::review::ReviewJob;
+use crate::sava::{self, Sava};
 use crate::state::Shared;
 use mozart_core::config::AsrConfig;
 use mozart_core::ring::Ring;
@@ -57,15 +58,23 @@ const SMART_TURN_EVAL_INTERVAL: usize = 10;
 const SMART_TURN_SILENCE_FRAMES: usize = 15;
 /// 最小句长（帧）：短于此不判定。
 const SMART_TURN_MIN_FRAMES: usize = 100;
-/// 最大句长（帧）：20 s 硬上限，超限无论概率都切。zipformer 在超长 utterance
+/// 最大句长（帧）：10 s 硬上限，超限无论概率都切。zipformer 在超长 utterance
 /// 上解码退化（实测 118 s 段输出乱码），故上限须短于退化拐点。
 const SMART_TURN_FORCE_FRAMES: usize = 500;
 /// Smart Turn 输入窗（尾部 8 s）样本数。
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
+/// SAVA 停顿门：连续 200 ms 安静后才接受当前模型帧的概率。
+const SAVA_PAUSE_FRAMES: usize = 200 / mozart_core::FRAME_MS as usize;
 /// 句末标点（中文句号/问号/叹号/分号与英文对应）。
 const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
 
-/// 启动时确定的切分阈值。
+#[derive(Debug)]
+pub(crate) enum TurnBackend {
+    SmartTurn(TurnTuning),
+    Sava(f32),
+}
+
+/// 启动时确定的 Smart Turn 切分阈值。
 #[derive(Debug)]
 pub(crate) struct TurnTuning {
     pub p_high: f32,
@@ -173,7 +182,7 @@ const FRAME_NS: u64 = mozart_core::FRAME_MS as u64 * 1_000_000;
 pub fn run(
     ring: Arc<Ring<Inbox>>,
     config: &AsrConfig,
-    tuning: TurnTuning,
+    turn: TurnBackend,
     valley: ValleyTuning,
     review: Option<SyncSender<ReviewJob>>,
     events: SyncSender<Event>,
@@ -181,17 +190,28 @@ pub fn run(
     stop: &'static AtomicBool,
 ) -> Result<(), String> {
     let recognizer = ffi::load_online(&config.model_dir, config.threads)?;
-    let decoder = Decoder::with_valley(recognizer, review, events, shared, tuning, valley);
-    run_with(decoder, ring, stop, &config.model_dir)
+    let decoder = match turn {
+        TurnBackend::SmartTurn(tuning) => {
+            let mut decoder = Decoder::with_valley(recognizer, review, events, shared, tuning, valley);
+            enable_smart_turn(&mut decoder, &config.model_dir);
+            decoder
+        }
+        TurnBackend::Sava(threshold) => {
+            let dylib = crate::smart_turn::default_dylib()
+                .ok_or_else(|| "SAVA 需要设置 ORT_DYLIB_PATH".to_string())?;
+            let path = sava::model_path(&config.model_dir);
+            // 解码线程入口的 guard_panic 捕获 ORT 初始化或运行 panic，并保留原始错误。
+            let model = Sava::load(&path, &dylib)?;
+            eprintln!("mozart-asr: SAVA 已启用 threshold={threshold} model={}", path.display());
+            let mut decoder = Decoder::new(recognizer, review, events, shared, TurnTuning::default());
+            decoder.sava = Some((model, threshold));
+            decoder
+        }
+    };
+    run_with(decoder, ring, stop)
 }
 
-/// 运行已装配的解码器（测试注入假识别器）。
-pub fn run_with(
-    mut decoder: Decoder,
-    ring: Arc<Ring<Inbox>>,
-    stop: &'static AtomicBool,
-    model_dir: &Path,
-) -> Result<(), String> {
+fn enable_smart_turn(decoder: &mut Decoder, model_dir: &Path) {
     // Smart Turn 为可选增强：资产或 ORT 缺失时降级为 sherpa endpoint。
     // ort 在动态库版本不匹配时是 panic（非 Err），必须 catch_unwind 兜住，
     // 否则会打死整个 asr 进程（曾在版端实测到：误绑 sherpa 自带 ORT 1.19.2）。
@@ -219,6 +239,14 @@ pub fn run_with(
             eprintln!("mozart-asr: 未设置 ORT_DYLIB_PATH，Smart Turn 关闭（回退 sherpa endpoint）")
         }
     }
+}
+
+/// 运行已装配的解码器（测试注入假识别器）。
+pub fn run_with(
+    mut decoder: Decoder,
+    ring: Arc<Ring<Inbox>>,
+    stop: &'static AtomicBool,
+) -> Result<(), String> {
     while !stop.load(Relaxed) {
         match ring.pop(Some(POP_POLL)) {
             Some(Inbox::Frame(frame)) => decoder.feed(frame)?,
@@ -239,6 +267,32 @@ struct TurnTraceStats {
     turn_p_max: Option<f32>,
     last_frame_rms: Option<f32>,
     trailing_silence: usize,
+}
+
+impl TurnTraceStats {
+    fn observe_probability(&mut self, p: f32) {
+        self.turn_p_last = Some(p);
+        self.turn_p_min = Some(self.turn_p_min.map_or(p, |min| min.min(p)));
+        self.turn_p_max = Some(self.turn_p_max.map_or(p, |max| max.max(p)));
+    }
+}
+
+fn sava_cut_reason(
+    frames: usize,
+    silence: usize,
+    probability: Option<f32>,
+    threshold: f32,
+) -> Option<&'static str> {
+    if frames >= SMART_TURN_FORCE_FRAMES {
+        Some("st_force")
+    } else if frames >= SMART_TURN_MIN_FRAMES
+        && silence >= SAVA_PAUSE_FRAMES
+        && probability.is_some_and(|p| p >= threshold)
+    {
+        Some("st_p_mid_silence")
+    } else {
+        None
+    }
 }
 
 struct TurnTrace {
@@ -305,6 +359,7 @@ pub struct Decoder {
     end_pts: u64,
     /// 语音参考 RMS（帧级慢速跟踪，用于低谷判定）。
     speech_rms: f32,
+    sava: Option<(Sava, f32)>,
     turn_mailbox: Option<TurnMailbox>,
     turn_rx: Option<Receiver<(u64, f32)>>,
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
@@ -369,6 +424,7 @@ impl Decoder {
             last_partial_emit: Instant::now(),
             finals: 0,
             speech_rms: 0.0,
+            sava: None,
             turn_mailbox: None,
             turn_rx: None,
             utterance_gen: 0,
@@ -412,10 +468,7 @@ impl Decoder {
                 Ok((result_gen, p)) => {
                     if result_gen == gen {
                         if let Some(trace) = &mut self.turn_trace {
-                            let stats = &mut trace.stats;
-                            stats.turn_p_last = Some(p);
-                            stats.turn_p_min = Some(stats.turn_p_min.map_or(p, |min| min.min(p)));
-                            stats.turn_p_max = Some(stats.turn_p_max.map_or(p, |max| max.max(p)));
+                            trace.stats.observe_probability(p);
                         }
                         latest = Some(p);
                     }
@@ -483,6 +536,20 @@ impl Decoder {
                 0
             };
         }
+        if let Some((model, threshold)) = &mut self.sava {
+            // 连续喂入每一帧；停顿跨过 200 ms 门后，只在 40 ms 模型帧边界判定。
+            let probability = model.push(&pcm)?;
+            if let (Some(trace), Some(p)) = (&mut self.turn_trace, probability) {
+                trace.stats.observe_probability(p);
+            }
+            self.trailing_silence = if quiet { self.trailing_silence + 1 } else { 0 };
+            let reason = sava_cut_reason(frames, self.trailing_silence, probability, *threshold);
+            self.show_partial();
+            if let Some(reason) = reason {
+                self.cut_turn(reason);
+            }
+            return Ok(());
+        }
         if self.valley.early {
             if let Some(reason) = self.early_valley_cut(frames, frame_rms) {
                 self.cut_final(reason);
@@ -543,13 +610,7 @@ impl Decoder {
             }
         }
         if let Some(cut_reason) = cut_reason {
-            self.cut_final(cut_reason);
-            self.stream.as_mut().expect("stream 存在").reset();
-            self.cut_chars = 0;
-            self.last_partial.clear();
-            self.speech_rms = 0.0;
-            self.trailing_silence = 0;
-            self.frames_since_eval = 0;
+            self.cut_turn(cut_reason);
             return Ok(());
         }
         // Smart Turn 未启用时保留 sherpa endpoint 三规则（回退路径）；启用时
@@ -567,6 +628,16 @@ impl Decoder {
             self.last_partial.clear();
         }
         Ok(())
+    }
+
+    fn cut_turn(&mut self, reason: &str) {
+        self.cut_final(reason);
+        self.stream.as_mut().expect("stream 存在").reset();
+        self.cut_chars = 0;
+        self.last_partial.clear();
+        self.speech_rms = 0.0;
+        self.trailing_silence = 0;
+        self.frames_since_eval = 0;
     }
 
     /// 空闲/收尾切句：喂 0.3 s 静音 + input_finished，切出最后 final，丢弃流。
@@ -589,6 +660,11 @@ impl Decoder {
         self.cut_final("input_finished");
         self.stream = None;
         self.shared.set_decoding(false);
+        if let Some((model, _)) = &mut self.sava {
+            model.reset();
+            self.speech_rms = 0.0;
+            self.trailing_silence = 0;
+        }
     }
 
     /// 节流发送 partial：增量变化且距上次 ≥ 100 ms 且有文本内容。
@@ -788,6 +864,28 @@ pub(crate) fn has_text_content(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sava_cut_requires_minimum_length_pause_and_current_score() {
+        let frames = SMART_TURN_MIN_FRAMES;
+        let pause = SAVA_PAUSE_FRAMES;
+        let threshold = 0.75;
+        assert_eq!(sava_cut_reason(frames - 1, pause, Some(1.0), threshold), None);
+        assert_eq!(sava_cut_reason(frames, pause - 1, Some(1.0), threshold), None);
+        assert_eq!(sava_cut_reason(frames, pause, None, threshold), None);
+        assert_eq!(sava_cut_reason(frames, pause, Some(0.74), threshold), None);
+        assert_eq!(
+            sava_cut_reason(frames, pause, Some(threshold), threshold),
+            Some("st_p_mid_silence")
+        );
+    }
+
+    #[test]
+    fn sava_force_does_not_require_a_model_score_or_pause() {
+        let frames = SMART_TURN_FORCE_FRAMES;
+        assert_eq!(sava_cut_reason(frames - 1, 0, None, 0.75), None);
+        assert_eq!(sava_cut_reason(frames, 0, None, 0.75), Some("st_force"));
+    }
 
     #[test]
     fn has_text_content_skips_punctuation_only() {
