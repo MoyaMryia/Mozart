@@ -1,6 +1,6 @@
 # environment：环境管理（模型资产与工具链）
 
-状态：讨论中。最后更新：2026-11-30。待办记法见 [SPEC.md](SPEC.md)。
+状态：讨论中。最后更新：2026-12-02。待办记法见 [SPEC.md](SPEC.md)。
 
 ## 目的
 
@@ -28,9 +28,9 @@
 
 - 原料层 `~/rvc-pth/`：原始权重与下载后待本地处理的内容，按 `<id>.pth` 命名，可选配 `<id>.index`。
 - 成品层 `~/mozart-assets/models/rvc/<id>/`：目录名 = 模型 id = 文件前缀，不带 `-run` 后缀。
-- 成品目录契约：`config.json` + `<id>.onnx`/`.engine`（离线生成器）+ `<id>-front.*`/`<id>-decoder.*`（实时，可选）+ `<id>.index`（可选）+ `presets/default.toml`（daemon 写入，可选）。加载器按 `<id>` 前缀找文件（`rvc/src/rvc/model_loader.cpp:103-120@ce7e53d`）。
+- 成品目录契约：`config.json` + `<id>.onnx`/`.engine`（离线生成器）+ `<id>-front.*`/`<id>-decoder.*`（实时，可选）+ `<id>.index`（可选）+ `presets/default.toml`（daemon 写入，可选）。加载器按 `<id>` 前缀找生成器和索引（`rvc/src/rvc/model_loader.cpp`）。可选 Sculptor 资产见 [SPEC-03](SPEC-03-rvc.md#塑形与备用手动调参)。
 - 资产树默认只读；`presets/` 是唯一可写例外，由 daemon 原子写模型预设（SPEC-11）。首次加载模型时自动创建 `presets/default.toml`。
-- 引擎优先：同名 `.engine` 存在则优先于 `.onnx`（`rvc/src/rvc/model_loader.cpp:167-178@4daf2c3`）。
+- 引擎优先：同名 `.engine` 存在则优先于 `.onnx`。
 - 共享特征引擎（HuBERT/RMVPE）放一处，各模型引用，不每份复制；`[rvc]` 全局路径显式指向共享目录（`rvc/config/rvc_config.cpp:112-116@5c302cf`）。
 - 成品层资产自包含，不依赖旧仓库符号链接。
 
@@ -64,9 +64,9 @@ Python 脚本，居 `tools/model/`，直接调用。导出依赖 PyTorch，不�
 
 ## 配置
 
-- 加载注册表优先，入口不硬拼 `models_dir/<id>`（`rvc/control/stream_session.cpp:450-465@0d67491`，提交 09e396c）。
+- 加载注册表优先，入口不硬拼 `models_dir/<id>`（`rvc/control/stream_session.cpp:450-465@02eaeb7`，提交 09e396c）。
 - LoadModel 三态枚举：NotFound / Failed / Ok（`rvc/control/stream_session.h:71-73@f5889a0`）。
-- model not found 只在推理层运行时报错：NotFound → InvalidArgument（`rvc/control/stream_session.cpp:456-458@0d67491`），不做复杂回退。
+- model not found 只在推理层运行时报错：NotFound → InvalidArgument（`rvc/control/stream_session.cpp:456-458@02eaeb7`），不做复杂回退。
 - model list 可选自动过滤资产缺失的模型（滤空）：CLI `model list --available` 只列 exists=true，缺省列全部；CLI 侧过滤，不改 ListModels 协议（`ctl/src/main.rs:584-613@5dc2cbf`）。运行时请求缺失模型再报错。
 - [ ] 资产根与编译产出路径：资产根由 runtime 配置 `models_dir` 给定，编译输出走脚本参数。
 

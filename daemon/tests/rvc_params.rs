@@ -198,9 +198,108 @@ fn pitch_shift_and_skip_silence_update_via_set_params_without_restarting() {
     h.wait_streaming();
 }
 
-/// 仅改 protect / rms_mix_rate：实时链路不应用，不触发 SetParams 或 Stop/Start，不打断流。
 #[test]
-fn file_only_params_do_not_restart_realtime_stream() {
+fn manual_params_hot_switch_and_failure_keep_the_stream() {
+    let h = Harness::new("manual", &[("MOZART_RVC_STUB_FAIL_SET_PARAMS_PITCH", "0")]);
+    assert!(!h.status().rvc_manual_params);
+    h.set_route_rvc();
+    assert_eq!(h.stream_starts("realtime")[0]["manual_params"], false);
+    h.clear_log();
+
+    let rejected = h.config_set("rvc.manual_params", "true");
+    assert_eq!(rejected.status, "error");
+    assert_eq!(rejected.code, "InferenceFailed");
+    assert!(!h.status().rvc_manual_params);
+    let baseline = h.call(ctl::DAEMON_CONFIG_GET, br#"{"key":"rvc.manual_params"}"#);
+    assert_eq!(baseline.data["value"], true);
+    h.wait_streaming();
+
+    // 改其他键不能把失败的开关基线带入生效快照。
+    assert_eq!(h.config_set("rvc.pitch_shift", "3").status, "ok");
+    assert!(!h.status().rvc_manual_params);
+    for (key, value) in [
+        ("rvc.manual_params", "true"),
+        ("rvc.protect", "0.2"),
+        ("rvc.rms_mix_rate", "0.5"),
+        ("rvc.manual_params", "false"),
+    ] {
+        let reply = h.config_set(key, value);
+        assert_eq!(reply.status, "ok", "{}", reply.reason);
+        assert_eq!(reply.data["restart_required"], false);
+        assert_eq!(h.status().rvc_manual_params, value != "false");
+    }
+    let calls = h.set_params_calls();
+    let switches: Vec<_> = calls.iter().map(|call| call["manual_params"].as_bool().unwrap()).collect();
+    assert_eq!(switches, [true, false, true, true, true, false]);
+    assert_eq!(calls[3]["protect"], 0.2);
+    assert_eq!(calls[4]["rms_mix_rate"], 0.5);
+    assert_eq!(h.rvc_count(ctl::RVC_STOP_STREAM), 0);
+    assert!(h.stream_starts("realtime").is_empty());
+    h.wait_streaming();
+}
+
+#[test]
+fn lost_set_params_reply_can_be_reconciled_by_rewriting_the_old_value() {
+    let dir = std::env::temp_dir().join(format!("mozart-rvc-params-{}-lost-set", std::process::id()));
+    let marker = dir.join("drop.reply");
+    let h = Harness::new("lost-set", &[("MOZART_RVC_STUB_LOSE_SET_PARAMS_FILE", marker.to_str().unwrap())]);
+    h.set_route_rvc();
+    h.clear_log();
+    std::fs::write(&marker, "").unwrap();
+    let failed = h.config_set("rvc.manual_params", "true");
+    assert_eq!(failed.status, "error", "{}", failed.reason);
+    assert_eq!(failed.code, "NotReady");
+    std::fs::remove_file(&marker).unwrap();
+
+    let live_manual = |value| wait_until(POLL_TIMEOUT, ||
+        h.status().rvc.and_then(|rvc| rvc.manual_params) == Some(value));
+    assert!(live_manual(true), "the worker applied the request before losing the reply");
+    let before = h.status();
+    assert!(!before.rvc_manual_params, "daemon retains its last confirmed value");
+    assert!(before.degraded.iter().any(|why| why.contains("SetParams unconfirmed")));
+
+    let restored = h.config_set("rvc.manual_params", "false");
+    assert_eq!(restored.status, "ok", "{}", restored.reason);
+    assert!(live_manual(false), "same-value write must change the actual worker");
+    assert!(!h.status().degraded.iter().any(|why| why.contains("SetParams unconfirmed")));
+    assert_eq!(h.config_set("rvc.manual_params", "false").status, "ok");
+    let calls = h.set_params_calls();
+    let values: Vec<_> = calls.iter().map(|call| call["manual_params"].as_bool().unwrap()).collect();
+    assert_eq!(values, [true, false], "only the dirty same-value rewrite must send IPC");
+    assert_eq!(h.rvc_count(ctl::RVC_STOP_STREAM), 0);
+    assert!(h.stream_starts("realtime").is_empty());
+}
+
+#[test]
+fn lost_start_stream_reply_rebuilds_on_a_same_value_write() {
+    let dir = std::env::temp_dir().join(format!("mozart-rvc-params-{}-lost-start", std::process::id()));
+    let marker = dir.join("drop.reply");
+    let h = Harness::new("lost-start", &[("MOZART_RVC_STUB_LOSE_START_STREAM_FILE", marker.to_str().unwrap())]);
+    h.set_route_rvc();
+    h.clear_log();
+    std::fs::write(&marker, "").unwrap();
+    let failed = h.config_set("rvc.realtime.startup_delay_ms", "200");
+    assert_eq!(failed.status, "error");
+    assert!(failed.reason.contains("restore busy"), "the new stream started: {}", failed.reason);
+    std::fs::remove_file(&marker).unwrap();
+    assert!(h.status().degraded.iter().any(|why| why.contains("StartStream unconfirmed")));
+    h.wait_streaming();
+    h.clear_log();
+
+    let rollback = h.config_set("rvc.realtime.startup_delay_ms", "340");
+    assert_eq!(rollback.status, "ok", "{}", rollback.reason);
+    assert_eq!(h.rvc_count(ctl::RVC_STOP_STREAM), 1);
+    assert_eq!(h.rvc_count(ctl::RVC_SET_PARAMS), 0);
+    let starts = h.stream_starts("realtime");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["startup_delay_ms"], 340);
+    assert!(!h.status().degraded.iter().any(|why| why.contains("StartStream unconfirmed")));
+    h.wait_streaming();
+}
+
+/// 自动模式下只暂存 protect / rms_mix_rate，不下发 SetParams 或重建流。
+#[test]
+fn inactive_manual_controls_are_stored_without_touching_the_stream() {
     let h = Harness::new("soft", &[]);
     h.set_route_rvc();
     h.clear_log();
@@ -219,7 +318,7 @@ fn file_only_params_do_not_restart_realtime_stream() {
     assert_eq!(
         status.rvc.as_ref().map(|rvc| rvc.state.as_str()),
         Some("streaming"),
-        "改文件链路参数不得打断实时流"
+        "暂存备用手动参数不得打断实时流"
     );
     assert_eq!(h.rvc_count(ctl::RVC_SET_PARAMS), 0);
     assert_eq!(h.rvc_count(ctl::RVC_STOP_STREAM), 0);
@@ -488,6 +587,17 @@ fn rvc_unreachable_updates_config_and_records_degraded() {
         0,
         "rvc 不可达时不得下发 StopStream"
     );
+
+    let reply = h.config_set("rvc.manual_params", "true");
+    assert_eq!(reply.status, "error");
+    assert!(reply.reason.contains("cannot confirm manual mode change"));
+    assert!(!h.status().rvc_manual_params);
+    std::fs::remove_file(&marker).unwrap();
+    let retry = h.config_set("rvc.manual_params", "true");
+    assert_eq!(retry.status, "ok", "{}", retry.reason);
+    assert!(h.status().rvc_manual_params);
+    assert_eq!(h.rvc_count(ctl::RVC_SET_PARAMS), 1);
+    assert!(h.stream_starts("realtime").is_empty());
 }
 
 /// direct/空闲：不建流，只更新生效配置；下一次建流（route set rvc）带新值。
@@ -569,11 +679,15 @@ fn file_job_keeps_running_and_next_job_uses_new_params() {
         first_start.body
     );
 
+    assert_eq!(first_start.body["manual_params"], false);
+
     // 文件起流已发生：只观察此后的命令。
     std::fs::write(&log, "").unwrap();
-    let body = json!({"key": "rvc.pitch_shift", "value": "3"}).to_string();
-    let reply = call(&conn, ctl::DAEMON_CONFIG_SET, body.as_bytes());
-    assert_eq!(reply.status, "ok", "reason: {}", reply.reason);
+    for (key, value) in [("rvc.pitch_shift", "3"), ("rvc.manual_params", "true")] {
+        let body = json!({"key": key, "value": value}).to_string();
+        let reply = call(&conn, ctl::DAEMON_CONFIG_SET, body.as_bytes());
+        assert_eq!(reply.status, "ok", "reason: {}", reply.reason);
+    }
 
     // 运行中立即检查：不得停流/重建流。
     let entries = read_entries(&log);
@@ -593,8 +707,10 @@ fn file_job_keeps_running_and_next_job_uses_new_params() {
     );
     // status 显示新生效配置；当前任务仍用启动时快照（pitch=0），
     // 下一任务启动时取新快照（SPEC-04）。
-    let params = status(&conn).rvc_params.expect("status 应带 rvc_params");
-    assert_eq!(params.pitch_shift, 3);
+    let effective = status(&conn);
+    assert!(effective.rvc_manual_params);
+    assert_eq!(effective.rvc_params.expect("status 应带 rvc_params").pitch_shift, 3);
+    assert!(!entries.iter().any(|entry| entry.type_ == ctl::RVC_SET_PARAMS));
 
     let job = wait_job_state(&conn, &job_id, FileJobState::Completed, JOB_TIMEOUT);
     assert!(job.result_ready, "文件任务应正常完成：{job:?}");
@@ -617,6 +733,7 @@ fn file_job_keeps_running_and_next_job_uses_new_params() {
         })
         .collect();
     let second = file_starts.last().expect("第二任务应有 file StartStream");
+    assert_eq!(second.body["manual_params"], true);
     assert_eq!(
         second.body["pitch_shift"], 3,
         "下一任务应读取新配置快照：{:?}",

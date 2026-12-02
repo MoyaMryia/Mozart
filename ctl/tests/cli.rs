@@ -1020,6 +1020,21 @@ fn config_set_builds_request_and_restart_hint() {
 }
 
 #[test]
+fn config_set_manual_params_sends_the_boolean_as_a_string() {
+    let env = CtlEnv::new("config-set-manual");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![(ctl::DAEMON_CONFIG_SET, ok_body(json!({
+            "key": "rvc.manual_params", "value": "true", "restart_required": false, "affected": [],
+        })))],
+    );
+    let output = env.run(&["config", "set", "rvc.manual_params", "true", "--json"]);
+    assert_success(&output);
+    assert_eq!(stdout_json(&output)["restart_required"], false);
+    assert_eq!(stub.requests()[0], (ctl::DAEMON_CONFIG_SET, json!({"key": "rvc.manual_params", "value": "true"})));
+}
+
+#[test]
 fn config_get_builds_request() {
     let env = CtlEnv::new("config-get");
     let stub = StubDaemon::start(

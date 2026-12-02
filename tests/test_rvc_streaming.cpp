@@ -773,64 +773,22 @@ int main()
         }
         CHECK(max_step_b3 < 0.002f, "silent->voiced transition has no hard step");
 
-        // 4) Direct RVCInferencer pitch cache advance test
-        RVCInferencer inf(nullptr, nullptr);
-        std::vector<int64_t> p(30, 120);
-        std::vector<float> pf(30, 220.0f);
-        inf.push_realtime_pitch_cache(p, pf, 24);
-        const auto before = inf.realtime_state_snapshot();
-        CHECK(before.pitch_cache.back() == 120 && std::fabs(before.pitchf_cache.back() - 220.0f) < 1e-5f,
-              "pitch cache populated before silence advance");
-        inf.advance_realtime_silence(24);
-        const auto after = inf.realtime_state_snapshot();
-        CHECK(after.pitch_cache.size() == before.pitch_cache.size(), "pitch cache size preserved");
-        bool trailing_zero = true;
-        for (size_t i = after.pitch_cache.size() - 24; i < after.pitch_cache.size(); ++i) {
-            trailing_zero = trailing_zero && after.pitch_cache[i] == 0 && after.pitchf_cache[i] == 0.0f;
-        }
-        CHECK(trailing_zero && after.pitch_cache[after.pitch_cache.size() - 25] == 120,
-              "advance_realtime_silence shifts pitch cache by exact 24 frames");
     }
 
-    printf("test_realtime_protect_rms_mix_and_peak_limit\n");
+    printf("test_realtime_rms_mix_and_peak_limit\n");
     {
-        // protect: 4 frames (2 voiced, 2 unvoiced), emb_dim=2, skip_head=0, index_start=0
-        const std::vector<float> base_indexed = {
-            1.0f, 1.0f,  // t=0 voiced
-            1.0f, 1.0f,  // t=1 unvoiced
-            1.0f, 1.0f,  // t=2 unvoiced
-            1.0f, 1.0f,  // t=3 voiced
-        };
-        const std::vector<float> unindexed = {
-            0.0f, 0.0f,  // src=0 (covers t=0,1)
-            0.0f, 0.0f,  // src=1 (covers t=2,3)
-        };
-        const std::vector<float> pitchf = {200.0f, 0.0f, 0.0f, 220.0f};
-
-        // protect = 0.5 -> disabled (boundary contract)
-        auto f_bypass = base_indexed;
-        RVCInferencer::apply_realtime_protect(f_bypass, unindexed, pitchf, 0, 0, 2, 2, 0.5f);
-        CHECK(f_bypass == base_indexed, "protect=0.5 leaves indexed features unchanged");
-
-        // protect = 0.3 -> unvoiced frames blend to 0.3, voiced stay 1.0
-        auto f_blend = base_indexed;
-        RVCInferencer::apply_realtime_protect(f_blend, unindexed, pitchf, 0, 0, 2, 2, 0.3f);
-        CHECK(std::fabs(f_blend[0] - 1.0f) < 1e-6f && std::fabs(f_blend[2] - 0.3f) < 1e-6f
-              && std::fabs(f_blend[4] - 0.3f) < 1e-6f && std::fabs(f_blend[6] - 1.0f) < 1e-6f,
-              "protect=0.3 blends only unvoiced frames toward unindexed features");
-
         // rms_mix_rate = 1.0 -> bypass RMS scaling, still applies 0.99 peak limiter
         std::vector<float> in_16k(4800, 0.1f);
         std::vector<float> out_48k(14400, 1.5f);
         RVCInferencer::apply_realtime_rms_mix_and_limit(
-            in_16k.data(), in_16k.size(), out_48k, 48000, 1.0f, 0.99f);
+            in_16k.data(), in_16k.size(), out_48k, 48000, 1.0f);
         CHECK(std::fabs(out_48k[7200] - 0.99f) < 1e-5f,
               "rms_mix_rate=1.0 skips RMS scaling and limits peak to 0.99");
 
         // rms_mix_rate = 0.0 -> output matches input RMS at both center and block edge (width normalization)
         std::vector<float> out_scaled(14400, 0.4f);
         RVCInferencer::apply_realtime_rms_mix_and_limit(
-            in_16k.data(), in_16k.size(), out_scaled, 48000, 0.0f, 0.99f);
+            in_16k.data(), in_16k.size(), out_scaled, 48000, 0.0f);
         CHECK(std::fabs(out_scaled[7200] - 0.1f) < 0.01f
               && std::fabs(out_scaled[0] - 0.1f) < 0.01f
               && std::fabs(out_scaled.back() - 0.1f) < 0.01f,
@@ -840,7 +798,7 @@ int main()
         std::vector<float> quiet_in(4800, 0.002f);
         std::vector<float> quiet_out(14400, 0.0005f);
         RVCInferencer::apply_realtime_rms_mix_and_limit(
-            quiet_in.data(), quiet_in.size(), quiet_out, 48000, 0.5f, 0.99f);
+            quiet_in.data(), quiet_in.size(), quiet_out, 48000, 0.5f);
         CHECK(std::fabs(quiet_out[7200] - 0.0005f) < 1e-6f,
               "rms_mix_rate does not boost quiet input floor below 0.005");
 

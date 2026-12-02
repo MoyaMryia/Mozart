@@ -57,7 +57,8 @@ public:
         float index_rate = 0.0f,
         float rms_mix_rate = 1.0f,
         float protect = 0.33f,
-        int index_nprobe = 1
+        int index_nprobe = 1,
+        bool manual_params = false
     );
 
     std::vector<float> infer(
@@ -77,6 +78,7 @@ public:
         float rms_mix_rate;
         float protect;
         int index_nprobe;
+        bool manual_params;
     };
 
     // 块边界无中断更新会话参数：下次 infer() / infer_realtime() 入口取快照生效，
@@ -87,64 +89,24 @@ public:
         float index_rate,
         float rms_mix_rate,
         float protect,
-        int index_nprobe = 1
+        int index_nprobe = 1,
+        bool manual_params = false
     );
     SessionParams snapshot_params() const;
 
-    // 实时音高缓存与随机状态观测及推进接口（供 infer_realtime 与热更保留单测共用）。
-    struct RealtimeStateSnapshot {
-        std::vector<int64_t> pitch_cache;
-        std::vector<float> pitchf_cache;
-        uint32_t next_random = 0;
-    };
     static std::pair<std::vector<int64_t>, std::vector<float>> f0_to_pitch(
         const std::vector<float>& f0,
         int pitch_shift,
         size_t frames,
         bool interpolate_unvoiced = true
     );
-    static void apply_realtime_protect(
-        std::vector<float>& resized_feats,
-        const std::vector<float>& unindexed_tail,
-        const std::vector<float>& pitchf,
-        size_t skip_head_frames,
-        size_t index_start_frames,
-        size_t feature_frames,
-        size_t emb_dim,
-        float protect
-    );
     static void apply_realtime_rms_mix_and_limit(
         const float* input_16k,
         size_t input_samples,
         std::vector<float>& output,
         uint32_t output_sr,
-        float rms_mix_rate,
-        float peak_ceiling = 0.99f
+        float rms_mix_rate
     );
-    void push_realtime_pitch_cache(
-        const std::vector<int64_t>& new_pitch,
-        const std::vector<float>& new_pitchf,
-        size_t shift
-    );
-    // 意图信号缓存推进：fresh 对齐与音高缓存一致（各丢弃右缘 1 帧）。
-    // 音高缓存推进后调用；静音跳过路径无音频，意图状态冻结（已知限制）。
-    void push_realtime_intent_cache(
-        const float* audio_16k,
-        size_t audio_size,
-        const std::vector<float>& new_pitchf,
-        size_t shift
-    );
-    // L2 塑形：delta_feats 并入 resized_feats，替换 pitch/pitchf，
-    // 返回整窗 280 帧增益（已平滑，调用方切片 return 区间）。
-    // 调用前置条件：model_->has_sculptor() 且 pitchf.size() == 塑形器帧数。
-    void apply_realtime_sculptor(
-        std::vector<float>& resized_feats,
-        std::vector<float>& pitchf,
-        std::vector<int64_t>& pitch,
-        std::vector<float>& gain_db_frames
-    );
-    uint32_t sample_realtime_random();
-    RealtimeStateSnapshot realtime_state_snapshot() const;
 
     // 文件批处理进度（SPEC-03）：已完成的 Generator 窗数，infer_window 每窗 +1，
     // 整段一次过计 1。GetStatus 只读快照；批处理开始时清零。
@@ -169,6 +131,15 @@ private:
     std::mt19937 realtime_random_{114514};
     std::atomic<uint64_t> generator_windows_{0};
 
+    static void apply_realtime_protect(std::vector<float>& resized_feats,
+        const std::vector<float>& unindexed_tail, const std::vector<float>& pitchf,
+        size_t skip_head_frames, size_t index_start_frames, size_t feature_frames,
+        size_t emb_dim, float protect);
+    void push_realtime_pitch_cache(const std::vector<int64_t>& new_pitch,
+                                   const std::vector<float>& new_pitchf, size_t shift);
+    void push_realtime_intent_cache(const float* audio_16k, size_t audio_size,
+                                    const std::vector<float>& new_pitchf, size_t shift);
+
     std::vector<float> resample(
         const std::vector<float>& audio,
         uint32_t src_sr, uint32_t dst_sr
@@ -178,11 +149,10 @@ private:
         const std::vector<float>& feats, const SessionParams& params);
 
     std::vector<float> synthesize_window(
-        const std::vector<float>& feats,
-        const std::vector<float>& pitchf,
-        const std::vector<int64_t>& pitch,
-        const std::vector<float>& unindexed_feats,
-        const SessionParams& params,
+        std::vector<float> feats,
+        std::vector<float> pitchf,
+        std::vector<int64_t> pitch,
+        const std::atomic<bool>* cancelled,
         bool absolute_noise,
         int64_t absolute_frame_start,
         double absolute_cycles
@@ -193,6 +163,9 @@ private:
         std::vector<float> audio_out,
         const SessionParams& params
     );
+
+    std::vector<float> extract_file_features(
+        const std::vector<float>& audio_16k, const std::atomic<bool>* cancelled);
 
     std::vector<float> infer_window(
         const std::vector<float>& audio_16k,

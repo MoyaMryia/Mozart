@@ -136,6 +136,15 @@ def derive_geometry(
     )
 
 
+def sculptor_history_limit(params: dict, target_frames: int | None = None) -> int:
+    frames = derive_geometry(params).front_frames if target_frames is None else target_frames
+    hop = int(params["model_contract"]["sculptor_hop_frames"])
+    if frames < hop or frames % hop:
+        raise ValueError(f"Sculptor window must be a positive multiple of {hop} frames")
+    # Count the first retained frame itself in the causal receptive field.
+    return frames - hop + 1
+
+
 def trtexec_flags(params: dict | None = None, fp16_override: bool = False) -> list[str]:
     if params is None:
         params = load_params()

@@ -422,6 +422,7 @@ pub struct RvcConfig {
     pub output_socket: String,
     /// 空表示沿用推理进程内已加载的模型；变更路由时不调用 LoadModel。
     pub model_id: String,
+    pub manual_params: bool,
     pub f0_method: String,
     pub pitch_shift: i32,
     pub index_rate: f64,
@@ -455,6 +456,7 @@ impl RvcConfig {
             input_socket: "rvc-in.sock".to_string(),
             output_socket: "rvc-out.sock".to_string(),
             model_id: String::new(),
+            manual_params: false,
             f0_method: values.f0_method,
             pitch_shift: values.pitch_shift,
             index_rate: values.index_rate,
@@ -1706,6 +1708,7 @@ pub fn runtime_key_owner(key: &str) -> Option<&'static str> {
         | "rvc.index_rate"
         | "rvc.rms_mix_rate"
         | "rvc.protect"
+        | "rvc.manual_params"
         | "rvc.realtime.crossfade_ms"
         | "rvc.realtime.sola_search_ms"
         | "rvc.realtime.startup_delay_ms"
@@ -1831,6 +1834,7 @@ fn parse_runtime_value(key: &str, value: &str) -> Result<toml_edit::Item, Config
     match key {
         "file.denoise"
         | "rvc.realtime.skip_silence"
+        | "rvc.manual_params"
         | "pre.dsp.denoise"
         | "pre.dsp.gate"
         | "pre.dsp.agc"
@@ -2357,6 +2361,23 @@ mod tests {
         assert!(set_key(Some(&path), "daemon.restart_backoff_max_ms", "100").is_err());
         set_key(Some(&path), "daemon.restart_backoff_max_ms", "800").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_params_defaults_off_and_is_a_runtime_boolean() {
+        let dir = temp_config_dir("rvc-manual");
+        let path = dir.join("mozart.toml");
+        std::fs::write(&path, "[rvc]\n").unwrap();
+        assert!(!Config::load_from(Some(&path)).unwrap().rvc.manual_params);
+        let effect = set_key(Some(&path), "rvc.manual_params", "true").unwrap();
+        assert!(!effect.restart_required);
+        assert!(effect.affected.is_empty());
+        assert!(Config::load_from(Some(&path)).unwrap().rvc.manual_params);
+        assert!(set_key(Some(&path), "rvc.manual_params", "1").is_err());
+        assert!(Config::load_from(Some(&path)).unwrap().rvc.manual_params);
+        std::fs::write(&path, "[rvc]\nmanual_params = \"false\"\n").unwrap();
+        assert!(Config::load_from(Some(&path)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

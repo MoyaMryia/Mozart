@@ -35,8 +35,9 @@ function section(root: HTMLElement, title: string) {
   if (!found) throw new Error(`没有卡片：${title}`); return found;
 }
 
-function mockBackend() {
+function mockBackend(manual = false) {
   const snapshot = statusFixture();
+  snapshot.rvc_manual_params = manual;
   let running = true;
   let jobs: FileJob[] = [];
   let submitFailure = false;
@@ -73,7 +74,8 @@ function mockBackend() {
     if (path === '/api/v1/config?key=pre.playback_device') return jsonResponse({ value: baseline.playback });
     if (path === '/api/v1/config' && method === 'PUT') {
       if (body.key === 'pre.capture_device') { baseline.capture = body.value; snapshot.pending_restart = ['pre']; }
-      if (body.key.startsWith('rvc.')) { const params = snapshot.rvc_params! as unknown as Record<string, unknown>; params[body.key.slice(4)] = Number(body.value); }
+      if (body.key === 'rvc.manual_params') snapshot.rvc_manual_params = body.value === 'true';
+      else if (body.key.startsWith('rvc.')) { const params = snapshot.rvc_params! as unknown as Record<string, unknown>; params[body.key.slice(4)] = Number(body.value); }
       return jsonResponse({ ...body, restart_required: body.key.startsWith('pre.'), affected: body.key.startsWith('pre.') ? ['pre'] : [] });
     }
     if (path === '/api/v1/files' && method === 'POST') {
@@ -252,8 +254,102 @@ describe('控制台', () => {
     backend.fetcher.mockImplementation(original); await ui.reload();
     expect(ui.canAcknowledge('devices')).toBe(true);
   });
-  it('与默认不同时才显示保存与恢复按钮，操作后隐藏', async () => {
+  it('根据生效开关显示手动参数，不把开关计入预设差异', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const manual = button(panel, '手动调参（备用）');
+    expect(panel.textContent).toContain('自动塑形 · L2 已就绪');
+    expect(manual.getAttribute('aria-checked')).toBe('false');
+    expect(panel.querySelector('input')).toBeNull();
+    expect(panel.querySelector('.preset-actions')).toBeNull();
+    manual.click(); await flush();
+    expect(manual.getAttribute('aria-checked')).toBe('true');
+    expect(panel.querySelectorAll('input[type=number]')).toHaveLength(4);
+    expect(panel.querySelector('.preset-actions.is-visible')).toBeNull();
+    backend.snapshot.rvc!.capabilities = ['file'];
+    manual.click(); await flush();
+    expect(panel.textContent).toContain('默认基线');
+    expect(manual.getAttribute('aria-checked')).toBe('false');
+    expect(panel.querySelector('input')).toBeNull();
+    const writes = backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT');
+    expect(writes.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { key: 'rvc.manual_params', value: 'true' }, { key: 'rvc.manual_params', value: 'false' },
+    ]);
+  });
+  it('手动开关被拒绝时保留自动模式', async () => {
+    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
+      ? Promise.resolve(errorResponse('InferenceFailed', '切换失败', 500)) : original(path, init));
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const manual = button(panel, '手动调参（备用）');
+    manual.click(); await flush();
+    expect(manual.getAttribute('aria-checked')).toBe('false');
+    expect(panel.textContent).toContain('InferenceFailed：切换失败');
+    expect(panel.querySelector('input')).toBeNull();
+  });
+  it('关闭请求在途时锁定手动输入并取消防抖，明确拒绝则恢复已确认值', async () => {
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
+    let reply!: (value: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/config' && JSON.parse(String(init?.body ?? '{}')).key === 'rvc.manual_params') {
+        return new Promise(resolve => { reply = resolve; });
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const manual = button(panel, '手动调参（备用）');
+    const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
+    const confirmed = pitch.value;
+    pitch.value = '6'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
+    pitch.dispatchEvent(new Event('blur')); await nextTick();
+    manual.click(); await flush();
+    expect(manual.disabled).toBe(true);
+    expect(pitch.disabled).toBe(true);
+    expect(panel.textContent).toContain('切换中');
+    await vi.advanceTimersByTimeAsync(250); await flush();
+    const writes = () => backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT');
+    expect(writes().map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ key: 'rvc.manual_params', value: 'false' }]);
+    reply(errorResponse('InferenceFailed', '拒绝关闭', 500)); await flush();
+    await vi.advanceTimersByTimeAsync(250); await flush();
+    expect(manual.getAttribute('aria-checked')).toBe('true');
+    expect(pitch.disabled).toBe(false);
+    expect(pitch.value).toBe(confirmed);
+    expect(panel.textContent).toContain('拒绝关闭');
+    expect(writes()).toHaveLength(1);
+  });
+  it('关闭应答丢失后先核对生效模式，不重发开关或已取消的旋钮写入', async () => {
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation(async (path, init) => {
+      if (path === '/api/v1/config' && JSON.parse(String(init?.body ?? '{}')).key === 'rvc.manual_params') {
+        await original(path, init);
+        throw new TypeError('connection lost after commit');
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
+    pitch.value = '8'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
+    const manual = button(panel, '手动调参（备用）');
+    manual.click(); await flush();
+    expect(manual.disabled).toBe(true);
+    expect(pitch.disabled).toBe(true);
+    const acknowledge = button(root, '已核对状态');
+    expect(acknowledge.disabled).toBe(true);
+    iconButton(root, '刷新').click(); await flush();
+    expect(manual.getAttribute('aria-checked')).toBe('false');
+    expect(panel.querySelector('input')).toBeNull();
+    expect(manual.disabled).toBe(true);
+    expect(acknowledge.disabled).toBe(false);
+    acknowledge.click(); await flush();
+    expect(manual.disabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(250); await flush();
+    expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(1);
+  });
+  it('手动模式与默认预设不同时才显示保存与恢复按钮，操作后隐藏', async () => {
+    const backend = mockBackend(true); const root = mount(); await flush();
     const actions = () => root.querySelector('.preset-actions')!;
     expect(actions().classList.contains('is-visible')).toBe(false);
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(true);
@@ -339,7 +435,7 @@ describe('控制台', () => {
     expect(flashes).toEqual([]);
   });
   it('参数写入后重读状态与预设，不重拉模型与设备列表', async () => {
-    const backend = mockBackend(); const root = mount(); await flush();
+    const backend = mockBackend(true); const root = mount(); await flush();
     const input = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     input.value = '3'; input.dispatchEvent(new Event('input', { bubbles: true }));
     backend.fetcher.mockClear();
@@ -348,7 +444,7 @@ describe('控制台', () => {
     expect(input.value).toBe('3');
   });
   it('写入只锁本控件：设备设置进行中，其他控件的写入照常可用', async () => {
-    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     let finish!: () => void;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
       ? new Promise<Response>(resolve => { finish = () => resolve(original(path, init)); }) : original(path, init));
@@ -475,7 +571,7 @@ describe('控制台', () => {
     expect(iconButton(files, '暂停队列').disabled).toBe(true);
   });
   it('调节参数后自动应用，合并连点，写入在途时输入不被状态推送覆盖', async () => {
-    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     let finish!: () => void;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
       ? new Promise<Response>(resolve => { finish = () => resolve(original(path, init)); }) : original(path, init));
@@ -488,13 +584,13 @@ describe('控制台', () => {
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(configured()).toHaveLength(1);
     expect(JSON.parse(configured()[0][1]!.body as string)).toEqual({ key: 'rvc.pitch_shift', value: '3' });
-    sources.find(item => item.url.endsWith('/events/status'))!.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(statusFixture()) })); await nextTick();
+    sources.find(item => item.url.endsWith('/events/status'))!.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) })); await nextTick();
     expect(input.value).toBe('3');
     finish(); await flush();
     expect(input.value).toBe('3'); expect(backend.snapshot.rvc_params!.pitch_shift).toBe(3);
   });
   it('参数确认前禁用预设操作，确认后恢复可用', async () => {
-    const backend = mockBackend(); const root = mount(); await flush();
+    const backend = mockBackend(true); const root = mount(); await flush();
     backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
     const input = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     input.value = '3'; input.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
@@ -506,7 +602,7 @@ describe('控制台', () => {
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(3);
   });
   it('参数写入被拒绝只回滚该项，不影响其他尚未提交的输入', async () => {
-    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT' && String(init.body).includes('pitch_shift')
       ? Promise.resolve(errorResponse('InvalidArgument', '音高超出范围', 400)) : original(path, init));
     const root = mount(); await flush();
@@ -564,12 +660,15 @@ describe('控制台', () => {
     await vi.advanceTimersByTimeAsync(300); await flush();
     expect(section(root, '变声音色').textContent).not.toContain('模型损坏');
   });
-  it('参数失焦立即提交待写值，改回原值清除脏状态并恢复预设按钮', async () => {
-    const backend = mockBackend(); const root = mount(); await flush();
+  it('参数失焦仍等待防抖；改回原值清除脏状态并恢复预设按钮', async () => {
+    const backend = mockBackend(true); const root = mount(); await flush();
     backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
     const input = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     input.value = '4'; input.dispatchEvent(new Event('input', { bubbles: true }));
+    const beforeBlur = backend.snapshot.rvc_params!.pitch_shift;
     input.dispatchEvent(new Event('blur')); await flush();
+    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(beforeBlur);
+    await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(4);
     input.value = '6'; input.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(true);
@@ -581,7 +680,7 @@ describe('控制台', () => {
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(5);
   });
   it('参数输入框使用各字段步进与边界，步进按钮不越界', async () => {
-    const backend = mockBackend(); const root = mount(); await flush();
+    const backend = mockBackend(true); const root = mount(); await flush();
     const protect = root.querySelector<HTMLInputElement>('#param-protect')!;
     const index = root.querySelector<HTMLInputElement>('#param-index_rate')!;
     const pitch = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
@@ -641,7 +740,7 @@ describe('控制台', () => {
     expect(document.documentElement.dataset.theme).toBe('dark');
   });
   it('参数前次写入在途时改回原值仍排队写回，不被在途结果覆盖', async () => {
-    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
+    const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     let finishFirst!: () => void;
     let firstHeld = true;
     backend.fetcher.mockImplementation((path, init) => {

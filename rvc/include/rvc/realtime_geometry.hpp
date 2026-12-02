@@ -25,6 +25,8 @@ inline constexpr size_t kRealtimeHubertHop = 320;
 inline constexpr size_t kRealtimeHubertReceptive = 400;
 inline constexpr size_t kRealtimeRmvpeMelBands = 128;
 inline constexpr size_t kRealtimeRmvpeBlockFrames = 32;
+inline constexpr size_t kSculptorHopFrames = 8;
+inline constexpr size_t kHubertFeatureDuplication = kRealtimeHubertHop / kRealtimeFeatureHop;
 
 // 契约输出帧率（frame.h 的 20 ms 帧）：输出帧有效样本数与启动缓冲网格用它。
 inline constexpr size_t kRealtimeOutputFrameRate = 1000 / MOZART_OUTPUT_FRAME_MS;
@@ -88,6 +90,12 @@ inline std::string validate_realtime_knobs(
             + std::to_string(kRealtimeStartupMsQuantum) + " ms (output frame grid)";
     }
     return {};
+}
+
+inline constexpr size_t realtime_rmvpe_audio_samples(size_t window_samples) {
+    const size_t padded_samples = window_samples + 800;
+    const size_t block = kRealtimeRmvpeBlockFrames * kRealtimeFeatureHop;
+    return block * ((padded_samples - 1) / block + 1) - kRealtimeFeatureHop;
 }
 
 inline constexpr bool is_supported_realtime_sample_rate(uint32_t sr) {
@@ -168,10 +176,7 @@ inline RealtimeGeometry derive_realtime_geometry(
     const size_t latent_frames = front_frames - flow_head;
     const size_t decoder_head = skip_head - flow_head;
 
-    const size_t f0_samples = window_samples + 800;
-    const size_t rmvpe_block = kRealtimeRmvpeBlockFrames * kRealtimeFeatureHop;
-    const size_t rmvpe_audio =
-        rmvpe_block * ((f0_samples - 1) / rmvpe_block + 1) - kRealtimeFeatureHop;
+    const size_t rmvpe_audio = realtime_rmvpe_audio_samples(window_samples);
     const size_t rmvpe_mel_frames = rmvpe_audio / kRealtimeFeatureHop + 1;
     const size_t rmvpe_frames =
         ((rmvpe_mel_frames + kRealtimeRmvpeBlockFrames - 1) / kRealtimeRmvpeBlockFrames)

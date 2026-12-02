@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""Export the L2 prosody sculptor (prosody_sculptor_l2) to a Mozart runtime ONNX.
+"""Export and verify the L2 prosody sculptor for Mozart.
 
-Wraps CausalIntentProsodySculptor so the four heads are concatenated into a
-single frame-major output [1, T, 771]:
-  channel 0     pred_log_f0
-  channel 1     pred_voiced_logit
-  channel 2     pred_log_gain_db
-  channels 3..  delta_feats (768)
-Single-output keeps the C++ IEngine interface (one flat result) unchanged.
+The ONNX output is [1, T, 3 + hubert_dim]. The first three channels are
+log F0, voiced logit, and gain in dB. The tail is hubert_upsampled + delta.
 
 Usage:
   python3 export_sculptor_onnx.py --checkpoint best.pt --l2-dir /path/prosody_sculptor_l2 \
-      --output sculptor.onnx [--target-frames 280]
-Requires: torch, onnxruntime (parity check), the prosody_sculptor_l2 package on --l2-dir.
+      --output sculptor.onnx
+Requires PyTorch, ONNX Runtime, and the L2 package at --l2-dir.
 """
 import argparse
 import sys
@@ -20,7 +15,41 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import torch
+
+from realtime_chain_params import derive_geometry, load_params, sculptor_history_limit
+
+
+PARITY_TOLERANCE = 1e-4
+
+
+def verify_output(got, heads, hub):
+    f0, voiced, gain, delta = heads
+    # Build the reference from the unwrapped model, not the exporter wrapper.
+    if any(head.shape != hub.shape[:-1] for head in (f0, voiced, gain)) or delta.shape != hub.shape:
+        raise ValueError("reference head shape does not match the input frames and channels")
+    fused = hub + delta
+    expected_shape = (*hub.shape[:-1], 3 + hub.shape[-1])
+    if got.shape != expected_shape:
+        raise ValueError(f"ORT output shape {got.shape} != {expected_shape}")
+    if not np.all(np.isfinite(got)):
+        raise ValueError("ORT output contains non-finite values")
+    pairs = [(got[..., i], expected) for i, expected in enumerate((f0, voiced, gain))]
+    pairs.append((got[..., 3:], fused))
+    diffs = np.array([np.max(np.abs(actual - expected)) for actual, expected in pairs])
+    diff = float(np.max(diffs))
+    if not (np.isfinite(diff) and diff < PARITY_TOLERANCE):
+        raise ValueError(f"ORT parity check failed: f0/voiced/gain/fused max errors {diffs}")
+    return diff
+
+
+def publish_onnx(output, export, verify):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / output.name
+        export(candidate)
+        diff = verify(candidate)
+        candidate.replace(output)
+    return diff
 
 
 def main() -> None:
@@ -29,74 +58,64 @@ def main() -> None:
     p.add_argument("--l2-dir", type=Path, required=True,
                    help="Directory containing the prosody_sculptor_l2 python modules")
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--target-frames", type=int, default=280)
+    params = load_params()
+    p.add_argument("--target-frames", type=int, default=derive_geometry(params).front_frames)
     p.add_argument("--fused", action="store_true",
-                   help="通道 3.. 直接输出适配后特征 hubert+delta（缺省为 delta 残差）")
+                   help="Compatibility flag. The output always contains fused features.")
     args = p.parse_args()
+    frames = args.target_frames
+    try:
+        history_limit = sculptor_history_limit(params, frames)
+    except ValueError as err:
+        p.error(str(err))
+
+    import torch
+    import onnxruntime as ort
 
     sys.path.insert(0, str(args.l2_dir.resolve()))
-    from kit import INPUTS, load_sculptor  # noqa: E402  (path set above)
+    from kit import INPUTS, load_sculptor  # noqa: E402
 
-    model = load_sculptor(args.checkpoint)
-    if model.receptive_field_frames > args.target_frames:
-        raise SystemExit(
-            f"target-frames {args.target_frames} < receptive field "
-            f"{model.receptive_field_frames}")
-    if args.target_frames % 8 != 0:
-        raise SystemExit("--target-frames must stay on the 80 ms block grid (multiple of 8)")
-    frames = args.target_frames
-    total = 3 + model.hubert_dim
+    model = load_sculptor(args.checkpoint).eval()
+    if model.receptive_field_frames > history_limit:
+        p.error(f"receptive field {model.receptive_field_frames} exceeds the {history_limit} frames available at a file seam")
 
     class Combined(torch.nn.Module):
-        def __init__(self, inner, fused):
+        def __init__(self, inner):
             super().__init__()
             self.inner = inner
-            self.fused = fused
 
         def forward(self, hubert_upsampled, intent_signals, cond):
             f0, voiced, gain, delta = self.inner(hubert_upsampled, intent_signals, cond)
-            # [B,T],[B,T],[B,T],[B,T,768] -> [B,T,771]；fused 时尾段直接输出适配后特征
-            f0 = f0.unsqueeze(-1)
-            voiced = voiced.unsqueeze(-1)
-            gain = gain.unsqueeze(-1)
-            tail = hubert_upsampled + delta if self.fused else delta
-            return torch.cat((f0, voiced, gain, tail), dim=-1)
+            return torch.cat((f0.unsqueeze(-1), voiced.unsqueeze(-1), gain.unsqueeze(-1),
+                              hubert_upsampled + delta), dim=-1)
 
-    wrapper = Combined(model, args.fused).eval()
+    wrapper = Combined(model).eval()
+    sample = (
+        torch.randn(1, frames, model.hubert_dim),
+        torch.randn(1, frames, 4),
+        torch.tensor([[1.0, 0.65, 0.43, 0.7]], dtype=torch.float32),
+    )
 
-    hub = torch.randn(1, frames, model.hubert_dim)
-    intent = torch.randn(1, frames, 4)
-    cond = torch.tensor([[1.0, 0.65, 0.43, 0.7]], dtype=torch.float32)
-    sample = (hub, intent, cond)
+    def export(path):
+        torch.onnx.export(wrapper, sample, str(path), opset_version=17,
+                          input_names=list(INPUTS), output_names=["outputs"],
+                          do_constant_folding=True, dynamo=False)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".onnx", dir=str(args.output.parent)) as tmp:
-        torch.onnx.export(
-            wrapper, sample, tmp.name, opset_version=17,
-            input_names=list(INPUTS),
-            output_names=["outputs"],
-            do_constant_folding=True,
-            dynamo=False,
-        )
-        Path(tmp.name).replace(args.output)
+    def verify(path):
+        sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        with torch.inference_mode():
+            heads = tuple(head.numpy() for head in model(*sample))
+        inputs = dict(zip(INPUTS, (tensor.numpy() for tensor in sample), strict=True))
+        got, = sess.run(["outputs"], inputs)
+        return verify_output(got, heads, sample[0].numpy())
 
-    import onnxruntime as ort  # noqa: E402
-
-    sess = ort.InferenceSession(str(args.output), providers=["CPUExecutionProvider"])
-    with torch.inference_mode():
-        ref = wrapper(hub, intent, cond).numpy()
-    got = sess.run(["outputs"], {
-        "hubert_upsampled": hub.numpy(),
-        "intent_signals": intent.numpy(),
-        "cond": cond.numpy(),
-    })[0]
-    diff = float(np.max(np.abs(ref - got)))
-    print(f"Exported {args.output} frames={frames} channels={total} ORT max_diff={diff:.3e}")
-    if diff >= 1e-4:
-        raise SystemExit("ORT parity check failed")
-    print(f"Jetson (run in the ONNX directory):")
-    print(f"  /usr/src/tensorrt/bin/trtexec --onnx=sculptor.onnx --fp16 "
-          f"--saveEngine=sculptor.engine")
+    try:
+        diff = publish_onnx(args.output, export, verify)
+    except ValueError as err:
+        p.error(str(err))
+    print(f"Exported {args.output} frames={frames} channels={3 + model.hubert_dim} ORT max_diff={diff:.3e}")
+    print("Jetson (run in the ONNX directory):")
+    print("  /usr/src/tensorrt/bin/trtexec --onnx=sculptor.onnx --fp16 --saveEngine=sculptor.engine")
 
 
 if __name__ == "__main__":

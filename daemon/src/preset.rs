@@ -329,6 +329,8 @@ impl PresetManager {
             .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))?;
         crate::runtime::preserve_live_pre_state(&mut fresh, old);
         fresh.rvc.model_id = live_model_id.to_string();
+        // 预设不应用该开关，也不重试先前未生效的开关基线。
+        fresh.rvc.manual_params = old.rvc.manual_params;
         let overrides = self
             .state_file
             .lock()

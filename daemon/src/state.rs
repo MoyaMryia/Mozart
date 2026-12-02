@@ -87,15 +87,31 @@ pub(crate) const SERVICES_STOP_TIMEOUT_REASON: &str = "timed out waiting for bus
 pub(crate) const SERVICES_STOPPED_REASON: &str = "business services are stopped";
 /// RVC 会话参数编排的持久降级前缀。
 pub(crate) const RVC_SESSION_REASON: &str = "rvc session params";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RvcParamsUnconfirmed {
+    Hot,
+    Restart,
+}
+
+impl RvcParamsUnconfirmed {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Hot => "rvc SetParams unconfirmed",
+            Self::Restart => "rvc StartStream unconfirmed",
+        }
+    }
+}
 
 /// 停服收尾要清的持久降级前缀：都属已停的业务生命周期。租约与播报屏障复位后
 /// 不再有事件来清它们，留着会让 status 长期挂着已不存在的失败。
-const BUSINESS_LIFECYCLE_REASONS: [&str; 5] = [
+const BUSINESS_LIFECYCLE_REASONS: [&str; 7] = [
     SERVICES_STOP_TIMEOUT_REASON,
     REALTIME_RETURN_REASON,
     FILE_RETURN_REASON,
     crate::services::SPEECH_STOP_REASON,
     RVC_SESSION_REASON,
+    RvcParamsUnconfirmed::Hot.prefix(),
+    RvcParamsUnconfirmed::Restart.prefix(),
 ];
 
 pub struct State {
@@ -205,6 +221,7 @@ impl State {
             rvc: self.rvc.clone(),
             // rvc_params 由 server 生成 DAEMON_GET_STATUS 应答时按生效配置填入。
             rvc_params: None,
+            rvc_manual_params: false,
             asr: self.asr.clone(),
             tts: self.tts.clone(),
             bridge: self.bridge.clone(),
@@ -349,6 +366,19 @@ impl State {
     /// 记录本轮见到的 pre 启动号，供下一轮识别重启。
     pub fn set_pre_startup_id(&mut self, startup_id: Option<String>) {
         self.pre_startup_id = startup_id;
+    }
+
+    pub(crate) fn rvc_params_unconfirmed(&self) -> Option<RvcParamsUnconfirmed> {
+        [RvcParamsUnconfirmed::Restart, RvcParamsUnconfirmed::Hot].into_iter().find(|kind|
+            self.degraded_persistent.iter().any(|reason| reason.starts_with(kind.prefix())))
+    }
+
+    pub(crate) fn set_rvc_params_unconfirmed(&mut self, pending: Option<(RvcParamsUnconfirmed, &str)>) {
+        self.clear_degraded_prefix(RvcParamsUnconfirmed::Hot.prefix());
+        self.clear_degraded_prefix(RvcParamsUnconfirmed::Restart.prefix());
+        if let Some((kind, reason)) = pending {
+            self.push_degraded(format!("{}: {reason}", kind.prefix()));
+        }
     }
 
     pub fn set_rvc_status(&mut self, status: Option<RvcStatus>) {

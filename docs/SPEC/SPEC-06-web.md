@@ -1,6 +1,6 @@
 # web：控制台与 HTTP API
 
-状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-11-30。
+状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-02。
 
 适配器作为独立进程连接 daemon 控制 socket；本机入口仍包括
 `mozart-ctl`，见 [SPEC-04](SPEC-04-daemon.md#本机程序集成)。
@@ -131,6 +131,7 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 `service` 取值复用 `RestartRequest` 的服务范围。未知查询参数、重复单值参数和非法布尔值返回 `BadRequest`。
 `models` 不按 `exists` 过滤；前端可按该字段筛选，但不得把 `exists=true` 显示为推理已就绪。
 `config set` 的支持键和生效成本归 daemon；不得因为配置表列了某键，就假定写回已经接通。
+变声参数面板以 `status.rvc_manual_params` 显示开关生效值，旧快照省略时按 `false`。关闭时隐藏四个参数调节器和预设操作。此时 `status.rvc.capabilities` 含 `sculptor` 显示「自动塑形」，否则显示「默认基线」。开关通过已有 `PUT /config` 写 `rvc.manual_params`；状态与预设值的五键比较不包含开关。切换在途时锁定参数输入。发起关闭时先取消防抖和未发送的旋钮修改；已发送的请求先收尾。执行结果未知时须刷新核对，明确拒绝时保留最后确认的模式。
 设备键写入成功后，前端按 `restart_required`/`affected` 自动调用 `POST /services/{service}/restart` 使基线生效；其余重启类提示与 `status.pending_restart` 原样展示。
 设备面板提供「回声消除 (AEC)」开关，写 `pre.aec.enabled`（R 类，即时生效），并展示 `status.pre.aec` 的后端、延时估计、ERLE 与参考丢帧；后端为 `unavailable` 时开关置灰并显示「未链接」，`last_error` 以告警条展示。
 设备面板内嵌可折叠的「麦克风调校」抽屉（默认折叠，出现 `capture_clips > 0` 时在折叠头部与抽屉内提示削波告警）：（1）硬件增益与硬件 AGC 走 `PUT /api/v1/devices/capture-mixer`（映射 `DAEMON_MIC_MIXER_SET` → `PRE_SET_MIC_MIXER`），无硬件混音器控件的设备显式提示不支持；（2）软件前级增益写 `pre.capture_gain_db`（`-24..=24 dB`，R 类即时生效并带一键归零）；（3）嵌套可折叠「降噪模式」横向单选框（以 `关闭` + `status.pre.denoise_backends` 动态渲染 `WOLA`、`UL-UNAS` 及后续扩展模型，不可用模型置灰并显示原因；单次点击写 `pre.dsp.denoise_mode` 实现三选一或 N 选一运行时热切换）；（4）独立前置处理三开关（`音量门` / `软件 AGC` / `防爆限幅`）直接读写既有 `pre.dsp.{gate,agc,limiter}`（R 类）与 `status.pre.dsp` 快照。
@@ -270,6 +271,9 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - 验收通过：适配器存活期间 down → 页面可达 → up → 状态恢复（真实浏览器联调）；未声明下载安全能力的旧 daemon 下载明确拒绝且不透出本机路径；未知路由、方法、正文类型、同源限制、目录穿越与下载文件名编码的 HTTP 边界测试通过。
 
 ## 七、实现与验收待办
+
+- [x] 开关请求在途或结果未知时锁定手动输入；发起关闭时取消待提交的旋钮修改。用例见 `web/tests/console.test.ts`。
+- [x] 变声参数面板默认隐藏备用手动调参区；从状态显示塑形能力，经配置入口切换模式。手动模式保留原有预设操作。用例见 `web/tests/console.test.ts` 与 `web/tests/browser.mjs`。
 
 - [ ] 接口与前端收口：保持适配器为 `daemon.sock` 瘦透传层，补齐已有命令映射（适配器与前端补齐 `DAEMON_DEVICE_USE`）；适配器缓存已加载配置，不再每次 RPC 重读磁盘 TOML；前端改为按需刷新，避免每次写入后并发重拉 ALSA 设备列表与模型列表。
 - [x] 控制台三态互斥路由与条件播报卡片重构：前端路由切换接入 `PUT /api/v1/mode`（`direct`／`rvc`／`broadcast`），移除左侧独立「翻译播报」卡片并在路由卡片内底部提供独立「翻译」开关按钮（`PUT /api/v1/translate`）；仅当播报启用时在右侧路由卡片下方条件展开「播报设置」卡片并提供 `POST /api/v1/speech/clear`「清除播报队列」按钮（不展示未实现功能占位文案）。

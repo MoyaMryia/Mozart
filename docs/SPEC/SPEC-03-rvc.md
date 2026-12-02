@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-02。
 
 ## 边界
 
@@ -35,7 +35,7 @@
 
 - C++ 进程只保留推理：`StreamSession` 封装 `StreamingRvc` 和 `RVCInferencer`；`RealtimeRvcWorker` 与 `AudioWorker` 的外层传输、队列、模式、统计归 Rust。
 - 静音和旁路归音频进程；C++ 不实现这两个概念。
-- 初始参数随 `StartStream` 下发，实时流活动期间 `pitch_shift`、`index_rate`、`f0_method` 与 `[rvc.realtime].skip_silence` 经 `SetParams`（`0x0308`）在下一推理块边界无中断生效（保留 `StreamingRvc` 缓冲与 `RVCInferencer` 音高缓存/随机状态）；`startup_delay_ms` 仍走 `StopStream`→`StartStream`（见 [SPEC-04](SPEC-04-daemon.md)）；模型切换时 `[rvc]` 会话参数由该模型的预设载入（见 [SPEC-11](SPEC-11-preset.md)），`StartStream` 契约不变。实时换模型由 daemon `model use` 断流编排（SPEC-04），rvc 不新增命令。
+- 初始参数随 `StartStream` 下发，`SetParams`（`0x0308`）在下一实时推理块边界生效，保留流缓冲、音高历史与随机状态。换模型仍由 daemon 断流编排。热更判据见 [SPEC-04](SPEC-04-daemon.md)，五键预设见 [SPEC-11](SPEC-11-preset.md)。
 - 输出节拍由输入帧驱动：C++ 每收到一帧输入就回一帧输出，输出环不足时补零。启动缓冲留在 `StreamingRvc.startup_delay_out`（默认 340 ms，`startup_delay_ms` 旋钮），音频进程只保留小缓冲吸收送达抖动。大缓冲只有一个主人。
 - [ ] 1:1 泵假设采集与播放时钟同源；使用不同声卡时，长期漂移会导致周期性欠载或缓冲增长，需时钟漂移补偿（见 [FUTURE.md](../FUTURE.md)）。推迟项，未实现。
 
@@ -44,7 +44,7 @@
 - 粗粒度边界：数据面只有“输入帧进、输出帧出”，控制面只有加载、清单查询、启动、停止、重置、在线调参和状态查询；不暴露张量、引擎和 stream。
 - 数据面沿用 core 的帧契约：16 kHz 输入，一帧一条消息。实时输出按模型原生采样率（32/40/48 kHz）填 `sample_rate` 与 `valid_samples`；文件输出仍固定 48 kHz，离线收尾重采样。字段与偏移见 SPEC-01。（`rvc/src/rvc/audio_worker.cpp:137-139@4daf2c3`、`rvc/src/rvc/file_worker.cpp:116-117@72f2655`）
 - 文件转换复用帧数据面：C++ 只收帧/发帧、不接触文件，对端是 pre（实时）还是 daemon（文件）无感知。文件帧发送必须不丢（阻塞/流控，区别于实时的非阻塞丢弃）；输出 socket 由数据面对端绑定（实时 pre、文件 daemon），实时/文件互斥故不冲突，切换时交接绑定。（`rvc/src/rvc/file_worker.cpp:67-127@d2e9667`、`rvc/transport/unix_dgram_stream.cpp:290-311@857ba46`）
-- 离线推理 v1 整段批处理：C++ 收齐 daemon 喂入的帧、攒成整段跑现有离线流程再回输出帧；质量参数沿用旧实现不动（峰值归一化 0.95、48 Hz 高通、整段 F0、按引擎形状整段一次过或滑窗 + 重叠淡化、RMS 混合、限幅 0.99）。滑窗窗长随生成器帧数 T 按 T/398 缩放（T=398 为 2 s 窗、1 s hop；T=200 为 1 s 窗、0.5 s hop）。内存由 300 s 时长上限兜底。分块流式推迟，见 [FUTURE.md](../FUTURE.md)。（`rvc/src/rvc/inferencer.cpp:24-26,85,234-235,284,330,374,430@e4da493`）
+- 文件模式收齐帧后批处理。输入峰值归一化至 0.95，再做 48 Hz 高通并提取整段基频（F0）。生成器按引擎形状选择整段或分窗重叠淡化。拼接后裁掉填充区，按当前模式处理增益，再重采样与限幅。文件分窗几何见 [SPEC-12](SPEC-12-file-chain-params.md)。分块流式见 [FUTURE.md](../FUTURE.md)。
 - 错误用返回码或状态原因表达；不跨进程抛异常，不传 C++ 容器和指针。
 - 内存所有权明确：消息自带长度，谁分配谁释放，进程间不共享裸指针。
 - 线程模型：Rust 调度独占模式和队列；C++ 进程内单推理线程；控制命令不阻塞音频路径。（模型加载不占控制锁：`rvc/control/stream_session.cpp:152,159@f5889a0`）
@@ -58,30 +58,44 @@
 | --- | --- | --- |
 | 进程启动 | 部署配置 | `device`、`half`、`cache_limit`；模型路径由 `[[models]]` 注册表提供（回退 `models_dir` 扫描）；特征引擎路径可选，缺省自动发现 |
 | `LoadModel` | Rust 控制命令 | `model_id`；C++ 读 `config.json` 并报告 `capabilities` 和模型版本 |
-| `StartStream` | Rust 控制命令 | `kind`、`model_handle`、`pitch_shift`、`index_rate`、`rms_mix_rate`、`protect`、`f0_method`；实时模式另带四个 `[rvc.realtime]` 旋钮（可选，缺省用 JSON 默认）；文件模式另带 `total_frames`、可选 `total_samples`，见下文 |
-| `SetParams` | Rust 控制命令 | `pitch_shift`、`index_rate`、`rms_mix_rate`、`protect`、`f0_method`、可选 `skip_silence`；实时流活动时在下一推理块边界无中断生效 |
+| `StartStream` | Rust 控制命令 | `kind`、`model_handle`、`pitch_shift`、`index_rate`、`rms_mix_rate`、`protect`、`f0_method`、可选 `manual_params`；实时另带四个可选 `[rvc.realtime]` 旋钮；文件另带 `total_frames`、可选 `total_samples` |
+| `SetParams` | Rust 控制命令 | `pitch_shift`、`index_rate`、`rms_mix_rate`、`protect`、`f0_method`、可选 `manual_params` 与 `skip_silence` |
 | C++ 内部 preset | C++ | `StreamingRvc` 的分块、历史、淡化、SOLA 和启动缓冲参数 |
 | Rust / 音频进程 | Rust | 播放侧小缓冲、静音 / 旁路、数据面队列；340 ms 启动缓冲留在 C++，不重复设大缓冲 |
 
 - `kind` 只分 `realtime` 和 `file`。C++ 按模型能力选择实时资产或 quality / full-history preset；缺实时资产时拒绝实时，不静默降级。
 - 文件模式的 `total_frames` 必填，类型为正整数 u32，表示本次输入帧数。C++ 收齐后开始整段推理；取消仍用 `StopStream`。`total_samples` 可选，类型为 u64，表示 16 kHz 输入的有效采样数。显式传入时须在 `1..=total_frames × 320` 内；C++ 在推理前据此裁掉尾帧补零。省略时保留全部帧样本。实时模式忽略这两个字段。
-- `StartStream` 会话参数取自 TOML `[rvc]` 会话默认值；模型切换时先由该模型的预设载入 `[rvc]`（SPEC-11），`StartStream` 仍携带五个会话参数。`config set rvc.<会话参数>` 与 `preset use` 在实时流活动期间对可热更参数下发 `SetParams`（`0x0308`）无中断生效（编排见 SPEC-04）。将来若增加不写 TOML 基线的独立运行时调参命令，其覆盖才记入 daemon 运行时状态文件。两者不混用。
-- `config set rvc.<会话参数>` 的触发、失败恢复与重试见 [SPEC-04](SPEC-04-daemon.md)。
-- [x] `protect`、`rms_mix_rate` 已接入实时链路（见下方「实时变声衔接自然度分步优化」步骤 4）。
+- `manual_params` 在两个请求中只接受布尔值；省略时取 `false`。daemon 校验 TOML，rvc 只从会话请求接收此值。
 - `filter_radius` 在旧 C++ 里只保存、未参与计算，v1 不放进 `StartStream`、不暴露死参数；保留为 FUTURE 提升项，推迟实现 F0 中值滤波，见 [FUTURE.md](../FUTURE.md)。
 - [ ] 若板端实测小缓冲扛不住抖动或时钟漂移，再把大缓冲搬到音频进程，同时把 `startup_delay_out` 设为 0 并重测首帧。条件项，未触发。
+
+## 塑形与备用手动调参
+
+| `manual_params` | 模型有 Sculptor | 两条链路的行为 |
+| --- | --- | --- |
+| `false`（默认） | 是 | 用 L2 因果意图塑形器的融合特征、基频与增益；不移调，不做索引检索、清辅音保护或 RMS 包络跟随 |
+| `false` | 否 | 跑固定中性基线：移调 0、检索比 0、RMS 混合比 1、`protect = 0.33`（未检索，不改变特征） |
+| `true` | 任意 | 旁路塑形器，按会话参数执行手动移调、索引检索、清辅音保护和 RMS 包络跟随 |
+
+- 实时均不插值无声帧；手动实时的 `protect = 0.5` 跳过混合。文件的非塑形路径保留原有线性插值；手动文件对插值后仍无基频的已检索特征执行保护，`protect = 0` 跳过混合。
+- `LoadModel` 加载可选的 `sculptor.onnx` 或 `sculptor.engine` 及 `sculptor.json`。资产与实时前段共享定长帧数；加载失败则拒载，不静默回退。成功后 `capabilities` 含 `sculptor`，表示可用资产，而非开关状态。索引在加载模型时预载。缺少索引可加载，存在但读入失败则拒载。热切进入手动模式时不在推理块线程读盘。
+- 塑形输出按帧拼接对数 F0、清浊音判别值、分贝增益和融合后的 HuBERT 特征。清音帧的 F0 为零，不做无声插值。增益先夹紧到 ±4 dB，再做标准差为 6 帧的高斯平滑。两种模式输出均做 0.99 峰值限幅。
+- 实时意图与未移调 F0 历史沿同一帧轴推进。音高重算重叠帧；意图只计算丢弃 RMVPE 右缘后一块中新进入的帧。跳过静音块时滑动并补零，不推进意图 EMA。手动模式保留历史。
+- 文件按真实音频时间轴计算局部意图；从整段 F0 中取真实帧。填充区不推进指数移动平均（EMA），生成器的填充帧按对应边界延拓。文件不读写实时缓存。文件和实时复用同一 280 帧引擎：首窗保留全部有效输出。后续每窗提交一个 8 帧因果块。续窗首个保留帧可用的感受野为 `front_frames - sculptor_hop_frames + 1`，含当前帧（默认 273 帧）。末窗右侧延拓，只提交有效帧；每窗检查取消。
+- `tools/model/export_sculptor_onnx.py` 只导出融合特征。导出拒绝超过续窗感受野的模型；输出形状、有限值和对拍误差通过后才原子替换资产。`--fused` 仅为旧命令兼容。
+- 文件三条生成器路径均使用同一真实帧轴上的塑形结果。分窗的激励相位从塑形 F0 累计，增益在裁掉填充后应用一次。生成器返回短于其帧数对应的采样数时，本次推理失败。
 
 ## 控制消息
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:88-97@d2e9667`、`rvc/control/stream_session.cpp:115-150@857ba46`、`rvc/main.cpp:100-101@02eaeb7`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:88-97@d2e9667`、`rvc/control/stream_session.cpp:115-150@f5889a0`、`rvc/main.cpp:100-101@02eaeb7`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
-- `StartStream` 携带参数边界表中的会话参数；已有活动流时返回 `Busy`，daemon 须先 `StopStream`。`SetParams` 在实时流活动期间于下一推理块边界无中断生效：未加载模型返回 `NotLoaded`，无活动流返回 `NotReady`，文件流活动返回 `Busy`，参数越界或类型不符返回 `InvalidArgument`（`rvc/control/stream_session.cpp`、`rvc/src/rvc/inferencer.cpp`、`rvc/src/rvc/streaming_pipeline.cpp`）。`StopStream` 停止收新帧，等当前推理块结束后返回：实时约 240 ms，文件停在下一个检查点（整段 F0 前后、Generator 窗/引擎调用前后）；`GetStatus` 只读原子快照，不阻塞推理线程。（`rvc/control/stream_session.cpp:295-303@a34e0a6`、`rvc/src/rvc/audio_worker.cpp:63@938e788`、`rvc/src/rvc/file_worker.cpp:38-46@857ba46`、`inferencer.cpp:219,253,382,698-708`）
+- `StartStream` 携带参数边界表中的会话参数；已有活动流时返回 `Busy`，daemon 须先 `StopStream`。`SetParams` 在实时流活动期间于下一推理块边界无中断生效：未加载模型返回 `NotLoaded`，无活动流返回 `NotReady`，文件流活动返回 `Busy`，参数越界或类型不符返回 `InvalidArgument`（`rvc/control/stream_session.cpp`、`rvc/src/rvc/inferencer.cpp`、`rvc/src/rvc/streaming_pipeline.cpp`）。`StopStream` 停止收新帧，等当前推理块结束后返回：实时约 240 ms，文件停在下一个检查点（整段 F0 前后、Generator 窗/引擎调用前后）；`GetStatus` 只读原子快照，不阻塞推理线程。（`rvc/control/stream_session.cpp:295-303@a34e0a6`、`rvc/src/rvc/audio_worker.cpp:63@938e788`、`rvc/src/rvc/file_worker.cpp:38-46@857ba46`、`rvc/src/rvc/inferencer.cpp`）
 - `ListModels` 返回模型目录清单，每项含 `id`、`exists`（资产齐全可加载）、`loaded`（当前已加载）。只读，不加载模型、不阻塞推理线程；供 CLI `model list`（入队不预检，见 SPEC-10）。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
-- 状态字段：`state`、`model_id`、`model_version`、`capabilities`、`stream_kind`、`frames_in`、`frames_out`、`frames_dropped`、`blocks`、`inference_ms_last` / `avg` / `p95`、`queue_depth`、`last_error`。（`rvc/control/stream_session.cpp:110-133@f5889a0`，共 14 字段）
+- 状态字段：`state`、`model_id`、`model_version`、`capabilities`、`stream_kind`、`manual_params`、`frames_in`、`frames_out`、`frames_dropped`、`blocks`、`inference_ms_last` / `avg` / `p95`、`queue_depth`、`last_error`。`manual_params` 是活动流最后接受的开关值，供 daemon 观察；没有活动流时为 `null`。（`rvc/control/stream_session.cpp`）
 - 文件模式下 `blocks` 按 Generator 窗计数，供 daemon 推导文件转换推理进度（见 SPEC-04）。（`rvc/src/rvc/file_worker.cpp:59,150@c56bb88`）
 - Rust 每秒轮询一次状态；C++ 不向 Rust 实时线程回调。
 - 控制消息由 daemon 发送；音频进程不参与 C++ 控制面。C++ 进程崩溃由 daemon 重启，重启后重发 `Hello` / `LoadModel` / `StartStream`。
@@ -93,7 +107,7 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 - `LoadModel(model_id)` 在注册表中按 id + type=rvc 查找 path，不再拼 `models_dir/model_id`；注册表为空时回退 `models_dir/model_id`。入口不预检目录，路径解析与报错归 ModelManager。（`rvc/control/stream_session.cpp:465-484@0d67491`、`rvc/src/rvc/model_loader.cpp:262-292@5c302cf`）
 - `ListModels` 返回注册表中 type=rvc 的全部条目；注册表为空时回退扫描 `models_dir` 子目录。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
 - 注册表为空时保持旧行为，向后兼容。
-- 特征引擎路径（hubert_path / rmvpe_path / realtime_hubert_path / realtime_rmvpe_path）可选；缺省时从 `models_dir` 按约定文件名自动发现（`hubert_base_dynamic.onnx`、`rmvpe_dynamic.onnx`、`hubert-realtime.onnx`、`rmvpe-realtime.onnx`），找到即用，找不到报错。显式配置优先。（`rvc/config/rvc_config.cpp:77-116@5c302cf`）
+- 特征引擎路径（hubert_path / rmvpe_path / realtime_hubert_path / realtime_rmvpe_path）可选；缺省时从 `models_dir` 按约定文件名自动发现（`hubert_base_dynamic.onnx`、`rmvpe_dynamic.onnx`、`hubert-realtime.onnx`、`rmvpe-realtime.onnx`），找到即用，找不到报错。显式配置优先。见 `rvc/config/rvc_config.cpp` 的 `load_rvc_config`。
 
 ## 实时几何与资产参数
 
@@ -112,9 +126,9 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 - `decoder_out_samples = return_frames × model_frame_out`；`output_hop = W × sr / 16000`（接缝网格周期）
 - `flow_head = skip_head − 24`；`latent_frames = front_frames − flow_head`；`decoder_head = skip_head − flow_head`
 
-16 kHz 侧帧数与 `sr` 无关，输出侧样本数按 `sr` 缩放。48 kHz 当前值：overlap 2880、margin 960、front 280、skip 250、return/decoder 30、hubert 44800、decoder_out 14400、hop 11520、flow_head 226、latent 54、decoder_head 24、每帧 960。40 kHz：overlap 2400、decoder_out 12000、hop 9600、每帧 800。32 kHz：overlap 1920、decoder_out 9600、hop 7680、每帧 640。（代码确认：`rvc/include/rvc/realtime_geometry.hpp:119-201@d8ef383`、`rvc/src/rvc/audio_worker.cpp:64-73@72f2655`、`tools/model/realtime_chain_params.py:50-137@d8ef383`）
+16 kHz 侧帧数与 `sr` 无关，输出侧样本数按 `sr` 缩放。48 kHz 当前值：overlap 2880、margin 960、front 280、skip 250、return/decoder 30、hubert 44800、decoder_out 14400、hop 11520、flow_head 226、latent 54、decoder_head 24、每帧 960。40 kHz：overlap 2400、decoder_out 12000、hop 9600、每帧 800。32 kHz：overlap 1920、decoder_out 9600、hop 7680、每帧 640。（代码确认：`rvc/include/rvc/realtime_geometry.hpp`、`rvc/src/rvc/audio_worker.cpp:64-73@72f2655`、`tools/model/realtime_chain_params.py:50-137@d8ef383`）
 
-RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（代码确认：`rvc/src/rvc/feature_extractor.cpp:342-343@4daf2c3`）。实时块帧数 32 是契约常量（`realtime_geometry.hpp:27`），引擎形状校验与补整都引用它（`feature_extractor.cpp:80-82,525-528`）。逐块帧数由几何推导：`f0_samples = W + 800`，向上补到 `32 × 160` 的倍数再减 160，mel 帧数再向上补 32 倍数（`realtime_geometry.hpp:166-173`）；门控按推导值校验引擎（`feature_extractor.cpp:215-220`）。`emb_channels`/`inter_channels`/`source_dim` 由模型定，门控校验 front emb 一致（`rvc/src/rvc/pipeline.cpp:236-240@72f2655`），不入 JSON 常量。
+RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（代码确认：`rvc/src/rvc/feature_extractor.cpp:342-343@4daf2c3`）。实时块帧数 32 是 `rvc/include/rvc/realtime_geometry.hpp` 的契约常量。逐块帧数由几何推导：`f0_samples = W + 800`，向上补到 `32 × 160` 的倍数再减 160，mel 帧数再向上补 32 倍数。引擎门控和补整见 `rvc/src/rvc/feature_extractor.cpp`。`emb_channels`/`inter_channels`/`source_dim` 由模型定，门控校验 front emb 一致（`rvc/src/rvc/pipeline.cpp:236-240@72f2655`），不入 JSON 常量。
 
 边界：运行时 `crossfade + sola` 恒等于 `overlap_out`（两键锁为定值，见下方旋钮表）；`P`、`W`、`(P + W + margin_16k)` 整除 160；`return ≤ latent`；`decoder == return`；RMVPE 帧数 32 倍数；模型原生采样率须属 {32000, 40000, 48000}（`is_supported_realtime_sample_rate`）。ms 旋钮整除约束：`startup_delay_ms % 20 == 0`（契约帧网格 20 ms）。overlap 锁为定值 60 ms 后天然落在模型帧网格（10 ms）上，入口不再重复校验该整除（不写不会被触发的守卫）；解耦放开范围时须恢复。违反在入口回 InvalidArgument，不到推理层抛异常。
 
@@ -143,24 +157,29 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 ## 改进点
 
+- [x] 校验融合导出后原子发布；约束续窗感受野；实时意图每帧只推进一次；拒绝异常短输出并补边界回归。用例见 `tools/model/test_export_sculptor_onnx.py`、`tests/test_rvc_sculptor.cpp`。
+
+- [x] 文件变声复用定长 L2 塑形器，保持因果网格与实时状态隔离。实时与文件共用备用手动调参开关。本机用例见 `tests/test_rvc_sculptor.cpp` 与 `tests/test_rvc_control.cpp`。
+
 - [x] 数据面 socket 初始化任何失败均释放已取得的描述符；连接失败不留下新输入绑定。 见[本机回归](../../reports/postprocessing-stability-20261124/RESULTS.md)。
 - [x] 正常块、跳静音和失败补零均在发布临界区核对代次。重置后的首个推理窗会清掉旧淡化尾和缓存；回归覆盖成功、短输出、异常和并发跳静音。
 - [x] 文件结果末帧携带有效样本数；daemon 校验回帧的序号、采样率和有效长度，再发布准确采样长度的 WAV。本机协议桩覆盖有信号的非整帧尾样本。
 
 - [ ] 模型主导参数动态化（多模型适配，总方向）：凡由模型决定的参数（采样率、帧率、hop、特征维度、上采样比、合成帧数 T、音高量化）从模型动态读取，据此推导分窗几何、推理模式（整段/动态/分窗）与重采样，不写死常量。实时形状已改为按 JSON 几何常量加模型采样率与 emb 通道推导，门控不再写字面量（`rvc/src/rvc/pipeline.cpp:211-241@72f2655`）；`W`/`P` 仍是单 profile 自由参数，未由模型能力推导。前置的跨模型实测已覆盖 40k/48k 共 10 个模型（文件链路）。
-- [ ] 文件分窗几何动态化：398 只作默认参考；窗长、hop、pad 和超 profile 分块由引擎 min/opt/max、T、采样率与输入时长推导；拟增 `[file].chunk_frames`。验收：10/30/120 s 的 F0、log-mel、内存和延迟，22 s 内整段结果不变。（`rvc/src/rvc/inferencer.cpp:26,262-266,336-346@e4da493`）
+- [ ] 文件分窗几何动态化：398 只作默认参考；窗长、hop、pad 和超 profile 分块由引擎 min/opt/max、T、采样率与输入时长推导；拟增 `[file].chunk_frames`。验收：10/30/120 s 的 F0、log-mel、内存和延迟，22 s 内整段结果不变。见 `rvc/src/rvc/inferencer.cpp` 的 `RVCInferencer::infer`。
 - [ ] 文件链路优先大窗资产：编译时为文件链路提供覆盖目标时长的大窗或动态大 profile；加载器区分实时/文件资产，长文件不默认 T=200。验收：同输入的窗数、F0、log-mel、显存和延迟。
 - [ ] 文件小窗质量方向：必须小窗时，先做互相关/SOLA 对齐，再用等功率淡化；评估真实前后文、跨窗 F0 平滑、窗级增益匹配和噪声/相位连续性。验收看 F0 P90、log-mel、边界阶跃、显存与延迟。
 - [ ] 实时链路单独优化：实时模型可与文件不同，能力区分仅文件/仅实时/两者；按 240 ms 块、overlap 定值 60 ms、340 ms 启动单独调优；40 kHz 见上方实时原生多采样率条。几何与旋钮契约见实时几何与资产参数节。验收：48 kHz 无回归，具备实时资产的新模型起流、延迟 P95 与连续性。
-- [ ] 淡化与 SOLA 真正可调（解耦分析窗与淡化量）：分析窗恒按引擎形状喂帧（16 kHz 侧 280 帧，与采样率无关，`margin_16k` 按最大 overlap 算），实际 `crossfade_ms`/`sola_search_ms` 只用于 overlap-add 与 SOLA 搜索，不再决定分析窗长度（耦合点 `rvc/src/rvc/streaming_pipeline.cpp:40-43@72f2655`，拼接点同文件 `349-360`）。解耦后入口才放开两键范围；现状锁为定值 60 ms，原因见实时几何与资产参数节。现在不做：引擎形状按最大 overlap 固定，解耦要同时改取窗与拼接两处，且淡化量变化的音质与接缝收益须板端声学对拍才有意义，单独开一轮。解除条件：完成解耦，并通过板端 32k/40k/48k 声学对拍与接缝听感验证（按 [RVC-FILE-BENCHMARK](../RVC-FILE-BENCHMARK.md) 四层适配实时），再放开范围校验、恢复 overlap 的 10 ms 整除校验（锁定期间作为不可达守卫已移除），并扫淡化/SOLA 定值。
-- [ ] 板端剩余未验证：延迟 P95/连续性/长跑稳定性、`model use` 与 `SetParams` 在线调参（变调/调检索比/切换 `skip_silence`）期间的接缝声学听感与音质主观评价。阻塞原因：现有套件仅对 Loopback 静音流置 `skip_silence=false` 驱动推理并断言日志计数、块递增、帧守恒与 `last_error=None`，不测延迟 P95 也不做带人声输出的听感评价。解除条件：在 Jetson 上向 Loopback 播放测试人声同时执行在线调参与 `model use`，录制输出音频并按 `reports/` 测量流程做声学波形与主观听感验收。32 kHz 实时冒烟已由上条覆盖。
+- [ ] 淡化与 SOLA 真正可调（解耦分析窗与淡化量）：分析窗恒按引擎形状喂帧（16 kHz 侧 280 帧，与采样率无关，`margin_16k` 按最大 overlap 算），实际 `crossfade_ms`/`sola_search_ms` 只用于 overlap-add 与 SOLA 搜索，不再决定分析窗长度（耦合点 `rvc/src/rvc/streaming_pipeline.cpp:40-43@72f2655`）。解耦后入口才放开两键范围；现状锁为定值 60 ms，原因见实时几何与资产参数节。现在不做：引擎形状按最大 overlap 固定，解耦要同时改取窗与拼接两处，且淡化量变化的音质与接缝收益须板端声学对拍才有意义，单独开一轮。解除条件：完成解耦，并通过板端 32k/40k/48k 声学对拍与接缝听感验证（按 [RVC-FILE-BENCHMARK](../RVC-FILE-BENCHMARK.md) 四层适配实时），再放开范围校验、恢复 overlap 的 10 ms 整除校验（锁定期间作为不可达守卫已移除），并扫淡化/SOLA 定值。
+- [ ] 板端剩余未验证：延迟 P95/连续性/长跑稳定性、`model use` 与 `SetParams` 在线调参（变调/调检索比/切换 `skip_silence`）期间的接缝声学听感与音质主观评价。阻塞原因：现有套件仅对 Loopback 静音流置 `skip_silence=false` 驱动推理并断言日志计数、块递增、帧守恒与 `last_error=None`，不测延迟 P95 也不做带人声输出的听感评价。解除条件：在 Jetson 上向 Loopback 播放测试人声同时执行在线调参与 `model use`，录制输出音频并按 `reports/` 测量流程做声学波形与主观听感验收。32 kHz 实时冒烟已通过；主观听感仍需同样的人声回录。
+- [ ] front/decoder 的 ONNX 实时回退耗时：日常板端使用 TensorRT，没有同设备的 ONNX 测量。解除条件：用同一模型和音频在目标板端对比两个后端的块耗时。
 - 板端已实测（2026-11-18，接入 `SetParams` 后）：`tools/jetson-e2e.sh --unit --smoke --preset --realtime-mm --file` 全部通过（设备端 `cargo test` 30 套 647 项、`ctest` 10/10 全部通过；三进程冒烟与 `--file` 通过；`--preset` 8 场景含实时 `preset use` 通过；`--realtime-mm` 10 场景全过，含新增 `SetParams 在线调参不断流` 场景：6 次调参均落入 `rvc.log`、`StartStream` 计数未增、`frames_in` 与 `blocks` 单调递增、`帧守恒=94`、`last_error=None`）。
 - 本机已实测（2026-11-18，接入 `SetParams` 后）：`tools/ci-local.sh all` 通过（repo、lint、native、rust 等全部本地检查；含 C++ `RVCInferencer`/`RealRVCPipeline`/`StreamSession` 与 Rust `rvc_params`/`preset` 在线调参用例）。
 - [ ] Python 镜像单测接入检查入口：`tools/model/test_realtime_chain_params.py` 覆盖 32k/40k 几何与旋钮边界，但 `tools/ci-local.sh` 与 CTest 都未调用它，目前只能人工运行。解除条件：在检查脚本加一个 Python 单测调用。
 - [ ] 长文件改分块，限制内存。（FUTURE）正文已定推迟（分块流式见 FUTURE），本条同步标推迟。
-- [ ] 离线推理三条路径（动态整段 / 静态整段 / 分窗）各自重复 `apply_rms_mix` → `resample` → `limit_peak`；抽公共收尾，避免改一处漏两处导致不同导出形状听感不一致。（`rvc/src/rvc/inferencer.cpp:280-284,318-322,426-430@ce7e53d`）
-- [ ] 多说话人模型缺 per-job 选说话人：`spk_id` 只从 config 读，202 个说话人只用到 0。需每任务参数（与 SetParams 协同）。（`rvc/src/rvc/inferencer.cpp:800-801@4daf2c3`）
-- [ ] 小项：`infer_window` 无条件复制 feats，protect 关闭时白复制（`rvc/src/rvc/inferencer.cpp:703@cf17bea`）；`apply_rms_mix` 逐样本 `std::pow`，可在 RMS 网格算再插值（`rvc/src/rvc/inferencer.cpp:924-930@f5889a0`）。
+- [x] 离线推理三条路径共用输出增益、重采样和峰值限幅。
+- [ ] 多说话人模型缺 per-job 选说话人：`spk_id` 只从 config 读，202 个说话人只用到 0。需每任务参数（与 SetParams 协同）。（`rvc/src/rvc/inferencer.cpp`）
+- [ ] `apply_rms_mix` 逐样本计算 `std::pow`，可在 RMS 网格计算后插值。
 
 ## 实时变声衔接自然度与延迟分步优化
 
@@ -177,7 +196,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 - [x] **步骤 1：修复静音跳过（`skip_silence`）硬切尾巴与历史音调记忆错位（解决停顿处咔嗒声与再开口怪音）**
   - **问题根因**：
     1. **停顿硬砍尾巴**：当 240 ms 块内无语音活动（VAD=0，如换气或字间停顿）触发 `skip_silence` 时，代码直接把上一个字留下的 50 ms `tail_` 清零丢弃并输出纯 0（`rvc/src/rvc/streaming_pipeline.cpp:258-268@2ac8de0`），波形从有幅值突然阶跃到 0，产生咔嗒声；停顿结束再开口的首块也直接硬起无淡入。
-    2. **历史音调记忆未随静音推进**：模型内部用 `realtime_pitch_cache_`（1024 帧）记住过去 2.5 s 的音高曲线。静音块跳过推理时，没有向该缓存推进这 240 ms（24 帧）的静音零音高（`rvc/src/rvc/inferencer.cpp:697-708@cf17bea`）。导致停顿后再开口时，过去 2.5 s 历史音频已滑过静音区，但配对的历史音高还停留在停顿前的旧字上，音画错位引发字头跑调或突发爆音（实测 `gkw30` 在 `21.46 s` 静音过渡处出现 19 倍跳变峰值）。
+    2. **历史音调记忆未随静音推进**：模型内部用 `realtime_pitch_cache_`保留过去 2.5 s 的音高曲线。修复前，跳过静音块时未向缓存推进这 240 ms（24 帧）的零音高，导致停顿后再开口时，过去 2.5 s 历史音频已滑过静音区，但配对的历史音高还停留在停顿前的旧字上，音画错位引发字头跑调或突发爆音（实测 `gkw30` 在 `21.46 s` 静音过渡处出现 19 倍跳变峰值）。
   - **改动方案**：
     1. 有声→静音跳过时，若 `tail_valid_` 为真，将残留 50 ms `tail_` 按余弦/线性淡出写入本块输出开头，再补零并置 `tail_valid_ = false`；静音→有声恢复的首块（`!tail_valid_`）对开头做短淡入。
     2. 静音跳过块同步通知 `pipeline` 向 `realtime_pitch_cache_` 推进 `hop`（24 帧）无声帧，保持历史音高缓存与输入音频环的时间轴严格对齐。
@@ -200,23 +219,16 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
   - **当前策略**：实时路径保持轻量 `realtime_random_`（基波初相 0）与原 SOLA 归一化相关；后续仅在引入带 SOLA 偏移反馈或独立听感验证的新方案后再重启。
 
 - [x] **步骤 4：实时链路补齐清辅音保护（`protect`）、音量跟随（`rms_mix_rate`）与峰值限幅（解决字头吐字发虚与音量跳变）**
-  - **问题根因**：文件链路在特征检索后按 `pitchf` 对清辅音（s / sh / t / k 等无基频帧）保留 `protect` 比例的原始未检索特征，并在输出后按原声 RMS 包络做 `rms_mix_rate` 音量对齐和 `0.99` 限幅；实时链路 `infer_realtime` 目前完全未执行这两步（`rvc/src/rvc/inferencer.cpp:719-745,837-854@f5889a0`），导致开启 `index_rate` 时字头清辅音被训练集特征覆盖发粘，且字尾呼吸声容易被模型放大。
+  - **问题根因**：文件链路在特征检索后按 `pitchf` 对清辅音（s / sh / t / k 等无基频帧）保留 `protect` 比例的原始未检索特征，并在输出后按原声 RMS 包络做 `rms_mix_rate` 音量对齐和 `0.99` 限幅；实时链路 `infer_realtime` 目前完全未执行这两步，导致开启 `index_rate` 时字头清辅音被训练集特征覆盖发粘，且字尾呼吸声容易被模型放大。
   - **改动方案**：在 `infer_realtime` 中保存尾部检索前特征副本，对 `return_frames`（或送入 `front` 的新块区间）内 `pitchf <= 0` 的帧按 `protect` 混合原始特征；对 `decoder` 输出的 300 ms 音频与对应的 300 ms 输入音频做块级短窗 `rms_mix_rate` 包络对齐与 `0.99` 峰值限幅。
   - **独立验收**：C++ 单测验证实时模式下 `protect` 与 `rms_mix_rate` 改变输出且边界值（`protect=0.5`、`rms_mix_rate=1.0`）符合契约；板端实测单块推理耗时增量 < 2 ms，对比 `logmel_vs_file` / `rms_vs_file` 指标与字头吐字清晰度。
 
 - [x] **步骤 5：实时音高关闭无声插值（恢复声码器清浊音开关与 `protect` 生效，减轻电音感）**
   - **问题根因**：`f0_to_pitch` 将 RMVPE 检出的无基频帧（`f0 <= 0`）全部线性插值覆盖并同时写入 `pitch` 与 `pitchf`，导致声码器 NSF 激励源在清辅音与停顿帧仍持续注入正弦谐波（产生电音），同时 `apply_realtime_protect` 因 `pitchf > 0` 几乎无法在清辅音触发。
-  - **改动方案**：`RVCInferencer::f0_to_pitch` 增加 `interpolate_unvoiced` 开关；实时链路 `infer_realtime` 传入 `false`，保留无基频帧为 `pitch = 1` 且 `pitchf = 0.0f`；离线文件链路 `infer` 保持 `true` 以维持离线对拍口径不变。
+  - **改动方案**：`RVCInferencer::f0_to_pitch` 增加 `interpolate_unvoiced` 开关；实时链路 `infer_realtime` 传入 `false`，保留无基频帧为 `pitch = 1` 且 `pitchf = 0.0f`；非 Sculptor 文件链保留离线对拍的无声插值口径。自动塑形均不插值。
   - **独立验收**：C++ 单测验证 `f0_to_pitch(..., false)` 在混合清浊音序列中保持无声帧 `pitch=1 / pitchf=0`、有声帧正常移调；板端四起点三档对照（`interp` / `pitchf0` / `native`）显示 `native` 静音底噪降 22.5%（`0.0071 → 0.0055`）、人声/背景信噪比升 `+0.95 dB`、停顿跳变降 21%、SOLA 标准差从 `3.62` 降至 `3.39 ms`，实听电音明显减轻。
 
-- [ ] **步骤 6：接入 L2 因果意图塑形器（prosody sculptor，替代索引检索清洗源声道泄漏）**
-  - **背景与依据**：离线归因矩阵（`rvc-reference` 归因实验）已确认仅换 F0/能量不够，源说话人声门/声道色彩经 ContentVec 泄漏把目标声码器拖回源音色。L2 双语因果 Intent-to-Prosody + Feature Adapter（约 4.36 M 参数，静态 `[1,280]` 契约，与实时几何 `front_frames = 280` 一致）在 100 Hz 帧钟输出 `pred_log_f0`、`pred_voiced_logit`、`pred_log_gain_db`、`delta_feats`，其中 `delta_feats` 残差清洗替代 FAISS 索引检索。权重与评估见 `rvc-reference/prosody_sculptor_l2/`（双语 LibriTTS-R + AISHELL-3 训练，EN/ZH 对拍通过）。
-  - **改动方案**：
-    1. 资产约定：模型目录放 `sculptor.onnx`（板端编译为 `sculptor.engine`，`make_engine` 自动优先）+ `sculptor.json`（`gender`/`target_f0`/`target_f0_std`/`softness`）；ONNX 单输出 `[1,280,771]` 帧主序（f0/voiced/gain/适配后特征按通道拼接，适配后特征 = hubert+delta 引擎内融合，`tools/model/export_sculptor_onnx.py --fused`），规避 `IEngine` 单输出接口限制；导出脚本 `tools/model/export_sculptor_onnx.py`。
-    2. 模型加载：`model_loader` 检测到 `sculptor.onnx/.engine` 才加载（可选资产），校验输入形状 `[1,T,768]/[1,T,4]/[1,4]` 并 warmup，T 必须等于 front 帧数；无 sculptor 时行为完全不变。加载成功后 `capabilities` 增加 `sculptor` 位，`GetStatus` / `LoadModel` 响应可查询；目录有资产但加载失败则拒载并在日志记录原因，不静默回退。
-    3. 推理接入：`infer_realtime` 在特征检索/protect 之后、front 之前调用——`delta_feats` 逐帧加到 `resized_feats`；L2 F0（voiced>0 取 `exp(pred_log_f0)`，否则 0）经 `f0_to_pitch(..., interpolate_unvoiced=false)` 替换 `pitch`/`pitchf`；`pred_log_gain_db` 限幅 ±4 dB、高斯 σ=6 平滑后施加于 decoder 输出 return 区间样本。sculptor 激活时跳过索引检索与 protect（由 delta 替代），`pitch_shift` 不生效（L2 自带目标 F0）。
-    4. 意图信号：RVC 源码树 features.py 的 `causal_rms`/EMA 均值方差/粗意图轮廓（80 ms 平滑）/停顿概率单点移植到 `rvc/src/rvc/sculptor.cpp`，跨块 EMA 状态与音高缓存同节奏（fresh_count 帧对齐）推进，断流重置时同步清零。
-  - **独立验收**：C++ 单测（意图信号黄金对拍 fixtures、EMA 状态跨块推进一致性、形状校验拒绝分支、无 sculptor 回归不变）；本机 `host-debug` 构建 + CTest；板端 MozartMryia 隔离部署实测单块耗时增量、流式 E2E 零缺帧与听感对照（frieren/bocchi）。
+- [x] **步骤 6：接入 L2 因果意图塑形器**。资产、模式与帧轴见「塑形与备用手动调参」。导出与对拍见 `tools/model/export_sculptor_onnx.py`。板端整体收口见步骤 O4。
 
 ---
 
@@ -252,11 +264,11 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 - [x] **O3-a0（同精度提速）：共享前端与 frieren front/decoder 的 FP16 补齐**
   - 11-25 重编只覆盖 bocchi 四引擎，qiqi 共享 hubert/rmvpe 与 frieren front/decoder 仍为 FP32。用 `build_realtime_engines.py --fp16` 重编并换装后，板端单块（frieren + sculptr，定频、canonical 停机）从 `70 ms` 降至 **`26.7 ms`**（f0+hubert 并行窗 `13.5`，sculptr+装配 `2.5`，front+decoder `10.6`），GPU 占空比 `11%`；golden 门 `logmel_mae EN 4.98（+0.2）/ ZH 5.09（-0.2）`，其余指标不变，通过。旧 FP32 引擎备份于设备 `/tmp/engine-backup-fp32/`。
 - [x] **O3-a（同精度提速）：sculptr 融合适配特征 + `startup_delay` 回调红利**
-  - 导出工具新增 `--fused`：通道 3.. 直接输出适配后特征（hubert+delta 引擎内相加），ORT 对拍 `3.34e-06`；C++ 契约同步更新（`tools/model/export_sculptor_onnx.py`、`apply_realtime_sculptor`）。融合引擎 TRT 实测 `1.35 ms`，单块总耗时保持 `26.7 ms`（加法本就亚毫秒，收益在契约简化与后续直连可能）。
+  - 导出工具新增 `--fused`：通道 3.. 直接输出适配后特征（hubert+delta 引擎内相加），ORT 对拍 `3.34e-06`；C++ 契约同步更新（`tools/model/export_sculptor_onnx.py`、`rvc/src/rvc/inferencer.cpp`）。融合引擎 TRT 实测 `1.35 ms`，单块总耗时保持 `26.7 ms`（加法本就亚毫秒，收益在契约简化与后续直连可能）。
   - golden 门：EN `logmel_mae 4.81`（优于非融合）、ZH `5.13`，其余指标不变，通过。
   - `startup_delay_ms` 扫描（静音流零缺帧）：300/280/260 均通过；脉冲回录实测净滞后 **`280 → 350 ms`**（对照 320 → `400 ms`），较旧口径净减约 `50 ms`。
 - [x] **O3-b：HuBERT 增量缓存——判定不可行，移入 FUTURE**
   - 导出图盘点：hubert-realtime 含全序列位置卷积（k=128 s=1 group=16）与全局注意力（MatMul/Softmax），感受野 `41039/44800` 样本盖满整窗，每帧输出依赖全部输入；逐块增量缓存不可行。流式注意力变体（分块 KV 或限看历史）需重导出并重过 golden 门，移入 [FUTURE](../FUTURE.md)。f0 窗内 HuBERT 的并行墙钟收益维持现状（并行窗 `13.5 ms`，GPU 占空比 `11%`）。
 - [x] **O3-c：意图缓存与中间缓冲复用等微优化**
   - 已随 O3-a 契约简化落地（适配后特征直接拷贝替代逐帧加法）；意图信号计算与缓存推进经黄金夹具与板端单测验证无新增开销项，其余候选微优化在 `26.7 ms` 占空比 `11%` 下无收益，不再单列。
-- [ ] **O4（板端实测收口）**：净延迟物理回录、60 s 长跑零欠载零缺帧、听感对照，报告入库；达标后将 sculptr 三件套扩展到正式模型目录。
+- [ ] **O4（板端实测收口）**：本机回归以模拟引擎覆盖这轮改动，不能测真实 TensorRT 性能与听感。解除条件：在 Jetson 用正式资产做净延迟物理回录、60 s 零欠载零缺帧长跑与听感对照。达标后记录报告并向正式模型扩展 Sculptor 资产。

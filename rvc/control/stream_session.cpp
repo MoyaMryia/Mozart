@@ -58,7 +58,7 @@ nlohmann::json string_or_null(const std::string& value) {
     return value;
 }
 
-// StartStream 与 SetParams 共用的五参数解析与范围校验（单一入口校验，不重复）。
+// StartStream 与 SetParams 共用会话参数解析与范围校验。
 bool parse_rvc_parameters(const nlohmann::json& body, RvcParameters& parameters,
                           std::string& reason) {
     const char* missing = nullptr;
@@ -87,6 +87,13 @@ bool parse_rvc_parameters(const nlohmann::json& body, RvcParameters& parameters,
     parameters.index_rate = body.at("index_rate").get<double>();
     parameters.rms_mix_rate = body.at("rms_mix_rate").get<double>();
     parameters.protect = body.at("protect").get<double>();
+    if (const auto manual = body.find("manual_params"); manual != body.end()) {
+        if (!manual->is_boolean()) {
+            reason = "manual_params must be a boolean";
+            return false;
+        }
+        parameters.manual_params = manual->get<bool>();
+    }
     if (const char* bad = invalid_rvc_parameter(parameters)) {
         reason = std::string("parameter out of range: ") + bad;
         return false;
@@ -167,6 +174,7 @@ std::vector<uint8_t> StreamSession::handle(const CtlMessage& message) {
             data["model_version"] = string_or_null(model_version_);
             data["capabilities"] = capabilities_;
             data["stream_kind"] = string_or_null(stream_kind_);
+            data["manual_params"] = worker_ ? nlohmann::json(manual_params_) : nullptr;
             const WorkerStats stats = current_stats_locked();
             data["frames_in"] = stats.frames_in;
             data["frames_out"] = stats.frames_out;
@@ -374,10 +382,11 @@ std::vector<uint8_t> StreamSession::handle_start_stream(
     }
     worker_ = std::move(worker);
     stream_kind_ = kind;
+    manual_params_ = parameters.manual_params;
     has_final_stats_ = false;
     last_error_.clear();
-    spdlog::info("StartStream kind={} model={} handle={}", kind, model_id_,
-                 model_handle_);
+    spdlog::info("StartStream kind={} model={} handle={} manual_params={}", kind,
+                 model_id_, model_handle_, parameters.manual_params);
     return ok_body({{"stream_kind", kind}});
 }
 
@@ -411,12 +420,13 @@ std::vector<uint8_t> StreamSession::handle_set_params(
         if (skip_silence.has_value()) {
             worker_->set_skip_silence(*skip_silence);
         }
+        manual_params_ = parameters.manual_params;
         active_model_id = model_id_;
     }
     spdlog::info(
-        "SetParams model={} pitch_shift={} index_rate={} rms_mix_rate={} protect={} f0_method={}",
+        "SetParams model={} pitch_shift={} index_rate={} rms_mix_rate={} protect={} f0_method={} manual_params={}",
         active_model_id, parameters.pitch_shift, parameters.index_rate,
-        parameters.rms_mix_rate, parameters.protect, parameters.f0_method);
+        parameters.rms_mix_rate, parameters.protect, parameters.f0_method, parameters.manual_params);
     return ok_body(nlohmann::json::object());
 }
 
@@ -633,7 +643,7 @@ std::vector<std::string> InferenceBackend::capabilities() const {
     std::vector<std::string> result;
     if (supports_realtime()) result.push_back("realtime");
     if (supports_file()) result.push_back("file");
-    // L2 意图塑形器状态（SPEC-03 步骤 6）：激活后索引检索与 protect 被替代，
+    // 广播资产能力；是否使用塑形器由会话参数决定。
     // 状态接口需可查询，供控制台与验收对比无塑形链路。
     const auto model = models_->current_model();
     if (model && model->loaded() && model->has_sculptor()) {

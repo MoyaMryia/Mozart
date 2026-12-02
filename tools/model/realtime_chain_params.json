@@ -7,6 +7,7 @@
     "feature_frame_rate": 100,
     "hubert_frame_rate": 50,
     "feature_duplication": 2,
+    "sculptor_hop_frames": 8,
     "rmvpe_mel_bands": 128,
     "rmvpe_n_fft": 1024,
     "rmvpe_hop": 160,

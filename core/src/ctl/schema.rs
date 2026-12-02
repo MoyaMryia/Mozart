@@ -352,6 +352,8 @@ pub struct RvcStatus {
     pub model_version: Option<String>,
     pub capabilities: Vec<String>,
     pub stream_kind: Option<String>,
+    /// Last accepted mode for the active RVC stream, not the daemon configuration.
+    pub manual_params: Option<bool>,
     pub frames_in: u64,
     pub frames_out: u64,
     pub frames_dropped: u64,
@@ -418,6 +420,9 @@ pub struct Status {
     /// RVC 会话参数当前生效值（SPEC-04）。旧快照缺此字段按 None 还原。
     #[serde(default)]
     pub rvc_params: Option<RvcParams>,
+    /// 备用手动调参开关，不属于模型预设。
+    #[serde(default)]
+    pub rvc_manual_params: bool,
     #[serde(default)]
     pub asr: Option<AsrStatus>,
     #[serde(default)]

@@ -113,7 +113,7 @@ MOZART_JETSON=<SSH目标> uv run tools/jetson-audio.py
 | --- | --- |
 | `repo` | 仓库卫生：忽略规则一致、单文件不超过 5 MiB |
 | `lint` | 文档行尾空白、报告“适用范围”一节 |
-| `native` | `host-debug` 预设构建 + CTest |
+| `native` | Python 模型契约与资产发布单测（需 NumPy），再运行 `host-debug` 构建与 CTest |
 | `rust` | `cargo check` + `cargo test`（全 workspace） |
 | `adapter` | 构建 daemon、ctl 和 core 示例，检查并测试适配器 |
 | `web` | 前端测试与构建；`web/` 未建时跳过 |

@@ -268,6 +268,7 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
             // 当前生效配置里的会话参数：config set 失败回退后仍显示旧值。
             let effective = ctx.config.snapshot();
             let rvc = &effective.rvc;
+            status.rvc_manual_params = rvc.manual_params;
             status.rvc_params = Some(RvcParams {
                 pitch_shift: rvc.pitch_shift,
                 index_rate: rvc.index_rate,

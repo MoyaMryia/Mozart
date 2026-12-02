@@ -120,7 +120,9 @@ mozart-ctl restart <pre|enhance|rvc|asr|tts|bridge|llama|web>  # 重启单个服
 
 `config set` 支持设备键、daemon/file 运行时键、RVC 会话参数与 `[rvc.realtime]` 旋钮；完整键表见 [config.md](config.md)。
 实时旋钮中只有启动缓冲 `startup_delay_ms` 与静音跳过 `skip_silence` 可调。淡化与 SOLA 搜索是定值（合计 60 ms），写入其他值会被拒绝。
-RVC 会话参数按模型保存：换模型时载入该模型的 `presets/default.toml`；调参后用 `preset save` 写回。文件链在 GPU 交接后取参数快照，任务开始后的改动留给下一任务。
+变声默认使用自动塑形或中性基线。需要手动调参时，在网页展开「手动调参（备用）」，或执行 `mozart-ctl config set rvc.manual_params true`。用 `false` 切回自动模式。
+
+手动参数按模型保存：换模型时载入该模型的 `presets/default.toml`；调参后用 `preset save` 写回。文件链在 GPU 交接后取参数快照，任务开始后的改动留给下一任务。
 
 日志：`<run_dir>/logs/<进程名>.log`，运行目录由配置给出，目录规范见 [SETUP.md](SETUP.md)。
 

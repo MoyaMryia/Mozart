@@ -26,6 +26,7 @@ struct RvcStartupConfig {
     std::filesystem::path models_dir;
     std::string device = "cuda";
     bool half = false;
+    // TOML 基线；会话仍以 daemon 显式传入的参数为准。
     size_t cache_limit = 2;
     // 特征引擎路径；空时从 models_dir 按约定文件名自动发现。
     std::filesystem::path hubert_path;

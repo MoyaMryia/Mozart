@@ -365,8 +365,11 @@ fn save_use_list_track_live_values_without_writing_config() {
 fn preset_use_applies_via_set_params_without_restarting_realtime_stream() {
     let h = Harness::new("realtime", &["model-a"], "model-a");
     h.set_route_rvc();
+    expect_ok(h.config_set("rvc.manual_params", "true"));
     expect_ok(h.config_set("rvc.pitch_shift", "3"));
     apply_data(h.preset_save());
+    assert!(h.status().rvc_manual_params);
+    assert!(!list_data(h.preset_list()).dirty);
     expect_ok(h.config_set("rvc.pitch_shift", "5"));
     h.wait_streaming();
     h.clear_log();
@@ -382,6 +385,8 @@ fn preset_use_applies_via_set_params_without_restarting_realtime_stream() {
     let calls = h.set_params_calls();
     assert_eq!(calls.len(), 1, "preset use 应下发一次 SetParams：{calls:?}");
     assert_eq!(calls[0]["pitch_shift"], 3, "SetParams 应带预设值：{calls:?}");
+    assert_eq!(calls[0]["manual_params"], true);
+    assert!(h.status().rvc_manual_params);
     assert_eq!(h.rvc_params().pitch_shift, 3);
     h.wait_streaming();
 }
@@ -811,6 +816,12 @@ fn model_use_restore_failure_records_queryable_degraded() {
 fn model_use_success_commits_baseline_and_starts_one_stream() {
     let h = Harness::new("use-success", &["model-a", "model-b"], "model-a");
     h.load_a_with_pitch3();
+    expect_ok(h.config_set("rvc.manual_params", "true"));
+    assert!(h.status().rvc_manual_params);
+    // A pending baseline distinct from the live value must not be imported by model use.
+    let baseline = h.config_text();
+    assert!(baseline.contains("manual_params = true"));
+    std::fs::write(h.daemon.dir.join("config.toml"), baseline.replace("manual_params = true", "manual_params = false")).unwrap();
     h.write_preset("model-b", 7);
     h.clear_log();
 
@@ -834,6 +845,7 @@ fn model_use_success_commits_baseline_and_starts_one_stream() {
         .collect();
     assert_eq!(starts.len(), 1, "成功路径只起一次流：{commands:?}");
     assert_eq!(starts[0]["pitch_shift"], 7, "起流应带目标预设参数");
+    assert_eq!(starts[0]["manual_params"], true, "起流仍用开关的生效值");
     assert!(stop < load, "必须先停流再加载：{commands:?}");
     assert_eq!(
         h.rvc_count(ctl::RVC_STOP_STREAM),
@@ -849,6 +861,8 @@ fn model_use_success_commits_baseline_and_starts_one_stream() {
     h.wait_streaming();
     assert_eq!(h.rvc_params().pitch_shift, 7);
     let config = h.config_text();
+    assert!(h.status().rvc_manual_params);
+    assert!(config.contains("manual_params = false"), "预设提交不能改写开关基线：{config}");
     assert!(
         config.contains("pitch_shift = 7"),
         "五键基线应已写：{config}"

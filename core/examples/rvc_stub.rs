@@ -74,6 +74,7 @@ struct State {
     model: Option<String>,
     streaming: bool,
     kind: Option<String>,
+    manual_params: bool,
     batch: Option<Batch>,
     input_socket: PathBuf,
     output_socket: PathBuf,
@@ -148,6 +149,7 @@ fn main() {
         model: preload,
         streaming: false,
         kind: None,
+        manual_params: false,
         batch: None,
         input_socket: config.rvc_input_socket(),
         output_socket: config.rvc_output_socket(),
@@ -163,7 +165,21 @@ fn main() {
         starts: 0,
     };
     let stop_fault = std::env::var_os("MOZART_RVC_STUB_STOP_FAULT_FILE").map(PathBuf::from);
+    let lose_set_params = std::env::var_os("MOZART_RVC_STUB_LOSE_SET_PARAMS_FILE").map(PathBuf::from);
+    let lose_start_stream = std::env::var_os("MOZART_RVC_STUB_LOSE_START_STREAM_FILE").map(PathBuf::from);
     serve_optional_reply(args, move |msg| {
+        if msg.header.type_ == ctl::RVC_SET_PARAMS
+            && lose_set_params.as_ref().is_some_and(|path| path.exists())
+        {
+            handle(msg, &mut state);
+            return None;
+        }
+        if msg.header.type_ == ctl::RVC_START_STREAM && !state.streaming
+            && lose_start_stream.as_ref().is_some_and(|path| path.exists())
+        {
+            let reply = handle(msg, &mut state);
+            return (!state.streaming).then_some(reply);
+        }
         if msg.header.type_ == ctl::RVC_STOP_STREAM {
             if let Some(path) = &stop_fault {
                 match std::fs::read_to_string(path) {
@@ -229,6 +245,10 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
             if state.streaming {
                 return fail(ctl::CODE_BUSY, "stream already active");
             }
+            let manual = match manual_params(&body) {
+                Ok(manual) => manual,
+                Err(reply) => return reply,
+            };
             state.starts += 1;
             let pitch = body
                 .get("pitch_shift")
@@ -270,6 +290,8 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
             }
             state.streaming = true;
             state.kind = Some(kind.to_string());
+            state.manual_params = manual;
+            eprintln!("StartStream kind={kind} manual_params={manual}");
             ok(json!({"stream_kind": kind}))
         }
         ctl::RVC_STOP_STREAM | ctl::RVC_RESET_STREAM => {
@@ -315,6 +337,7 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                 "model_version": state.model.as_ref().map(|_| "stub"),
                 "capabilities": ["realtime", "file"],
                 "stream_kind": state.kind.as_ref(),
+                "manual_params": state.streaming.then_some(state.manual_params),
                 "frames_in": count(|c| &c.frames_in),
                 "frames_out": count(|c| &c.frames_out),
                 "frames_dropped": 0,
@@ -342,8 +365,8 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
             ok(json!({"models": models}))
         }
         ctl::RVC_SET_PARAMS => {
-            let pitch = match validate_rvc_params(&body) {
-                Ok(pitch) => pitch,
+            let (pitch, manual) = match validate_rvc_params(&body) {
+                Ok(params) => params,
                 Err(reply) => return reply,
             };
             if state.model.is_none() {
@@ -365,14 +388,25 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                     "stub rejects SetParams (test knob)",
                 );
             }
+            state.manual_params = manual;
+            eprintln!("SetParams manual_params={manual}");
             ok(json!({}))
         }
         _ => unreachable!("expect_known covers all commands"),
     }
 }
 
-/// SetParams 五参数与 skip_silence 校验（与 C++ StreamSession::handle_set_params 同口径）。
-fn validate_rvc_params(body: &Value) -> Result<i32, Vec<u8>> {
+fn manual_params(body: &Value) -> Result<bool, Vec<u8>> {
+    body.get("manual_params").map_or(Ok(false), |value| {
+        value.as_bool().ok_or_else(|| {
+            fail(ctl::CODE_INVALID_ARGUMENT, "manual_params must be a boolean")
+        })
+    })
+}
+
+/// SetParams 会话参数与 skip_silence 校验（与 C++ StreamSession 同口径）。
+fn validate_rvc_params(body: &Value) -> Result<(i32, bool), Vec<u8>> {
+    let manual = manual_params(body)?;
     let invalid = |reason: &str| Err(fail(ctl::CODE_INVALID_ARGUMENT, reason));
     let Some(pitch_shift) = body.get("pitch_shift").and_then(Value::as_i64) else {
         return invalid("missing or malformed field: pitch_shift");
@@ -409,7 +443,7 @@ fn validate_rvc_params(body: &Value) -> Result<i32, Vec<u8>> {
     if !protect.is_finite() || !(0.0..=0.5).contains(&protect) {
         return invalid("parameter out of range: protect");
     }
-    Ok(pitch_shift as i32)
+    Ok((pitch_shift as i32, manual))
 }
 
 /// kind=file 入口校验一次（同 C++ StreamSession）：total_frames 正整数（u32）；

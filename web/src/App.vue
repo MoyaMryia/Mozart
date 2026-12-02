@@ -41,7 +41,7 @@ const ERROR_GROUPS = {
 const ui = useConsole();
 const { status, health, ready, adapterOnline, busy, writing, reloading, notice, errors, models, preset, devices, jobs, paused,
   records, subtitleState, subtitleError, subtitleStorageError, statusStreamState, statusStreamError, downloadSupported,
-  uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns } = ui;
+  uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending } = ui;
 const selectedModel = ref('');
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
 watch([activeModelId, models], ([next, list], old) => {
@@ -310,7 +310,9 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
         <button class="btn btn-accent btn-sm w-full mt-3 md:mt-2.5 min-h-[46px] md:min-h-0 text-sm md:text-[11px]" :disabled="busy.model || systemBlocked || !selectedModel || !modelsFresh || !models.some(item => item.id === selectedModel && item.exists)" @click="ui.perform('model', () => client.useModel(selectedModel), { context: '切换模型' })">使用模型</button>
         <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :enabled="ui.canAcknowledge('params')" :busy="busy.params" @acknowledge="ui.acknowledge('params')" />
         <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length" :error="errors.params"
+          :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
           :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || !!unknowns.system.length || !!unknowns.params.length"
+          @toggle-manual="ui.setManualParams"
           @set="ui.setParam"
           @save="ui.perform('model', client.savePreset, { context: '保存预设' })"
           @restore="ui.perform('model', client.usePreset, { context: '使用预设' })"

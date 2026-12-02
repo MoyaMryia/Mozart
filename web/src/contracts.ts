@@ -106,8 +106,10 @@ export const statusSchema = z.object({
     state: z.string(), model_id: z.string().nullable(), frames_in: z.number(), frames_out: z.number(),
     frames_dropped: z.number(), inference_ms_avg: z.number().nullable(), inference_ms_p95: z.number().nullable(),
     last_error: z.string().nullable(),
+    capabilities: z.array(z.string()).optional(),
   }).passthrough().nullable(),
   rvc_params: paramsSchema.nullable().optional(),
+  rvc_manual_params: z.boolean().default(false),
   bridge: z.object({
     translate_enabled: z.boolean(), speech_enabled: z.boolean(), llama_connected: z.boolean(),
     tts_connected: z.boolean(), translated: z.number(), translate_failed: z.number(),

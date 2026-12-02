@@ -13,15 +13,21 @@
 #include <algorithm>
 #include <limits>
 #include <random>
+#include <span>
 
 namespace rvc {
 
 namespace {
 
-constexpr size_t kHop16k = 160;
-// F0 帧率 100 Hz，每帧 0.01 s；F0(Hz)×此值 = 每帧周期数。
-constexpr double kF0FrameSeconds = 0.01;
+constexpr size_t kHop16k = kRealtimeFeatureHop;
+constexpr double kF0FrameSeconds = 1.0 / kRealtimeFeatureFrameRate;
+constexpr float kF0Min = 50.0f;
+constexpr float kF0Max = 1100.0f;
 constexpr size_t kPad16k = 16000;
+constexpr size_t kPadFrames = kPad16k / kHop16k;
+constexpr float kOutputPeak = 0.99f;
+constexpr size_t kRmvpeRightEdgeFrames = 1;
+constexpr size_t kRmvpeTrimmedFrames = 3 + kRmvpeRightEdgeFrames;
 constexpr size_t kGeneratorFrames = 200;
 // 内层 pad 的缩放基准：流式契约生成器 T=398（pad 1 s）。
 // 主窗不按比例缩放，由 HuBERT 帧数反推，见 offline_window_geometry。
@@ -29,8 +35,8 @@ constexpr size_t kWindowReferenceFrames = 398;
 // HuBERT 卷积栈：hop 320 样本、感受野 400 样本，对 L 样本输出
 // floor((L-400)/320)+1 帧。feature_extractor.cpp 实时引擎校验常量
 // 44800→139 帧可验证此公式。
-constexpr size_t kHubertHop16k = 320;
-constexpr size_t kHubertReceptive16k = 400;
+constexpr size_t kHubertHop16k = kRealtimeHubertHop;
+constexpr size_t kHubertReceptive16k = kRealtimeHubertReceptive;
 // 短交叉淡化：不再固定 50% 重叠，避免把两套噪声/相位混满整段。
 constexpr size_t kCrossfade16k = 3200;
 constexpr float kPi = 3.14159265358979323846f;
@@ -235,6 +241,151 @@ void limit_peak(std::vector<float>& audio, float ceiling) {
     }
 }
 
+// 50 Hz HuBERT 帧 t 对应生成器帧 2t 和 2t+1；右缘不足时重复末帧。
+std::vector<float> upsample_features(
+    const std::vector<float>& source, size_t frames, size_t emb_dim, size_t start = 0
+) {
+    const size_t last = source.size() / emb_dim - 1;
+    std::vector<float> out(frames * emb_dim);
+    for (size_t t = 0; t < frames; ++t) {
+        const size_t src = std::min((start + t) / kHubertFeatureDuplication, last);
+        std::copy_n(source.data() + src * emb_dim, emb_dim, out.data() + t * emb_dim);
+    }
+    return out;
+}
+
+size_t edge_frame(int64_t t, size_t frames) {
+    return static_cast<size_t>(std::clamp(t, int64_t{0}, static_cast<int64_t>(frames - 1)));
+}
+
+template <typename T>
+std::vector<T> slice_with_edge_extend(const std::vector<T>& source, int64_t start, size_t count) {
+    std::vector<T> out(count);
+    for (size_t t = 0; t < count; ++t) out[t] = source[edge_frame(start + int64_t(t), source.size())];
+    return out;
+}
+
+using IntentFrame = std::array<float, 4>;
+
+class SculptorWindow {
+public:
+    SculptorWindow(RVCModel& model, size_t frames)
+        : engine_(model.realtime_sculptor_engine()), frames_(frames),
+          emb_dim_(model.config().emb_channels) {
+        const auto cond = model.sculptor_params().cond_vector();
+        inputs_ = {
+            {"hubert_upsampled", {1, int64_t(frames_), int64_t(emb_dim_)},
+                OnnxInput::Type::Float, std::vector<float>(frames_ * emb_dim_), {}},
+            {"intent_signals", {1, int64_t(frames_), 4}, OnnxInput::Type::Float,
+                std::vector<float>(frames_ * 4), {}},
+            {"cond", {1, 4}, OnnxInput::Type::Float, {cond.begin(), cond.end()}, {}},
+        };
+    }
+
+    void set_frame(size_t t, const float* features, const IntentFrame& intent) {
+        std::copy_n(features, emb_dim_, inputs_[0].floats.data() + t * emb_dim_);
+        std::copy(intent.begin(), intent.end(), inputs_[1].floats.data() + t * intent.size());
+    }
+
+    // 保留引擎输入的原始上下文，而非已经适配过的特征。
+    void advance(size_t step) {
+        for (auto& input : std::span(inputs_).first(2)) {
+            const size_t stride = static_cast<size_t>(input.shape.back());
+            std::move(input.floats.begin() + step * stride,
+                      input.floats.end(), input.floats.begin());
+        }
+    }
+
+    void run(size_t first, std::span<float> features,
+             std::span<float> f0, std::span<float> gain_db) {
+        const auto out = engine_.run(inputs_, {"outputs"});
+        // 融合输出依次为 log_f0、voiced_logit、gain_db、适配后特征。
+        const size_t channels = 3 + emb_dim_;
+        if (out.size() != frames_ * channels) {
+            throw std::runtime_error("Sculptor engine output shape is invalid");
+        }
+        for (size_t t = 0; t < f0.size(); ++t) {
+            const float* row = out.data() + (first + t) * channels;
+            f0[t] = row[1] > 0.0f ? std::clamp(std::exp(row[0]), kF0Min, kF0Max) : 0.0f;
+            gain_db[t] = std::clamp(row[2], -4.0f, 4.0f);
+            std::copy_n(row + 3, emb_dim_, features.data() + t * emb_dim_);
+        }
+    }
+
+private:
+    IEngine& engine_;
+    size_t frames_;
+    size_t emb_dim_;
+    std::vector<OnnxInput> inputs_;
+};
+
+std::vector<float> smooth_sculptor_gain(std::span<const float> gain_db) {
+    constexpr float sigma = 6.0f;
+    constexpr int radius = static_cast<int>(sigma * 3.0f);
+    static const auto kernel = [] {
+        std::array<float, 2 * radius + 1> weights{};
+        float norm = 0.0f;
+        for (int k = -radius; k <= radius; ++k) {
+            auto& w = weights[k + radius];
+            w = std::exp(-0.5f * static_cast<float>(k * k) / (sigma * sigma));
+            norm += w;
+        }
+        for (auto& w : weights) w /= norm;
+        return weights;
+    }();
+    std::vector<float> result(gain_db.size());
+    for (size_t t = 0; t < result.size(); ++t) {
+        for (int k = -radius; k <= radius; ++k) {
+            result[t] += kernel[k + radius] * gain_db[edge_frame(int64_t(t) + k, gain_db.size())];
+        }
+    }
+    return result;
+}
+
+void apply_sculptor_gain(std::vector<float>& output, std::span<const float> gain_db,
+                         uint32_t sample_rate) {
+    const size_t samples_per_frame = sample_rate / kRealtimeFeatureFrameRate;
+    for (size_t s = 0; s < output.size(); ++s) {
+        const size_t lo = std::min(s / samples_per_frame, gain_db.size() - 1);
+        const size_t hi = std::min(lo + 1, gain_db.size() - 1);
+        const float frac = static_cast<float>(s % samples_per_frame) / samples_per_frame;
+        const float db = gain_db[lo] * (1.0f - frac) + gain_db[hi] * frac;
+        output[s] *= std::pow(10.0f, db / 20.0f);
+    }
+}
+
+void apply_offline_sculptor(RVCModel& model, std::vector<float>& features,
+                            std::span<const IntentFrame> intent,
+                            std::span<float> f0, std::span<float> gain_db,
+                            const std::atomic<bool>* cancelled) {
+    // 每次提交一个 80 ms 因果块，保留定长引擎所允许的最长历史。
+    // 末窗越界只延拓最后一个真实帧。
+    constexpr size_t kStep = kSculptorHopFrames;
+    const size_t window = derive_realtime_geometry().front_frames;
+    const size_t context = window - kStep;
+    const size_t frames = intent.size();
+    const size_t emb_dim = model.config().emb_channels;
+    SculptorWindow sculptor(model, window);
+    size_t pos = 0;
+    size_t keep = 0;
+    while (pos < frames) {
+        check_cancelled(cancelled);
+        for (size_t t = keep; t < window; ++t) {
+            const size_t frame = std::min(pos + t - keep, frames - 1);
+            sculptor.set_frame(t, features.data() + frame * emb_dim, intent[frame]);
+        }
+        const size_t count = std::min(window - keep, frames - pos);
+        sculptor.run(keep, std::span(features).subspan(pos * emb_dim, count * emb_dim),
+                     f0.subspan(pos, count), gain_db.subspan(pos, count));
+        pos += count;
+        if (pos < frames) {
+            sculptor.advance(kStep);
+            keep = context;
+        }
+    }
+    check_cancelled(cancelled);
+}
+
 } // namespace
 
 OfflineWindowGeometry offline_window_geometry(
@@ -280,13 +431,15 @@ RVCInferencer::RVCInferencer(
     float index_rate,
     float rms_mix_rate,
     float protect,
-    int index_nprobe
+    int index_nprobe,
+    bool manual_params
 )
     : model_(model)
     , feature_extractor_(feature_extractor)
     , input_sample_rate_(input_sample_rate)
     , output_sample_rate_(output_sample_rate)
-    , params_{std::move(f0_method), pitch_shift, index_rate, rms_mix_rate, protect, index_nprobe}
+    , params_{std::move(f0_method), pitch_shift, index_rate, rms_mix_rate,
+              protect, index_nprobe, manual_params}
 {
     reset_realtime();
 }
@@ -297,11 +450,13 @@ void RVCInferencer::set_parameters(
     float index_rate,
     float rms_mix_rate,
     float protect,
-    int index_nprobe
+    int index_nprobe,
+    bool manual_params
 ) {
     std::lock_guard<std::mutex> lock(params_mutex_);
     params_ = SessionParams{
-        std::move(f0_method), pitch_shift, index_rate, rms_mix_rate, protect, index_nprobe
+        std::move(f0_method), pitch_shift, index_rate, rms_mix_rate,
+        protect, index_nprobe, manual_params
     };
 }
 
@@ -358,10 +513,8 @@ std::pair<std::vector<int64_t>, std::vector<float>> RVCInferencer::f0_to_pitch(
     std::vector<int64_t> pitch(frames, 1);
     std::vector<float> pitchf(frames, 0.0f);
     const float shift = std::pow(2.0f, static_cast<float>(pitch_shift) / 12.0f);
-    constexpr float f0_min = 50.0f;
-    constexpr float f0_max = 1100.0f;
-    const float mel_min = 1127.0f * std::log1p(f0_min / 700.0f);
-    const float mel_max = 1127.0f * std::log1p(f0_max / 700.0f);
+    const float mel_min = 1127.0f * std::log1p(kF0Min / 700.0f);
+    const float mel_max = 1127.0f * std::log1p(kF0Max / 700.0f);
     for (size_t t = 0; t < frames; ++t) {
         pitchf[t] = raw[t] > 0.0f ? raw[t] * shift : 0.0f;
         if (pitchf[t] > 0.0f) {
@@ -384,16 +537,13 @@ void RVCInferencer::apply_realtime_protect(
     size_t emb_dim,
     float protect
 ) {
-    if (protect >= 0.5f || unindexed_tail.empty() || feature_frames == 0 || emb_dim == 0) {
+    if (unindexed_tail.empty()) {
         return;
     }
-    const size_t total_frames = std::min(resized_feats.size() / emb_dim, pitchf.size());
-    for (size_t target = skip_head_frames; target < total_frames; ++target) {
+    for (size_t target = skip_head_frames; target < pitchf.size(); ++target) {
         if (pitchf[target] > 0.0f) continue;
-        const size_t source = std::min(target / 2, feature_frames - 1);
-        if (source < index_start_frames) continue;
+        const size_t source = std::min(target / kHubertFeatureDuplication, feature_frames - 1);
         const size_t tail_off = (source - index_start_frames) * emb_dim;
-        if (tail_off + emb_dim > unindexed_tail.size()) continue;
         const size_t dst_off = target * emb_dim;
         for (size_t c = 0; c < emb_dim; ++c) {
             resized_feats[dst_off + c] = resized_feats[dst_off + c] * protect
@@ -407,10 +557,9 @@ void RVCInferencer::apply_realtime_rms_mix_and_limit(
     size_t input_samples,
     std::vector<float>& output,
     uint32_t output_sr,
-    float rms_mix_rate,
-    float peak_ceiling
+    float rms_mix_rate
 ) {
-    if (rms_mix_rate < 1.0f && input_16k && input_samples > 0 && !output.empty() && output_sr >= 50) {
+    if (rms_mix_rate < 1.0f) {
         const auto rms_curve = [](const float* samples, size_t count, size_t frame_size, size_t hop_size) {
             const size_t center_pad = frame_size / 2;
             std::vector<float> result;
@@ -430,34 +579,28 @@ void RVCInferencer::apply_realtime_rms_mix_and_limit(
         const auto in_rms = rms_curve(input_16k, input_samples, 1920, 480);
         const auto out_rms = rms_curve(output.data(), output.size(), output_sr * 3 / 25, output_sr * 3 / 100);
         const size_t n_grid = std::min(in_rms.size(), out_rms.size());
-        if (n_grid > 0) {
-            const float exponent = 1.0f - rms_mix_rate;
-            std::vector<float> gains(n_grid, 1.0f);
-            for (size_t g = 0; g < n_grid; ++g) {
-                const float in_lvl = std::max(in_rms[g], 1e-6f);
-                const float out_lvl = std::max(out_rms[g], 1e-6f);
-                float gain = std::min(std::pow(in_lvl / out_lvl, exponent), 4.0f);
-                if (in_rms[g] < 0.005f) {
-                    gain = std::min(gain, 1.0f);
-                }
-                gains[g] = gain;
+        const float exponent = 1.0f - rms_mix_rate;
+        std::vector<float> gains(n_grid, 1.0f);
+        for (size_t g = 0; g < n_grid; ++g) {
+            const float in_lvl = std::max(in_rms[g], 1e-6f);
+            const float out_lvl = std::max(out_rms[g], 1e-6f);
+            float gain = std::min(std::pow(in_lvl / out_lvl, exponent), 4.0f);
+            if (in_rms[g] < 0.005f) {
+                gain = std::min(gain, 1.0f);
             }
-            for (size_t i = 0; i < output.size(); ++i) {
-                float gain = gains.front();
-                if (n_grid > 1) {
-                    const float pos = (static_cast<float>(i) + 0.5f)
-                        * static_cast<float>(n_grid) / static_cast<float>(output.size()) - 0.5f;
-                    const float clamped = std::clamp(pos, 0.0f, static_cast<float>(n_grid - 1));
-                    const size_t left = static_cast<size_t>(clamped);
-                    const size_t right = std::min(left + 1, n_grid - 1);
-                    const float frac = clamped - static_cast<float>(left);
-                    gain = gains[left] * (1.0f - frac) + gains[right] * frac;
-                }
-                output[i] *= gain;
-            }
+            gains[g] = gain;
+        }
+        for (size_t i = 0; i < output.size(); ++i) {
+            const float pos = (static_cast<float>(i) + 0.5f)
+                * static_cast<float>(n_grid) / static_cast<float>(output.size()) - 0.5f;
+            const float clamped = std::clamp(pos, 0.0f, static_cast<float>(n_grid - 1));
+            const size_t left = static_cast<size_t>(clamped);
+            const size_t right = std::min(left + 1, n_grid - 1);
+            const float frac = clamped - static_cast<float>(left);
+            output[i] *= gains[left] * (1.0f - frac) + gains[right] * frac;
         }
     }
-    limit_peak(output, peak_ceiling);
+    limit_peak(output, kOutputPeak);
 }
 
 void RVCInferencer::push_realtime_pitch_cache(
@@ -487,15 +630,15 @@ void RVCInferencer::push_realtime_pitch_cache(
         );
     }
 
-    if (new_pitch.size() < 5 || new_pitchf.size() != new_pitch.size()) {
+    if (new_pitch.empty()) {
         return;
     }
     // Upstream recomputes four overlap frames and drops three left-edge plus
     // one right-edge RMVPE frames before updating its persistent pitch cache.
     const size_t fresh_count = std::min(
-        new_pitch.size() - 4, realtime_pitch_cache_.size()
+        new_pitch.size() - kRmvpeTrimmedFrames, realtime_pitch_cache_.size()
     );
-    const size_t fresh_source = new_pitch.size() - fresh_count - 1;
+    const size_t fresh_source = new_pitch.size() - fresh_count - kRmvpeRightEdgeFrames;
     const size_t fresh_target = realtime_pitch_cache_.size() - fresh_count;
     std::copy_n(
         new_pitch.begin() + static_cast<std::ptrdiff_t>(fresh_source),
@@ -530,114 +673,16 @@ void RVCInferencer::push_realtime_intent_cache(
             realtime_intent_cache_.end() - static_cast<std::ptrdiff_t>(shift),
             realtime_intent_cache_.end(), std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f});
     }
-    if (new_pitchf.size() < 5) {
-        return;
-    }
-    // fresh 对齐与音高缓存一致：丢弃右缘 1 帧 RMVPE。
-    const size_t fresh_count = std::min(
-        new_pitchf.size() - 4, realtime_intent_cache_.size()
-    );
-    const size_t fresh_source = new_pitchf.size() - fresh_count - 1;
+    if (new_pitchf.empty()) return;  // 静音跳过没有音频，EMA 不推进。
+    // 音高可重写重叠区，意图 EMA 只消费新进入窗内的帧。两者右缘一致。
+    const size_t source = new_pitchf.size() - shift - kRmvpeRightEdgeFrames;
     const size_t win_frames = audio_size / kRealtimeFeatureHop;
-    if (fresh_count > win_frames) {
-        throw std::invalid_argument("Realtime intent fresh frames exceed audio window");
+    const size_t target = realtime_intent_cache_.size() - shift;
+    for (size_t j = 0; j < shift; ++j) {
+        const size_t end_offset = (win_frames - shift + j) * kRealtimeFeatureHop;
+        realtime_intent_cache_[target + j] = intent_state_.compute_frame(
+            audio_16k, audio_size, end_offset, new_pitchf[source + j]);
     }
-    for (size_t j = 0; j < fresh_count; ++j) {
-        const size_t win_frame = win_frames - fresh_count + j;
-        const size_t end_offset = win_frame * kRealtimeFeatureHop;
-        realtime_intent_cache_[realtime_intent_cache_.size() - fresh_count + j]
-            = intent_state_.compute_frame(
-                audio_16k, audio_size, end_offset, new_pitchf[fresh_source + j]);
-    }
-}
-
-void RVCInferencer::apply_realtime_sculptor(
-    std::vector<float>& resized_feats,
-    std::vector<float>& pitchf,
-    std::vector<int64_t>& pitch,
-    std::vector<float>& gain_db_frames
-) {
-    auto& engine = model_->realtime_sculptor_engine();
-    const auto cond = model_->sculptor_params().cond_vector();
-    const size_t frames = pitchf.size();
-    const size_t emb_dim = model_->config().emb_channels;
-    if (resized_feats.size() != frames * emb_dim
-        || realtime_intent_cache_.size() < frames) {
-        throw std::invalid_argument("Sculptor input geometry mismatch");
-    }
-
-    std::vector<float> intent;
-    intent.reserve(frames * 4);
-    for (size_t t = realtime_intent_cache_.size() - frames;
-         t < realtime_intent_cache_.size(); ++t) {
-        for (const float value : realtime_intent_cache_[t]) intent.push_back(value);
-    }
-    const std::vector<float> cond_float(cond.begin(), cond.end());
-    const std::vector<OnnxInput> inputs{
-        {"hubert_upsampled",
-         {1, static_cast<int64_t>(frames), static_cast<int64_t>(emb_dim)},
-         OnnxInput::Type::Float, resized_feats, {}},
-        {"intent_signals", {1, static_cast<int64_t>(frames), 4},
-         OnnxInput::Type::Float, std::move(intent), {}},
-        {"cond", {1, 4}, OnnxInput::Type::Float, cond_float, {}},
-    };
-    // 单输出 [1, frames, 771]：通道 0/1/2 为 log_f0/voiced_logit/gain_db，
-    // 3..771 为适配后特征（hubert+delta 引擎内融合，tools/model/export_sculptor_onnx.py --fused）。
-    constexpr size_t kSculptorChannels = 771;
-    auto out = engine.run(inputs, {"outputs"});
-    if (out.size() != frames * kSculptorChannels) {
-        throw std::runtime_error("Sculptor engine output shape is invalid");
-    }
-
-    std::vector<float> f0_l2(frames, 0.0f);
-    gain_db_frames.assign(frames, 0.0f);
-    for (size_t t = 0; t < frames; ++t) {
-        const float* row = out.data() + t * kSculptorChannels;
-        // 融合契约：通道 3.. 直接是适配后特征（hubert+delta 已在引擎内相加）。
-        std::copy_n(row + 3, emb_dim, resized_feats.begin() + static_cast<std::ptrdiff_t>(t * emb_dim));
-        f0_l2[t] = row[1] > 0.0f
-            ? std::clamp(std::exp(row[0]), 50.0f, 1100.0f) : 0.0f;
-        gain_db_frames[t] = std::clamp(row[2], -4.0f, 4.0f);
-    }
-    auto [new_pitch, new_pitchf] = f0_to_pitch(
-        f0_l2, /*pitch_shift=*/0, frames, /*interpolate_unvoiced=*/false);
-    pitchf = std::move(new_pitchf);
-    pitch = std::move(new_pitch);
-
-    // 增益包络：高斯 sigma=6（60 ms）平滑，nearest 边缘夹紧。
-    constexpr float kGainSigma = 6.0f;
-    std::vector<float> smoothed(frames, 0.0f);
-    const int radius = static_cast<int>(kGainSigma * 3.0f);
-    float norm = 0.0f;
-    std::vector<float> kernel(static_cast<size_t>(2 * radius + 1));
-    for (int k = -radius; k <= radius; ++k) {
-        const float w = std::exp(-0.5f * static_cast<float>(k * k) / (kGainSigma * kGainSigma));
-        kernel[static_cast<size_t>(k + radius)] = w;
-        norm += w;
-    }
-    for (size_t t = 0; t < frames; ++t) {
-        float acc = 0.0f;
-        for (int k = -radius; k <= radius; ++k) {
-            const int64_t idx = std::clamp<int64_t>(
-                static_cast<int64_t>(t) + k, 0, static_cast<int64_t>(frames) - 1);
-            acc += kernel[static_cast<size_t>(k + radius)] * gain_db_frames[static_cast<size_t>(idx)];
-        }
-        smoothed[t] = acc / norm;
-    }
-    gain_db_frames = std::move(smoothed);
-}
-
-uint32_t RVCInferencer::sample_realtime_random() {
-    return realtime_random_();
-}
-
-RVCInferencer::RealtimeStateSnapshot RVCInferencer::realtime_state_snapshot() const {
-    std::mt19937 peek = realtime_random_;
-    return RealtimeStateSnapshot{
-        realtime_pitch_cache_,
-        realtime_pitchf_cache_,
-        static_cast<uint32_t>(peek()),
-    };
 }
 
 std::vector<float> RVCInferencer::infer(
@@ -652,6 +697,7 @@ std::vector<float> RVCInferencer::infer(
     }
 
     const SessionParams params = snapshot_params();
+    const bool sculptor_active = !params.manual_params && model_->has_sculptor();
     const auto profile_start = profile::Clock::now();
     std::vector<float> audio_16k;
     if (input_sample_rate_ != 16000) {
@@ -659,6 +705,7 @@ std::vector<float> RVCInferencer::infer(
     } else {
         audio_16k = audio;
     }
+    if (audio_16k.empty()) return {};
     peak_normalize(audio_16k, 0.95f);
     audio_16k = highpass_48hz(audio_16k);
     const auto profile_preprocessed = profile::Clock::now();
@@ -667,15 +714,27 @@ std::vector<float> RVCInferencer::infer(
     const auto samples_for = [](size_t input_samples, uint32_t rate) {
         return input_samples * rate / 16000;
     };
-    // 文件数据面契约：输出采样数由输入时长决定（48 kHz），各推理分支统一收口。
+    const uint32_t model_sr = model_->config().sample_rate;
+    const size_t emb_dim = model_->config().emb_channels;
+    const size_t pad_out = samples_for(kPad16k, model_sr);
+    const size_t expected = samples_for(audio_16k.size(), model_sr);
+    const size_t real_frames = 1 + (audio_16k.size() - 1) / kHop16k;
+    std::vector<float> sculpted_feats;
+    std::vector<float> gain_db;
     const auto finalize_output = [&](std::vector<float> converted) {
+        if (sculptor_active) {
+            apply_sculptor_gain(converted, gain_db, model_sr);
+        } else if (params.manual_params) {
+            converted = apply_rms_mix(audio_16k, std::move(converted), params);
+        }
+        if (model_sr != output_sample_rate_) {
+            converted = resample(converted, model_sr, output_sample_rate_);
+        }
+        limit_peak(converted, kOutputPeak);
+        // 文件输出样本数由输入时长决定，不随引擎或卷积边缘损耗变化。
         converted.resize(samples_for(audio_16k.size(), output_sample_rate_), 0.0f);
         return converted;
     };
-
-    const uint32_t model_sr = model_->config().sample_rate;
-    // 外层 pad（整段边界）固定 kPad16k，F0 按它提取；分窗内层几何另随 T 缩放。
-    const size_t pad_out = kPad16k * model_sr / 16000;
 
     size_t generator_frames = kGeneratorFrames;
     const auto generator_shape = model_->generator_engine().input_shape("feats");
@@ -692,9 +751,70 @@ std::vector<float> RVCInferencer::infer(
     const auto f0_full = feature_extractor_->extract_f0(padded, 16000, params.f0_method);
     check_cancelled(cancelled);
     const auto profile_f0 = profile::Clock::now();
-    auto [pitch_full, pitchf_full] = f0_to_pitch(f0_full, params.pitch_shift,
-        std::max(f0_full.size(), padded.size() / kHop16k + 1));
+    const size_t pitch_frames = std::max(f0_full.size(), full_frames + 1);
+    std::vector<int64_t> pitch_full;
+    std::vector<float> pitchf_full;
+    if (!sculptor_active) {
+        std::tie(pitch_full, pitchf_full) = f0_to_pitch(
+            f0_full, params.manual_params ? params.pitch_shift : 0, pitch_frames);
+    }
     const auto profile_pitch = profile::Clock::now();
+
+    const auto shape_file = [&](std::vector<float> features) {
+        IntentSignalState state;
+        std::vector<IntentFrame> intent(real_frames);
+        auto f0 = slice_or_pad(f0_full, kPadFrames, real_frames);
+        for (size_t t = 0; t < real_frames; ++t) {
+            if (t % kSculptorHopFrames == 0) check_cancelled(cancelled);
+            // RMVPE 帧取自真实区间；能量和 EMA 从未填充音频的第 0 帧起算。
+            intent[t] = state.compute_frame(audio_16k.data(), audio_16k.size(), t * kHop16k, f0[t]);
+        }
+        gain_db.resize(real_frames);
+        apply_offline_sculptor(*model_, features, intent, f0, gain_db, cancelled);
+        gain_db = smooth_sculptor_gain(gain_db);
+        auto [pitch, pitchf] = f0_to_pitch(f0, 0, real_frames, /*interpolate_unvoiced=*/false);
+        pitch_full.resize(pitch_frames);
+        pitchf_full.resize(pitch_frames);
+        for (size_t t = 0; t < pitch_frames; ++t) {
+            const size_t src = edge_frame(int64_t(t) - int64_t(kPadFrames), real_frames);
+            pitch_full[t] = pitch[src];
+            pitchf_full[t] = pitchf[src];
+        }
+        sculpted_feats = std::move(features);
+    };
+    const auto generate_shaped = [&](std::vector<float> pitchf, std::vector<int64_t> pitch,
+                                     int64_t start, bool absolute_noise = false,
+                                     double cycles = 0.0) {
+        std::vector<float> features(pitch.size() * emb_dim);
+        for (size_t t = 0; t < pitch.size(); ++t) {
+            // 与 pitch 取同一帧轴；生成器上下文只延拓边界，不再推进塑形器。
+            const size_t src = edge_frame(start + int64_t(t) - int64_t(kPadFrames), real_frames);
+            std::copy_n(sculpted_feats.data() + src * emb_dim, emb_dim, features.data() + t * emb_dim);
+        }
+        return synthesize_window(std::move(features), std::move(pitchf), std::move(pitch),
+                                 cancelled, absolute_noise, start, cycles);
+    };
+    const auto shape_and_generate = [&](const std::vector<float>& input, size_t input_pad,
+                                        size_t frames) {
+        const auto feats = extract_file_features(input, cancelled);
+        const size_t leading = input_pad / kHop16k;
+        const size_t start = kPadFrames - leading;
+        shape_file(upsample_features(feats, real_frames, emb_dim, leading));
+        if (dynamic_generator) frames = kHubertFeatureDuplication * (feats.size() / emb_dim);
+        return generate_shaped(slice_with_edge_extend(pitchf_full, start, frames),
+            slice_with_edge_extend(pitch_full, start, frames), start);
+    };
+    const auto trim_real_audio = [&](std::vector<float>& audio_out) {
+        const size_t head = std::min(pad_out, audio_out.size());
+        audio_out.erase(audio_out.begin(), audio_out.begin() + head);
+        audio_out.resize(expected, 0.0f);
+    };
+    const auto crop_padding = [](std::vector<float>& audio_out, size_t padding) {
+        if (audio_out.size() > 2 * padding) {
+            audio_out.resize(audio_out.size() - padding);
+            audio_out.erase(audio_out.begin(), audio_out.begin() + padding);
+        }
+    };
 
     const auto maximum_shape = model_->generator_engine().max_input_shape("feats");
     const bool full_shape_supported = maximum_shape.size() < 2 || maximum_shape[1] <= 0
@@ -715,22 +835,15 @@ std::vector<float> RVCInferencer::infer(
     // one reflect-padded prefix enters HuBERT and one Generator invocation.
     // Static engines retain the legacy fixed-window behavior below.
     if (dynamic_generator && full_shape_supported) {
-        auto converted = infer_window(padded, pitchf_full, pitch_full, params, cancelled);
-        const size_t context = kPad16k * model_sr / 16000;
-        if (converted.size() > 2 * context) {
-            converted = std::vector<float>(
-                converted.begin() + static_cast<std::ptrdiff_t>(context),
-                converted.end() - static_cast<std::ptrdiff_t>(context));
+        auto converted = sculptor_active ? shape_and_generate(padded, kPad16k, 0)
+            : infer_window(padded, pitchf_full, pitch_full, params, cancelled);
+        if (sculptor_active) {
+            // HuBERT 卷积边缘损耗在右侧；按时间轴保留真实区间，不多裁正文。
+            trim_real_audio(converted);
+        } else {
+            crop_padding(converted, pad_out);
+            converted.resize(expected, 0.0f);
         }
-        // HuBERT 帧数按窗长取整，动态生成器输出可能比输入短一帧；文件数据面
-        // 要求输出帧数等于输入帧数，按输入时长补齐（多出部分裁掉）。
-        const size_t expected = samples_for(audio_16k.size(), model_sr);
-        converted.resize(expected, 0.0f);
-        converted = apply_rms_mix(audio_16k, std::move(converted), params);
-        if (model_sr != output_sample_rate_) {
-            converted = resample(converted, model_sr, output_sample_rate_);
-        }
-        limit_peak(converted, 0.99f);
         converted = finalize_output(std::move(converted));
         if (profile::enabled()) {
             const auto profile_done = profile::Clock::now();
@@ -753,23 +866,13 @@ std::vector<float> RVCInferencer::infer(
     // through 2-second chunking when a matching fixed-length export exists.
     // 按引擎形状选整段路径：输入帧数落在引擎容量加补帧余量内即可，特征由
     // synthesize_window 补/裁到引擎帧数；不要求与输入帧数严格相等。
-    if (generator_frames != kGeneratorFrames && full_frames >= generator_frames
-        && full_frames <= generator_frames + kFullLengthFrameSlack) {
-        auto pitchf = slice_or_pad(pitchf_full, 0, generator_frames);
-        auto pitch = std::vector<int64_t>(generator_frames, 1);
-        for (size_t t = 0; t < generator_frames; ++t) pitch[t] = pitch_full[t];
-        auto converted = infer_window(padded, pitchf, pitch, params, cancelled);
-        const size_t context = kPad16k * model_sr / 16000;
-        if (converted.size() > 2 * context) {
-            converted = std::vector<float>(
-                converted.begin() + static_cast<std::ptrdiff_t>(context),
-                converted.end() - static_cast<std::ptrdiff_t>(context));
-        }
-        converted = apply_rms_mix(audio_16k, std::move(converted), params);
-        if (model_sr != output_sample_rate_) {
-            converted = resample(converted, model_sr, output_sample_rate_);
-        }
-        limit_peak(converted, 0.99f);
+    if (!dynamic_generator && generator_frames != kGeneratorFrames && full_frames >= generator_frames
+        && full_frames <= generator_frames + kFullLengthFrameSlack
+        && (!sculptor_active || generator_frames >= kPadFrames + real_frames)) {
+        auto converted = sculptor_active ? shape_and_generate(padded, kPad16k, generator_frames)
+            : infer_window(padded, pitchf_full, pitch_full, params, cancelled);
+        if (sculptor_active) trim_real_audio(converted);
+        else crop_padding(converted, pad_out);
         return finalize_output(std::move(converted));
     }
 
@@ -793,28 +896,43 @@ std::vector<float> RVCInferencer::infer(
         // F0 按外层 kPad16k 提取，单窗内层 pad 缩到 pad_16k，音高索引补两者
         // 之差对齐（T=398 时差 0，与旧行为逐位一致）。
         const size_t pitch_offset = (kPad16k - pad_16k) / kHop16k;
-        auto pitchf = slice_or_pad(pitchf_full, pitch_offset, T);
-        std::vector<int64_t> pitch(T, 1);
-        for (size_t t = 0; t < T; ++t) {
-            const size_t source = std::min(pitch_offset + t, pitch_full.size() - 1);
-            pitch[t] = pitch_full[source];
-        }
         auto hubert_input = reflect_pad(audio_16k, pad_16k);
-        auto converted = infer_window(hubert_input, pitchf, pitch, params, cancelled);
-        if (converted.size() > 2 * pad_tgt) {
-            converted = std::vector<float>(
-                converted.begin() + static_cast<std::ptrdiff_t>(pad_tgt),
-                converted.end() - static_cast<std::ptrdiff_t>(pad_tgt));
+        std::vector<float> converted;
+        if (sculptor_active) {
+            converted = shape_and_generate(hubert_input, pad_16k, T);
+        } else {
+            auto pitchf = slice_or_pad(pitchf_full, pitch_offset, T);
+            std::vector<int64_t> pitch(T, 1);
+            for (size_t t = 0; t < T; ++t) {
+                pitch[t] = pitch_full[std::min(pitch_offset + t, pitch_full.size() - 1)];
+            }
+            converted = infer_window(hubert_input, pitchf, pitch, params, cancelled);
         }
-        if (converted.size() < window_out) {
-            converted.resize(window_out, 0.0f);
-        }
-        converted = apply_rms_mix(audio_16k, std::move(converted), params);
-        if (model_sr != output_sample_rate_) {
-            converted = resample(converted, model_sr, output_sample_rate_);
-        }
-        limit_peak(converted, 0.99f);
+        crop_padding(converted, pad_tgt);
+        converted.resize(window_out, 0.0f);
         return finalize_output(std::move(converted));
+    }
+
+    const auto window_audio = [&](size_t start) {
+        return slice_with_edge_reflect(padded, int64_t(start) - int64_t(pad_16k), window_input);
+    };
+    if (sculptor_active) {
+        // 用已有 HuBERT 窗聚合真实特征。一帧只归属一个窗；生成器重叠区
+        // 随后读取相同的塑形结果，F0 相位与增益包络不在窗边界重启。
+        std::vector<float> features;
+        features.reserve(real_frames * emb_dim);
+        size_t first = kPadFrames;
+        const size_t end = first + real_frames;
+        for (size_t start = 0; first < end; start += hop_in) {
+            const size_t stop = std::min(end, (start + hop_in) / kHop16k);
+            if (stop <= first) continue;
+            const auto feats = extract_file_features(window_audio(start), cancelled);
+            const size_t local = first - start / kHop16k + pad_16k / kHop16k;
+            auto part = upsample_features(feats, stop - first, emb_dim, local);
+            features.insert(features.end(), part.begin(), part.end());
+            first = stop;
+        }
+        shape_file(std::move(features));
     }
 
     // 分窗的 source_phase 需要从整段起点累计的 F0 周期，避免每窗从 0 重新起相。
@@ -833,17 +951,15 @@ std::vector<float> RVCInferencer::infer(
         // 反射。RVC 的 Golden 路径也是对整段 pad 后按块切，而不是
         // 对每个块单独做 reflect。最后一个窗为保证定长会越过整段
         // pad 末尾，越界部分仍是反射；Golden 在最后一块会截断。
-        auto hubert_input = slice_with_edge_reflect(
-            padded,
-            static_cast<int64_t>(start) - static_cast<int64_t>(pad_16k),
-            window_input);
         // 音高从输入上下文起点开始切，而不是主窗起点；否则整个窗的
         // pitch 会比音频晚 pad，表现为跑调、电音。
         const int64_t pitch_start =
             (static_cast<int64_t>(start) - static_cast<int64_t>(pad_16k))
             / static_cast<int64_t>(kHop16k);
-        auto pitchf = slice_with_edge_reflect(pitchf_full, pitch_start, generator_frames);
-        auto pitch = slice_with_edge_reflect(pitch_full, pitch_start, generator_frames);
+        auto pitchf = sculptor_active ? slice_with_edge_extend(pitchf_full, pitch_start, generator_frames)
+            : slice_with_edge_reflect(pitchf_full, pitch_start, generator_frames);
+        auto pitch = sculptor_active ? slice_with_edge_extend(pitch_full, pitch_start, generator_frames)
+            : slice_with_edge_reflect(pitch_full, pitch_start, generator_frames);
         // 噪声/相位按绝对帧索引对齐：第 0 窗 pitch_start<0（上下文起点在整段
         // 起点之前），不夹到 0，否则首缝与下一窗噪声/相位错网格（金属感）。
         // absolute_cycles 为整段起点到上下文起点的累计周期；pitch_start<0 时
@@ -861,15 +977,11 @@ std::vector<float> RVCInferencer::infer(
             }
             absolute_cycles = -left_cycles;
         }
-        auto converted = infer_window(
-            hubert_input, pitchf, pitch, params, cancelled,
-            true, pitch_start, absolute_cycles);
-        if (converted.size() > 2 * pad_tgt) {
-            converted = std::vector<float>(
-                converted.begin() + static_cast<std::ptrdiff_t>(pad_tgt),
-                converted.end() - static_cast<std::ptrdiff_t>(pad_tgt));
-        }
-        if (converted.size() < window_out) converted.resize(window_out, 0.0f);
+        auto converted = sculptor_active
+            ? generate_shaped(std::move(pitchf), std::move(pitch), pitch_start, true, absolute_cycles)
+            : infer_window(window_audio(start), pitchf, pitch, params, cancelled,
+                           true, pitch_start, absolute_cycles);
+        crop_padding(converted, pad_tgt);
         if (windows == 0) {
             assembled.insert(assembled.end(), converted.begin(),
                              converted.begin() + static_cast<std::ptrdiff_t>(std::min(converted.size(), window_out)));
@@ -894,14 +1006,7 @@ std::vector<float> RVCInferencer::infer(
     if (assembled.size() > pad_out) {
         assembled.erase(assembled.begin(), assembled.begin() + static_cast<std::ptrdiff_t>(pad_out));
     }
-    const size_t expected = samples_for(audio_16k.size(), model_sr);
     if (assembled.size() > expected) assembled.resize(expected);
-
-    assembled = apply_rms_mix(audio_16k, std::move(assembled), params);
-    if (model_sr != output_sample_rate_) {
-        assembled = resample(assembled, model_sr, output_sample_rate_);
-    }
-    limit_peak(assembled, 0.99f);
     return finalize_output(std::move(assembled));
 }
 
@@ -916,14 +1021,20 @@ std::vector<float> RVCInferencer::infer_realtime(
         || !is_supported_realtime_sample_rate(model_->config().sample_rate)
         || request.block_samples_16k == 0
         || request.block_samples_16k % kHop16k != 0
+        || request.block_samples_16k > audio.size()
         || request.return_frames == 0
         || audio.size() % kHop16k != 0) {
         throw std::invalid_argument("Unsupported realtime RVC contract");
     }
 
     const SessionParams params = snapshot_params();
+    const bool has_sculptor = model_->has_sculptor();
+    const bool sculptor_active = !params.manual_params && has_sculptor;
     const auto profile_start = profile::Clock::now();
     const size_t frames = audio.size() / kHop16k;
+    if (frames > realtime_pitch_cache_.size()) {
+        throw std::invalid_argument("Realtime pitch cache is smaller than analysis input");
+    }
     if (request.skip_head_frames + request.return_frames != frames) {
         throw std::invalid_argument("Realtime RVC skip/return frames do not cover input");
     }
@@ -947,10 +1058,7 @@ std::vector<float> RVCInferencer::infer_realtime(
         });
     }
 
-    size_t f0_samples = request.block_samples_16k + 800;
-    if (params.f0_method == "rmvpe") {
-        f0_samples = 5120 * ((f0_samples - 1) / 5120 + 1) - kHop16k;
-    }
+    const size_t f0_samples = realtime_rmvpe_audio_samples(request.block_samples_16k);
     if (f0_samples > audio.size()) {
         throw std::invalid_argument("Realtime F0 window exceeds analysis input");
     }
@@ -959,22 +1067,16 @@ std::vector<float> RVCInferencer::infer_realtime(
     );
     const auto f0 = feature_extractor_->extract_f0_realtime(
         f0_audio, 16000, params.f0_method);
-    if (f0.size() < 5) {
+    const size_t shift = request.block_samples_16k / kHop16k;
+    if (f0.size() < shift + kRmvpeTrimmedFrames) {
         throw std::runtime_error("Realtime F0 extractor returned too few frames");
     }
-    // 实时链路保留无基频帧为 pitch=1、pitchf=0：使声码器 NSF 清音分支关闭正弦谐波，
-    // 同时让清辅音保护（protect）按真实无声帧生效，减少清音与停顿处的电音感。
-    auto [new_pitch, new_pitchf] = f0_to_pitch(
-        f0, params.pitch_shift, f0.size(), /*interpolate_unvoiced=*/false
-    );
-
-    const size_t shift = request.block_samples_16k / kHop16k;
+    // 缓存保存未移调的音高，切换模式时整窗使用同一快照。
+    auto [new_pitch, new_pitchf] = f0_to_pitch(f0, 0, f0.size(), /*interpolate_unvoiced=*/false);
     push_realtime_pitch_cache(new_pitch, new_pitchf, shift);
-    if (model_->has_sculptor()) {
+    if (has_sculptor) {
+        // 手动模式只旁路引擎；继续推进原始意图，切回塑形无需冷启动。
         push_realtime_intent_cache(audio.data(), audio.size(), new_pitchf, shift);
-    }
-    if (frames > realtime_pitch_cache_.size()) {
-        throw std::invalid_argument("Realtime pitch cache is smaller than analysis input");
     }
     std::vector<int64_t> pitch(
         realtime_pitch_cache_.end() - static_cast<std::ptrdiff_t>(frames),
@@ -992,12 +1094,18 @@ std::vector<float> RVCInferencer::infer_realtime(
     if (feats.empty() || feats.size() % emb_dim != 0) {
         throw std::runtime_error("Realtime HuBERT feature shape is invalid");
     }
-    const bool sculptor_active = model_->has_sculptor();
+    if (params.manual_params && params.pitch_shift != 0) {
+        auto [shifted_pitch, shifted_pitchf] = f0_to_pitch(
+            pitchf, params.pitch_shift, frames, /*interpolate_unvoiced=*/false);
+        for (size_t t = 0; t < frames; ++t) {
+            if (pitchf[t] > 0.0f) pitch[t] = shifted_pitch[t];
+        }
+        pitchf = std::move(shifted_pitchf);
+    }
     const size_t feature_frames = feats.size() / emb_dim;
-    const size_t index_start = std::min(request.skip_head_frames / 2, feature_frames);
+    const size_t index_start = std::min(request.skip_head_frames / kHubertFeatureDuplication, feature_frames);
     std::vector<float> unindexed_tail;
-    // sculptor 激活时 delta_feats 替代索引检索与清辅音 protect。
-    if (!sculptor_active && model_->index().loaded() && params.index_rate > 0.0f) {
+    if (params.manual_params && params.index_rate > 0.0f && model_->index().loaded()) {
         std::vector<float> tail(
             feats.begin() + static_cast<std::ptrdiff_t>(index_start * emb_dim),
             feats.end()
@@ -1014,26 +1122,23 @@ std::vector<float> RVCInferencer::infer_realtime(
             );
         }
     }
-    std::vector<float> resized_feats(frames * emb_dim, 0.0f);
-    for (size_t target = 0; target < frames; ++target) {
-        const size_t source = std::min(target / 2, feature_frames - 1);
-        std::copy_n(
-            feats.begin() + static_cast<std::ptrdiff_t>(source * emb_dim),
-            emb_dim,
-            resized_feats.begin() + static_cast<std::ptrdiff_t>(target * emb_dim)
-        );
-    }
-    if (!sculptor_active) {
-        apply_realtime_protect(
-            resized_feats, unindexed_tail, pitchf,
-            request.skip_head_frames, index_start, feature_frames, emb_dim, params.protect
-        );
-    }
+    auto resized_feats = upsample_features(feats, frames, emb_dim);
+    apply_realtime_protect(resized_feats, unindexed_tail, pitchf,
+        request.skip_head_frames, index_start, feature_frames, emb_dim, params.protect);
     const auto profile_hubert = profile::Clock::now();
 
     std::vector<float> sculptor_gain_db;
     if (sculptor_active) {
-        apply_realtime_sculptor(resized_feats, pitchf, pitch, sculptor_gain_db);
+        SculptorWindow sculptor(*model_, frames);
+        const auto intent = std::span(realtime_intent_cache_).last(frames);
+        for (size_t t = 0; t < frames; ++t) {
+            sculptor.set_frame(t, resized_feats.data() + t * emb_dim, intent[t]);
+        }
+        std::vector<float> f0_l2(frames);
+        sculptor_gain_db.resize(frames);
+        sculptor.run(0, resized_feats, f0_l2, sculptor_gain_db);
+        sculptor_gain_db = smooth_sculptor_gain(sculptor_gain_db);
+        std::tie(pitch, pitchf) = f0_to_pitch(f0_l2, 0, frames, /*interpolate_unvoiced=*/false);
     }
 
     const auto latent_shape = front.input_shape("latent_noise");
@@ -1129,33 +1234,16 @@ std::vector<float> RVCInferencer::infer_realtime(
     if (output.size() != request.output_samples) {
         throw std::runtime_error("Realtime decoder output shape is invalid");
     }
-    const size_t block_input_16k = request.return_frames * kHop16k;
-    if (sculptor_active) {
-        // L2 增益替代 rms_mix_rate 音量跟随：return 区间逐帧插值后限幅。
-        const size_t gain_frames = sculptor_gain_db.size();
-        const size_t first = request.skip_head_frames;
-        const size_t samples_per_frame = model_->config().sample_rate / 100;
-        for (size_t s = 0; s < output.size(); ++s) {
-            const double pos = static_cast<double>(first)
-                + static_cast<double>(s) / static_cast<double>(samples_per_frame);
-            const size_t lo = std::min(static_cast<size_t>(pos), gain_frames - 1);
-            const size_t hi = std::min(lo + 1, gain_frames - 1);
-            const float frac = static_cast<float>(pos) - static_cast<float>(lo);
-            const float db = sculptor_gain_db[lo] * (1.0f - frac) + sculptor_gain_db[hi] * frac;
-            output[s] *= std::pow(10.0f, db / 20.0f);
-        }
-        limit_peak(output, 0.99f);
-    } else if (block_input_16k <= audio.size()) {
-        apply_realtime_rms_mix_and_limit(
-            audio.data() + (audio.size() - block_input_16k),
-            block_input_16k,
-            output,
-            model_->config().sample_rate,
-            params.rms_mix_rate,
-            0.99f
-        );
+    if (params.manual_params) {
+        const size_t start = request.skip_head_frames * kHop16k;
+        apply_realtime_rms_mix_and_limit(audio.data() + start, audio.size() - start, output,
+            model_->config().sample_rate, params.rms_mix_rate);
     } else {
-        limit_peak(output, 0.99f);
+        if (sculptor_active) {
+            apply_sculptor_gain(output, std::span(sculptor_gain_db).subspan(request.skip_head_frames),
+                                model_->config().sample_rate);
+        }
+        limit_peak(output, kOutputPeak);
     }
     if (profile::enabled()) {
         const auto profile_done = profile::Clock::now();
@@ -1173,6 +1261,18 @@ std::vector<float> RVCInferencer::infer_realtime(
     return output;
 }
 
+std::vector<float> RVCInferencer::extract_file_features(
+    const std::vector<float>& audio_16k, const std::atomic<bool>* cancelled
+) {
+    check_cancelled(cancelled);
+    auto feats = feature_extractor_->extract_features(audio_16k, 16000);
+    check_cancelled(cancelled);
+    if (feats.empty() || feats.size() % model_->config().emb_channels != 0) {
+        throw std::runtime_error("File HuBERT feature shape is invalid");
+    }
+    return feats;
+}
+
 std::vector<float> RVCInferencer::infer_window(
     const std::vector<float>& audio_16k,
     const std::vector<float>& pitchf,
@@ -1183,27 +1283,41 @@ std::vector<float> RVCInferencer::infer_window(
     int64_t absolute_frame_start,
     double absolute_cycles
 ) {
-    check_cancelled(cancelled);
     const auto profile_start = profile::Clock::now();
-    auto feats = feature_extractor_->extract_features(audio_16k, 16000);
-    check_cancelled(cancelled);
+    const auto features = extract_file_features(audio_16k, cancelled);
     const auto profile_hubert = profile::Clock::now();
-    const auto unindexed = feats;
-    feats = apply_index(feats, params);
-    check_cancelled(cancelled);
+    const auto emb_dim = model_->config().emb_channels;
+    const auto shape = model_->generator_engine().input_shape("feats");
+    size_t frames = kGeneratorFrames;
+    if (shape.size() >= 2) {
+        frames = shape[1] > 0 ? static_cast<size_t>(shape[1])
+                              : kHubertFeatureDuplication * (features.size() / emb_dim);
+    }
+    auto pitchf_fixed = slice_or_pad(pitchf, 0, frames);
+    std::vector<int64_t> pitch_fixed(frames, 1);
+    std::copy_n(pitch.begin(), std::min(frames, pitch.size()), pitch_fixed.begin());
+    auto resized = upsample_features(features, frames, emb_dim);
+    if (params.manual_params && params.index_rate > 0.0f && model_->index().loaded()) {
+        auto indexed = upsample_features(apply_index(features, params), frames, emb_dim);
+        for (size_t t = 0; t < frames; ++t) {
+            // 文件手动链保留旧口径：无基频帧混回检索前的特征。
+            if (pitchf_fixed[t] > 0.0f || params.protect == 0.0f) continue;
+            for (size_t c = 0; c < emb_dim; ++c) {
+                const size_t i = t * emb_dim + c;
+                indexed[i] = indexed[i] * params.protect + resized[i] * (1.0f - params.protect);
+            }
+        }
+        resized = std::move(indexed);
+    }
     const auto profile_index = profile::Clock::now();
-    auto output = synthesize_window(
-        feats, pitchf, pitch, unindexed, params,
-        absolute_noise, absolute_frame_start, absolute_cycles);
-    check_cancelled(cancelled);
-    // 窗完成才计数：取消时未完成的窗不计入文件批处理进度。
-    generator_windows_.fetch_add(1, std::memory_order_relaxed);
+    auto output = synthesize_window(std::move(resized), std::move(pitchf_fixed),
+        std::move(pitch_fixed), cancelled, absolute_noise, absolute_frame_start, absolute_cycles);
     if (profile::enabled()) {
         const auto profile_done = profile::Clock::now();
         spdlog::info(
             "[profile][window] input={} features={} hubert={:.3f}ms feature_copies_index={:.3f}ms "
             "generator={:.3f}ms total={:.3f}ms",
-            audio_16k.size(), feats.size(),
+            audio_16k.size(), features.size(),
             profile::elapsed_ms(profile_start, profile_hubert),
             profile::elapsed_ms(profile_hubert, profile_index),
             profile::elapsed_ms(profile_index, profile_done),
@@ -1221,10 +1335,6 @@ std::vector<float> RVCInferencer::resample(
 
 std::vector<float> RVCInferencer::apply_index(
     const std::vector<float>& feats, const SessionParams& params) {
-    if (!model_->index().loaded() || params.index_rate <= 0.0f) {
-        return feats;
-    }
-
     model_->index().set_nprobe(static_cast<uint32_t>(params.index_nprobe));
     return model_->index().search(
         feats,
@@ -1234,69 +1344,24 @@ std::vector<float> RVCInferencer::apply_index(
 }
 
 std::vector<float> RVCInferencer::synthesize_window(
-    const std::vector<float>& feats,
-    const std::vector<float>& pitchf,
-    const std::vector<int64_t>& pitch,
-    const std::vector<float>& unindexed_feats,
-    const SessionParams& params,
+    std::vector<float> feats,
+    std::vector<float> pitchf,
+    std::vector<int64_t> pitch,
+    const std::atomic<bool>* cancelled,
     bool absolute_noise,
     int64_t absolute_frame_start,
     double absolute_cycles
 ) {
-    if (!model_->generator_engine().loaded()) {
-        throw std::runtime_error("Generator engine not loaded");
-    }
-
+    check_cancelled(cancelled);
     const auto profile_start = profile::Clock::now();
-    uint32_t emb_dim = model_->config().emb_channels;
-    size_t T = kGeneratorFrames;
-    const auto generator_shape = model_->generator_engine().input_shape("feats");
-    if (generator_shape.size() >= 2 && generator_shape[1] > 0) {
-        T = static_cast<size_t>(generator_shape[1]);
-    } else if (generator_shape.size() >= 2 && generator_shape[1] <= 0) {
-        T = 2 * (feats.size() / emb_dim);
-    }
-
-    const auto resize_features = [&](const std::vector<float>& source_feats) {
-        std::vector<float> resized(T * emb_dim, 0.0f);
-        const size_t source_frames = std::max(size_t{1}, source_feats.size() / emb_dim);
-        for (size_t target = 0; target < T; ++target) {
-            const size_t source = std::min(target / 2, source_frames - 1);
-            for (size_t channel = 0; channel < emb_dim; ++channel) {
-                const size_t source_offset = source * emb_dim + channel;
-                if (source_offset < source_feats.size()) {
-                    resized[target * emb_dim + channel] = source_feats[source_offset];
-                }
-            }
-        }
-        return resized;
-    };
-
-    std::vector<float> feats_reshaped = resize_features(feats);
-    const std::vector<float> unindexed_reshaped = resize_features(unindexed_feats);
-    std::vector<float> pitchf_fixed(T, 0.0f);
-    std::vector<int64_t> pitch_fixed(T, 1);
-    for (size_t t = 0; t < T; ++t) {
-        if (t < pitchf.size()) pitchf_fixed[t] = pitchf[t];
-        if (t < pitch.size()) pitch_fixed[t] = pitch[t];
-    }
-
-    if (params.protect > 0.0f && params.protect < 1.0f) {
-        for (size_t t = 0; t < T; ++t) {
-            const float feature_weight = pitchf_fixed[t] > 0.0f ? 1.0f : params.protect;
-            for (size_t channel = 0; channel < emb_dim; ++channel) {
-                const size_t offset = t * emb_dim + channel;
-                feats_reshaped[offset] = feats_reshaped[offset] * feature_weight
-                    + unindexed_reshaped[offset] * (1.0f - feature_weight);
-            }
-        }
-    }
+    const auto emb_dim = model_->config().emb_channels;
+    const size_t T = pitch.size();
 
     std::vector<int64_t> sid_int64 = {model_->config().spk_id};
     std::vector<int64_t> p_len_int64 = {static_cast<int64_t>(T)};
     std::vector<float> sid_float = {static_cast<float>(model_->config().spk_id)};
     std::vector<float> p_len_float = {static_cast<float>(T)};
-    std::vector<float> pitch_float(pitch_fixed.begin(), pitch_fixed.end());
+    std::vector<float> pitch_float(pitch.begin(), pitch.end());
 
     std::vector<int64_t> feats_shape = {1, static_cast<int64_t>(T),
                                          static_cast<int64_t>(emb_dim)};
@@ -1313,16 +1378,16 @@ std::vector<float> RVCInferencer::synthesize_window(
     std::vector<OnnxInput> inputs;
     inputs.reserve(8);
     inputs.push_back(typed_input(
-        "feats", feats_shape, std::move(feats_reshaped), {}
+        "feats", feats_shape, std::move(feats), {}
     ));
     inputs.push_back(typed_input(
         "p_len", p_len_shape, std::move(p_len_float), std::move(p_len_int64)
     ));
     inputs.push_back(typed_input(
-        "pitch", pitch_shape, std::move(pitch_float), std::move(pitch_fixed)
+        "pitch", pitch_shape, std::move(pitch_float), std::move(pitch)
     ));
     inputs.push_back(typed_input(
-        "pitchf", pitchf_shape, std::move(pitchf_fixed), {}
+        "pitchf", pitchf_shape, std::move(pitchf), {}
     ));
     inputs.push_back(typed_input(
         "sid", sid_shape, std::move(sid_float), std::move(sid_int64)
@@ -1385,6 +1450,13 @@ std::vector<float> RVCInferencer::synthesize_window(
     }
     const auto profile_prepared = profile::Clock::now();
     auto output = model_->generator_engine().run(inputs, {"audio"});
+    check_cancelled(cancelled);
+    const size_t expected_samples = T * (model_->config().sample_rate / kRealtimeFeatureFrameRate);
+    if (output.size() < expected_samples) {
+        throw std::runtime_error("Offline Generator returned too few audio samples: "
+            + std::to_string(output.size()) + " < " + std::to_string(expected_samples));
+    }
+    generator_windows_.fetch_add(1, std::memory_order_relaxed);
     if (profile::enabled()) {
         const auto profile_done = profile::Clock::now();
         spdlog::info(

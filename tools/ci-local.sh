@@ -9,7 +9,7 @@ cd "$(git rev-parse --show-toplevel)"
 MAX_TRACKED_BYTES=$((5 * 1024 * 1024))
 
 # 阶段名与触发路径（扩展正则，匹配暂存文件路径）。
-NATIVE_PATHS='^(core|pre|enhance|rvc|daemon|api|tests|aec3)/|^CMakeLists\.txt$|^CMakePresets\.json$|^cmake/'
+NATIVE_PATHS='^(core|pre|enhance|rvc|daemon|api|tests|aec3|cmake)/|^CMake(Lists\.txt|Presets\.json)$|^tools/(model/|ci-local\.sh$)'
 RUST_PATHS='^(core|dsp|pre|daemon|ctl|asr|tts|bridge|web-adapter|aec3)/|^Cargo\.toml$|^Cargo\.lock$|^tools/(ci-local|deploy-jetson|install-jetson-systemd|jetson-e2e|jetson-unit-test|jetson-aec-acoustic)\.sh$'
 WEB_PATHS='^web/'
 
@@ -62,6 +62,8 @@ stage_native() {
         skip native "没有 CMakeLists.txt"
         return 0
     fi
+    python3 tools/model/test_export_sculptor_onnx.py
+    python3 tools/model/test_realtime_chain_params.py
     cmake --preset host-debug
     cmake --build --preset host-debug --parallel 2
     if ctest_list=$(ctest --preset host-debug -N 2>/dev/null) && grep -q 'Test #' <<<"$ctest_list"; then
@@ -174,6 +176,6 @@ staged() {
 
 case "${1:---staged}" in
     --staged) staged ;;
-    all) for s in repo lint docs native rust web; do echo "== $s ==" >&2; run_stage "$s"; done ;;
+    all) for s in repo lint docs native rust adapter web; do echo "== $s ==" >&2; run_stage "$s"; done ;;
     *) run_stage "$1" ;;
 esac

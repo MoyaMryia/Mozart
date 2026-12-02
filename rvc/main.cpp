@@ -93,8 +93,7 @@ int main(int argc, char** argv) {
         }
         spdlog::info("mozart-rvc config: {} (models_dir={})",
                      config_path ? config_path->string() : "<defaults>",
-                     startup.models_dir.empty() ? "<unset>"
-                                                : startup.models_dir.string());
+                     startup.models_dir.empty() ? "<unset>" : startup.models_dir.string());
     }
 
     std::signal(SIGTERM, on_signal);

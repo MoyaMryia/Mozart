@@ -1,6 +1,6 @@
 # 模型预设（preset）
 
-状态：已实现（2026-11-16；2026-11-17 扩 `model use` 写回 `model_id` 边界）。待办记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
+状态：已实现（2026-11-16；2026-11-17 扩 `model use` 写回 `model_id` 边界）。待办记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-02。
 
 ## 目的
 
@@ -14,7 +14,7 @@
 - 会话参数范围校验单一来源在 `core::config`（[config.md](../config.md)），本规格复用，不另定阈值。
 - 载入编排复用 [SPEC-04](SPEC-04-daemon.md) 的 `config set rvc.<会话参数>` 判据与 `SetParams` / `Stop/Start` 编排，不新增重载语义。
 - 资产目录规则见 [SPEC-10](SPEC-10-env.md) 与 [SETUP.md](../SETUP.md)；`presets/` 可写例外由 SETUP.md 声明。
-- `StartStream` 契约不变（[SPEC-03](SPEC-03-rvc.md)）：仍携带五个会话参数，取自 `[rvc]`。
+- `StartStream` 的五个预设会话参数取自 `[rvc]`。`[rvc].manual_params` 是全局开关，不属于预设；预设命令和模型切换均不改变其生效值。会话协议见 [SPEC-03](SPEC-03-rvc.md)。
 - 术语区分：**模型预设**指会话参数的按模型持久化快照；区别于 SPEC-03 参数边界表的「C++ 内部 preset」（`StreamingRvc` 流式几何参数）。
 - 预设载入路径（文件链、路由切换、轮询对账、`preset use`）不碰：模型身份（引擎、index、`spk_id`、采样率）、`[rvc]` 路径与进程启动键、`[rvc].model_id`。
 - `model use` 例外（2026-11-17 用户确认的边界变更）：允许把 `[rvc].model_id` 写回 TOML 基线，让 daemon 重启后延续上次选用的模型。写回只发生在 `LoadModel` 成功后的提交临界区，与五键基线共用同一把 toml 锁；失败整体回退（见「载入」与 [SPEC-04](SPEC-04-daemon.md)）。`config set rvc.model_id` 仍拒绝。
@@ -34,7 +34,7 @@
 - 只在模型切换时载入；同模型连续任务不重载，保留运行时调参。切回模型永远载入 `default.toml`，不记忆上次选择。
 - 载入分两步：resolve 读并校验预设（缺失则建 default）→ `LoadModel` → commit 一次原子写五键基线并编排。失败都在写入前退出，live 参数与已加载模型不错位。
 - daemon 记录「当前 `[rvc]` 参数来自哪个模型的预设」；记录为空或与已加载模型不一致时 `preset save` 拒绝（NotReady）。
-- 编排判据复用 SPEC-04：实时流在跑且 `pitch_shift`/`index_rate`/`f0_method` 变化走 `SetParams`（`0x0308`）无中断生效；`startup_delay_ms`（及锁定的 `crossfade_ms`/`sola_search_ms`）变化才 `Stop/Start`。
+- 预设载入复用 [SPEC-04](SPEC-04-daemon.md) 的实时参数编排判据。
 - `model use` 提交：同一把 toml 锁内先写 `[rvc].model_id` 基线再写五键，任何失败按 `SwitchUndo` 整体回退并用旧模型旧参数恢复流；唯一残留窗口（回退时基线写回失败）记可查询降级原因。
 - 模型目录无法解析：自动载入降级为 live 参数并记录原因；显式 `preset save/use/list` 回 NotReady。预设层不预检模型存在性，存在性由 `LoadModel` 回 InvalidArgument。
 
@@ -106,7 +106,7 @@ v1 体均空（固定 default、当前模型）。多预设阶段体扩 `{"name"
 
 - SETUP.md：`presets/` 可写例外；资产布局补 `presets/`。
 - SPEC-10-env.md：成品目录契约补 `presets/`；生命周期注记首次运行自动建预设。
-- SPEC-03-rvc.md：`StartStream` 来源注记「模型切换时从预设载入 `[rvc]`，契约不变」；术语区分。
+- SPEC-03-rvc.md：`StartStream` 的预设参数来源与会话开关分列。
 - SPEC-04-daemon.md：preset 命令面与载入编排引用本文件；快照时机后移；`model use` 命令契约、次序与回退（2026-11-17）。
 - config.md：`[rvc]` 会话语义注记（live 草稿）；preset 命令引用；`model_id` 只由 `model use` 写回（2026-11-17）。
 - GUIDE.md：`model use` 用法与失败自动恢复（2026-11-17）。

@@ -27,26 +27,26 @@ public:
         bool defer_quality = false
     );
 
-    ~FeatureExtractor();
+    virtual ~FeatureExtractor();
 
-    std::vector<float> extract_f0(
+    virtual std::vector<float> extract_f0(
         const std::vector<float>& audio,
         uint32_t sample_rate = 16000,
         const std::string& method = "rmvpe"
     );
 
-    std::vector<float> extract_features(
+    virtual std::vector<float> extract_features(
         const std::vector<float>& audio,
         uint32_t sample_rate = 16000
     );
 
-    std::vector<float> extract_f0_realtime(
+    virtual std::vector<float> extract_f0_realtime(
         const std::vector<float>& audio,
         uint32_t sample_rate = 16000,
         const std::string& method = "rmvpe"
     );
 
-    std::vector<float> extract_features_realtime(
+    virtual std::vector<float> extract_features_realtime(
         const std::vector<float>& audio,
         uint32_t sample_rate = 16000
     );

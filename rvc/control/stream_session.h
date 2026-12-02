@@ -162,6 +162,7 @@ private:
     std::string model_version_;
     std::vector<std::string> capabilities_;
     std::string stream_kind_;                // 空 = 无活动流
+    bool manual_params_ = false;            // 仅在 worker_ 活动时报告
     uint64_t model_handle_ = 0;              // 0 = 未加载
     uint64_t next_handle_ = 0;
     std::string last_error_;                 // 建 worker 失败等原因

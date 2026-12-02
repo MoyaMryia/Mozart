@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <atomic>
+#include <functional>
 
 #include "config/rvc_config.h"
 #include "rvc/onnx_engine.hpp"
@@ -33,7 +34,9 @@ struct RVCModelConfig {
 
 class RVCModel {
 public:
-    RVCModel(const std::string& model_id, const std::filesystem::path& model_dir);
+    using EngineFactory = std::function<std::unique_ptr<IEngine>(const std::filesystem::path&)>;
+    RVCModel(const std::string& model_id, const std::filesystem::path& model_dir,
+             EngineFactory create_engine = make_engine);
 
     const std::string& id() const { return model_id_; }
     const RVCModelConfig& config() const { return config_; }
@@ -71,6 +74,7 @@ private:
     std::filesystem::path sculptor_params_path_;
     std::filesystem::path index_path_;
     std::filesystem::path config_path_;
+    EngineFactory create_engine_;
     RVCModelConfig config_;
     SculptorParams sculptor_params_;
     std::atomic<bool> loaded_{false};

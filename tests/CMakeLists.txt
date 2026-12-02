@@ -67,6 +67,12 @@ target_compile_definitions(t_sculptor_intent PRIVATE
 add_test(NAME sculptor_intent COMMAND t_sculptor_intent)
 set_tests_properties(sculptor_intent PROPERTIES LABELS "unit" TIMEOUT 30)
 
+# 文件与实时 L2 塑形路径：使用可观测的 CPU 引擎桩，不依赖模型权重。
+add_executable(t_rvc_sculptor test_rvc_sculptor.cpp)
+target_link_libraries(t_rvc_sculptor PRIVATE mozart_rvc_runtime mozart_warnings)
+add_test(NAME rvc_sculptor COMMAND t_rvc_sculptor)
+set_tests_properties(rvc_sculptor PROPERTIES LABELS "unit" TIMEOUT 30)
+
 # 实时参数契约对拍：运行时读 tools/model/realtime_chain_params.json，逐项比对
 # realtime_geometry.hpp 常量并用 JSON 数值独立重算几何（拦两侧漂移）。
 add_executable(t_rvc_realtime_params test_rvc_realtime_params.cpp)

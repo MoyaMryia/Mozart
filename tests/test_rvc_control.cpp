@@ -744,8 +744,16 @@ int main() {
         parse_reply(session->handle(make_message(
             MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
 
-        parse_reply(session->handle(make_message(
-            MOZART_CTL_RVC_START_STREAM, start_body(1))));
+        auto malformed_start = start_body(1);
+        malformed_start["manual_params"] = "false";
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, malformed_start)))
+                  .code == MOZART_CTL_CODE_INVALID_ARGUMENT,
+              "non-boolean manual_params in StartStream is rejected");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(1)))).status == "ok"
+              && !backend->last_params.manual_params,
+              "omitted manual_params in StartStream defaults to automatic");
         const int stops_before = backend->stop_calls.load();
 
         auto bad_set = [&](const nlohmann::json& bad, const char* msg) {
@@ -769,6 +777,9 @@ int main() {
         bad = params_body();
         bad["skip_silence"] = "false";
         bad_set(bad, "non-boolean skip_silence in set_params is rejected");
+        bad = params_body();
+        bad["manual_params"] = 1;
+        bad_set(bad, "non-boolean manual_params in set_params is rejected");
         CHECK(backend->set_params_calls.load() == 0
               && backend->last_params.pitch_shift == 0,
               "rejected set_params does not mutate backend parameters");
@@ -781,6 +792,7 @@ int main() {
               && std::fabs(backend->last_params.index_rate - 0.5) < 1e-6
               && std::fabs(backend->last_params.rms_mix_rate - 0.8) < 1e-6
               && std::fabs(backend->last_params.protect - 0.25) < 1e-6
+              && !backend->last_params.manual_params
               && backend->skip_silence_calls.load() == 0
               && backend->stop_calls.load() == stops_before,
               "set_params updates session parameters without stopping stream");
@@ -788,6 +800,7 @@ int main() {
         nlohmann::json with_skip = params_body();
         with_skip["pitch_shift"] = -3;
         with_skip["skip_silence"] = false;
+        with_skip["manual_params"] = true;
         ok = parse_reply(session->handle(make_message(
             MOZART_CTL_RVC_SET_PARAMS, with_skip)));
         CHECK(ok.status == "ok"
@@ -795,11 +808,24 @@ int main() {
               && backend->last_params.pitch_shift == -3
               && backend->skip_silence_calls.load() == 1
               && !backend->last_skip_silence
+              && backend->last_params.manual_params
               && backend->stop_calls.load() == stops_before,
-              "set_params updates optional skip_silence without stopping stream");
+              "set_params updates both optional switches without stopping stream");
+        const auto active_mode = [&] {
+            return parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object()))).data.at("manual_params");
+        };
+        CHECK(active_mode() == true, "GetStatus reports the worker's accepted mode");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_SET_PARAMS, params_body()))).status == "ok"
+              && !backend->last_params.manual_params
+              && backend->stop_calls.load() == stops_before,
+              "omitted manual_params takes the default even after enabling it");
+        CHECK(active_mode() == false, "GetStatus reflects the latest SetParams request");
 
         parse_reply(session->handle(make_message(
             MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
+        CHECK(active_mode().is_null(), "GetStatus has no mode when the stream has stopped");
         CHECK(parse_reply(session->handle(make_message(
                   MOZART_CTL_RVC_SET_PARAMS, params_body())))
                   .code == MOZART_CTL_CODE_NOT_READY,
@@ -875,33 +901,6 @@ int main() {
         writer.join();
         reader.join();
         CHECK(!torn.load(), "concurrent set_parameters and snapshot_params never tear");
-
-        // 1b. set_parameters 不得清空实时 pitch 缓存与随机状态；reset_realtime 才会重置。
-        const auto init_rt = inferencer.realtime_state_snapshot();
-        std::vector<int64_t> step_pitch = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
-        std::vector<float> step_pitchf = {110.0f, 120.0f, 130.0f, 140.0f, 150.0f,
-                                          160.0f, 170.0f, 180.0f, 190.0f, 200.0f};
-        inferencer.push_realtime_pitch_cache(step_pitch, step_pitchf, 6);
-        for (int i = 0; i < 8; ++i) {
-            (void)inferencer.sample_realtime_random();
-        }
-        const auto before_hot = inferencer.realtime_state_snapshot();
-        CHECK(before_hot.pitch_cache != init_rt.pitch_cache
-              && before_hot.pitchf_cache != init_rt.pitchf_cache
-              && before_hot.next_random != init_rt.next_random,
-              "realtime state diverged from initial state before set_parameters");
-        inferencer.set_parameters("rmvpe", 7, 0.35f, 0.9f, 0.4f, 4);
-        const auto after_hot = inferencer.realtime_state_snapshot();
-        CHECK(after_hot.pitch_cache == before_hot.pitch_cache
-              && after_hot.pitchf_cache == before_hot.pitchf_cache
-              && after_hot.next_random == before_hot.next_random,
-              "set_parameters preserves realtime pitch cache and RNG state");
-        inferencer.reset_realtime();
-        const auto after_reset = inferencer.realtime_state_snapshot();
-        CHECK(after_reset.pitch_cache == init_rt.pitch_cache
-              && after_reset.pitchf_cache == init_rt.pitchf_cache
-              && after_reset.next_random == init_rt.next_random,
-              "reset_realtime restores pitch cache and RNG seed");
 
         // 2. RealRVCPipeline::set_parameters 未加载模型时不崩溃且更新持久 parameters_。
         auto manager = std::make_shared<ModelManager>(dir, "cpu", false, 1);

@@ -333,8 +333,10 @@ export function useConsole() {
 
   // 连续调节参数时按顺序写入，同一参数只写最新值；前一次还在途时排队，不丢弃。
   const pendingParams = new Map<string, string>();
+  const manualPending = ref<boolean | null>(null);
   let paramWrites = Promise.resolve();
   function setParam(key: string, value: string) {
+    if (manualPending.value !== null || unknowns.value.params.length) return;
     pendingParams.set(key, value);
     // 上一条写入意外失败不能阻塞后续参数写入。
     paramWrites = paramWrites.catch(() => undefined).then(async () => {
@@ -343,6 +345,17 @@ export function useConsole() {
       pendingParams.delete(key);
       await setConfig(key, latest, 'params');
     });
+  }
+
+  function setManualParams(enabled: boolean) {
+    if (manualPending.value !== null || unknowns.value.params.length) return;
+    manualPending.value = enabled;
+    if (!enabled) pendingParams.clear();
+    // 已经发出的请求先收尾；尚未发送的旋钮请求不应越过关闭操作。
+    paramWrites = paramWrites.catch(() => undefined)
+      .then(() => setConfig('rvc.manual_params', String(enabled), 'params'))
+      .finally(() => { manualPending.value = null; });
+    return paramWrites;
   }
 
   async function submit(file: File, modelId?: string) {
@@ -425,6 +438,6 @@ export function useConsole() {
     canAcknowledge,
     acknowledge: (area: ActionArea) => { if (canAcknowledge(area)) unknowns.value[area] = []; },
     dismissNotice, dismissError,
-    reload, perform, restart, setConfig, setMicMixer, setParam, submit, download,
+    reload, perform, restart, setConfig, setMicMixer, setParam, manualPending, setManualParams, submit, download,
   };
 }

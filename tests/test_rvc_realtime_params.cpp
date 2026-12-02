@@ -64,6 +64,8 @@ int main() {
     CHECK_NUM(kRealtimeFeatureFrameRate, num(mc["feature_frame_rate"]),
               "feature_frame_rate");
     CHECK_NUM(kRealtimeRmvpeMelBands, num(mc["rmvpe_mel_bands"]), "rmvpe_mel_bands");
+    CHECK_NUM(kHubertFeatureDuplication, num(mc["feature_duplication"]), "HuBERT frame duplication");
+    CHECK_NUM(kSculptorHopFrames, num(mc["sculptor_hop_frames"]), "Sculptor causal hop frames");
     // HuBERT hop 由输入采样率与 HuBERT 帧率推导，不另写字面量。
     CHECK_NUM(kRealtimeHubertHop,
               num(mc["input_sample_rate"]) / num(mc["hubert_frame_rate"]),

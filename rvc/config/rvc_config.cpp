@@ -86,13 +86,18 @@ bool load_rvc_config(const std::filesystem::path& toml_path,
         if (!read_string(*rvc, "input_socket", out.input_socket, reason)) return false;
         if (!read_string(*rvc, "output_socket", out.output_socket, reason)) return false;
 
-        if (const auto* node = rvc->get("half")) {
+        const auto read_bool = [&](const char* key, bool& out_value) {
+            const auto* node = rvc->get(key);
+            if (!node) return true;
             if (const auto* value = node->as_boolean()) {
-                out.half = value->get();
-            } else {
-                reason = "[rvc].half must be a boolean";
-                return false;
+                out_value = value->get();
+                return true;
             }
+            reason = std::string("[rvc].") + key + " must be a boolean";
+            return false;
+        };
+        if (!read_bool("half", out.half)) {
+            return false;
         }
         if (const auto* node = rvc->get("cache_limit")) {
             if (const auto* value = node->as_integer()) {

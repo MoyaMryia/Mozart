@@ -4,7 +4,7 @@
 
 use crate::preset::PresetManager;
 use crate::runtime::SharedConfig;
-use crate::state::{lock_state, State, RVC_SESSION_REASON};
+use crate::state::{lock_state, RvcParamsUnconfirmed, State, RVC_SESSION_REASON};
 use crate::state_file::{BridgeRestore, SpeechStop, StateFile};
 use mozart_core::config::{Config, RvcConfig};
 use mozart_core::ctl::schema::{
@@ -297,12 +297,9 @@ impl Services {
     }
 
     /// SetParams：实时流活动期间在下一推理块边界无中断更新会话参数与 skip_silence。
-    pub fn set_rvc_params(&self, rvc: &RvcConfig) -> Result<(), (String, String)> {
+    fn set_rvc_params(&self, rvc: &RvcConfig) -> Result<(), CallError> {
         let body = set_params_body(rvc).to_string();
-        self.rvc()
-            .call_ok(ctl::RVC_SET_PARAMS, body.as_bytes())
-            .map(|_| ())
-            .map_err(CallError::into_rejection)
+        self.rvc().call_ok(ctl::RVC_SET_PARAMS, body.as_bytes()).map(|_| ())
     }
 
     /// StopStream：实时切回 direct 与文件收尾/取消共用同一命令。
@@ -339,7 +336,7 @@ impl Services {
     }
 }
 
-/// SetParams 载荷（SPEC-03）：五项会话参数加实时静音跳过开关。
+/// SetParams 载荷（SPEC-03）：五项会话参数加手动调参与实时静音跳过开关。
 fn set_params_body(rvc: &RvcConfig) -> Value {
     json!({
         "pitch_shift": rvc.pitch_shift,
@@ -347,6 +344,7 @@ fn set_params_body(rvc: &RvcConfig) -> Value {
         "rms_mix_rate": rvc.rms_mix_rate,
         "protect": rvc.protect,
         "f0_method": rvc.f0_method,
+        "manual_params": rvc.manual_params,
         "skip_silence": rvc.realtime.skip_silence,
     })
 }
@@ -703,7 +701,11 @@ fn switch_direct(state: &Mutex<State>, services: &Services) -> Result<Route, (St
 /// 调用方持 transition 锁。只归还实时租约，不改已应用路由。
 fn return_realtime_lease(state: &Mutex<State>, services: &Services) {
     let release = stop_rvc_stream(services);
-    lock_state(state).record_realtime_return(release.err().map(|err| err.describe()));
+    let mut state = lock_state(state);
+    if release.is_ok() {
+        state.set_rvc_params_unconfirmed(None);
+    }
+    state.record_realtime_return(release.err().map(|err| err.describe()));
 }
 
 /// rvc 模型清单（RVC_LIST_MODELS）。model list 命令转发用；文件入队不预检
@@ -1232,6 +1234,7 @@ pub(crate) fn merge_session_key(
         "rvc.f0_method" => merged.f0_method.clone_from(&fresh.f0_method),
         "rvc.rms_mix_rate" => merged.rms_mix_rate = fresh.rms_mix_rate,
         "rvc.protect" => merged.protect = fresh.protect,
+        "rvc.manual_params" => merged.manual_params = fresh.manual_params,
         "rvc.realtime.crossfade_ms" => merged.realtime.crossfade_ms = fresh.realtime.crossfade_ms,
         "rvc.realtime.sola_search_ms" => {
             merged.realtime.sola_search_ms = fresh.realtime.sola_search_ms
@@ -1256,48 +1259,67 @@ pub(crate) fn merge_session_key(
 /// `new` 只含本次写入键的改动（见 `merge_session_key`）：
 /// - `crossfade_ms` / `sola_search_ms` / `startup_delay_ms` 决定流缓冲结构，
 ///   变化且实时流在跑时走 `StopStream`→`StartStream`（失败用旧参恢复）；
-/// - `pitch_shift` / `index_rate` / `f0_method` / `skip_silence` 变化且实时流
-///   在跑时走 `SetParams` 在下一推理块边界无中断生效（失败保留在跑旧参）；
-/// - 仅改 `protect` / `rms_mix_rate` 或值未变化时只更新 TOML 基线与生效配置。
-/// 失败恢复后不自动重试，下一次对应键写入或 daemon 重启再应用。路由非 rvc、
-/// rvc 不可达或没有实时流时只更新生效配置：文件任务使用启动时的配置快照，
-/// 下一任务与下一次建流自然读到新值。
+/// - 热更参数变化且实时流在跑时，`SetParams` 在下一推理块边界无中断生效。
+///   判据见 `realtime_hot_params_changed`；明确拒绝不改在跑参数。
+/// 结果未知时保留旧配置并标记未确认；下一次写 RVC 参数按原路径重发。路由非 rvc、
+/// 没有实时流时只更新生效配置：文件任务保留启动快照。
+/// 实时路由上 rvc 不可达时，不确认手动开关已生效。
 pub(crate) fn apply_rvc_session_params_locked(
     state: &Mutex<State>,
     services: &Services,
     old: &RvcConfig,
     new: &RvcConfig,
 ) -> Result<(), (String, String)> {
-    let restart_changed = realtime_restart_changed(old, new);
     let hot_changed = realtime_hot_params_changed(old, new);
-    // 仅 protect/rms_mix_rate 变化或值未变化：实时链路不应用，无需下发 rvc。
-    if !restart_changed && !hot_changed {
-        return Ok(());
-    }
     // 文件任务只在 Direct 下启动（GPU 归文件期间 route set 只写 desired），
     // 且 rvc 在跑 file 流时下面的 stream_kind 也不匹配：route 与 kind 已覆盖，
     // 无需再看 gpu_owner。停服期间实时流已停或正在停，同样只更新生效配置。
-    {
+    let unconfirmed = {
         let current = lock_state(state);
         if !current.services_active() || current.route_active() != Route::Rvc {
             return Ok(());
         }
-    }
-    let Ok(status) = services.rvc_status() else {
-        // rvc 不可达时无法确认实时流：不打断，下一次建流用新快照。
-        // 生效配置仍更新，但无法验证在跑流，留可查询降级原因。
-        lock_state(state).push_degraded(format!(
-            "{RVC_SESSION_REASON}: rvc status unavailable; config updated, stream not verified"
-        ));
+        current.rvc_params_unconfirmed()
+    };
+    let restart = realtime_restart_changed(old, new)
+        || unconfirmed == Some(RvcParamsUnconfirmed::Restart);
+    if !restart && !hot_changed && unconfirmed.is_none() {
         return Ok(());
+    }
+    let status = match services.rvc_status() {
+        Ok(status) => status,
+        Err((code, reason)) if unconfirmed.is_some() => {
+            return Err((code, format!("{RVC_SESSION_REASON}: cannot reconcile stream parameters: {reason}")));
+        }
+        Err((code, reason)) if old.manual_params != new.manual_params => {
+            return Err((code, format!("{RVC_SESSION_REASON}: cannot confirm manual mode change: {reason}")));
+        }
+        Err(_) => {
+            // 保留其他参数原有的不可达行为。
+            lock_state(state).push_degraded(format!(
+                "{RVC_SESSION_REASON}: rvc status unavailable; config updated, stream not verified"
+            ));
+            return Ok(());
+        }
     };
     if status.state != "streaming" || status.stream_kind.as_deref() != Some("realtime") {
+        lock_state(state).set_rvc_params_unconfirmed(None);
         return Ok(());
     }
-    if !restart_changed {
-        return services
-            .set_rvc_params(new)
-            .map_err(|(code, reason)| (code, format!("rvc set params: {reason}")));
+    if !restart {
+        return match services.set_rvc_params(new) {
+            Ok(()) => {
+                lock_state(state).set_rvc_params_unconfirmed(None);
+                Ok(())
+            }
+            Err(error) => {
+                if !matches!(&error, CallError::Remote(_)) {
+                    lock_state(state).set_rvc_params_unconfirmed(Some((RvcParamsUnconfirmed::Hot, &error.describe())));
+                }
+                let (code, reason) = error.into_rejection();
+                Err((code, format!("rvc set params: {reason}")))
+            }
+        };
     }
     let model_id = resolve_model_id(new, &status)?;
 
@@ -1306,7 +1328,11 @@ pub(crate) fn apply_rvc_session_params_locked(
         let (code, reason) = err.into_rejection();
         let original = format!("rvc stop stream: {reason}");
         return match start_rvc_stream(services, old, &model_id, true) {
-            Ok(_) => Err((code, original)),
+            Ok(StartOutcome::Started) => {
+                lock_state(state).set_rvc_params_unconfirmed(None);
+                Err((code, original))
+            }
+            Ok(StartOutcome::Running) => Err((code, original)),
             Err(restore) => Err(restore_failure(
                 state,
                 RVC_SESSION_REASON,
@@ -1316,20 +1342,29 @@ pub(crate) fn apply_rvc_session_params_locked(
             )),
         };
     }
-    // 停流成功：先按新参重建，失败再按旧参恢复。
+    // 已确认旧流结束；下面的新流由 StartStream 重新下发参数。
+    lock_state(state).set_rvc_params_unconfirmed(None);
     match start_rvc_stream(services, new, &model_id, false) {
         Ok(_) => Ok(()),
         Err(err) => {
+            let reply_unknown = !matches!(&err, CallError::Remote(_));
             let (code, reason) = err.into_rejection();
             let original = format!("rvc start with new params: {reason}");
-            match start_rvc_stream(services, old, &model_id, true) {
+            let restored = start_rvc_stream(services, old, &model_id, true);
+            if reply_unknown && !matches!(&restored, Ok(StartOutcome::Started)) {
+                // 新参可能已起流，SetParams 不能修复流缓冲结构。
+                lock_state(state).set_rvc_params_unconfirmed(Some((RvcParamsUnconfirmed::Restart, &original)));
+            }
+            match restored {
                 Ok(StartOutcome::Started) => Err((code, original)),
                 Ok(StartOutcome::Running) => {
                     // 旧参恢复遇 Busy：流仍在跑，但 rvc 不回报其参数，
                     // 记录持久降级原因供 status 查询。
-                    lock_state(state).push_degraded(format!(
-                        "{RVC_SESSION_REASON}: recovery busy; running params unknown"
-                    ));
+                    if !reply_unknown {
+                        lock_state(state).push_degraded(format!(
+                            "{RVC_SESSION_REASON}: recovery busy; running params unknown"
+                        ));
+                    }
                     Err((
                         code,
                         format!("{original}; restore busy, running params unknown"),
@@ -1354,13 +1389,16 @@ fn realtime_restart_changed(old: &RvcConfig, new: &RvcConfig) -> bool {
         || old.realtime.startup_delay_ms != new.realtime.startup_delay_ms
 }
 
-/// 实时链路实际使用的、可经 `SetParams` 块边界无中断生效的参数是否变化：
-/// `protect`、`rms_mix_rate` 只在文件链路生效，变化不触发 `SetParams`。
+/// 可经 `SetParams` 块边界无中断生效的参数是否变化。
+/// 关闭手动调参时只暂存 protect/rms_mix_rate，开启时随快照下发。
 fn realtime_hot_params_changed(old: &RvcConfig, new: &RvcConfig) -> bool {
-    old.pitch_shift != new.pitch_shift
+    old.manual_params != new.manual_params
+        || old.pitch_shift != new.pitch_shift
         || old.index_rate != new.index_rate
         || old.f0_method != new.f0_method
         || old.realtime.skip_silence != new.realtime.skip_silence
+        || (new.manual_params
+            && (old.protect != new.protect || old.rms_mix_rate != new.rms_mix_rate))
 }
 
 /// 换模型降级原因前缀：记录与 status 查询共用一处定义。
@@ -1409,6 +1447,7 @@ pub(crate) fn switch_rvc_model_locked(
     if was_realtime_streaming {
         stop_rvc_stream(services).map_err(|err| err.into_rejection())?;
     }
+    lock_state(state).set_rvc_params_unconfirmed(None);
 
     let handle = match services.load_model_handle(model_id) {
         Ok(handle) => handle,

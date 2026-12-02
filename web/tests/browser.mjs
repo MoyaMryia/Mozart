@@ -106,6 +106,7 @@ async function handleApi(req, res) {
     const restart = body.key.startsWith('pre.');
     if (body.key === 'pre.capture_device') { baselineCapture = body.value; snapshot.pending_restart = ['pre']; }
     if (body.key === 'rvc.pitch_shift') snapshot.rvc_params.pitch_shift = Number(body.value);
+    if (body.key === 'rvc.manual_params') snapshot.rvc_manual_params = body.value === 'true';
     broadcastStatus(); return response(res, { ...body, restart_required: restart, affected: restart ? ['pre'] : [] });
   }
   return failure(res, 'Unsupported', `未接入 ${path}`, 501);
@@ -156,6 +157,14 @@ try {
   await page.getByLabel('路由', { exact: true }).selectOption('direct');
   await card('播报设置').waitFor({ state: 'detached' });
 
+  const manual = page.getByRole('switch', { name: '手动调参（备用）', exact: true });
+  await page.getByText('自动塑形 · L2 已就绪', { exact: true }).waitFor();
+  assert.equal(await manual.getAttribute('aria-checked'), 'false');
+  assert.equal(await page.getByLabel('音高增益', { exact: true }).count(), 0);
+  assert.equal(await page.locator('.preset-actions').count(), 0);
+  await manual.click();
+  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  assert.equal(snapshot.rvc_manual_params, true);
   // 调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
   await page.getByLabel('音高增益', { exact: true }).fill('13');
   await page.getByText('InvalidArgument：音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
@@ -166,6 +175,15 @@ try {
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
   await page.getByRole('button', { name: '保存为 default 预设', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.preset-actions.is-visible'));
+  await page.getByLabel('音高增益', { exact: true }).fill('4');
+  await page.locator('.preset-actions.is-visible').waitFor();
+  await page.getByRole('button', { name: '恢复 default 预设', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#param-pitch_shift')?.value === '3');
+  await manual.click();
+  await page.getByLabel('音高增益', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(snapshot.rvc_manual_params, false);
+  assert.equal(snapshot.rvc_params.pitch_shift, 3);
+  assert.equal(await page.locator('.preset-actions').count(), 0);
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);

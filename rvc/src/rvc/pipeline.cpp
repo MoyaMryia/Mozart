@@ -117,7 +117,7 @@ void RealRVCPipeline::rebuild_inferencer_locked() {
         input_sample_rate_, output_sample_rate_,
         parameters_.f0_method, parameters_.pitch_shift, parameters_.index_rate,
         parameters_.rms_mix_rate, parameters_.protect,
-        parameters_.index_nprobe
+        parameters_.index_nprobe, parameters_.manual_params
     );
     spdlog::info("RVC inferencer rebuilt for model '{}'", model->id());
 }
@@ -139,7 +139,8 @@ bool RealRVCPipeline::set_parameters(const RvcParameters& parameters) {
             static_cast<float>(parameters_.index_rate),
             static_cast<float>(parameters_.rms_mix_rate),
             static_cast<float>(parameters_.protect),
-            parameters_.index_nprobe
+            parameters_.index_nprobe,
+            parameters_.manual_params
         );
     } else {
         rebuild_inferencer_locked();

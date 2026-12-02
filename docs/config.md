@@ -1,6 +1,6 @@
 # Mozart 配置规范（TOML schema）
 
-状态：定稿中。最后更新：2026-11-27。
+状态：定稿中。最后更新：2026-12-02。
 
 本文件是 TOML 配置的唯一 schema 依据：段、键、类型、默认、范围、运行时/重启分类。配置模型（TOML 基线 + 运行时状态文件、`config set`/`config save`、`restart_required` 契约）见 [SPEC-04](SPEC/SPEC-04-daemon.md)，本文件不复述。解析与校验实现于 `core/src/config.rs`，须与本文件一致。
 
@@ -152,6 +152,7 @@ path = "<资产根>/models/asr/<模型id>"
 | --- | --- | --- | --- | --- |
 | socket / input_socket / output_socket | string | rvc.sock / rvc-in.sock / rvc-out.sock | 纯文件名 | S |
 | model_id | string | 空 | — | S |
+| manual_params | bool | false | — | R |
 | f0_method | string | rmvpe | 仅 rmvpe | R |
 | pitch_shift | int | 0 | -12..=12 | R |
 | index_rate | float | 0.0 | 0..=1 | R |
@@ -165,7 +166,9 @@ path = "<资产根>/models/asr/<模型id>"
 
 特征引擎自动发现：四个路径为空时，从 `models_dir` 按约定文件名查找（`hubert_base_dynamic.onnx`、`rmvpe_dynamic.onnx`、`hubert-realtime.onnx`、`rmvpe-realtime.onnx`）。找到即用，找不到报错。
 
-五个会话参数在运行中是「当前模型 live 草稿」；持久来源是模型目录内的 `presets/default.toml`（SPEC-11）。模型切换时 daemon 把该模型的预设写入这五个键并应用；`config set` 改 live 值并用 `preset save` 写回预设。
+`manual_params` 是两条变声链路共用的开关，不随模型切换或预设载入改变。默认走自动塑形或中性基线；设为 `true` 启用备用手动调参。行为矩阵见 [SPEC-03](SPEC/SPEC-03-rvc.md#塑形与备用手动调参)。
+
+其余五个会话参数在运行中是「当前模型 live 草稿」；持久来源是模型目录内的 `presets/default.toml`（SPEC-11）。模型切换时 daemon 把该模型的预设写入这五个键并应用；`config set` 改 live 值，再用 `preset save` 写回预设。
 
 ### [rvc.realtime]
 
@@ -329,7 +332,7 @@ context_window = 2
 
 ## 特殊机制说明
 
-- **RVC 会话参数**（f0_method / pitch_shift / index_rate / rms_mix_rate / protect）：`config set rvc.<会话参数>` 与 `preset use` 写 TOML 持久基线。实时流在跑时，`pitch_shift` / `index_rate` / `f0_method` 与 `[rvc.realtime].skip_silence` 变化由 daemon 下发 `SetParams`（`0x0308`）在下一推理块边界无中断生效，失败时保留在跑旧参、生效配置保留旧值、TOML 保留新基线；`startup_delay_ms` 决定启动缓冲，变化仍走 `StopStream`→`StartStream`（失败用旧参恢复）。仅改 `protect` / `rms_mix_rate` 或参数值未变化只更新 TOML 基线与生效配置，不下发 `rvc` 命令。direct/空闲只更新生效配置。文件任务不中断：当前任务用旧参、下一任务用新参。`status.rvc_params` 表示当前生效配置；存在待生效基线或 rvc 不可达时，可能不等于正在跑的流参数。`protect` / `rms_mix_rate` 已在实时链路推理内应用（启动流时随会话参数生效；在线改值暂仅更新基线与生效配置、不触发重流）。编排细节见 [SPEC-04](SPEC/SPEC-04-daemon.md)。
+- **RVC 参数**：`config set` 与 `preset use` 写 TOML 持久基线。`manual_params` 经 `SetParams`（`0x0308`）在下一推理块边界无中断生效；已启动的文件任务保留原快照。其他参数的生效时机、失败恢复与状态语义见 [SPEC-04](SPEC/SPEC-04-daemon.md)。
 - **模型预设**（SPEC-11）：每个 RVC 模型目录 `presets/default.toml` 保存五个会话参数。模型切换时 daemon 载入该文件到 `[rvc]` 并应用；`preset save` 把当前 live 五参数写回当前模型，`preset use` 重新载入，`preset list` 显示预设值、live 值与 dirty。`presets/` 是资产树唯一可写目录；daemon 是唯一写者，原子写。命令细节见 [SPEC-11](SPEC/SPEC-11-preset.md)。
 - **pre DSP 与降噪后端**：`pre.dsp.{denoise,gate,agc,limiter}` 经 `SetDsp`（`0x0207`）运行时生效；`pre.dsp.backend` 与复合键 `pre.dsp.denoise_mode` 经 `PRE_SET_DENOISE`（`0x020D`）运行时切换。启用/切换 48 kHz WOLA 时重置流式状态，切向 16 kHz IPC 后端时开启新 priming 会话，关闭降噪时退回能量型 VAD。（见 [SPEC-02](SPEC/SPEC-02-pre.md)）
 - **pre AEC 开关**经 `SetAec`（0x020A，体 `{"enabled": bool}`）运行时生效；重置条件与可观测指标见 [SPEC-02](SPEC/SPEC-02-pre.md)。

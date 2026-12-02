@@ -284,6 +284,18 @@ async fn real_daemon_supervises_web_lifecycle_and_file() {
     let (code, status) = json_call(p, "GET", "/api/v1/status", "").await;
     assert_eq!(code, StatusCode::OK, "{status}");
     assert_eq!(status["data"]["rvc_params"]["pitch_shift"], 3);
+    assert_eq!(status["data"]["rvc_manual_params"], false);
+    let params = status["data"]["rvc_params"].clone();
+    for (raw, enabled) in [("true", true), ("false", false)] {
+        let body = json!({"key": "rvc.manual_params", "value": raw}).to_string();
+        let (code, set) = json_call(p, "PUT", "/api/v1/config", &body).await;
+        assert_eq!(code, StatusCode::OK, "{set}");
+        assert_eq!(set["data"]["restart_required"], false);
+        let (code, status) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{status}");
+        assert_eq!(status["data"]["rvc_manual_params"], enabled);
+        assert_eq!(status["data"]["rvc_params"], params);
+    }
 
     // Restore neutral pitch_shift for deterministic echo fixture.
     let (code, value) = json_call(
@@ -405,10 +417,20 @@ async fn real_daemon_rejects_rvc_route_without_model() {
     let p = h.port;
     wait_adapter_up(p).await;
 
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (code, status) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{status}");
+        if status["data"]["services_active"] == true && !status["data"]["rvc"].is_null() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rvc did not become ready: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (code, rejection) = json_call(p, "PUT", "/api/v1/route", r#"{"route":"rvc"}"#).await;
     assert_eq!(code, StatusCode::CONFLICT, "{rejection}");
     assert_eq!(rejection["code"], "NotReady");
-    assert!(rejection["reason"].as_str().unwrap().contains("model_id"));
+    assert!(rejection["reason"].as_str().unwrap().contains("model_id"), "{rejection}");
     let (code, status) = json_call(p, "GET", "/api/v1/status", "").await;
     assert_eq!(code, StatusCode::OK, "{status}");
     assert_eq!(status["data"]["route"]["active"], "direct");

@@ -150,7 +150,7 @@ code {
 <ul>
 <li><strong>〔生成时固定〕</strong>：这个值在导出 ONNX 时写进计算图。改了要重新导出，还要重新编译引擎。实时链的帧数大多属于这一类。</li>
 <li><strong>〔编译时固定〕</strong>：这个值在 TensorRT 编译时写进 engine。改了只需要重新编译，但编译必须在目标设备上做。</li>
-<li><strong>〔推理时可调〕</strong>：这个值在启动流或写配置时注入，不需要重新导出或编译。实时链可调的是五个会话参数加启动缓冲、静音跳过两个旋钮；交叉淡化与 SOLA 搜索锁为定值，见第 8 站。</li>
+<li><strong>〔推理时可调〕</strong>：这个值在启动流或写配置时注入，不需要重新导出或编译。运行时开关和旋钮的生效边界见 <a href="../SPEC/SPEC-04-daemon.md">SPEC-04</a>。</li>
 <li><strong>〔模型决定〕</strong>：这个值来自 pth 或模型目录里的 config.json。换模型可能变，但用户不直接填。</li>
 <li><strong>〔代码写死〕</strong>：这个值是 C++ 常量。配置改不了，换模型也不变。少数值由引擎导出固定，换引擎仍可能变。</li>
 </ul>
@@ -202,7 +202,8 @@ code {
 
 <h2>总流程</h2>
 
-<p class="flow">16 kHz 契约帧 → 帧调度 → HuBERT 与 RMVPE → 音高映射 → 索引检索与辅音保护（可选）→ front → decoder → 音量跟随与限幅 → SOLA → 模型原生采样率契约帧</p>
+<p class="flow">16 kHz 契约帧 → 帧调度 → HuBERT 与 RMVPE → 自动塑形／中性基线／备用手动调参 → front → decoder → 增益与限幅 → SOLA → 模型原生采样率契约帧</p>
+<p>可选模型资产为定长 Sculptor 引擎与目标条件侧车文件。自动塑形使用其特征、F0 和增益。索引检索与辅音保护仅在备用手动模式使用；详见 <a href="../SPEC/SPEC-03-rvc.md#塑形与备用手动调参">SPEC-03</a>。</p>
 
 <p>真实推理不是一帧一帧独立做，而是先攒成 240 ms 的块，再带上 2.5 秒过去上下文，凑成 2.8 秒分析窗。分析窗里只有最新一块会被回放，历史只用来提供上下文。</p>
 
@@ -302,7 +303,7 @@ code {
 <p class="why-label">补充解释</p>
 <ul>
 <li><strong>为什么只看 4960 个采样点：</strong>音高只需要当前块附近。4960 个点刚好凑出 32 帧 mel，覆盖当前块和少量重叠上下文。</li>
-<li><strong>为什么每块重算 4 帧重叠：</strong>固定形状的 RMVPE 在窗边缘不可靠。每块丢掉 3 个左缘帧和 1 个右缘帧，把 28 个新帧写入缓存。</li>
+<li><strong>为什么每块重算 4 帧重叠：</strong>固定形状的 RMVPE 在窗边缘不可靠。每块丢掉 3 个左缘帧和 1 个右缘帧，把 28 帧写入音高缓存。意图状态只消费每块真正新来的 24 帧。</li>
 <li><strong>为什么音高缓存是 1024 帧：</strong>front 需要 280 帧音高，其中 250 帧来自历史。1024 帧足够覆盖历史，又不会占太多内存。</li>
 <li><strong>为什么只支持 rmvpe：</strong>代码里只实现了 rmvpe。其他方法名会直接报错，不会静默返回全零音高。</li>
 <li><strong>为什么所有模型共用一份：</strong>RMVPE 学的是通用音高提取，不包含音色。换音色不需要换它。</li>
@@ -311,14 +312,14 @@ code {
 
 <h2>第 4 站 音高映射</h2>
 
-<p>这一站把连续音高曲线换成生成器认识的离散编号，同时应用变调。</p>
+<p>这一站将所选模式的连续音高映射为生成器的离散编号。仅备用手动链应用变调。</p>
 
 <h3>音高映射接口</h3>
 
 <ul class="io">
 <li><strong>输入参数：</strong><code>pitch_shift</code> 推理时可调，范围 -12 到 12，单位是半音；<code>f0_method</code> 只接受 <code>rmvpe</code>。</li>
 <li><strong>输入信号：</strong>RMVPE 缓存里的 F0 值。当前块更新 28 帧，接口按 280 帧读取。</li>
-<li><strong>输出：</strong><code>pitch</code> [1, 280]，1 到 255 的离散编号；<code>pitchf</code> [1, 280]，变调后的连续频率（实时关闭无声帧插值，无基频帧保持 <code>pitch=1</code>、<code>pitchf=0</code>）。front 用完整的 <code>pitch</code>，decoder 用最后 30 帧 <code>pitchf</code>。</li>
+<li><strong>输出：</strong><code>pitch</code> [1, 280]，1 到 255 的离散编号；<code>pitchf</code> [1, 280]，所选模式的连续频率（实时关闭无声帧插值，无基频帧保持 <code>pitch=1</code>、<code>pitchf=0</code>）。front 用完整的 <code>pitch</code>，decoder 用最后 30 帧 <code>pitchf</code>。</li>
 </ul>
 
 <aside class="why">
@@ -332,7 +333,7 @@ code {
 
 <h2>第 5 站 索引检索与辅音保护</h2>
 
-<p>这一站是可选的。它用训练集特征库修正内容特征，让音色更接近训练数据，并按 <code>protect</code> 保护无基频清辅音。没有 index 文件时不执行。</p>
+<p>备用手动链有索引时可用检索修正内容特征，并按 <code>protect</code> 处理无基频帧。</p>
 
 <h3>索引接口</h3>
 
@@ -405,7 +406,7 @@ code {
 
 <h2>第 8 站 音量跟随、SOLA 与输出</h2>
 
-<p>这一站先对 decoder 输出的 300 ms 音频做块级音量跟随（<code>rms_mix_rate</code>）与 0.99 峰值限幅，再对齐并拼成连续音频。</p>
+<p>这一站先对 decoder 输出应用塑形增益或手动 RMS 包络跟随，再限幅、对齐并拼成连续音频。</p>
 
 <h3>SOLA 接口</h3>
 
@@ -435,10 +436,10 @@ code {
 <dd>改音色检索强度，0 到 1。0 完全不用训练集特征，1 完全用检索特征。没有 index 文件时不起作用。</dd>
 
 <dt>protect</dt>
-<dd>辅音保护比，0 到 0.5（默认 0.33）。对新块内无基频帧（<code>pitchf &lt;= 0</code>），按比例保留检索前的原始特征（值越小保留原始特征越多，0.5 时跳过保护）。有 index 且 <code>index_rate &gt; 0</code> 时生效。</dd>
+<dd>辅音保护比，0 到 0.5（默认 0.33）。对新块内无基频帧（<code>pitchf &lt;= 0</code>），按比例保留检索前的原始特征（值越小保留原始特征越多，0.5 时跳过保护）。仅在备用手动链有索引且 <code>index_rate &gt; 0</code> 时生效。</dd>
 
 <dt>rms_mix_rate</dt>
-<dd>音量包络混合比，0 到 1（默认 1.0）。1.0 表示完全保持模型输出音量；小于 1.0 时用 120 ms 平滑窗、30 ms 步长向对应原声响度对齐（原声窗 RMS 小于 0.005 时不放大），输出前统一做 0.99 峰值限幅。</dd>
+<dd>备用手动链的音量包络混合比，0 到 1（默认 1.0）。1.0 表示完全保持模型输出音量；小于 1.0 时用 120 ms 平滑窗、30 ms 步长向对应原声响度对齐（原声窗 RMS 小于 0.005 时不放大），输出前统一做 0.99 峰值限幅。</dd>
 
 <dt>f0_method</dt>
 <dd>音高提取方法。当前只接受 rmvpe，换别的值直接报错。</dd>
@@ -462,8 +463,7 @@ code {
 <aside class="why">
 <p class="why-label">补充解释：为什么只有这几个真正可调</p>
 <ul>
-<li><strong>会话参数只有五个：</strong>pitch_shift、index_rate、rms_mix_rate、protect、f0_method。初始值随 StartStream 下发，实时流活动期间的调整与静音跳过 skip_silence 经 SetParams（0x0308）在下一推理块边界无中断生效，保留音高缓存与流缓冲；启动缓冲 startup_delay_ms 改动经停流再起流生效；淡化与 SOLA 搜索为定值。</li>
-<li><strong>为什么五个会话参数都生效：</strong>实时路径与文件路径共用同一组会话参数；五个参数及 <code>skip_silence</code> 均可通过 <code>SetParams</code> 在块边界无中断更新，仅无实现的 <code>filter_radius</code> 不暴露。</li>
+<li><strong>预设保持五键：</strong>pitch_shift、index_rate、rms_mix_rate、protect、f0_method。全局 <code>manual_params</code> 不进预设。热更判据见 <a href="../SPEC/SPEC-04-daemon.md">SPEC-04</a>。</li>
 <li><strong>为什么块长这些不开放：</strong>改块长会牵动窗口、淡化、SOLA、启动缓冲和资产形状。单改一个值无法保持连续，所以形状类归单一来源 JSON，不开放运行时调参。非形状旋钮里只开放启动缓冲与静音跳过；淡化与 SOLA 虽属非形状类，但引擎形状按最大 overlap 固定，当前也锁为定值。</li>
 <li><strong>为什么 fp16 是编译时开关：</strong>TensorRT 在编译时决定数值精度。运行时改配置不会改变已经编好的 engine。</li>
 </ul>
@@ -471,11 +471,11 @@ code {
 
 <h2>引擎从哪来</h2>
 
-<p>实时推理用四个引擎：每个模型的 front、decoder，以及所有模型共享的 HuBERT、RMVPE。</p>
+<p>实时基础链用四个引擎：每个模型的 front、decoder，以及共享的 HuBERT、RMVPE。自动塑形可额外使用模型的 Sculptor 引擎。</p>
 
 <p>front 和 decoder 从目标音色的 pth 导出，包含音色权重，不能跨模型共用；同一 pth 的 front 和 decoder 必须成对使用。</p>
 
-<p>HuBERT 和 RMVPE 从共享模型导出，不包含音色权重，可以跨所有 v2 模型共用。换音色只换 front 和 decoder。</p>
+<p>HuBERT 和 RMVPE 从共享模型导出，不包含音色权重，可以跨所有 v2 模型共用。换音色时不替换共享引擎。</p>
 
 <p>index 是可选的训练产物，按模型独立。没有它也能推理，只是不能用 <code>index_rate</code> 做检索混合。</p>
 
@@ -487,7 +487,7 @@ code {
 
 <p>文件链的形状可以用档位调；实时链的形状由单一来源 JSON 与模型采样率推导，不能通过编译参数改。</p>
 
-<p>文件链有输入预处理（峰值归一 0.95、48 Hz 高通）、无声帧音高插值和整段级音量包络；实时链跳过输入预处理并关闭无声帧插值，辅音保护、块级音量跟随与 0.99 峰值限幅均在实时块内执行。</p>
+<p>文件链在推理前做峰值归一和高通。手动模式的保护、插值与增益口径见 <a href="../SPEC/SPEC-03-rvc.md#塑形与备用手动调参">SPEC-03</a>。</p>
 
 <p>文件链输出固定 48 kHz，离线收尾重采样；实时链按模型原生采样率输出，接受 32 / 40 / 48 kHz，重采样放在 pre 播放边界。</p>
 
@@ -495,13 +495,7 @@ code {
 
 <p>本文依据当前代码和文档说明 RVC 实时推理的模块接口，不是实测报告。性能、延迟和音质数据见 <code>reports/</code> 下的对应报告（含 48 kHz FP16 与 40 kHz 实测对比）。</p>
 
-<p>未验证项：</p>
-
-<ul>
-<li>32 kHz 模型已完成实时冒烟与几何校验，板端音质主观听感未在实测报告范围评估。阻塞原因：缺少真实人声对拍样本。解除条件：在目标设备上录制 32 kHz 模型实时输出并按 <code>reports/</code> 流程评测。</li>
-<li>front 和 decoder 回退 ONNX 的实时延迟未测量。阻塞原因：实时链通常使用 TensorRT 引擎。解除条件：在目标设备上对比 ONNX 与 engine 的推理耗时。</li>
-<li>实时换模型已定为断流切换（<code>model use</code>）：过去上下文、SOLA 状态与音高缓存随流式调度器重建丢弃，不跨模型保留。板端真实人声下的接缝听感未评估，阻塞原因与解除条件同 32 kHz 项。</li>
-</ul>
+<p>板端待验证事项及验收条件见 <a href="../SPEC/SPEC-03-rvc.md#改进点">SPEC-03</a>。</p>
 
 <p class="readme">相关文档：<a href="rvc-module.html">RVC 模块（文件链）</a> · <a href="rvc-realtime-module.html">RVC 实时模块（系统运行时）</a></p>
 

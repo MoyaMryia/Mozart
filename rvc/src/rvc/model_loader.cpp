@@ -16,7 +16,8 @@ namespace {
 bool warmup_fixed_engine(
     IEngine& engine,
     const std::vector<const char*>& names,
-    const char* output
+    const char* output,
+    std::optional<size_t> expected_elements = std::nullopt
 ) {
     std::vector<OnnxInput> inputs;
     inputs.reserve(names.size());
@@ -53,7 +54,12 @@ bool warmup_fixed_engine(
         });
     }
     try {
-        engine.run(inputs, {output});
+        const auto values = engine.run(inputs, {output});
+        if (expected_elements && values.size() != *expected_elements) {
+            spdlog::error("{} warmup returned {} elements, expected {}", output,
+                          values.size(), *expected_elements);
+            return false;
+        }
         return true;
     } catch (const std::exception& error) {
         spdlog::error("Realtime engine warmup failed: {}", error.what());
@@ -101,7 +107,8 @@ std::optional<RVCModelConfig> RVCModelConfig::from_json(const std::filesystem::p
     }
 }
 
-RVCModel::RVCModel(const std::string& model_id, const std::filesystem::path& model_dir)
+RVCModel::RVCModel(const std::string& model_id, const std::filesystem::path& model_dir,
+                   EngineFactory create_engine)
     : model_id_(model_id)
     , model_dir_(model_dir)
     , pth_path_(model_dir / (model_id + ".pth"))
@@ -112,6 +119,7 @@ RVCModel::RVCModel(const std::string& model_id, const std::filesystem::path& mod
     , sculptor_params_path_(model_dir / "sculptor.json")
     , index_path_(model_dir / (model_id + ".index"))
     , config_path_(model_dir / "config.json")
+    , create_engine_(std::move(create_engine))
 {}
 
 bool RVCModel::exists() const {
@@ -147,15 +155,16 @@ bool RVCModel::load(const std::string& device, bool half) {
             return false;
         }
 
-        // 索引按需常驻：七七 38109x768x4=117MB，流萤 111944x768x4=344MB。
-        // index_rate=0 的调用方在 inferencer 侧跳过检索，但内存仍会占用。
-        if (std::filesystem::exists(index_path_)) {
-            load_index();
+        // 在 LoadModel 预载索引：热切到手动调参时不在推理块线程读盘。
+        if (std::filesystem::exists(index_path_) && !load_index()) {
+            return false;
         }
 
-        // L2 塑形器为可选资产：目录无 sculptor.onnx 时保持既有行为；
-        // 有资产但加载失败则拒载，避免静默回退到无塑形链路。
-        if (std::filesystem::exists(realtime_sculptor_path_) && !load_sculptor()) {
+        // L2 塑形器为可选资产；有资产但加载失败则拒载。
+        auto sculptor_engine_path = realtime_sculptor_path_;
+        sculptor_engine_path.replace_extension(".engine");
+        if ((std::filesystem::exists(realtime_sculptor_path_)
+             || std::filesystem::exists(sculptor_engine_path)) && !load_sculptor()) {
             return false;
         }
 
@@ -177,7 +186,7 @@ bool RVCModel::load_generator([[maybe_unused]] const std::string& device,
                               [[maybe_unused]] bool half) {
     if (std::filesystem::exists(onnx_path_)) {
         spdlog::info("Loading generator: {}", onnx_path_.string());
-        generator_engine_ = make_engine(onnx_path_);
+        generator_engine_ = create_engine_(onnx_path_);
         return generator_engine_ && generator_engine_->loaded();
     }
 
@@ -188,11 +197,11 @@ bool RVCModel::load_generator([[maybe_unused]] const std::string& device,
 
 bool RVCModel::load_realtime_generator() {
     spdlog::info("Loading realtime Generator front: {}", realtime_front_path_.string());
-    auto front = make_engine(realtime_front_path_);
+    auto front = create_engine_(realtime_front_path_);
     if (!front || !front->loaded()) return false;
 
     spdlog::info("Loading realtime Generator decoder: {}", realtime_decoder_path_.string());
-    auto decoder = make_engine(realtime_decoder_path_);
+    auto decoder = create_engine_(realtime_decoder_path_);
     if (!decoder || !decoder->loaded()) return false;
 
     if (!warmup_fixed_engine(
@@ -214,7 +223,7 @@ bool RVCModel::load_sculptor() {
     sculptor_params_ = *params;
 
     spdlog::info("Loading realtime sculptor: {}", realtime_sculptor_path_.string());
-    auto sculptor = make_engine(realtime_sculptor_path_);
+    auto sculptor = create_engine_(realtime_sculptor_path_);
     if (!sculptor || !sculptor->loaded()) return false;
 
     const auto hubert_shape = sculptor->input_shape("hubert_upsampled");
@@ -235,7 +244,8 @@ bool RVCModel::load_sculptor() {
             front_frames);
         return false;
     }
-    if (!warmup_fixed_engine(*sculptor, {"hubert_upsampled", "intent_signals", "cond"}, "outputs")) {
+    if (!warmup_fixed_engine(*sculptor, {"hubert_upsampled", "intent_signals", "cond"},
+                             "outputs", front_frames * (3 + config_.emb_channels))) {
         return false;
     }
     realtime_sculptor_engine_ = std::move(sculptor);

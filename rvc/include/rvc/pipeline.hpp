@@ -36,6 +36,7 @@ struct RvcParameters {
     int index_nprobe = 1;
     double rms_mix_rate = 1.0f;
     double protect = 0.33f;
+    bool manual_params = false;
 };
 
 const char* invalid_rvc_parameter(const RvcParameters& parameters);
