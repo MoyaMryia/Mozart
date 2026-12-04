@@ -111,7 +111,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 
 - [ ] 一键试音校准编排（`DAEMON_RVC_CALIBRATE`，`0x0126`）：
   - **命令与响应契约**：请求体必须为空 JSON 对象 `{}`（拒非对象或未知字段 → `InvalidArgument`）。成功时 `data` 原样透传 `RVC_CALIBRATE`（`0x0309`）返回的推荐四参数与 8 项 `diagnostics`（字段契约见 [SPEC-03](SPEC-03-rvc.md#闭环一键试音校准rvc_calibrate)）；任何失败回 `status = "error"`、具体 `code`、非空 `reason`（保留上游数值诊断）且 `data = null`（遵循 `core/src/ctl/schema.rs`）。
-  - **超时层级**：`core::ctl::request_timeout_ms` 为 `DAEMON_RVC_CALIBRATE` 分配 **至少 `20_000 ms`** 外层总预算（例如 `rpc_timeout_ms.saturating_mul(10).max(20_000)`，且严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`）；`daemon` 内部通过 `ServiceLink` 按 **`15_000 ms`** 有界单次超时调用 `RVC_CALIBRATE`（`0x0309`），确保至少保留 `5_000 ms` 清理窗口完成实时流重启与静音恢复后再向客户端应答（若 `RVC_CALIBRATE` 超时或连接失败，清理恢复完成后回 `Internal` 或映射原因）。
+  - **超时层级**：`core::ctl::request_timeout_ms` 为 `DAEMON_RVC_CALIBRATE` 分配 **至少 `20_000 ms`** 外层总预算（例如 `rpc_timeout_ms.saturating_mul(10).max(20_000).min(29_000)`，钳位上限以保证严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`）；`daemon` 内部通过 `ServiceLink` 按 **`15_000 ms`** 有界单次超时调用 `RVC_CALIBRATE`（`0x0309`），确保至少保留 `5_000 ms` 清理窗口完成实时流重启与静音恢复后再向客户端应答（若 `RVC_CALIBRATE` 超时或连接失败，清理恢复完成后回 `Internal` 或映射原因）。
   - **准入检查与锁边界（全程持有 `services.transition()` 互斥锁）**：
     1. 关停标志置位 → `Busy`（`"daemon is shutting down"`）。
     2. `!state.services_active()` → `NotReady`（`"business services are stopped"`）。

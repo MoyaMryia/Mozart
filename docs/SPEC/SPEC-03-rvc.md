@@ -189,7 +189,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
    - `speech_dbfs = median({E_t : t ∈ V_f0})`（`voiced_frames == 0` 时取 `p85(E)`），`snr_db = speech_dbfs - noise_floor_dbfs`。
 6. **噪声压垮 F0 优先判定**：若 `voiced_frames < 50` 且 `noise_floor_dbfs > -45.0 dBFS` 且 `snr_db < 10.0 dB` → 优先返回 `InvalidArgument`（`"low SNR (... dB < 10.0 dB, noise_floor=... dBFS)"`）。
 7. **有效人声门控**：若 `voiced_frames < 50`（即 `voiced_duration_s < 0.50 s`）→ 返回 `InvalidArgument`（`"insufficient voiced speech (... frames / ...s < 0.50 s)"`）。
-8. **低 SNR 门控（含连续清唱条件放宽）**：仅当 `voiced_ratio > 0.90` 且满足（`noise_floor_dbfs <= -40.0 dBFS` 或「高周期性洁净人声：如高周期显著度 / 低周期误差 `cmndf <= 0.08` 且 48 Hz 高通后 `noise_floor_dbfs <= -25.0 dBFS`」，防止极低频轰鸣绕过）时，豁免零停顿自举导致的 `< 10.0 dB` 误判；否则只要 `noise_floor_dbfs > -55.0 dBFS` 且 `snr_db < 10.0 dB` → 返回 `InvalidArgument`（`"low SNR (... dB < 10.0 dB, noise_floor=... dBFS)"`）。
+8. **低 SNR 门控（含连续清唱条件放宽）**：仅当 `voiced_ratio > 0.90` 且满足（`noise_floor_dbfs <= -40.0 dBFS` 或「高周期性洁净人声：如高周期显著度 / 低周期误差 `cmndf <= 0.08` 且未滤波原始 PCM `noise_floor_dbfs <= -25.0 dBFS`」，防止极低频轰鸣绕过）时，豁免零停顿自举导致的 `< 10.0 dB` 误判；否则只要 `noise_floor_dbfs > -55.0 dBFS` 且 `snr_db < 10.0 dB` → 返回 `InvalidArgument`（`"low SNR (... dB < 10.0 dB, noise_floor=... dBFS)"`）。
 
 ### D. 四步闭环校准算法
 
