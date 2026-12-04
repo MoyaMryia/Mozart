@@ -22,6 +22,7 @@ pub struct Config {
     pub tts: TtsConfig,
     pub bridge: BridgeConfig,
     pub file: FileConfig,
+    pub model_import: Option<ModelImportConfig>,
     pub models: Vec<ModelEntry>,
 }
 
@@ -93,19 +94,23 @@ impl Default for WebConfig {
     }
 }
 
+fn resolve_config_base(path: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    match path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(base) if base.is_absolute() => Ok(base.to_path_buf()),
+        Some(base) => Ok(std::env::current_dir()
+            .map_err(|e| ConfigError::Invalid(format!("current directory: {e}")))?
+            .join(base)),
+        None => std::env::current_dir()
+            .map_err(|e| ConfigError::Invalid(format!("current directory: {e}"))),
+    }
+}
+
 impl WebConfig {
     fn prepare(&mut self, path: Option<&Path>, home: Option<&Path>) -> Result<(), ConfigError> {
-        let base = match path
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            Some(base) if base.is_absolute() => base.to_path_buf(),
-            Some(base) => std::env::current_dir()
-                .map_err(|e| ConfigError::Invalid(format!("current directory: {e}")))?
-                .join(base),
-            None => std::env::current_dir()
-                .map_err(|e| ConfigError::Invalid(format!("current directory: {e}")))?,
-        };
+        let base = resolve_config_base(path)?;
         self.static_dir = base.join(expand_tilde(&self.static_dir, home));
         self.upload_dir = base.join(expand_tilde(&self.upload_dir, home));
         Ok(())
@@ -790,6 +795,107 @@ impl Default for FileConfig {
     }
 }
 
+/// 模型导入默认上限与超时（单一定义源，对应 docs/config.md `[model_import]`）。
+pub const MODEL_IMPORT_MAX_UPLOAD_BYTES_DEFAULT: u64 = 536_870_912; // 512 MiB
+pub const MODEL_IMPORT_MAX_EXTRACT_BYTES_DEFAULT: u64 = 1_073_741_824; // 1 GiB
+pub const MODEL_IMPORT_MIN_FREE_DISK_BYTES_DEFAULT: u64 = 2_147_483_648; // 2 GiB
+pub const MODEL_IMPORT_TIMEOUT_MS_DEFAULT: u64 = 1_800_000; // 30 分钟
+
+fn deserialize_optional_nonempty_path<'de, D>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<PathBuf>::deserialize(deserializer)?;
+    Ok(opt.filter(|p| !p.as_os_str().is_empty()))
+}
+
+/// 模型资产本地导入配置段（`[model_import]`，可选，SPEC-13 / docs/config.md）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelImportConfig {
+    pub enabled: bool,
+    pub python_bin: PathBuf,
+    pub tools_dir: PathBuf,
+    pub rvc_source: PathBuf,
+    #[serde(default, deserialize_with = "deserialize_optional_nonempty_path")]
+    pub trtexec: Option<PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_optional_nonempty_path")]
+    pub staging_dir: Option<PathBuf>,
+    pub max_upload_bytes: u64,
+    pub max_extract_bytes: u64,
+    pub min_free_disk_bytes: u64,
+    pub timeout_ms: u64,
+}
+
+impl Default for ModelImportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            python_bin: PathBuf::from("~/mozart-toolkit/rvc-env/bin/python"),
+            tools_dir: PathBuf::from("~/Mozart/tools/model"),
+            rvc_source: PathBuf::from("~/mozart-assets/RVC"),
+            trtexec: None,
+            staging_dir: None,
+            max_upload_bytes: MODEL_IMPORT_MAX_UPLOAD_BYTES_DEFAULT,
+            max_extract_bytes: MODEL_IMPORT_MAX_EXTRACT_BYTES_DEFAULT,
+            min_free_disk_bytes: MODEL_IMPORT_MIN_FREE_DISK_BYTES_DEFAULT,
+            timeout_ms: MODEL_IMPORT_TIMEOUT_MS_DEFAULT,
+        }
+    }
+}
+
+impl ModelImportConfig {
+    fn prepare(&mut self, path: Option<&Path>, home: Option<&Path>) -> Result<(), ConfigError> {
+        let base = resolve_config_base(path)?;
+        let resolve = |p: &Path| {
+            if p.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                base.join(expand_tilde(p, home))
+            }
+        };
+        self.python_bin = resolve(&self.python_bin);
+        self.tools_dir = resolve(&self.tools_dir);
+        self.rvc_source = resolve(&self.rvc_source);
+        if let Some(trtexec) = &mut self.trtexec {
+            *trtexec = resolve(trtexec);
+        }
+        if let Some(staging_dir) = &mut self.staging_dir {
+            *staging_dir = resolve(staging_dir);
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (name, path) in [
+            ("python_bin", &self.python_bin),
+            ("tools_dir", &self.tools_dir),
+            ("rvc_source", &self.rvc_source),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "model_import.{name} must not be empty"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("max_upload_bytes", self.max_upload_bytes),
+            ("max_extract_bytes", self.max_extract_bytes),
+            ("min_free_disk_bytes", self.min_free_disk_bytes),
+            ("timeout_ms", self.timeout_ms),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "model_import.{name} must be greater than zero"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -803,6 +909,7 @@ impl Default for Config {
             tts: TtsConfig::default(),
             bridge: BridgeConfig::default(),
             file: FileConfig::default(),
+            model_import: None,
             models: Vec::new(),
         }
     }
@@ -945,6 +1052,9 @@ impl Config {
         if let Some(web) = &mut config.web {
             web.prepare(path, home.as_deref())?;
         }
+        if let Some(model_import) = &mut config.model_import {
+            model_import.prepare(path, home.as_deref())?;
+        }
         config.validate()?;
         if let Some(enhance) = &mut config.enhance {
             if enhance.model.is_relative() {
@@ -1070,6 +1180,22 @@ impl Config {
         self.file.storage_dir.clone()
     }
 
+    /// 生效的 `[model_import]` 配置视图：
+    /// - TOML 显式配置了 `[model_import]` 时原样返回（保留 `enabled = false` 显式禁用语义）；
+    /// - 省略 `[model_import]` 时按约定路径（展开 `~`）与默认上限返回（`enabled = true`，
+    ///   供调用方按约定路径自动探测工具链可用性）。
+    pub fn effective_model_import(&self) -> ModelImportConfig {
+        if let Some(cfg) = &self.model_import {
+            return cfg.clone();
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut cfg = ModelImportConfig::default();
+        cfg.python_bin = expand_tilde(&cfg.python_bin, home.as_deref());
+        cfg.tools_dir = expand_tilde(&cfg.tools_dir, home.as_deref());
+        cfg.rvc_source = expand_tilde(&cfg.rvc_source, home.as_deref());
+        cfg
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         self.daemon.run_dir.join("logs")
     }
@@ -1097,6 +1223,9 @@ impl Config {
         self.daemon.validate()?;
         if let Some(web) = &self.web {
             web.validate()?;
+        }
+        if let Some(model_import) = &self.model_import {
+            model_import.validate()?;
         }
         validate_socket_name(&self.pre.socket, "pre.socket")?;
         validate_device_name(&self.pre.capture_device, "pre.capture_device")?;
@@ -1607,6 +1736,127 @@ pub fn write_rvc_model_baseline(path: &Path, model_id: &str) -> Result<(), Confi
     set_doc_key(&mut doc, "rvc.model_id", toml_edit::value(model_id))?;
     validate_doc(path, &doc)?;
     atomic_write(path, &doc.to_string())
+}
+
+/// 向 TOML 基线的 `[[models]]` 原子追加一条注册项，保留原有注释与格式。
+/// 按 `(id, model_type)` 查重（对齐 `docs/config.md` 同一 type 内唯一规则）；
+/// 写入前经 `Config::validate` 整体校验，失败不落盘。
+pub fn append_model_entry(
+    path: &Path,
+    id: &str,
+    model_type: &str,
+    model_path: &Path,
+) -> Result<(), ConfigError> {
+    let path_str = model_path.to_str().ok_or_else(|| {
+        ConfigError::Invalid(format!("[[models]] id='{id}': path must be valid UTF-8"))
+    })?;
+    let mut doc = load_doc(path)?;
+    let mut pending_prefix: Option<String> = None;
+    let mut had_other_items = false;
+    match doc.get("models") {
+        None => {
+            had_other_items = !doc.is_empty();
+            doc.insert(
+                "models",
+                toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+            );
+        }
+        Some(item) if item.is_array_of_tables() => {}
+        Some(item) if item.as_array().is_some_and(|arr| arr.is_empty()) => {
+            pending_prefix = doc
+                .as_table_mut()
+                .remove_entry("models")
+                .and_then(|(key, _)| {
+                    key.leaf_decor()
+                        .prefix()
+                        .and_then(|raw| raw.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            had_other_items = !doc.is_empty();
+            doc.insert(
+                "models",
+                toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+            );
+        }
+        Some(_) => {
+            return Err(ConfigError::Invalid(
+                "[[models]] must be an array of tables".to_string(),
+            ));
+        }
+    }
+    let needs_leading_newline = had_other_items && !doc.to_string().ends_with('\n');
+    let tables = doc["models"]
+        .as_array_of_tables_mut()
+        .expect("models initialized as ArrayOfTables");
+    if tables.iter().any(|table| {
+        table.get("id").and_then(toml_edit::Item::as_str) == Some(id)
+            && table.get("type").and_then(toml_edit::Item::as_str) == Some(model_type)
+    }) {
+        return Err(ConfigError::Invalid(format!(
+            "[[models]] id='{id}' type='{model_type}' already exists"
+        )));
+    }
+    let mut entry = toml_edit::Table::new();
+    if let Some(mut prefix) = pending_prefix {
+        if had_other_items && !prefix.starts_with('\n') {
+            prefix.insert(0, '\n');
+        }
+        entry.decor_mut().set_prefix(prefix);
+    } else if needs_leading_newline {
+        entry.decor_mut().set_prefix("\n");
+    }
+    entry["id"] = toml_edit::value(id);
+    entry["type"] = toml_edit::value(model_type);
+    entry["path"] = toml_edit::value(path_str);
+    tables.push(entry);
+    validate_doc(path, &doc)?;
+    atomic_write(path, &doc.to_string())
+}
+
+/// 从 TOML 基线的 `[[models]]` 原子移除指定 `(id, model_type)` 的条目，保留其余条目与注释。
+/// 返回 `Ok(true)` 表示已移除并原子落盘；未找到匹配项时返回 `Ok(false)` 且不修改原文件。
+pub fn remove_model_entry(
+    path: &Path,
+    id: &str,
+    model_type: &str,
+) -> Result<bool, ConfigError> {
+    let mut doc = load_doc(path)?;
+    let removed = match doc.get_mut("models") {
+        None => false,
+        Some(item) if item.as_array().is_some_and(|arr| arr.is_empty()) => false,
+        Some(item) => {
+            let tables = item.as_array_of_tables_mut().ok_or_else(|| {
+                ConfigError::Invalid("[[models]] must be an array of tables".to_string())
+            })?;
+            let indices: Vec<usize> = tables
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, table)| {
+                    (table.get("id").and_then(toml_edit::Item::as_str) == Some(id)
+                        && table.get("type").and_then(toml_edit::Item::as_str) == Some(model_type))
+                        .then_some(idx)
+                })
+                .collect();
+            if indices.is_empty() {
+                false
+            } else {
+                for idx in indices.into_iter().rev() {
+                    tables.remove(idx);
+                }
+                if tables.is_empty() {
+                    doc.remove("models");
+                }
+                true
+            }
+        }
+    };
+    if !removed {
+        return Ok(false);
+    }
+    validate_doc(path, &doc)?;
+    atomic_write(path, &doc.to_string())?;
+    Ok(true)
 }
 
 /// 纯单段目录名（模型 id 回退拼路径用）：在 socket 名规则上再加 NUL 拦截。
@@ -3668,5 +3918,184 @@ mod tests {
         ] {
             assert!(toml::from_str::<Config>(bad_toml).is_err(), "应拒绝：{bad_toml}");
         }
+    }
+
+    #[test]
+    fn model_import_optional_defaults_paths_and_effective_distinction() {
+        let dir = temp_config_dir("model-import");
+        let path = dir.join("mozart.toml");
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let expected_home = |tail: &str| match &home {
+            Some(home) => home.join(tail),
+            None => PathBuf::from("~/").join(tail),
+        };
+
+        // 1. 省略 [model_import]：model_import = None，effective_model_import 给默认上限与约定路径（enabled = true）。
+        std::fs::write(&path, "").unwrap();
+        let omitted = Config::load_from(Some(&path)).unwrap();
+        assert!(omitted.model_import.is_none());
+        let eff = omitted.effective_model_import();
+        assert!(eff.enabled);
+        assert_eq!(eff.python_bin, expected_home("mozart-toolkit/rvc-env/bin/python"));
+        assert_eq!(eff.tools_dir, expected_home("Mozart/tools/model"));
+        assert_eq!(eff.rvc_source, expected_home("mozart-assets/RVC"));
+        assert_eq!(eff.trtexec, None);
+        assert_eq!(eff.staging_dir, None);
+        assert_eq!(eff.max_upload_bytes, MODEL_IMPORT_MAX_UPLOAD_BYTES_DEFAULT);
+        assert_eq!(eff.max_extract_bytes, MODEL_IMPORT_MAX_EXTRACT_BYTES_DEFAULT);
+        assert_eq!(eff.min_free_disk_bytes, MODEL_IMPORT_MIN_FREE_DISK_BYTES_DEFAULT);
+        assert_eq!(eff.timeout_ms, MODEL_IMPORT_TIMEOUT_MS_DEFAULT);
+
+        // 2. 显式 [model_import] enabled = false：与省略段清晰区分。
+        std::fs::write(&path, "[model_import]\nenabled = false\n").unwrap();
+        let disabled = Config::load_from(Some(&path)).unwrap();
+        assert!(disabled.model_import.is_some());
+        assert!(!disabled.effective_model_import().enabled);
+
+        // 3. 显式配置相对路径、~ 路径、绝对路径与空可选路径。
+        std::fs::write(
+            &path,
+            r#"
+            [model_import]
+            python_bin = "venv/bin/python"
+            tools_dir = "~/custom/tools"
+            rvc_source = "/opt/rvc"
+            trtexec = ""
+            staging_dir = "staging"
+            max_upload_bytes = 1048576
+            max_extract_bytes = 2097152
+            min_free_disk_bytes = 4194304
+            timeout_ms = 60000
+            "#,
+        )
+        .unwrap();
+        let custom = Config::load_from(Some(&path)).unwrap();
+        let cfg = custom.effective_model_import();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.python_bin, dir.join("venv/bin/python"));
+        assert_eq!(cfg.tools_dir, expected_home("custom/tools"));
+        assert_eq!(cfg.rvc_source, PathBuf::from("/opt/rvc"));
+        assert_eq!(cfg.trtexec, None);
+        assert_eq!(cfg.staging_dir, Some(dir.join("staging")));
+        assert_eq!(cfg.max_upload_bytes, 1_048_576);
+        assert_eq!(cfg.max_extract_bytes, 2_097_152);
+        assert_eq!(cfg.min_free_disk_bytes, 4_194_304);
+        assert_eq!(cfg.timeout_ms, 60_000);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_import_rejects_invalid_limits_empty_required_paths_and_unknown_keys() {
+        let dir = temp_config_dir("model-import-invalid");
+        let path = dir.join("mozart.toml");
+        for body in [
+            "[model_import]\nmax_upload_bytes = 0\n",
+            "[model_import]\nmax_extract_bytes = 0\n",
+            "[model_import]\nmin_free_disk_bytes = 0\n",
+            "[model_import]\ntimeout_ms = 0\n",
+            "[model_import]\npython_bin = ''\n",
+            "[model_import]\ntools_dir = ''\n",
+            "[model_import]\nrvc_source = ''\n",
+            "[model_import]\nunknown = 1\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            assert!(
+                Config::load_from(Some(&path)).is_err(),
+                "load_from 应拒绝：{body}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_and_remove_model_entry_atomic_and_comment_preserving() {
+        let dir = temp_config_dir("models-toml");
+        let path = dir.join("mozart.toml");
+        let initial = "# 顶部配置注释\n[daemon]\nsocket = \"daemon.sock\"\n";
+        std::fs::write(&path, initial).unwrap();
+
+        // 1. 首次追加创建 [[models]] 并保留注释。
+        append_model_entry(&path, "alice", "rvc", Path::new("/assets/models/rvc/alice")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# 顶部配置注释"), "应保留原注释：{text}");
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        assert_eq!(cfg.models.len(), 1);
+        assert_eq!(cfg.models[0].id, "alice");
+        assert_eq!(cfg.models[0].model_type, "rvc");
+        assert_eq!(cfg.models[0].path, PathBuf::from("/assets/models/rvc/alice"));
+
+        // 2. 同 (id, type) 重复以及非法参数被拒绝且不修改原文件。
+        let snapshot = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            append_model_entry(&path, "alice", "rvc", Path::new("/assets/other")).is_err()
+        );
+        assert!(
+            append_model_entry(&path, "bob", "invalid_type", Path::new("/assets/bob")).is_err()
+        );
+        assert!(append_model_entry(&path, "", "rvc", Path::new("/assets/empty")).is_err());
+        assert!(append_model_entry(&path, "bob", "rvc", Path::new("")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);
+
+        // 3. 同 id 不同 type（如 rvc 与 tts）允许共存，且按 (id, type) 精确移除互不影响。
+        append_model_entry(&path, "alice", "tts", Path::new("/assets/models/tts/alice")).unwrap();
+        append_model_entry(&path, "bob", "rvc", Path::new("/assets/models/rvc/bob")).unwrap();
+        assert!(remove_model_entry(&path, "alice", "rvc").unwrap());
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        let pairs: Vec<(&str, &str)> = cfg
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.model_type.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("alice", "tts"), ("bob", "rvc")]);
+        // 再次移除已删的 (alice, rvc) 返回 false，不触碰 (alice, tts)。
+        assert!(!remove_model_entry(&path, "alice", "rvc").unwrap());
+
+        // 4. 移除不存在的 (id, type) 返回 false 且不改写文件内容。
+        let before_noop = std::fs::read_to_string(&path).unwrap();
+        assert!(!remove_model_entry(&path, "bob", "asr").unwrap());
+        assert!(!remove_model_entry(&path, "nonexistent", "rvc").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_noop);
+
+        // 5. 移除剩余全部条目后仍可正常解析且保留注释。
+        assert!(remove_model_entry(&path, "alice", "tts").unwrap());
+        assert!(remove_model_entry(&path, "bob", "rvc").unwrap());
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(final_text.contains("# 顶部配置注释"));
+        let final_cfg = Config::load_from(Some(&path)).unwrap();
+        assert!(final_cfg.models.is_empty());
+
+        // 6. 原文件含 `models = []` 空内联数组时也能正常追加与移除，且保留注释。
+        std::fs::write(&path, "# 注释\nmodels = []\n").unwrap();
+        assert!(!remove_model_entry(&path, "x", "rvc").unwrap());
+        append_model_entry(&path, "x", "rvc", Path::new("/assets/x")).unwrap();
+        let inline_text = std::fs::read_to_string(&path).unwrap();
+        assert!(inline_text.contains("# 注释"), "应保留注释：{inline_text}");
+        let reloaded = Config::load_from(Some(&path)).unwrap();
+        assert_eq!(reloaded.models.len(), 1);
+        assert_eq!(reloaded.models[0].id, "x");
+
+        // 7. 边界：`models = []` 位于首行且文末无换行（无注释与有注释）均不粘连。
+        for (content, expect_comment) in [
+            ("models = []\n[daemon]\nsocket = \"daemon.sock\"", false),
+            ("# 首行注释\nmodels = []\n[daemon]\nsocket = \"daemon.sock\"", true),
+            ("[daemon]\nsocket = \"daemon.sock\"", false),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            append_model_entry(&path, "m1", "rvc", Path::new("/assets/m1")).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            if expect_comment {
+                assert!(written.contains("# 首行注释"), "应保留首行注释：{written}");
+            }
+            let parsed = Config::load_from(Some(&path)).unwrap_or_else(|e| {
+                panic!("解析失败（原内容 {content:?}，写后 {written:?}）：{e}")
+            });
+            assert_eq!(parsed.daemon.socket, "daemon.sock");
+            assert_eq!(parsed.models.len(), 1);
+            assert_eq!(parsed.models[0].id, "m1");
+            assert_eq!(parsed.models[0].model_type, "rvc");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

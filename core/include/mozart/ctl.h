@@ -77,6 +77,15 @@ enum {
     MOZART_CTL_DAEMON_SERVICES_START  = 0x0123, // 体 {}（空），恢复启动业务子服务组，data {"state":"running"|"already-running"}
     MOZART_CTL_DAEMON_SERVICES_STOP   = 0x0124, // 体 {}（空），停止业务子服务组（daemon 与 web 在线），data {"state":"stopped"|"not-running"}
     MOZART_CTL_DAEMON_MIC_MIXER_SET   = 0x0125, // 体 {"volume_percent"?:u8,"agc_enabled"?:bool}，直发 pre 调节当前采集卡硬件混音器（不写 TOML）
+    // 模型资产管理（SPEC-13）：元数据、导入任务、删除、热重载与头像定位
+    MOZART_CTL_DAEMON_MODEL_META_GET      = 0x0126, // 体 {"model_id"}，data {"model_id","meta"}
+    MOZART_CTL_DAEMON_MODEL_META_SET      = 0x0127, // 体 {"model_id","display_name"?,"tags"?,"note"?,"voice_hint"?,"source"?,"avatar_path"?,"clear_avatar"?}，data {"model_id","meta"}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_SUBMIT = 0x0128, // 体 {"source_path","index_path"?,"model_id"?,"meta"?,"avatar_path"?,"confirm_stop_services":bool}，data {"job_id","model_id","state"}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_STATUS = 0x0129, // 体 {}（空），data ModelImportStatus
+    MOZART_CTL_DAEMON_MODEL_IMPORT_CANCEL = 0x012A, // 体 {"job_id"?}，data {"job_id","state"}
+    MOZART_CTL_DAEMON_MODEL_REMOVE        = 0x012B, // 体 {"model_id"}，data {"model_id","deleted_files":bool}
+    MOZART_CTL_DAEMON_MODEL_RELOAD        = 0x012C, // 体 {}（空），data {"count":u32}
+    MOZART_CTL_DAEMON_MODEL_AVATAR_FETCH  = 0x012D, // 体 {"model_id"}，data {"model_id","avatar_path","mime","sha256"}
 
     MOZART_CTL_PRE_HELLO      = 0x0201,
     MOZART_CTL_PRE_SET_ROUTE  = 0x0202,
@@ -109,7 +118,9 @@ enum {
     MOZART_CTL_RVC_LIST_MODELS  = 0x0307,  // 体 {}（空），data {"models":[{"id","exists","loaded"}]}
     // 体 {"pitch_shift","index_rate","rms_mix_rate","protect","f0_method","skip_silence"?}；
     // 实时流活动时在下一推理块边界无中断生效（SPEC-03）。
-    MOZART_CTL_RVC_SET_PARAMS   = 0x0308,
+    MOZART_CTL_RVC_SET_PARAMS      = 0x0308,
+    // 体 {"models":[{"id","path"}]}；控制锁内原子替换注册表并清理未在用的已移除缓存（SPEC-13）。
+    MOZART_CTL_RVC_RELOAD_REGISTRY = 0x0309,
 
     MOZART_CTL_ASR_HELLO      = 0x0401,
     MOZART_CTL_ASR_GET_STATUS = 0x0402,

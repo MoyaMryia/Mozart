@@ -5,6 +5,7 @@ pub mod config;
 pub mod ctl;
 pub mod denoise;
 pub mod dgram;
+pub mod model_meta;
 pub mod preset;
 pub mod ring;
 pub mod speech;

@@ -225,6 +225,7 @@ impl State {
             asr: self.asr.clone(),
             tts: self.tts.clone(),
             bridge: self.bridge.clone(),
+            model_import: None,
             hw: self.hw.clone(),
             // 轮询原因在前，持久原因在后；同一原因两边都有时只报一次。
             degraded: self

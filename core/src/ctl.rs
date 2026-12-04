@@ -83,6 +83,23 @@ pub const DAEMON_SERVICES_STOP: u16 = 0x0124;
 /// 体：schema::MicMixerSetRequest {"volume_percent"?:u8,"agc_enabled"?:bool}，
 /// 调节当前活跃采集卡的 ALSA 硬件混音器（不写回 TOML）。
 pub const DAEMON_MIC_MIXER_SET: u16 = 0x0125;
+/// 体：schema::ModelMetaGetRequest {"model_id"}；data {"model_id","meta"}（SPEC-13）。
+pub const DAEMON_MODEL_META_GET: u16 = 0x0126;
+/// 体：schema::ModelMetaSetRequest；data {"model_id","meta"}（SPEC-13）。
+pub const DAEMON_MODEL_META_SET: u16 = 0x0127;
+/// 体：schema::ModelImportSubmitRequest；data {"job_id","model_id","state"}（SPEC-13）。
+pub const DAEMON_MODEL_IMPORT_SUBMIT: u16 = 0x0128;
+/// 体：{}（空）；data 为 schema::ModelImportStatus（SPEC-13）。
+pub const DAEMON_MODEL_IMPORT_STATUS: u16 = 0x0129;
+/// 体：schema::ModelImportCancelRequest {"job_id"?}；data {"job_id","state"}（SPEC-13）。
+pub const DAEMON_MODEL_IMPORT_CANCEL: u16 = 0x012A;
+/// 体：schema::ModelRemoveRequest {"model_id"}；data {"model_id","deleted_files"}（SPEC-13）。
+pub const DAEMON_MODEL_REMOVE: u16 = 0x012B;
+/// 体：{}（空）；data {"count":u32}（SPEC-13）。
+pub const DAEMON_MODEL_RELOAD: u16 = 0x012C;
+/// 体：schema::ModelAvatarFetchRequest {"model_id"}；
+/// data {"model_id","avatar_path","mime","sha256"}（仅同机适配器打开，不向 HTTP JSON 透出绝对路径）。
+pub const DAEMON_MODEL_AVATAR_FETCH: u16 = 0x012D;
 
 /// Budget for operations involving up to six serial RPCs.
 pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
@@ -91,11 +108,21 @@ pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
 
 pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
     match command {
-        DAEMON_CONFIG_SET | DAEMON_PRESET_SAVE | DAEMON_PRESET_USE | DAEMON_PRESET_LIST
-        | DAEMON_SPEECH_SET | DAEMON_SPEECH_STOP | DAEMON_SPEECH_CLEAR | DAEMON_OUTPUT_MODE_SET
-        | DAEMON_SERVICES_START | DAEMON_SERVICES_STOP => {
-            config_set_timeout_ms(rpc_timeout_ms)
-        }
+        DAEMON_CONFIG_SET
+        | DAEMON_PRESET_SAVE
+        | DAEMON_PRESET_USE
+        | DAEMON_PRESET_LIST
+        | DAEMON_SPEECH_SET
+        | DAEMON_SPEECH_STOP
+        | DAEMON_SPEECH_CLEAR
+        | DAEMON_OUTPUT_MODE_SET
+        | DAEMON_SERVICES_START
+        | DAEMON_SERVICES_STOP
+        | DAEMON_MODEL_USE
+        | DAEMON_MODEL_IMPORT_SUBMIT
+        | DAEMON_MODEL_IMPORT_CANCEL
+        | DAEMON_MODEL_REMOVE
+        | DAEMON_MODEL_RELOAD => config_set_timeout_ms(rpc_timeout_ms),
         _ => rpc_timeout_ms,
     }
 }
@@ -138,6 +165,9 @@ pub const RVC_LIST_MODELS: u16 = 0x0307;
 /// 体：{"pitch_shift","index_rate","rms_mix_rate","protect","f0_method","skip_silence"?}；
 /// 实时流活动时在块边界无中断更新参数（SPEC-03）。
 pub const RVC_SET_PARAMS: u16 = 0x0308;
+/// 体：schema::RvcReloadRegistryRequest {"models":[{"id","path"}]}；
+/// 控制锁内原子替换注册表并清理未在用的已移除缓存（SPEC-13）。
+pub const RVC_RELOAD_REGISTRY: u16 = 0x0309;
 
 pub const ASR_HELLO: u16 = 0x0401;
 pub const ASR_GET_STATUS: u16 = 0x0402;
@@ -621,12 +651,25 @@ mod tests {
             DAEMON_PRESET_SAVE,
             DAEMON_PRESET_USE,
             DAEMON_PRESET_LIST,
+            DAEMON_MODEL_USE,
+            DAEMON_MODEL_IMPORT_SUBMIT,
+            DAEMON_MODEL_IMPORT_CANCEL,
+            DAEMON_MODEL_REMOVE,
+            DAEMON_MODEL_RELOAD,
         ] {
             assert_eq!(request_timeout_ms(1000, command), 15_000);
             assert_eq!(request_timeout_ms(3000, command), 18_000);
             assert_eq!(request_timeout_ms(u64::MAX, command), u64::MAX);
         }
-        assert_eq!(request_timeout_ms(1000, DAEMON_GET_STATUS), 1000);
+        for command in [
+            DAEMON_GET_STATUS,
+            DAEMON_MODEL_META_GET,
+            DAEMON_MODEL_META_SET,
+            DAEMON_MODEL_IMPORT_STATUS,
+            DAEMON_MODEL_AVATAR_FETCH,
+        ] {
+            assert_eq!(request_timeout_ms(1000, command), 1000);
+        }
     }
     use super::*;
 
@@ -705,8 +748,17 @@ mod tests {
         assert_eq!(DAEMON_SERVICES_START, 0x0123);
         assert_eq!(DAEMON_SERVICES_STOP, 0x0124);
         assert_eq!(DAEMON_MIC_MIXER_SET, 0x0125);
+        assert_eq!(DAEMON_MODEL_META_GET, 0x0126);
+        assert_eq!(DAEMON_MODEL_META_SET, 0x0127);
+        assert_eq!(DAEMON_MODEL_IMPORT_SUBMIT, 0x0128);
+        assert_eq!(DAEMON_MODEL_IMPORT_STATUS, 0x0129);
+        assert_eq!(DAEMON_MODEL_IMPORT_CANCEL, 0x012A);
+        assert_eq!(DAEMON_MODEL_REMOVE, 0x012B);
+        assert_eq!(DAEMON_MODEL_RELOAD, 0x012C);
+        assert_eq!(DAEMON_MODEL_AVATAR_FETCH, 0x012D);
         assert_eq!(RVC_LIST_MODELS, 0x0307);
         assert_eq!(RVC_SET_PARAMS, 0x0308);
+        assert_eq!(RVC_RELOAD_REGISTRY, 0x0309);
         assert_eq!(PRE_SET_FILE_MODE, 0x0206);
         assert_eq!(PRE_SET_DSP, 0x0207);
         assert_eq!(PRE_SET_DEVICE, 0x0208);
@@ -752,6 +804,14 @@ mod tests {
         ("DAEMON_SERVICES_START", DAEMON_SERVICES_START),
         ("DAEMON_SERVICES_STOP", DAEMON_SERVICES_STOP),
         ("DAEMON_MIC_MIXER_SET", DAEMON_MIC_MIXER_SET),
+        ("DAEMON_MODEL_META_GET", DAEMON_MODEL_META_GET),
+        ("DAEMON_MODEL_META_SET", DAEMON_MODEL_META_SET),
+        ("DAEMON_MODEL_IMPORT_SUBMIT", DAEMON_MODEL_IMPORT_SUBMIT),
+        ("DAEMON_MODEL_IMPORT_STATUS", DAEMON_MODEL_IMPORT_STATUS),
+        ("DAEMON_MODEL_IMPORT_CANCEL", DAEMON_MODEL_IMPORT_CANCEL),
+        ("DAEMON_MODEL_REMOVE", DAEMON_MODEL_REMOVE),
+        ("DAEMON_MODEL_RELOAD", DAEMON_MODEL_RELOAD),
+        ("DAEMON_MODEL_AVATAR_FETCH", DAEMON_MODEL_AVATAR_FETCH),
         ("PRE_HELLO", PRE_HELLO),
         ("PRE_SET_ROUTE", PRE_SET_ROUTE),
         ("PRE_SET_MUTE", PRE_SET_MUTE),
@@ -773,6 +833,7 @@ mod tests {
         ("RVC_GET_STATUS", RVC_GET_STATUS),
         ("RVC_LIST_MODELS", RVC_LIST_MODELS),
         ("RVC_SET_PARAMS", RVC_SET_PARAMS),
+        ("RVC_RELOAD_REGISTRY", RVC_RELOAD_REGISTRY),
         ("ASR_HELLO", ASR_HELLO),
         ("ASR_GET_STATUS", ASR_GET_STATUS),
         ("BRIDGE_HELLO", BRIDGE_HELLO),
@@ -808,6 +869,39 @@ mod tests {
                 other => panic!("未知命令平面：{other}"),
             };
             assert_eq!(value >> 8, plane, "{name} 不在 0x{plane:02x}xx 段");
+        }
+    }
+
+    #[test]
+    fn all_commands_match_c_header_definitions() {
+        let header_path = concat!(env!("CARGO_MANIFEST_DIR"), "/include/mozart/ctl.h");
+        let header = std::fs::read_to_string(header_path)
+            .unwrap_or_else(|err| panic!("读不到控制头 {header_path}: {err}"));
+        let mut c_commands = std::collections::HashMap::new();
+        for line in header.lines() {
+            let trimmed = line.split("//").next().unwrap_or("").trim();
+            if let Some(rest) = trimmed.strip_prefix("MOZART_CTL_") {
+                if let Some((name, value_part)) = rest.split_once('=') {
+                    let name = name.trim();
+                    let raw = value_part.trim().trim_end_matches(',').trim();
+                    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                        let parsed = u16::from_str_radix(hex, 16)
+                            .unwrap_or_else(|e| panic!("解析 ctl.h 枚举 {name}={raw} 失败: {e}"));
+                        c_commands.insert(name.to_string(), parsed);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            c_commands.len(),
+            ALL_COMMANDS.len(),
+            "ctl.h 与 Rust ALL_COMMANDS 命令数量不一致"
+        );
+        for &(name, value) in ALL_COMMANDS {
+            let c_value = c_commands
+                .get(name)
+                .unwrap_or_else(|| panic!("ctl.h 缺少 MOZART_CTL_{name}"));
+            assert_eq!(*c_value, value, "MOZART_CTL_{name} 与 Rust 常量不一致");
         }
     }
 
