@@ -232,7 +232,7 @@ mozart-ctl model reload
 - [x] 实现空闲模型删除与 `DAEMON_MODEL_RELOAD`，在 `mozart-ctl` 补齐 `model import / import-status / import-cancel / meta / avatar / remove / reload` 子命令与主机集成测试（使用桩脚本覆盖成功、失败、取消、停服恢复与热重载）。（`ctl/src/main.rs`、`ctl/tests/cli.rs`）
 
 ### 4. HTTP 适配与前端控制台（web-adapter / web）
-- [ ] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。
+- [x] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web-adapter/tests/models.rs`、`web-adapter/tests/daemon.rs`，50/50 通过）
 - [ ] 重构前端左侧主区上方模型切换卡片与分页入口（不加顶栏）：支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。
 
 ### 5. 板端实机验收
