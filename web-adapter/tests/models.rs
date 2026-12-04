@@ -2,6 +2,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
 };
+use http_body_util::BodyExt;
 use mozart_core::{
     config::WebAdapterConfig,
     ctl::{self, schema, Seqpacket},
@@ -753,8 +754,8 @@ async fn model_import_submit_status_cancel_and_limits() {
         )
         .unwrap();
 
-        // 5..18. Rejections during multipart receive (only GetStatus is called, never Submit)
-        for _ in 0..14 {
+        // 5..21. Rejections during multipart receive (only GetStatus is called, never Submit)
+        for _ in 0..17 {
             let conn = listener.accept().unwrap();
             let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
             assert_eq!({ msg.header.type_ }, ctl::DAEMON_GET_STATUS);
@@ -855,9 +856,12 @@ async fn model_import_submit_status_cancel_and_limits() {
     assert_eq!(rejected_confirm.status(), StatusCode::BAD_REQUEST);
     assert_eq!(std::fs::read_dir(dir.path().join("uploads")).unwrap().count(), 1);
 
-    // 5..18. Receive-phase size limit & validation rejections (14 cases)
+    // 5..21. Receive-phase size limit & validation rejections (17 cases)
     let over_limit = vec![b'a'; (limit + 1) as usize];
     let half_plus = vec![b'b'; (limit / 2 + 1) as usize];
+    let exact_500 = vec![b'e'; 500];
+    let small_25 = vec![b'f'; 25];
+    let avatar_600 = vec![b'g'; 600];
     let over_avatar = vec![b'c'; MODEL_AVATAR_MAX_BYTES + 1];
     let over_text = vec![b'd'; ctl::MAX_BODY_BYTES + 1];
     let bad_cases: Vec<(Vec<(&str, Option<&str>, &[u8])>, StatusCode)> = vec![
@@ -878,7 +882,35 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
-        // 7. avatar > MODEL_AVATAR_MAX_BYTES
+        // 7. file + index <= limit, but file + index + avatar > limit (avatar counted in total_bytes)
+        (
+            vec![
+                ("file", Some("m.pth"), &exact_500),
+                ("index", Some("m.index"), &exact_500),
+                ("avatar", Some("a.png"), &small_25),
+                ("confirm_stop_services", None, b"true"),
+            ],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        // 8. avatar first + file cumulative > limit
+        (
+            vec![
+                ("avatar", Some("a.png"), &avatar_600),
+                ("file", Some("m.pth"), &exact_500),
+                ("confirm_stop_services", None, b"true"),
+            ],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        // 9. avatar > limit when limit < MODEL_AVATAR_MAX_BYTES
+        (
+            vec![
+                ("avatar", Some("a.png"), &over_limit),
+                ("file", Some("m.pth"), b"ok"),
+                ("confirm_stop_services", None, b"true"),
+            ],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        // 10. avatar > MODEL_AVATAR_MAX_BYTES
         (
             vec![
                 ("avatar", Some("a.png"), &over_avatar),
@@ -887,7 +919,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
-        // 8. cumulative text fields > MAX_BODY_BYTES
+        // 11. cumulative text fields > MAX_BODY_BYTES
         (
             vec![
                 ("note", None, &over_text),
@@ -896,17 +928,17 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
-        // 9. missing file
+        // 12. missing file
         (
             vec![("confirm_stop_services", None, b"true")],
             StatusCode::BAD_REQUEST,
         ),
-        // 10. missing confirm_stop_services
+        // 13. missing confirm_stop_services
         (
             vec![("file", Some("m.pth"), b"ok")],
             StatusCode::BAD_REQUEST,
         ),
-        // 11. non-boolean confirm_stop_services
+        // 14. non-boolean confirm_stop_services
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -914,7 +946,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 12. tags invalid JSON
+        // 15. tags invalid JSON
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -923,7 +955,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 13. tags non-string array
+        // 16. tags non-string array
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -932,7 +964,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 14. invalid voice_hint
+        // 17. invalid voice_hint
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -941,7 +973,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 15. duplicate field
+        // 18. duplicate field
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -951,7 +983,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 16. unknown field
+        // 19. unknown field
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -960,7 +992,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 17. bad filename traversal
+        // 20. bad filename traversal
         (
             vec![
                 ("file", Some("../evil.pth"), b"ok"),
@@ -968,7 +1000,7 @@ async fn model_import_submit_status_cancel_and_limits() {
             ],
             StatusCode::BAD_REQUEST,
         ),
-        // 18. bad index filename
+        // 21. bad index filename
         (
             vec![
                 ("file", Some("m.pth"), b"ok"),
@@ -992,6 +1024,18 @@ async fn model_import_submit_status_cancel_and_limits() {
             "temp dir leaked in bad_case #{idx}"
         );
     }
+
+    // Non-multipart POST /models/import returns 415 UnsupportedMediaType before touching daemon.
+    assert_eq!(
+        app.router
+            .clone()
+            .oneshot(req_json("POST", "/api/v1/models/import", b"{}"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(std::fs::read_dir(dir.path().join("uploads")).unwrap().count(), 1);
 
     // 19 & 20. POST /models/import/cancel
     assert_eq!(
@@ -1174,4 +1218,122 @@ async fn model_remove_reload_and_method_boundaries() {
         app.router.clone().oneshot(cross_site).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn model_import_http_and_sse_sanitize_unavailable_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup(&dir).await;
+    let listener = Seqpacket::bind(&dir.path().join("test.sock")).unwrap();
+    listener.listen(8).unwrap();
+
+    let secret_reason = "python_bin missing at /opt/secret-venv/bin/python and trtexec not found";
+    let import_status_payload = json!({
+        "available": false,
+        "unavailable_reason": secret_reason,
+        "state": "idle",
+        "percent": 0,
+        "max_upload_bytes": 1024
+    });
+    let full_status_payload = json!({
+        "daemon": {"poll_interval_ms": 60000},
+        "model_import": import_status_payload
+    });
+
+    let server = std::thread::spawn(move || {
+        // 1. GET /api/v1/status
+        let conn = listener.accept().unwrap();
+        let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!({ msg.header.type_ }, ctl::DAEMON_GET_STATUS);
+        conn.send(
+            ctl::DAEMON_GET_STATUS,
+            msg.header.request_id,
+            &serde_json::to_vec(&ok_envelope(full_status_payload.clone())).unwrap(),
+        )
+        .unwrap();
+
+        // 2. GET /api/v1/models/import
+        let conn = listener.accept().unwrap();
+        let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!({ msg.header.type_ }, ctl::DAEMON_MODEL_IMPORT_STATUS);
+        conn.send(
+            ctl::DAEMON_MODEL_IMPORT_STATUS,
+            msg.header.request_id,
+            &serde_json::to_vec(&ok_envelope(import_status_payload)).unwrap(),
+        )
+        .unwrap();
+
+        // 3. GET /api/v1/events/status (SSE)
+        let conn = listener.accept().unwrap();
+        let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!({ msg.header.type_ }, ctl::DAEMON_GET_STATUS);
+        conn.send(
+            ctl::DAEMON_GET_STATUS,
+            msg.header.request_id,
+            &serde_json::to_vec(&ok_envelope(full_status_payload)).unwrap(),
+        )
+        .unwrap();
+    });
+
+    // 1. GET /api/v1/status
+    let status_resp = app
+        .router
+        .clone()
+        .oneshot(req_empty("GET", "/api/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_bytes = to_bytes(status_resp.into_body(), 8192).await.unwrap();
+    let status_text = String::from_utf8_lossy(&status_bytes);
+    assert!(!status_text.contains("/opt/secret-venv"), "{status_text}");
+    assert!(!status_text.contains("python_bin"), "{status_text}");
+    let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+    assert_eq!(status_json["data"]["model_import"]["available"], false);
+    assert!(status_json["data"]["model_import"]["unavailable_reason"].is_null());
+
+    // 2. GET /api/v1/models/import
+    let imp_resp = app
+        .router
+        .clone()
+        .oneshot(req_empty("GET", "/api/v1/models/import"))
+        .await
+        .unwrap();
+    assert_eq!(imp_resp.status(), StatusCode::OK);
+    let imp_bytes = to_bytes(imp_resp.into_body(), 8192).await.unwrap();
+    let imp_text = String::from_utf8_lossy(&imp_bytes);
+    assert!(!imp_text.contains("/opt/secret-venv"), "{imp_text}");
+    assert!(!imp_text.contains("python_bin"), "{imp_text}");
+    let imp_json: Value = serde_json::from_slice(&imp_bytes).unwrap();
+    assert_eq!(imp_json["data"]["available"], false);
+    assert!(imp_json["data"]["unavailable_reason"].is_null());
+
+    // 3. GET /api/v1/events/status (SSE)
+    let sse_resp = app
+        .router
+        .clone()
+        .oneshot(req_empty("GET", "/api/v1/events/status"))
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut body = sse_resp.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let sse_text = String::from_utf8_lossy(&frame);
+    assert!(!sse_text.contains("/opt/secret-venv"), "{sse_text}");
+    assert!(!sse_text.contains("python_bin"), "{sse_text}");
+    let data_line = sse_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("missing SSE data line");
+    let sse_json: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(sse_json["model_import"]["available"], false);
+    assert!(sse_json["model_import"]["unavailable_reason"].is_null());
+
+    app.streams.shutdown();
+    server.join().unwrap();
 }

@@ -17,6 +17,21 @@ pub struct State {
     pub logs_dir: Option<PathBuf>,
 }
 
+/// 脱敏 HTTP/SSE 出口的 `ModelImportStatus`（SPEC-13）：
+/// 保留 daemon/CLI 侧完整诊断原因，向 HTTP/SSE 统一将 `unavailable_reason` 置为 `null`。
+pub(crate) fn sanitize_model_import_for_http(model_import: &mut Value) {
+    if let Some(obj) = model_import.as_object_mut() {
+        obj.insert("unavailable_reason".to_string(), Value::Null);
+    }
+}
+
+/// 脱敏 HTTP/SSE 出口的 `GetStatus` 快照。
+pub(crate) fn sanitize_status_for_http(status: &mut Value) {
+    if let Some(model_import) = status.get_mut("model_import") {
+        sanitize_model_import_for_http(model_import);
+    }
+}
+
 fn bad(reason: impl Into<String>) -> ApiError { ApiError::code("BadRequest", reason) }
 fn forbidden() -> ApiError { ApiError::code("Forbidden", "origin or host is not allowed") }
 fn parse_origin(s: &str) -> Option<url::Url> {
@@ -240,7 +255,15 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::POST, ["files", "resume"]) => { body::<Empty>(req).await?; (ctl::DAEMON_FILE_RESUME, json!({})) },
                 _ => unreachable!(),
             };
-            Ok(control(s.rpc.call(cmd, data).await?))
+            let mut response = s.rpc.call(cmd, data).await?;
+            if response.status == "ok" {
+                match cmd {
+                    ctl::DAEMON_GET_STATUS => sanitize_status_for_http(&mut response.data),
+                    ctl::DAEMON_MODEL_IMPORT_STATUS => sanitize_model_import_for_http(&mut response.data),
+                    _ => {}
+                }
+            }
+            Ok(control(response))
         }
     }
 }
@@ -290,8 +313,16 @@ async fn avatar(
         Ok::<_, std::io::Error>((file, metadata.len()))
     })
     .await
-    .map_err(|_| ApiError::code("ResultUnavailable", "avatar cannot be opened"))?
-    .map_err(|_| ApiError::code("ResultUnavailable", "avatar cannot be opened"))?;
+    .map_err(|err| {
+        eprintln!("avatar open task error: {err}");
+        ApiError::code("ResultUnavailable", "avatar cannot be opened")
+    })?
+    .map_err(|err| {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("avatar open error: {err}");
+        }
+        ApiError::code("ResultUnavailable", "avatar cannot be opened")
+    })?;
 
     let etag = format!("\"{}\"", fetched.sha256);
     let cache_control = if version == Some(fetched.sha256.as_str()) {

@@ -748,13 +748,16 @@ fn active_import_blocks_conflicting_commands_and_shutdown_reaps_process_group() 
         .parse()
         .unwrap();
 
-    // 活跃导入期间：拒绝全部冲突业务命令并统一返回 Busy。
+    // 活跃导入期间：拒绝全部冲突业务命令并统一返回 Busy（含 services_stop 与业务服务 restart）。
     for (cmd, body) in [
         (
             ctl::DAEMON_MODEL_IMPORT_SUBMIT,
             json!({"source_path": pth.to_str().unwrap(), "model_id": "second", "confirm_stop_services": true}).to_string(),
         ),
         (ctl::DAEMON_SERVICES_START, "{}".to_string()),
+        (ctl::DAEMON_SERVICES_STOP, "{}".to_string()),
+        (ctl::DAEMON_RESTART, r#"{"service":"pre"}"#.to_string()),
+        (ctl::DAEMON_RESTART, r#"{"service":"rvc"}"#.to_string()),
         (ctl::DAEMON_ROUTE_SET, r#"{"route":"rvc"}"#.to_string()),
         (
             ctl::DAEMON_OUTPUT_MODE_SET,
@@ -774,6 +777,10 @@ fn active_import_blocks_conflicting_commands_and_shutdown_reaps_process_group() 
             resp.code,
             ctl::CODE_BUSY,
             "命令 {cmd:#06x} 应回 Busy，实际：{resp:?}"
+        );
+        assert!(
+            resp.reason.contains("model import is in progress"),
+            "命令 {cmd:#06x} 应由活跃模型导入守卫拒绝，实际：{resp:?}"
         );
     }
 
@@ -830,6 +837,7 @@ fn stopped_services_stay_stopped_after_import() {
     assert_eq!(stop.status, "ok", "{stop:?}");
     assert!(!status(&conn).services_active);
 
+    fs::write(env.ctrl_dir.join("wait_gate"), "1").unwrap();
     let pth = env.write_upload("offline.pth", b"fake-pth");
     let reply = call_timeout(
         &conn,
@@ -844,6 +852,16 @@ fn stopped_services_stay_stopped_after_import() {
         Duration::from_secs(10),
     );
     assert_eq!(reply.status, "ok", "{reply:?}");
+    // 原本已停服时，初始阶段直接进入 exporting 而非 stopping_services。
+    let immediate = import_status(&conn);
+    assert_ne!(
+        immediate.stage,
+        Some(ModelImportStage::StoppingServices),
+        "原本停服时不得误报 stopping_services：{immediate:?}"
+    );
+    assert!(immediate.percent >= 15, "{immediate:?}");
+
+    fs::write(env.ctrl_dir.join("release_gate"), "1").unwrap();
     assert!(wait_until(Duration::from_secs(10), || {
         import_status(&conn).state == ModelImportState::Completed
     }));

@@ -158,6 +158,29 @@ def emit_error(code: str, reason: str) -> None:
     emit_event({"event": "error", "code": code, "reason": reason})
 
 
+def _format_error_detail(
+    exc: BaseException, *redact_paths: Path | None
+) -> str:
+    """Return a path-safe error detail while writing the raw error to stderr."""
+    raw = str(exc)
+    if isinstance(exc, OSError):
+        sys.stderr.write(f"[import-error] {raw}\n")
+        sys.stderr.flush()
+        return exc.strerror or "I/O error"
+    sanitized = raw
+    for path in redact_paths:
+        if path is None:
+            continue
+        path_str = str(path)
+        label = path.name or "file"
+        if path_str and path_str != label and path_str in sanitized:
+            sanitized = sanitized.replace(path_str, label)
+    if sanitized != raw:
+        sys.stderr.write(f"[import-error] {raw}\n")
+        sys.stderr.flush()
+    return sanitized
+
+
 def validate_model_id(model_id: str) -> str:
     if not MODEL_ID_PATTERN.fullmatch(model_id):
         raise ValidationError(
@@ -262,13 +285,21 @@ def safe_extract_zip(
                     NotADirectoryError,
                     FileExistsError,
                 ) as exc:
+                    detail = _format_error_detail(exc, dest, dest_root)
                     raise ValidationError(
-                        f"failed to extract zip entry {info.filename!r}: {exc}"
+                        f"failed to extract zip entry {info.filename!r}: {detail}"
                     ) from exc
 
                 extracted.append(dest)
     except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-        raise ValidationError(f"invalid zip archive {zip_path}: {exc}") from exc
+        sys.stderr.write(
+            f"[import-error] invalid zip archive {zip_path}: {exc}\n"
+        )
+        sys.stderr.flush()
+        detail = _format_error_detail(exc, zip_path)
+        raise ValidationError(
+            f"invalid zip archive {zip_path.name!r}: {detail}"
+        ) from exc
 
     return extracted
 
@@ -303,7 +334,9 @@ def _validate_sculptor_json(path: Path) -> None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(f"invalid sculptor.json: {exc}") from exc
+        raise ValidationError(
+            f"invalid sculptor.json: {_format_error_detail(exc, path)}"
+        ) from exc
     if not isinstance(data, dict):
         raise ValidationError("sculptor.json must be a JSON object")
 
@@ -349,7 +382,9 @@ def validate_sculptor_onnx(
     try:
         model = onnx.load(str(model_path))
     except tuple(decode_errors) as exc:
-        raise ValidationError(f"invalid sculptor.onnx: {exc}") from exc
+        raise ValidationError(
+            f"invalid sculptor.onnx: {_format_error_detail(exc, model_path)}"
+        ) from exc
 
     dims_by_name: dict[str, list[int]] = {}
     for inp in model.graph.input:
@@ -383,14 +418,26 @@ def prepare_inputs(
 ) -> PreparedInputs:
     """Validate source and optional index, unpacking zip archives when needed."""
     if not source.is_file():
-        raise ValidationError(f"source file not found: {source}")
+        sys.stderr.write(f"[import-error] source file not found: {source}\n")
+        sys.stderr.flush()
+        raise ValidationError(f"source file not found: {source.name}")
 
     if explicit_index is not None:
         if not explicit_index.is_file():
-            raise ValidationError(f"index file not found: {explicit_index}")
-        if explicit_index.suffix.lower() != ".index":
+            sys.stderr.write(
+                f"[import-error] index file not found: {explicit_index}\n"
+            )
+            sys.stderr.flush()
             raise ValidationError(
-                f"index file must have .index extension: {explicit_index}"
+                f"index file not found: {explicit_index.name}"
+            )
+        if explicit_index.suffix.lower() != ".index":
+            sys.stderr.write(
+                f"[import-error] index file must have .index extension: {explicit_index}\n"
+            )
+            sys.stderr.flush()
+            raise ValidationError(
+                f"index file must have .index extension: {explicit_index.name}"
             )
 
     suffix = source.suffix.lower()
@@ -568,7 +615,8 @@ def probe_checkpoint(pth_path: Path) -> CheckpointInfo:
         zipfile.BadZipFile,
     ) as exc:
         raise ValidationError(
-            f"failed to safely load checkpoint (weights_only=True): {exc}"
+            "failed to safely load checkpoint (weights_only=True): "
+            f"{_format_error_detail(exc, pth_path)}"
         ) from exc
 
     return validate_checkpoint(checkpoint)
@@ -693,7 +741,9 @@ def run_logged_subprocess(
             errors="replace",
         )
     except OSError as exc:
-        raise BuildError(f"failed to start {step_name}: {exc}") from exc
+        raise BuildError(
+            f"failed to start {step_name}: {_format_error_detail(exc)}"
+        ) from exc
 
     assert proc.stdout is not None
     timed_out = False
@@ -743,7 +793,9 @@ def _read_log_tail(log_path: Path) -> str:
 
 def _require_artifact(path: Path, label: str) -> None:
     if not path.is_file() or path.stat().st_size == 0:
-        raise BuildError(f"missing or empty {label}: {path}")
+        sys.stderr.write(f"[import-error] missing or empty {label}: {path}\n")
+        sys.stderr.flush()
+        raise BuildError(f"missing or empty {label}: {path.name}")
 
 
 def compile_realtime_engines(
@@ -780,7 +832,8 @@ def compile_realtime_engines(
             ) from exc
         except (ValueError, OSError) as exc:
             raise BuildError(
-                f"realtime {role} shape validation failed: {exc}"
+                f"realtime {role} shape validation failed: "
+                f"{_format_error_detail(exc, onnx_path)}"
             ) from exc
 
         log_path = log_dir / f"{engine_path.stem}-build.log"
@@ -798,7 +851,9 @@ def compile_realtime_engines(
             subprocess.TimeoutExpired,
             OSError,
         ) as exc:
-            detail = _read_log_tail(log_path) or str(exc)
+            detail = _read_log_tail(log_path) or _format_error_detail(
+                exc, onnx_path, engine_path
+            )
             sys.stderr.write(f"[realtime-{role}] {detail}\n")
             sys.stderr.flush()
             raise BuildError(
@@ -915,9 +970,11 @@ def run_import(args: argparse.Namespace) -> None:
                 "--rvc-source (or RVC_SOURCE environment variable) is required"
             )
         if not rvc_source.is_dir():
-            raise ValidationError(
-                f"RVC source directory not found: {rvc_source}"
+            sys.stderr.write(
+                f"[import-error] RVC source directory not found: {rvc_source}\n"
             )
+            sys.stderr.flush()
+            raise ValidationError("RVC source directory not found")
 
     auto_work_dir = args.work_dir is None
     work_dir = (
@@ -938,13 +995,6 @@ def run_import(args: argparse.Namespace) -> None:
         )
         info = probe_checkpoint(inputs.pth_path)
 
-        if args.check_only:
-            emit_done(
-                model_id, info, inputs, preserve_avatar=not auto_work_dir
-            )
-            return
-
-        assert output_dir is not None and rvc_source is not None
         if inputs.sculptor_onnx is not None:
             rt_geom = derive_geometry(
                 load_params(), output_sample_rate=info.sample_rate
@@ -953,10 +1003,22 @@ def run_import(args: argparse.Namespace) -> None:
                 inputs.sculptor_onnx, rt_geom.front_frames, info.emb_channels
             )
 
+        if args.check_only:
+            emit_done(
+                model_id, info, inputs, preserve_avatar=not auto_work_dir
+            )
+            return
+
+        assert output_dir is not None and rvc_source is not None
+
         try:
             trtexec_bin = resolve_trtexec(args.trtexec)
         except SystemExit as exc:
-            raise BuildError(str(exc), code="Internal") from exc
+            sys.stderr.write(f"[import-error] {exc}\n")
+            sys.stderr.flush()
+            raise BuildError(
+                "trtexec executable not found", code="Internal"
+            ) from exc
 
         output_dir.mkdir(parents=True, exist_ok=True)
         config_path = write_config_json(output_dir, info)
@@ -1055,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
         emit_error(exc.code, exc.reason)
         return exc.exit_code
     except OSError as exc:
-        emit_error("Internal", str(exc))
+        emit_error("Internal", _format_error_detail(exc))
         return EXIT_BUILD_ERROR
 
 

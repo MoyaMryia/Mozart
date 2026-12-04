@@ -334,9 +334,10 @@ impl UploadStore {
         guard: &mut UploadGuard,
         slot: &str,
         field: &mut Field<'_>,
-        written: &mut u64,
-        limit: u64,
-        limit_msg: &'static str,
+        total_bytes: &mut u64,
+        total_limit: u64,
+        total_limit_msg: &'static str,
+        file_limit: Option<(u64, &'static str)>,
     ) -> Result<PathBuf, ApiError> {
         let name = validate_upload_filename(field)?;
         let dir = self.ensure_dir(guard)?;
@@ -351,12 +352,22 @@ impl UploadStore {
             .open(&target)
             .await
             .map_err(internal)?;
+        let mut file_bytes = 0u64;
         while let Some(chunk) = field.chunk().await.map_err(bad)? {
-            *written = written
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| ApiError::code("PayloadTooLarge", limit_msg))?;
-            if *written > limit {
-                return Err(ApiError::code("PayloadTooLarge", limit_msg));
+            let chunk_len = chunk.len() as u64;
+            if let Some((max_file, msg)) = file_limit {
+                file_bytes = file_bytes
+                    .checked_add(chunk_len)
+                    .ok_or_else(|| ApiError::code("PayloadTooLarge", msg))?;
+                if file_bytes > max_file {
+                    return Err(ApiError::code("PayloadTooLarge", msg));
+                }
+            }
+            *total_bytes = total_bytes
+                .checked_add(chunk_len)
+                .ok_or_else(|| ApiError::code("PayloadTooLarge", total_limit_msg))?;
+            if *total_bytes > total_limit {
+                return Err(ApiError::code("PayloadTooLarge", total_limit_msg));
             }
             out.write_all(&chunk).await.map_err(internal)?;
         }
@@ -381,7 +392,7 @@ impl UploadStore {
                 match field.name() {
                     Some("file") => {
                         if file_path.is_some() { return Err(bad("重复 file 字段")); }
-                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut size, limit, "文件超过上传上限").await?);
+                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut size, limit, "文件超过上传上限", None).await?);
                     }
                     Some("model_id") => {
                         if model_id.is_some() { return Err(bad("重复 model_id 字段")); }
@@ -432,22 +443,29 @@ impl UploadStore {
             let mut voice_hint: Option<Option<VoiceHint>> = None;
             let mut source: Option<String> = None;
             let mut confirm_stop_services: Option<bool> = None;
-            let mut package_bytes = 0u64;
-            let mut avatar_bytes = 0u64;
+            let mut total_bytes = 0u64;
             let mut text_bytes = 0usize;
             while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
                 match field.name() {
                     Some("file") => {
                         if file_path.is_some() { return Err(bad("重复 file 字段")); }
-                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut package_bytes, limit, "模型文件超过上传上限").await?);
+                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut total_bytes, limit, "模型导入文件合计超过上传上限", None).await?);
                     }
                     Some("index") => {
                         if index_path.is_some() { return Err(bad("重复 index 字段")); }
-                        index_path = Some(self.write_slot_file(&mut guard, SLOT_INDEX, &mut field, &mut package_bytes, limit, "模型文件超过上传上限").await?);
+                        index_path = Some(self.write_slot_file(&mut guard, SLOT_INDEX, &mut field, &mut total_bytes, limit, "模型导入文件合计超过上传上限", None).await?);
                     }
                     Some("avatar") => {
                         if avatar_path.is_some() { return Err(bad("重复 avatar 字段")); }
-                        avatar_path = Some(self.write_slot_file(&mut guard, SLOT_AVATAR, &mut field, &mut avatar_bytes, MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限").await?);
+                        avatar_path = Some(self.write_slot_file(
+                            &mut guard,
+                            SLOT_AVATAR,
+                            &mut field,
+                            &mut total_bytes,
+                            limit,
+                            "模型导入文件合计超过上传上限",
+                            Some((MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限")),
+                        ).await?);
                     }
                     Some("model_id") => {
                         if model_id.is_some() { return Err(bad("重复 model_id 字段")); }
@@ -539,7 +557,7 @@ impl UploadStore {
                 match field.name() {
                     Some("avatar") => {
                         if avatar_path.is_some() { return Err(bad("重复 avatar 字段")); }
-                        avatar_path = Some(self.write_slot_file(&mut guard, SLOT_AVATAR, &mut field, &mut avatar_bytes, MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限").await?);
+                        avatar_path = Some(self.write_slot_file(&mut guard, SLOT_AVATAR, &mut field, &mut avatar_bytes, MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限", None).await?);
                     }
                     _ => return Err(bad("未知字段")),
                 }

@@ -423,20 +423,6 @@ pub fn avatar_extension_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
-/// 根据头像文件扩展名（大小写不敏感，可含前导 `.`）返回允许的 MIME；不识别返回 `None`。
-pub fn avatar_mime_for_extension(ext: &str) -> Option<&'static str> {
-    let ext = ext.strip_prefix('.').unwrap_or(ext);
-    if ext.eq_ignore_ascii_case("png") {
-        Some(MODEL_AVATAR_MIME_PNG)
-    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-        Some(MODEL_AVATAR_MIME_JPEG)
-    } else if ext.eq_ignore_ascii_case("webp") {
-        Some(MODEL_AVATAR_MIME_WEBP)
-    } else {
-        None
-    }
-}
-
 /// 校验头像 MIME 是否属于允许白名单（`image/png`、`image/jpeg`、`image/webp`）。
 pub fn validate_avatar_mime(mime: &str) -> Result<(), String> {
     if avatar_extension_for_mime(mime).is_some() {
@@ -663,19 +649,6 @@ mod tests {
         assert_eq!(avatar_extension_for_mime(MODEL_AVATAR_MIME_JPEG), Some("jpg"));
         assert_eq!(avatar_extension_for_mime(MODEL_AVATAR_MIME_WEBP), Some("webp"));
         assert_eq!(avatar_extension_for_mime("image/svg+xml"), None);
-
-        for (ext, mime) in [
-            ("png", MODEL_AVATAR_MIME_PNG),
-            (".PNG", MODEL_AVATAR_MIME_PNG),
-            ("jpg", MODEL_AVATAR_MIME_JPEG),
-            (".jpeg", MODEL_AVATAR_MIME_JPEG),
-            ("WEBP", MODEL_AVATAR_MIME_WEBP),
-        ] {
-            assert_eq!(avatar_mime_for_extension(ext), Some(mime));
-        }
-        for bad_ext in ["", "svg", "gif", "html", ".bmp"] {
-            assert_eq!(avatar_mime_for_extension(bad_ext), None);
-        }
 
         let valid_sha = "0123456789abcdef".repeat(4);
         for mime in MODEL_AVATAR_ALLOWED_MIMES {

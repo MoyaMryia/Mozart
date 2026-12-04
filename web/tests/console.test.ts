@@ -1383,6 +1383,36 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(button(voice, '立即使用该角色').disabled).toBe(false);
   });
 
+  it('导入表单将头像大小计入总上传上限，file + avatar 超限时拦截提交', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({ max_upload_bytes: 1024 });
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+
+    const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
+    const pth = new File([new Uint8Array(600)], 'fit.pth');
+    Object.defineProperty(pkgInput, 'files', { value: [pth], configurable: true });
+    pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    expect(button(voice, '开始导入').disabled).toBe(false);
+
+    // 选一张合法且单文件远小于 2 MiB 的头像（500 B），但与主模型合计 1100 B > max_upload_bytes(1024 B)。
+    const avatarInput = voice.querySelector<HTMLInputElement>('input[aria-label="导入角色头像"]')!;
+    const avatar = new File([new Uint8Array(500)], 'face.png', { type: 'image/png' });
+    Object.defineProperty(avatarInput, 'files', { value: [avatar], configurable: true });
+    avatarInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+
+    expect(voice.textContent).toContain('超过单次导入上限');
+    expect(button(voice, '开始导入').disabled).toBe(true);
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/import' && i?.method === 'POST')).toBe(false);
+
+    // 清除头像后回到上限内，恢复可提交。
+    const avatarBox = avatarInput.parentElement!;
+    button(avatarBox, '清除').click(); await nextTick();
+    expect(voice.textContent).not.toContain('超过单次导入上限');
+    expect(button(voice, '开始导入').disabled).toBe(false);
+  });
+
   it('导入不可用与失败态严格屏蔽底层工具链名和本机路径', async () => {
     expect(sanitizeImportError('trtexec failed on /home/user/mozart-assets/a.onnx')).not.toMatch(/trtexec|onnx|\/home\//i);
     expect(sanitizeImportError('python venv missing /opt/rvc_source/import_model.py')).not.toMatch(/python|venv|rvc_source|import_model\.py|\/opt\//i);

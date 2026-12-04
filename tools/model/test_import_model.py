@@ -735,6 +735,258 @@ class EndToEndOrchestrationTest(unittest.TestCase):
             self.assertIsNotNone(done2["extracted_avatar"])
             self.assertTrue(Path(done2["extracted_avatar"]).is_file())
 
+    def test_check_only_validates_sculptor_onnx_before_stopping_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "with_sculptor.zip"
+            sculptor_params = {
+                "gender": 1,
+                "target_f0": 260.0,
+                "target_f0_std": 35.0,
+                "softness": 0.5,
+            }
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("voice.pth", b"pth")
+                zf.writestr("sculptor.onnx", b"not-a-valid-onnx")
+                zf.writestr("sculptor.json", json.dumps(sculptor_params))
+
+            fake_info = import_model.CheckpointInfo("v2", True, 40000, 768, 109)
+            front_frames = derive_geometry(output_sample_rate=40000).front_frames
+
+            def _fake_onnx_model(inputs: dict[str, list[int]]):
+                graph_inputs = [
+                    SimpleNamespace(
+                        name=name,
+                        type=SimpleNamespace(
+                            tensor_type=SimpleNamespace(
+                                shape=SimpleNamespace(
+                                    dim=[SimpleNamespace(dim_value=d) for d in dims]
+                                )
+                            )
+                        ),
+                    )
+                    for name, dims in inputs.items()
+                ]
+                return SimpleNamespace(graph=SimpleNamespace(input=graph_inputs))
+
+            # 1) Corrupt sculptor.onnx fails in --check-only with exit 2 + InvalidArgument and no host path.
+            def _corrupt_load(path_str: str):
+                raise ValueError(f"failed to parse protobuf at {path_str}")
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch.object(import_model, "probe_checkpoint", return_value=fake_info), \
+                    patch.dict(sys.modules, {"onnx": SimpleNamespace(load=_corrupt_load)}), \
+                    redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = import_model.main([
+                    "--source",
+                    str(archive),
+                    "--model-id",
+                    "bad-sculptor",
+                    "--work-dir",
+                    str(root / "work-corrupt"),
+                    "--check-only",
+                ])
+            self.assertEqual(rc, import_model.EXIT_INVALID_ARGUMENT)
+            err = _parse_json_lines(stdout_buf.getvalue())[-1]
+            self.assertEqual(err["event"], "error")
+            self.assertEqual(err["code"], "InvalidArgument")
+            self.assertIn("sculptor.onnx", err["reason"])
+            self.assertNotIn(str(root), err["reason"])
+            self.assertNotIn("/", err["reason"])
+
+            # 2) Wrong shape sculptor.onnx fails in --check-only with exit 2 + InvalidArgument.
+            bad_inputs = {
+                "hubert_upsampled": [1, front_frames - 1, 768],
+                "intent_signals": [1, front_frames, 4],
+                "cond": [1, 4],
+            }
+            stdout_buf = io.StringIO()
+            with patch.object(import_model, "probe_checkpoint", return_value=fake_info), \
+                    patch.dict(
+                        sys.modules,
+                        {"onnx": SimpleNamespace(load=lambda _: _fake_onnx_model(bad_inputs))},
+                    ), \
+                    redirect_stdout(stdout_buf):
+                rc = import_model.main([
+                    "--source",
+                    str(archive),
+                    "--model-id",
+                    "wrong-shape",
+                    "--check-only",
+                ])
+            self.assertEqual(rc, import_model.EXIT_INVALID_ARGUMENT)
+            err2 = _parse_json_lines(stdout_buf.getvalue())[-1]
+            self.assertEqual(err2["event"], "error")
+            self.assertEqual(err2["code"], "InvalidArgument")
+            self.assertIn("hubert_upsampled", err2["reason"])
+
+            # 3) Valid sculptor.onnx passes --check-only with has_sculptor=True.
+            good_inputs = {
+                "hubert_upsampled": [1, front_frames, 768],
+                "intent_signals": [1, front_frames, 4],
+                "cond": [1, 4],
+            }
+            stdout_buf = io.StringIO()
+            with patch.object(import_model, "probe_checkpoint", return_value=fake_info), \
+                    patch.dict(
+                        sys.modules,
+                        {"onnx": SimpleNamespace(load=lambda _: _fake_onnx_model(good_inputs))},
+                    ), \
+                    redirect_stdout(stdout_buf):
+                rc = import_model.main([
+                    "--source",
+                    str(archive),
+                    "--model-id",
+                    "good-sculptor",
+                    "--check-only",
+                ])
+            self.assertEqual(rc, import_model.EXIT_OK)
+            done = _parse_json_lines(stdout_buf.getvalue())[-1]
+            self.assertEqual(done["event"], "done")
+            self.assertTrue(done["has_sculptor"])
+
+    def test_error_reasons_never_leak_host_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root_str = str(root)
+            pth = root / "voice.pth"
+            pth.write_bytes(b"pth")
+            corrupt_zip = root / "broken.zip"
+            corrupt_zip.write_bytes(b"not-a-zip")
+            bad_index_ext = root / "wrong.txt"
+            bad_index_ext.write_bytes(b"txt")
+
+            cases: list[tuple[str, list[str], int, str]] = [
+                (
+                    "missing_source",
+                    [
+                        "--source",
+                        str(root / "missing.pth"),
+                        "--model-id",
+                        "demo-40k",
+                        "--check-only",
+                    ],
+                    import_model.EXIT_INVALID_ARGUMENT,
+                    "InvalidArgument",
+                ),
+                (
+                    "missing_index",
+                    [
+                        "--source",
+                        str(pth),
+                        "--index",
+                        str(root / "missing.index"),
+                        "--model-id",
+                        "demo-40k",
+                        "--check-only",
+                    ],
+                    import_model.EXIT_INVALID_ARGUMENT,
+                    "InvalidArgument",
+                ),
+                (
+                    "bad_index_ext",
+                    [
+                        "--source",
+                        str(pth),
+                        "--index",
+                        str(bad_index_ext),
+                        "--model-id",
+                        "demo-40k",
+                        "--check-only",
+                    ],
+                    import_model.EXIT_INVALID_ARGUMENT,
+                    "InvalidArgument",
+                ),
+                (
+                    "corrupt_zip",
+                    [
+                        "--source",
+                        str(corrupt_zip),
+                        "--model-id",
+                        "demo-40k",
+                        "--check-only",
+                    ],
+                    import_model.EXIT_INVALID_ARGUMENT,
+                    "InvalidArgument",
+                ),
+                (
+                    "missing_rvc_source",
+                    [
+                        "--source",
+                        str(pth),
+                        "--model-id",
+                        "demo-40k",
+                        "--output-dir",
+                        str(root / "out"),
+                        "--rvc-source",
+                        str(root / "no-such-rvc"),
+                    ],
+                    import_model.EXIT_INVALID_ARGUMENT,
+                    "InvalidArgument",
+                ),
+            ]
+            for name, argv, expected_rc, expected_code in cases:
+                with self.subTest(case=name):
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                        rc = import_model.main(argv)
+                    self.assertEqual(rc, expected_rc)
+                    err = _parse_json_lines(stdout_buf.getvalue())[-1]
+                    self.assertEqual(err["event"], "error")
+                    self.assertEqual(err["code"], expected_code)
+                    self.assertNotIn(root_str, err["reason"])
+                    self.assertNotRegex(err["reason"], r"(?:^|\s|['\"])/\S+")
+
+            # OSError with filename: stderr keeps full path, stdout JSON only emits strerror.
+            valid_zip = root / "valid.zip"
+            with zipfile.ZipFile(valid_zip, "w") as zf:
+                zf.writestr("voice.pth", b"payload")
+            staging_work = root / "staging-work"
+            real_open = Path.open
+
+            def fail_write_with_filename(path_self, mode="r", *args, **kwargs):
+                if "w" in mode:
+                    raise OSError(
+                        errno.ENOSPC,
+                        "No space left on device",
+                        str(path_self),
+                    )
+                return real_open(path_self, mode, *args, **kwargs)
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch.object(
+                Path, "open", autospec=True, side_effect=fail_write_with_filename
+            ), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = import_model.main([
+                    "--source",
+                    str(valid_zip),
+                    "--model-id",
+                    "demo-40k",
+                    "--work-dir",
+                    str(staging_work),
+                    "--check-only",
+                ])
+            self.assertEqual(rc, import_model.EXIT_BUILD_ERROR)
+            err = _parse_json_lines(stdout_buf.getvalue())[-1]
+            self.assertEqual(err["event"], "error")
+            self.assertEqual(err["code"], "Internal")
+            self.assertEqual(err["reason"], "No space left on device")
+            self.assertNotIn(root_str, err["reason"])
+            self.assertIn(str(staging_work), stderr_buf.getvalue())
+
+            # _require_artifact must only expose filename, never full staging path.
+            missing_art = root / "out" / "demo-front.engine"
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                with self.assertRaises(import_model.BuildError) as ctx:
+                    import_model._require_artifact(missing_art, "realtime front engine")
+            self.assertIn("demo-front.engine", ctx.exception.reason)
+            self.assertNotIn(root_str, ctx.exception.reason)
+            self.assertIn(str(missing_art), stderr_buf.getvalue())
+
     def test_full_pipeline_orchestration_commands_events_and_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

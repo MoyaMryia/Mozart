@@ -104,9 +104,9 @@ const modelIdValidation = computed(() => (packageFile.value || modelId.value.tri
 const maxUploadBytes = computed(() => props.modelImport?.max_upload_bytes ?? 0);
 const packageSizeProblem = computed(() => {
   if (!packageFile.value || maxUploadBytes.value <= 0) return '';
-  const total = packageFile.value.size + (indexFile.value?.size ?? 0);
+  const total = packageFile.value.size + (indexFile.value?.size ?? 0) + (avatarFile.value?.size ?? 0);
   if (total > maxUploadBytes.value) {
-    return `模型文件合计 ${formatBytes(total)}，超过单次导入上限 ${formatBytes(maxUploadBytes.value)}`;
+    return `导入文件合计 ${formatBytes(total)}，超过单次导入上限 ${formatBytes(maxUploadBytes.value)}`;
   }
   return '';
 });

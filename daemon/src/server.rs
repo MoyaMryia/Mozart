@@ -618,6 +618,9 @@ fn services_stop_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
         return reply;
     }
     let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
     match stop_business_services_locked(&ctx.state, &ctx.bridge_restore, &ctx.services_active) {
         Ok(ServicesStopOutcome::NotRunning) => schema::ok_body(json!({"state": "not-running"})),
         Ok(ServicesStopOutcome::Stopped) => schema::ok_body(json!({"state": "stopped"})),
@@ -720,8 +723,13 @@ fn restart_service(ctx: &Ctx, service: &str) -> Vec<u8> {
             &format!("unknown service: {service}"),
         );
     };
-    if role.is_business() && !ctx.services_active.load(Ordering::Acquire) {
-        return schema::error_body(ctl::CODE_BUSY, "business services are stopped");
+    if role.is_business() {
+        if let Err(reply) = ensure_no_active_model_import(ctx) {
+            return reply;
+        }
+        if !ctx.services_active.load(Ordering::Acquire) {
+            return schema::error_body(ctl::CODE_BUSY, "business services are stopped");
+        }
     }
     let config = match Config::load_from(ctx.config_path.as_deref()) {
         Ok(config) => config,

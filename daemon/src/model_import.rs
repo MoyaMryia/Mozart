@@ -40,6 +40,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_STAGING_DIR_NAME: &str = ".import-staging";
 const STANDARD_TRTEXEC_PATH: &str = "/usr/src/tensorrt/bin/trtexec";
+const TRTEXEC_NOT_FOUND_REASON: &str =
+    "trtexec executable not found in PATH or standard TensorRT location";
 const IMPORT_LOG_FILE: &str = "model-import.log";
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const PROCESS_POLL: Duration = Duration::from_millis(50);
@@ -511,6 +513,7 @@ impl ModelImportManager {
                 ));
             }
             SubprocessOutcome::SpawnFailed(err) => {
+                eprintln!("mozart-daemon: spawn model preflight check: {err}");
                 return Err((
                     ctl::CODE_INTERNAL.to_string(),
                     format!("failed to start model preflight check: {err}"),
@@ -552,6 +555,7 @@ impl ModelImportManager {
             }
 
             let was_services_active = self.services_active.load(Ordering::Acquire);
+            let (initial_stage, initial_percent) = initial_import_progress(was_services_active);
             let job = BuildJob {
                 model_id: model_id.clone(),
                 source_copy,
@@ -583,8 +587,8 @@ impl ModelImportManager {
                 inner.job_id = Some(job_id.clone());
                 inner.model_id = Some(model_id.clone());
                 inner.display_name = Some(display_name);
-                inner.stage = Some(ModelImportStage::StoppingServices);
-                inner.percent = 10;
+                inner.stage = Some(initial_stage);
+                inner.percent = initial_percent;
                 inner.error = None;
                 inner.cancel_requested = false;
             }
@@ -822,6 +826,7 @@ impl ModelImportManager {
                 ));
             }
             SubprocessOutcome::SpawnFailed(err) => {
+                eprintln!("mozart-daemon: spawn model import build: {err}");
                 return PipelineOutcome::Failed(format!("failed to start model import: {err}"));
             }
         };
@@ -908,7 +913,12 @@ impl ModelImportManager {
                     ));
                 }
             }
-            return Err(format!("failed to register model in config: {err}"));
+            eprintln!(
+                "mozart-daemon: append_model_entry {} for '{}': {err}",
+                job.config_path.display(),
+                job.model_id
+            );
+            return Err("failed to register model in config".to_string());
         }
 
         let mut fresh = (*current_cfg).clone();
@@ -1435,9 +1445,15 @@ fn resolve_trtexec(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if is_executable_file(standard) {
         return Ok(standard.to_path_buf());
     }
-    Err(format!(
-        "trtexec executable not found in PATH or {STANDARD_TRTEXEC_PATH}"
-    ))
+    Err(TRTEXEC_NOT_FOUND_REASON.to_string())
+}
+
+fn initial_import_progress(was_services_active: bool) -> (ModelImportStage, u8) {
+    if was_services_active {
+        (ModelImportStage::StoppingServices, 10)
+    } else {
+        (ModelImportStage::Exporting, 15)
+    }
 }
 
 fn find_executable(candidate: &Path) -> Option<PathBuf> {
@@ -2128,5 +2144,31 @@ mod tests {
         assert!(!is_live_member_of_pgid("42 (python3) Z 1 40 40 0", 40));
         assert!(!is_live_member_of_pgid("42 (python3) X 1 40 40 0", 40));
         assert!(!is_live_member_of_pgid("42 (python3) S 1 99 99 0", 40));
+    }
+
+    #[test]
+    fn initial_import_progress_matches_service_activity() {
+        assert_eq!(
+            initial_import_progress(true),
+            (ModelImportStage::StoppingServices, 10)
+        );
+        assert_eq!(
+            initial_import_progress(false),
+            (ModelImportStage::Exporting, 15)
+        );
+    }
+
+    #[test]
+    fn trtexec_errors_never_expose_host_paths() {
+        let explicit_err = resolve_trtexec(Some(Path::new("/nonexistent/bin/trtexec"))).unwrap_err();
+        assert!(!explicit_err.contains('/'), "{explicit_err}");
+        assert!(
+            !TRTEXEC_NOT_FOUND_REASON.contains('/'),
+            "{TRTEXEC_NOT_FOUND_REASON}"
+        );
+        assert!(
+            !TRTEXEC_NOT_FOUND_REASON.contains(STANDARD_TRTEXEC_PATH),
+            "{TRTEXEC_NOT_FOUND_REASON}"
+        );
     }
 }

@@ -195,6 +195,39 @@ async fn json_call(port: u16, method: &str, path: &str, body: &str) -> (StatusCo
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+async fn read_first_sse_status(port: u16) -> Value {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /api/v1/events/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "timed out reading SSE status frame");
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "SSE stream closed before emitting status event");
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some((_, body)) = text.split_once("\r\n\r\n") {
+            if let Some(frame_end) = body.find("\n\n") {
+                let frame = &body[..frame_end];
+                let data_line = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap_or_else(|| panic!("missing data line in SSE frame: {frame}"));
+                return serde_json::from_str(data_line).unwrap();
+            }
+        }
+    }
+}
+
 async fn wait_adapter_up(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -647,15 +680,54 @@ async fn real_daemon_model_meta_avatar_reload_remove_and_import_status() {
     assert_eq!(code, StatusCode::CONFLICT, "{busy}");
     assert_eq!(busy["code"], "Busy");
 
-    // 5. GET /api/v1/models/import returns effective import status and positive max_upload_bytes.
+    // 5. GET /api/v1/models/import, GET /api/v1/status, and SSE /api/v1/events/status
+    //    sanitize unavailable_reason to null while daemon/CLI retains the diagnostic reason.
+    let cli_out = h.ctl(&["model", "import-status", "--json"]);
+    assert!(
+        cli_out.status.success(),
+        "ctl model import-status failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["available"], false, "{cli_json}");
+    let cli_reason = cli_json["unavailable_reason"]
+        .as_str()
+        .expect("CLI/daemon retains diagnostic unavailable_reason");
+    assert!(!cli_reason.is_empty());
+    assert!(
+        !cli_reason.contains('/'),
+        "daemon unavailable_reason must not contain host absolute path: {cli_reason}"
+    );
+
     let (code, import_status) = json_call(p, "GET", "/api/v1/models/import", "").await;
     assert_eq!(code, StatusCode::OK, "{import_status}");
     assert_eq!(import_status["data"]["state"], "idle");
+    assert_eq!(import_status["data"]["available"], false);
+    assert!(
+        import_status["data"]["unavailable_reason"].is_null(),
+        "HTTP /models/import must sanitize unavailable_reason: {import_status}"
+    );
     assert!(
         import_status["data"]["max_upload_bytes"]
             .as_u64()
             .is_some_and(|n| n > 0),
         "{import_status}"
+    );
+
+    let (code, http_status) = json_call(p, "GET", "/api/v1/status", "").await;
+    assert_eq!(code, StatusCode::OK, "{http_status}");
+    assert_eq!(http_status["data"]["model_import"]["available"], false);
+    assert!(
+        http_status["data"]["model_import"]["unavailable_reason"].is_null(),
+        "HTTP /status must sanitize model_import.unavailable_reason: {http_status}"
+    );
+
+    // SSE /api/v1/events/status initial status frame also sanitizes unavailable_reason.
+    let sse_status = read_first_sse_status(p).await;
+    assert_eq!(sse_status["model_import"]["available"], false);
+    assert!(
+        sse_status["model_import"]["unavailable_reason"].is_null(),
+        "SSE /events/status must sanitize model_import.unavailable_reason: {sse_status}"
     );
 
     // 6. All temporary uploads were cleaned up cleanly.
