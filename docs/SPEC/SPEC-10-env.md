@@ -59,15 +59,15 @@ Python 脚本，居 `tools/model/`，直接调用。导出依赖 PyTorch，不�
 - [ ] 下载：权重落入原料层 `~/rvc-pth/<id>.pth`。
 - [ ] 导出：设备上运行导出脚本（PyTorch ARM64），产出 onnx。
 - [ ] 编译：设备上运行编译脚本，产出生成器 engine。
-- [ ] 登记：编辑 `[[models]]` 注册表（id、type=rvc、path），复用现有加载路径解析（`rvc/src/rvc/model_loader.cpp:262-292@5c302cf`）。
+- [ ] 登记：编辑 `[[models]]` 注册表（id、type=rvc、path），复用现有加载路径解析（`rvc/src/rvc/model_loader.cpp`）。
 - [ ] 测试：`file submit --model <id>`，按需 golden 对拍（SPEC-08 验收）。
 - 预设：首次加载自动创建 `presets/default.toml`；运行时调参用 `preset save` 写回该模型（SPEC-11）。
 
 ## 配置
 
-- 加载注册表优先，入口不硬拼 `models_dir/<id>`（`rvc/control/stream_session.cpp:450-465@02eaeb7`，提交 09e396c）。
-- LoadModel 三态枚举：NotFound / Failed / Ok（`rvc/control/stream_session.h:71-73@f5889a0`）。
-- model not found 只在推理层运行时报错：NotFound → InvalidArgument（`rvc/control/stream_session.cpp:456-458@02eaeb7`），不做复杂回退。
+- 加载注册表优先，入口不硬拼 `models_dir/<id>`（`rvc/control/stream_session.cpp`，提交 09e396c）。
+- LoadModel 三态枚举：NotFound / Failed / Ok（`rvc/control/stream_session.h`）。
+- model not found 只在推理层运行时报错：NotFound → InvalidArgument（`rvc/control/stream_session.cpp`），不做复杂回退。
 - model list 可选自动过滤资产缺失的模型（滤空）：CLI `model list --available` 只列 exists=true，缺省列全部；CLI 侧过滤，不改 ListModels 协议（`ctl/src/main.rs:584-613@5dc2cbf`）。运行时请求缺失模型再报错。
 - [ ] 资产根与编译产出路径：资产根由 runtime 配置 `models_dir` 给定，编译输出走脚本参数。
 

@@ -220,8 +220,8 @@ mozart-ctl model reload
 ## 六、实现与验收待办
 
 ### 1. 协议与推理侧热重载（core / rvc）
-- [ ] 在 `core/include/mozart/ctl.h`、`core/src/ctl.rs` 与 `core/src/ctl/schema.rs` 新增 `0x0126`–`0x012D`、`0x0309` 命令号与请求/响应 schema，补充 `[model_import]` 配置解析与校验。
-- [ ] 在 `rvc/src/rvc/model_loader.cpp` 与 `rvc/control/stream_session.cpp` 实现 `RVC_RELOAD_REGISTRY`（控制锁内原子替换 `registry_`、保留活动流与共享特征引擎、清理已移除的空闲缓存），补 C++ 单元测试与协议回归。
+- [x] 在 `core/include/mozart/ctl.h`、`core/src/ctl.rs` 与 `core/src/ctl/schema.rs` 新增 `0x0126`–`0x012D`、`0x0309` 命令号与请求/响应 schema，补充 `[model_import]` 配置解析与校验。（`core/src/model_meta.rs`、`core/src/config.rs`、`tests/test_control_contract.cpp`）
+- [x] 在 `rvc/src/rvc/model_loader.cpp` 与 `rvc/control/stream_session.cpp` 实现 `RVC_RELOAD_REGISTRY`（控制锁内原子替换 `registry_`、保留活动流与共享特征引擎、锁外清理已移除或路径变更的空闲缓存），补 C++ 单元测试与协议回归。（`tests/test_rvc_control.cpp`，CTest 15/15 通过）
 
 ### 2. 单入口离线导入脚本（tools/model）
 - [x] 新增 `tools/model/import_model.py`：实现 `.zip` 安全解压、单 `.pth` 校验、`weights_only=True` 安全探测与 RVC v2+f0 校验、自动生成 `config.json`、串行调用现有离线/实时导出与 `trtexec` 编译、结构化 JSON 阶段输出与退出码，补主机单元测试（含坏包、路径穿越、非 v2/无 f0 拒载用例）。（`tools/model/import_model.py`、`tools/model/test_import_model.py`，主机 21/21 单测与 `ci-local.sh native` 通过）
