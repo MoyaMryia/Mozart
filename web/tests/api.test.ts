@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, client, downloadResult } from '../src/api';
+import { ApiError, client, downloadResult, modelAvatarUrl } from '../src/api';
 import { envelopeSchema } from '../src/contracts';
-import { jsonResponse, errorResponse, statusFixture } from './fixtures';
+import { jsonResponse, errorResponse, modelImportFixture, statusFixture } from './fixtures';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('HTTP 契约', () => {
@@ -98,5 +98,111 @@ describe('HTTP 契约', () => {
     vi.stubGlobal('fetch', fetcher);
     const result = await downloadResult('id/a'); expect(result.name).toBe('结果.wav');
     expect(fetcher.mock.calls[0][0]).toBe('/api/v1/files/id%2Fa/result');
+  });
+  it('模型元数据读取与局部更新保留省略与 null 清除语义', async () => {
+    const metaReply = {
+      model_id: 'frieren-40k',
+      meta: { version: 1, display_name: '芙莉莲', tags: ['动漫'], note: null, voice_hint: 'female', source: null, avatar: null, updated_at: '2026-12-04T12:00:00Z' },
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(metaReply))
+      .mockResolvedValueOnce(jsonResponse(metaReply));
+    vi.stubGlobal('fetch', fetcher);
+    const fetched = await client.modelMeta('frieren-40k');
+    expect(fetched.meta.display_name).toBe('芙莉莲');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/models/frieren-40k/meta');
+
+    await client.setModelMeta('frieren-40k', { display_name: '芙莉莲', note: null, voice_hint: null });
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/models/frieren-40k/meta');
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'PUT' });
+    const sent = JSON.parse(String(fetcher.mock.calls[1][1].body));
+    expect(sent).toEqual({ display_name: '芙莉莲', note: null, voice_hint: null });
+    expect('tags' in sent).toBe(false);
+    expect('source' in sent).toBe(false);
+  });
+  it('模型头像上传、清除与缓存 URL 严格对齐契约', async () => {
+    const sha = 'a'.repeat(64);
+    const metaReply = {
+      model_id: 'voice/1',
+      meta: { version: 1, display_name: null, tags: [], note: null, voice_hint: null, source: null, avatar: { file: 'avatar.png', mime: 'image/png', sha256: sha }, updated_at: null },
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(metaReply))
+      .mockResolvedValueOnce(jsonResponse({ ...metaReply, meta: { ...metaReply.meta, avatar: null } }));
+    vi.stubGlobal('fetch', fetcher);
+    const img = new File(['png'], 'face.png', { type: 'image/png' });
+    await client.uploadModelAvatar('voice/1', img);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/models/voice%2F1/avatar');
+    expect(fetcher.mock.calls[0][1].method).toBe('PUT');
+    expect((fetcher.mock.calls[0][1].body as FormData).get('avatar')).toBe(img);
+    expect(fetcher.mock.calls[0][1].headers).toBeUndefined();
+
+    await client.clearModelAvatar('voice/1');
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/models/voice%2F1/avatar');
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'DELETE' });
+
+    expect(modelAvatarUrl('voice/1', sha)).toBe(`/api/v1/models/voice%2F1/avatar?v=${sha}`);
+    expect(client.modelAvatarUrl('model-a', 'v1')).toBe('/api/v1/models/model-a/avatar?v=v1');
+  });
+  it('模型导入状态、提交、取消、删除与重载按契约构造请求', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(modelImportFixture({ state: 'running', stage: 'exporting', percent: 35 })))
+      .mockResolvedValueOnce(jsonResponse({ job_id: 'imp-1', model_id: 'frieren-40k', state: 'running' }, 202))
+      .mockResolvedValueOnce(jsonResponse({ job_id: 'imp-1', state: 'cancelling' }))
+      .mockResolvedValueOnce(jsonResponse({ job_id: 'imp-1', state: 'cancelling' }))
+      .mockResolvedValueOnce(jsonResponse({ model_id: 'old-voice', deleted_files: true }))
+      .mockResolvedValueOnce(jsonResponse({ count: 3 }));
+    vi.stubGlobal('fetch', fetcher);
+
+    const status = await client.modelImportStatus();
+    expect(status.stage).toBe('exporting');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/models/import');
+
+    const pkg = new File(['weights'], 'Frieren_40k.pth');
+    const idx = new File(['idx'], 'Frieren_40k.index');
+    const avatar = new File(['img'], 'avatar.webp', { type: 'image/webp' });
+    const submitted = await client.submitModelImport({
+      file: pkg,
+      index: idx,
+      avatar,
+      model_id: 'frieren-40k',
+      display_name: '芙莉莲',
+      tags: ['动漫', '40k'],
+      note: '轻柔女声',
+      voice_hint: 'female',
+      source: '自备素材',
+      confirm_stop_services: true,
+    });
+    expect(submitted).toEqual({ job_id: 'imp-1', model_id: 'frieren-40k', state: 'running' });
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/models/import');
+    expect(fetcher.mock.calls[1][1].method).toBe('POST');
+    const form = fetcher.mock.calls[1][1].body as FormData;
+    expect(form.get('file')).toBe(pkg);
+    expect(form.get('index')).toBe(idx);
+    expect(form.get('avatar')).toBe(avatar);
+    expect(form.get('model_id')).toBe('frieren-40k');
+    expect(form.get('display_name')).toBe('芙莉莲');
+    expect(form.get('tags')).toBe('["动漫","40k"]');
+    expect(form.get('note')).toBe('轻柔女声');
+    expect(form.get('voice_hint')).toBe('female');
+    expect(form.get('source')).toBe('自备素材');
+    expect(form.get('confirm_stop_services')).toBe('true');
+
+    await client.cancelModelImport();
+    expect(fetcher.mock.calls[2][0]).toBe('/api/v1/models/import/cancel');
+    expect(fetcher.mock.calls[2][1]).toMatchObject({ method: 'POST', body: '{}' });
+
+    await client.cancelModelImport('imp-1');
+    expect(fetcher.mock.calls[3][1]).toMatchObject({ method: 'POST', body: '{"job_id":"imp-1"}' });
+
+    const removed = await client.removeModel('old-voice');
+    expect(removed).toEqual({ model_id: 'old-voice', deleted_files: true });
+    expect(fetcher.mock.calls[4][0]).toBe('/api/v1/models/old-voice');
+    expect(fetcher.mock.calls[4][1]).toMatchObject({ method: 'DELETE' });
+
+    const reloaded = await client.reloadModels();
+    expect(reloaded).toEqual({ count: 3 });
+    expect(fetcher.mock.calls[5][0]).toBe('/api/v1/models/reload');
+    expect(fetcher.mock.calls[5][1]).toMatchObject({ method: 'POST', body: '{}' });
   });
 });

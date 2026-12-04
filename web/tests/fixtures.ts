@@ -1,4 +1,44 @@
-import type { Status, SubtitleRecord, FileJob } from '../src/contracts';
+import type { Status, SubtitleRecord, FileJob, ModelEntry, ModelImportStatus } from '../src/contracts';
+
+export function modelImportFixture(overrides: Partial<ModelImportStatus> = {}): ModelImportStatus {
+  return {
+    available: true,
+    unavailable_reason: null,
+    state: 'idle',
+    job_id: null,
+    model_id: null,
+    display_name: null,
+    stage: null,
+    percent: 0,
+    error: null,
+    max_upload_bytes: 536870912,
+    ...overrides,
+  };
+}
+
+export function modelFixture(overrides: Partial<ModelEntry> = {}): ModelEntry {
+  const id = overrides.id ?? 'model-a';
+  return {
+    id,
+    exists: true,
+    loaded: id === 'model-a',
+    meta: {
+      display_name: id === 'model-a' ? '星野示例' : id,
+      tags: ['动漫', '48k'],
+      note: '清亮女声示例角色',
+      voice_hint: 'female',
+      source: '自备素材',
+      avatar_version: null,
+    },
+    capabilities: {
+      sample_rate: 48000,
+      has_realtime: true,
+      has_file: true,
+      has_sculptor: true,
+    },
+    ...overrides,
+  };
+}
 
 export function statusFixture(): Status {
   const process = () => ({ state: 'running' as const, pid: 1, restarts: 0, last_error: null });
@@ -13,6 +53,7 @@ export function statusFixture(): Status {
     rvc_manual_params: false,
     rvc_params: { pitch_shift: 0, index_rate: 0, rms_mix_rate: 1, protect: 0.33, f0_method: 'rmvpe' },
     bridge: { translate_enabled: true, speech_enabled: false, llama_connected: true, tts_connected: true, translated: 1, translate_failed: 0, translate_queue_depth: 0, speech_queue_depth: 0, degraded: [] },
+    model_import: modelImportFixture(),
     hw: { cpu_percent: 12, memory: { total_bytes: 8589934592, used_bytes: 2147483648 }, gpu: { available: true, load_percent: 0 } },
     degraded: [], pending_restart: [], pending_restart_keys: [], api_capabilities: ['file_fetch_safe_errors_v1'], file_limits: { max_upload_bytes: 104857600 },
   };

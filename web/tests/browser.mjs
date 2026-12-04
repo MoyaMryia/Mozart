@@ -6,13 +6,22 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { preview } from 'vite';
-import { statusFixture, healthFixture, jobFixture, subtitleFixture, envelope } from './fixtures.ts';
+import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, envelope } from './fixtures.ts';
 
 // 仅测试进程提供契约夹具；生产入口没有模拟数据或模拟模式开关。
 const root = fileURLToPath(new URL('..', import.meta.url));
 const evidence = process.env.MOZART_WEB_EVIDENCE_DIR ?? await mkdtemp(join(tmpdir(), 'mozart-web-browser-'));
 const snapshot = statusFixture();
 const presetValues = { ...snapshot.rvc_params };
+const modelList = [
+  modelFixture({ id: 'model-a', loaded: true }),
+  modelFixture({
+    id: 'model-b',
+    loaded: false,
+    meta: { display_name: '晴空男声', tags: ['旁白', '40k'], note: '沉稳自然男声', voice_hint: 'male', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 40000, has_realtime: true, has_file: true, has_sculptor: false },
+  }),
+];
 const writes = [];
 let running = true;
 let jobs = [];
@@ -41,7 +50,28 @@ async function handleApi(req, res) {
   if (method === 'GET') {
     if (path === '/health') return response(res, healthFixture);
     if (path === '/status') return running ? response(res, snapshot) : failure(res, 'UpstreamUnavailable', 'daemon 未运行', 503);
-    if (path === '/models') return response(res, { models: [{ id: 'model-a', exists: true, loaded: true }] });
+    if (path === '/models') return response(res, { models: modelList });
+    if (path === '/models/import') return response(res, snapshot.model_import ?? modelImportFixture());
+    const metaMatch = /^\/models\/([^/]+)\/meta$/.exec(path);
+    if (metaMatch) {
+      const id = decodeURIComponent(metaMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target) return failure(res, 'NotFound', '模型不存在', 404);
+      const m = target.meta;
+      return response(res, {
+        model_id: id,
+        meta: {
+          version: 1,
+          display_name: m && m.display_name !== id ? m.display_name : null,
+          tags: m?.tags ?? [],
+          note: m?.note ?? null,
+          voice_hint: m?.voice_hint ?? null,
+          source: m?.source ?? null,
+          avatar: null,
+          updated_at: '2026-12-04T12:00:00Z',
+        },
+      });
+    }
     if (path === '/preset') return response(res, { model_id: 'model-a', preset: 'default', preset_values: presetValues, live_values: snapshot.rvc_params, dirty: JSON.stringify(presetValues) !== JSON.stringify(snapshot.rvc_params) });
     if (path === '/devices') return response(res, { devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
     if (path === '/config') return response(res, { value: url.searchParams.get('key') === 'pre.capture_device' ? baselineCapture : 'speaker-a' });
@@ -89,6 +119,37 @@ async function handleApi(req, res) {
     return response(res, snapshot.output_mode);
   }
   if (path === '/mute') { snapshot.mute = body.mute; broadcastStatus(); return response(res, { mute: body.mute }); }
+  if (path === '/model') {
+    const prev = snapshot.rvc.model_id;
+    snapshot.rvc.model_id = body.model_id;
+    for (const item of modelList) item.loaded = item.id === body.model_id;
+    broadcastStatus();
+    return response(res, { model_id: body.model_id, previous_model_id: prev });
+  }
+  if (path === '/models/reload') { return response(res, { count: modelList.length }); }
+  const putMeta = /^\/models\/([^/]+)\/meta$/.exec(path);
+  if (putMeta && method === 'PUT') {
+    const id = decodeURIComponent(putMeta[1]);
+    const target = modelList.find(item => item.id === id);
+    if (!target) return failure(res, 'NotFound', '模型不存在', 404);
+    const prev = target.meta ?? { display_name: id, tags: [], note: null, voice_hint: null, source: null, avatar_version: null };
+    target.meta = {
+      ...prev,
+      display_name: 'display_name' in body ? (body.display_name || id) : prev.display_name,
+      tags: 'tags' in body ? (body.tags ?? []) : prev.tags,
+      note: 'note' in body ? body.note : prev.note,
+      voice_hint: 'voice_hint' in body ? body.voice_hint : prev.voice_hint,
+      source: 'source' in body ? body.source : prev.source,
+    };
+    return response(res, { model_id: id, meta: { version: 1, display_name: target.meta.display_name === id ? null : target.meta.display_name, tags: target.meta.tags, note: target.meta.note, voice_hint: target.meta.voice_hint, source: target.meta.source, avatar: null, updated_at: '2026-12-04T12:01:00Z' } });
+  }
+  const delModel = /^\/models\/([^/]+)$/.exec(path);
+  if (delModel && method === 'DELETE') {
+    const id = decodeURIComponent(delModel[1]);
+    const idx = modelList.findIndex(item => item.id === id);
+    if (idx >= 0) modelList.splice(idx, 1);
+    return response(res, { model_id: id, deleted_files: true });
+  }
   if (path === '/preset/save') { Object.assign(presetValues, snapshot.rvc_params); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
   if (path === '/preset/use') { Object.assign(snapshot.rvc_params, presetValues); broadcastStatus(); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
   if (path === '/translate') { snapshot.bridge.translate_enabled = body.enabled; broadcastStatus(); return response(res, body); }
@@ -187,6 +248,30 @@ try {
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
+
+  // 左侧模型工作区回归：顶栏不新增导航，支持角色搜索切换、导入管理分页与完全隔离的定制训练演示页。
+  assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
+  assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
+  const voiceCard = card('变声音色');
+  await voiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+  await voiceCard.getByLabel('切换模型 model-b', { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('[data-model-id="model-b"]')?.textContent?.includes('当前使用中'));
+  await voiceCard.getByLabel('切换模型 model-a', { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('[data-model-id="model-a"]')?.textContent?.includes('当前使用中'));
+
+  const writesBeforeDemo = writes.length;
+  await voiceCard.getByRole('tab', { name: '定制训练', exact: true }).click();
+  await voiceCard.getByText('演示预览', { exact: true }).waitFor();
+  await voiceCard.getByRole('button', { name: '载入示例干声', exact: true }).click();
+  await voiceCard.locator('input[type="checkbox"]').check();
+  await voiceCard.getByRole('button', { name: '开始演示定制', exact: true }).click();
+  await voiceCard.getByRole('button', { name: '一键快进', exact: true }).click();
+  await voiceCard.getByRole('button', { name: '前往导入与管理', exact: true }).click();
+  assert.equal(writes.length, writesBeforeDemo);
+  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).waitFor();
+  const importText = await voiceCard.innerText();
+  assert.doesNotMatch(importText, /python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
+  await voiceCard.getByRole('tab', { name: '角色切换', exact: true }).click();
 
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
   await page.getByText('已受理 job-new · queued，转换尚未完成。', { exact: true }).waitFor();

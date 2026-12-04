@@ -94,7 +94,7 @@ onUnmounted(stopTimers);
 </script>
 
 <template>
-  <section :class="embedded ? 'border-t border-edge-soft pt-4 md:pt-3 mt-4 md:mt-3' : 'card p-5 md:p-3'" aria-label="变声参数">
+  <section :class="embedded ? 'border-t border-edge-soft pt-4 md:pt-3 mt-4 md:mt-3' : 'card p-5 md:p-3'" :aria-label="embedded ? undefined : '变声参数'">
     <div class="flex items-center gap-2 mb-2.5 md:mb-2 min-w-0">
       <h2 class="text-sm font-extrabold tracking-wider text-ink uppercase section-title shrink-0">参数</h2>
       <!-- 与 default 预设不同时才出现：保存为默认、恢复默认。 -->

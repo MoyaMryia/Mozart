@@ -1,6 +1,6 @@
 # 模型资产管理（元数据、导入与热重载）
 
-状态：讨论中。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
+状态：主机侧各模块已实现并通过本地验证，待 Jetson 实机验收。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
 
 ## 目的与范围
 
@@ -221,10 +221,10 @@ mozart-ctl model reload
 
 ### 1. 协议与推理侧热重载（core / rvc）
 - [x] 在 `core/include/mozart/ctl.h`、`core/src/ctl.rs` 与 `core/src/ctl/schema.rs` 新增 `0x0126`–`0x012D`、`0x0309` 命令号与请求/响应 schema，补充 `[model_import]` 配置解析与校验。（`core/src/model_meta.rs`、`core/src/config.rs`、`tests/test_control_contract.cpp`）
-- [x] 在 `rvc/src/rvc/model_loader.cpp` 与 `rvc/control/stream_session.cpp` 实现 `RVC_RELOAD_REGISTRY`（控制锁内原子替换 `registry_`、保留活动流与共享特征引擎、锁外清理已移除或路径变更的空闲缓存），补 C++ 单元测试与协议回归。（`tests/test_rvc_control.cpp`，CTest 15/15 通过）
+- [x] 在 `rvc/src/rvc/model_loader.cpp` 与 `rvc/control/stream_session.cpp` 实现 `RVC_RELOAD_REGISTRY`（控制锁内原子替换 `registry_`、保留活动流与共享特征引擎、锁外清理已移除或路径变更的空闲缓存），补 C++ 单元测试与协议回归。（`tests/test_rvc_control.cpp`）
 
 ### 2. 单入口离线导入脚本（tools/model）
-- [x] 新增 `tools/model/import_model.py`：实现 `.zip` 安全解压、单 `.pth` 校验、`weights_only=True` 安全探测与 RVC v2+f0 校验、自动生成 `config.json`、串行调用现有离线/实时导出与 `trtexec` 编译、结构化 JSON 阶段输出与退出码，补主机单元测试（含坏包、路径穿越、非 v2/无 f0 拒载用例）。（`tools/model/import_model.py`、`tools/model/test_import_model.py`，主机 21/21 单测与 `ci-local.sh native` 通过）
+- [x] 新增 `tools/model/import_model.py`：实现 `.zip` 安全解压、单 `.pth` 校验、`weights_only=True` 安全探测与 RVC v2+f0 校验、自动生成 `config.json`、串行调用现有离线/实时导出与 `trtexec` 编译、结构化 JSON 阶段输出与退出码，补主机单元测试（含坏包、路径穿越、非 v2/无 f0 拒载用例）。（`tools/model/import_model.py`、`tools/model/test_import_model.py`）
 
 ### 3. 元数据、导入托管与删除编排（daemon / ctl）
 - [x] 实现 `daemon` 模型元数据 `meta/` 读写与头像校验（`info.json` 原子写、魔数与大小校验、老模型缺省回退），在 `DAEMON_MODEL_LIST` 叠加 `meta` 与能力摘要，并实现空闲模型删除与 `DAEMON_MODEL_RELOAD`。（`daemon/src/model_meta.rs`、`daemon/src/server.rs`、`daemon/tests/model_meta.rs`）
@@ -232,9 +232,9 @@ mozart-ctl model reload
 - [x] 实现空闲模型删除与 `DAEMON_MODEL_RELOAD`，在 `mozart-ctl` 补齐 `model import / import-status / import-cancel / meta / avatar / remove / reload` 子命令与主机集成测试（使用桩脚本覆盖成功、失败、取消、停服恢复与热重载）。（`ctl/src/main.rs`、`ctl/tests/cli.rs`）
 
 ### 4. HTTP 适配与前端控制台（web-adapter / web）
-- [x] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web-adapter/tests/models.rs`、`web-adapter/tests/daemon.rs`，50/50 通过）
-- [ ] 重构前端左侧主区上方模型切换卡片与分页入口（不加顶栏）：支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。
+- [x] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web-adapter/tests/models.rs`、`web-adapter/tests/daemon.rs`）
+- [x] 重构前端左侧主区上方模型切换卡片与分页入口（不加顶栏）：支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。（`web/src/contracts.ts`、`web/src/api.ts`、`web/src/models.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/ModelMetaEditor.vue`、`web/src/components/ModelAvatar.vue`、`web/src/components/TrainingDemoTab.vue`、`web/tests/api.test.ts`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 
 ### 5. 板端实机验收
-- [ ] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。
-- [ ] Jetson 实机验证老模型补头像/改展示名/加标签实时生效不断流、运行中删除空闲模型热重载、删除在用模型明确拒绝，以及 CLI 与网页操作状态一致。
+- [ ] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。阻塞原因：当前仅在 x86_64 开发主机执行，未接入目标 Jetson Orin Nano 8 GB 实机与 TensorRT 推理环境；解除条件：经 `tools/deploy-jetson.sh` 部署至目标 Jetson 后，使用真实权重文件执行实机端到端导入与推理验证。
+- [ ] Jetson 实机验证老模型补头像/改展示名/加标签实时生效不断流、运行中删除空闲模型热重载、删除在用模型明确拒绝，以及 CLI 与网页操作状态一致。阻塞原因：当前仅在 x86_64 开发主机执行，未接入目标 Jetson 实机运行常驻音频流；解除条件：在目标 Jetson 启动实时变声服务后，现场复核热编辑、空闲删除热重载、在用禁删与 CLI/网页对拍结果。

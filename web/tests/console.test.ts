@@ -4,10 +4,12 @@ import App from '../src/App.vue';
 import { useConsole } from '../src/useConsole';
 import { ApiError } from '../src/api';
 import DevicesPanel from '../src/components/DevicesPanel.vue';
+import ModelAvatar from '../src/components/ModelAvatar.vue';
 import SystemPanel from '../src/components/SystemPanel.vue';
 import { statusSchema } from '../src/contracts';
-import { statusFixture, healthFixture, jobFixture, subtitleFixture, jsonResponse, errorResponse, envelope } from './fixtures';
-import type { FileJob, SubtitleRecord } from '../src/contracts';
+import { generateModelId, MODEL_IMPORT_STAGE_LABELS, sanitizeImportError } from '../src/models';
+import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, jsonResponse, errorResponse, envelope } from './fixtures';
+import type { FileJob, ModelEntry, SubtitleRecord } from '../src/contracts';
 
 const mounts: Array<{ app: VueApp; root: HTMLElement }> = [];
 const sources: Source[] = [];
@@ -35,13 +37,24 @@ function section(root: HTMLElement, title: string) {
   if (!found) throw new Error(`没有卡片：${title}`); return found;
 }
 
-function mockBackend(manual = false) {
+function mockBackend(manual = false, initialModels?: ModelEntry[]) {
   const snapshot = statusFixture();
   snapshot.rvc_manual_params = manual;
   let running = true;
   let jobs: FileJob[] = [];
   let submitFailure = false;
   let presetDirty = false;
+  const modelList: ModelEntry[] = initialModels
+    ? initialModels.map(item => ({ ...item, meta: item.meta ? { ...item.meta, tags: [...item.meta.tags] } : item.meta, capabilities: item.capabilities ? { ...item.capabilities } : item.capabilities }))
+    : [
+      modelFixture({ id: 'model-a', loaded: true }),
+      modelFixture({
+        id: 'model-b',
+        loaded: false,
+        meta: { display_name: '晴空男声', tags: ['旁白', '40k'], note: '沉稳自然', voice_hint: 'male', source: '本地测试', avatar_version: null },
+        capabilities: { sample_rate: 40000, has_realtime: true, has_file: true, has_sculptor: false },
+      }),
+    ];
   const baseline = { capture: 'mic-a', playback: 'speaker-a' };
   const fetcher = vi.fn(async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET'; const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
@@ -65,9 +78,95 @@ function mockBackend(manual = false) {
       return jsonResponse({});
     }
     if (path === '/api/v1/mute') { snapshot.mute = body.mute; return jsonResponse({ mute: body.mute }); }
-    if (path === '/api/v1/models') return jsonResponse({ models: [{ id: 'model-a', exists: true, loaded: true }] });
+    if (path === '/api/v1/models') return jsonResponse({ models: modelList });
+    if (path === '/api/v1/models/reload' && method === 'POST') return jsonResponse({ count: modelList.length });
+    if (path === '/api/v1/models/import' && method === 'GET') return jsonResponse(snapshot.model_import ?? modelImportFixture());
+    if (path === '/api/v1/models/import' && method === 'POST') {
+      const form = init.body as FormData;
+      const mid = String(form.get('model_id') || 'imported-voice');
+      const dname = String(form.get('display_name') || mid);
+      snapshot.model_import = modelImportFixture({ state: 'running', job_id: 'imp-1', model_id: mid, display_name: dname, stage: 'preflight', percent: 5 });
+      return jsonResponse({ job_id: 'imp-1', model_id: mid, state: 'running' }, 202);
+    }
+    if (path === '/api/v1/models/import/cancel' && method === 'POST') {
+      const jobId = body?.job_id ?? snapshot.model_import?.job_id ?? 'imp-1';
+      if (snapshot.model_import) snapshot.model_import = { ...snapshot.model_import, state: 'cancelling' };
+      return jsonResponse({ job_id: jobId, state: 'cancelling' });
+    }
+    const metaMatch = /^\/api\/v1\/models\/([^/]+)\/meta$/.exec(path);
+    if (metaMatch) {
+      const id = decodeURIComponent(metaMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target) return errorResponse('NotFound', '模型不存在', 404);
+      if (method === 'GET') {
+        const meta = target.meta;
+        return jsonResponse({
+          model_id: id,
+          meta: {
+            version: 1,
+            display_name: meta && meta.display_name !== id ? meta.display_name : null,
+            tags: meta?.tags ?? [],
+            note: meta?.note ?? null,
+            voice_hint: meta?.voice_hint ?? null,
+            source: meta?.source ?? null,
+            avatar: meta?.avatar_version ? { file: 'avatar.png', mime: 'image/png', sha256: meta.avatar_version } : null,
+            updated_at: '2026-12-04T12:00:00Z',
+          },
+        });
+      }
+      if (method === 'PUT') {
+        const prev = target.meta ?? { display_name: id, tags: [], note: null, voice_hint: null, source: null, avatar_version: null };
+        const nextDisplayName = 'display_name' in body ? (body.display_name || id) : prev.display_name;
+        const nextTags = 'tags' in body ? (body.tags ?? []) : prev.tags;
+        const nextNote = 'note' in body ? body.note : prev.note;
+        const nextVoiceHint = 'voice_hint' in body ? body.voice_hint : prev.voice_hint;
+        const nextSource = 'source' in body ? body.source : prev.source;
+        target.meta = { ...prev, display_name: nextDisplayName, tags: nextTags, note: nextNote, voice_hint: nextVoiceHint, source: nextSource };
+        return jsonResponse({
+          model_id: id,
+          meta: {
+            version: 1,
+            display_name: nextDisplayName === id ? null : nextDisplayName,
+            tags: nextTags,
+            note: nextNote,
+            voice_hint: nextVoiceHint,
+            source: nextSource,
+            avatar: prev.avatar_version ? { file: 'avatar.png', mime: 'image/png', sha256: prev.avatar_version } : null,
+            updated_at: '2026-12-04T12:01:00Z',
+          },
+        });
+      }
+    }
+    const avatarMatch = /^\/api\/v1\/models\/([^/]+)\/avatar$/.exec(path);
+    if (avatarMatch) {
+      const id = decodeURIComponent(avatarMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target) return errorResponse('NotFound', '模型不存在', 404);
+      const prev = target.meta ?? { display_name: id, tags: [], note: null, voice_hint: null, source: null, avatar_version: null };
+      if (method === 'PUT') {
+        const sha = 'b'.repeat(64);
+        target.meta = { ...prev, avatar_version: sha };
+        return jsonResponse({ model_id: id, meta: { version: 1, display_name: prev.display_name === id ? null : prev.display_name, tags: prev.tags, note: prev.note, voice_hint: prev.voice_hint, source: prev.source, avatar: { file: 'avatar.png', mime: 'image/png', sha256: sha }, updated_at: '2026-12-04T12:02:00Z' } });
+      }
+      if (method === 'DELETE') {
+        target.meta = { ...prev, avatar_version: null };
+        return jsonResponse({ model_id: id, meta: { version: 1, display_name: prev.display_name === id ? null : prev.display_name, tags: prev.tags, note: prev.note, voice_hint: prev.voice_hint, source: prev.source, avatar: null, updated_at: '2026-12-04T12:03:00Z' } });
+      }
+    }
+    const removeMatch = /^\/api\/v1\/models\/([^/]+)$/.exec(path);
+    if (removeMatch && method === 'DELETE') {
+      const id = decodeURIComponent(removeMatch[1]);
+      const idx = modelList.findIndex(item => item.id === id);
+      if (idx >= 0) modelList.splice(idx, 1);
+      return jsonResponse({ model_id: id, deleted_files: true });
+    }
     if (path === '/api/v1/preset') return jsonResponse({ model_id: 'model-a', preset: 'default', preset_values: snapshot.rvc_params, live_values: snapshot.rvc_params, dirty: presetDirty });
-    if (path === '/api/v1/model') return jsonResponse({ model_id: body.model_id, previous_model_id: 'model-a' });
+    if (path === '/api/v1/model') {
+      const prev = snapshot.rvc?.model_id ?? null;
+      if (snapshot.rvc) snapshot.rvc.model_id = body.model_id;
+      for (const item of modelList) item.loaded = item.id === body.model_id;
+      return jsonResponse({ model_id: body.model_id, previous_model_id: prev });
+    }
     if (path === '/api/v1/preset/save' || path === '/api/v1/preset/use') { presetDirty = false; return jsonResponse({ model_id: 'model-a', preset: 'default', values: snapshot.rvc_params }); }
     if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
     if (path === '/api/v1/config?key=pre.capture_device') return jsonResponse({ value: baseline.capture });
@@ -88,7 +187,7 @@ function mockBackend(manual = false) {
     return jsonResponse({});
   });
   vi.stubGlobal('fetch', fetcher);
-  return { snapshot, fetcher, failSubmit: () => { submitFailure = true; }, markPresetDirty: () => { presetDirty = true; } };
+  return { snapshot, fetcher, modelList, failSubmit: () => { submitFailure = true; }, markPresetDirty: () => { presetDirty = true; } };
 }
 
 beforeEach(() => { vi.useFakeTimers(); sources.length = 0; vi.stubGlobal('EventSource', Source); localStorage.clear(); sessionStorage.clear(); });
@@ -181,19 +280,18 @@ describe('控制台', () => {
   it('模型和预设读取失败后禁止使用旧数据，关闭告警也不解除，恢复读取后才解除', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
     const root = mount(); await flush();
-    const select = [...root.querySelectorAll('select')].find(item => item.textContent?.includes('选择模型'))!;
-    select.value = 'model-a'; select.dispatchEvent(new Event('change')); await flush();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/models' || path === '/api/v1/preset' ? Promise.resolve(errorResponse('Unavailable', '读取失败', 503)) : original(path, init));
     iconButton(root, '刷新').click(); await flush();
     expect(root.textContent).toContain('读取失败');
-    expect(button(root, '使用模型').disabled).toBe(true);
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
     expect(root.querySelector('.preset-actions.is-visible')).toBeNull();
     iconButton(section(root, '变声音色'), '关闭提示').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
-    expect(button(root, '使用模型').disabled).toBe(true);
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
     expect(root.querySelector('.preset-actions.is-visible')).toBeNull();
     backend.fetcher.mockImplementation(original); iconButton(root, '刷新').click(); await flush();
-    expect(button(root, '使用模型').disabled).toBe(false);
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
   });
   it('未知结果刷新后仍需确认，边界拒绝重复写入且不自动重试', async () => {
     mockBackend(); let ui!: ReturnType<typeof useConsole>;
@@ -353,9 +451,7 @@ describe('控制台', () => {
     const actions = () => root.querySelector('.preset-actions')!;
     expect(actions().classList.contains('is-visible')).toBe(false);
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(true);
-    const select = [...root.querySelectorAll('select')].find(item => item.textContent?.includes('选择模型'))!;
-    select.value = 'model-a'; select.dispatchEvent(new Event('change')); await flush();
-    button(root, '使用模型').click(); await flush();
+    iconButton(root, '切换模型 model-b').click(); await flush();
     expect(backend.fetcher.mock.calls.some(([path, init]) => path === '/api/v1/model' && init?.method === 'PUT')).toBe(true);
     backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
     expect(actions().classList.contains('is-visible')).toBe(true);
@@ -651,9 +747,7 @@ describe('控制台', () => {
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
     expect(section(root, '设备').textContent).toContain('NotReady：静音拒绝');
     expect(section(root, '路由').textContent).not.toContain('静音拒绝');
-    const select = root.querySelector<HTMLSelectElement>('#model-select')!;
-    select.value = 'model-a'; select.dispatchEvent(new Event('change')); await nextTick();
-    button(root, '使用模型').click(); await flush();
+    iconButton(root, '切换模型 model-b').click(); await flush();
     expect(section(root, '变声音色').textContent).toContain('NotLoaded：模型损坏');
     expect(section(root, '路由').textContent).not.toContain('模型损坏');
     iconButton(section(root, '变声音色'), '关闭提示').click();
@@ -691,17 +785,20 @@ describe('控制台', () => {
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.snapshot.rvc_params!.protect).toBe(0.5);
   });
-  it('模型选框初始回显当前加载模型，刷新时不覆盖手动待选模型', async () => {
-    const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
-    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/models'
-      ? Promise.resolve(jsonResponse({ models: [{ id: 'model-a', exists: true, loaded: true }, { id: 'model-b', exists: true, loaded: false }] }))
-      : original(path, init));
+  it('左侧模型区高亮当前角色，刷新时不丢失搜索词与分页选择', async () => {
+    mockBackend();
     const root = mount(); await flush();
-    const select = root.querySelector<HTMLSelectElement>('#model-select')!;
-    expect(select.value).toBe('model-a');
-    select.value = 'model-b'; select.dispatchEvent(new Event('change')); await nextTick();
+    expect(root.querySelector('#model-select')).toBeNull();
+    expect(root.querySelector('header.app-header [role="tablist"]')).toBeNull();
+    expect(root.querySelector('.workspace > #sec-voice')).not.toBeNull();
+    expect(iconButton(root, '切换模型 model-a').disabled).toBe(true);
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
+    const search = root.querySelector<HTMLInputElement>('#model-search')!;
+    search.value = '晴空'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(root.querySelectorAll('[data-model-id]')).toHaveLength(1);
     iconButton(root, '刷新').click(); await flush();
-    expect(select.value).toBe('model-b');
+    expect(search.value).toBe('晴空');
+    expect(root.querySelectorAll('[data-model-id]')).toHaveLength(1);
   });
   it('日志快速切换服务时忽略过期的旧请求结果', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
@@ -1077,5 +1174,527 @@ describe('设备草稿', () => {
     await nextTick();
     expect(agcRoot.textContent).toContain('未暴露硬件混音器滑块');
     expect(Array.from(agcRoot.querySelectorAll('button')).some(el => el.textContent?.includes('硬件自动增益 (AGC)'))).toBe(true);
+  });
+});
+
+describe('模型管理、导入与定制训练演示', () => {
+  it('展示头像与能力标记，老模型无 meta 回退首字占位，头像加载失败优雅降级', async () => {
+    const sha = 'a'.repeat(64);
+    mockBackend(false, [
+      modelFixture({
+        id: 'frieren-40k',
+        loaded: true,
+        meta: { display_name: '芙莉莲', tags: ['动漫', '清冷'], note: '轻柔慢语速女声', voice_hint: 'female', source: '自备素材', avatar_version: sha },
+        capabilities: { sample_rate: 40000, has_realtime: true, has_file: true, has_sculptor: true },
+      }),
+      {
+        id: 'legacy-voice',
+        exists: true,
+        loaded: false,
+      },
+      modelFixture({
+        id: 'file-only-voice',
+        loaded: false,
+        meta: { display_name: '离线播音', tags: ['旁白'], note: null, voice_hint: 'neutral', source: null, avatar_version: null },
+        capabilities: { sample_rate: 32000, has_realtime: false, has_file: true, has_sculptor: false },
+      }),
+    ]);
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    const frierenCard = voice.querySelector('[data-model-id="frieren-40k"]')!;
+    const img = frierenCard.querySelector('img')!;
+    expect(img.getAttribute('src')).toBe(`/api/v1/models/frieren-40k/avatar?v=${sha}`);
+    expect(frierenCard.textContent).toContain('芙莉莲');
+    expect(frierenCard.textContent).toContain('当前');
+    expect(frierenCard.textContent).toContain('40k');
+    expect(frierenCard.textContent).toContain('自动塑形');
+    expect(frierenCard.textContent).toContain('女声');
+    expect(frierenCard.textContent).toContain('清冷');
+    expect(frierenCard.textContent).toContain('轻柔慢语速女声');
+
+    // 图片加载失败后降级回首字占位。
+    img.dispatchEvent(new Event('error')); await nextTick();
+    expect(frierenCard.querySelector('img')).toBeNull();
+    expect(frierenCard.querySelector('.model-avatar-initial')?.textContent).toBe('芙');
+
+    // 无 meta 的老模型回退显示 id 与首字占位。
+    const legacyCard = voice.querySelector('[data-model-id="legacy-voice"]')!;
+    expect(legacyCard.querySelector('img')).toBeNull();
+    expect(legacyCard.querySelector('.model-avatar-initial')?.textContent).toBe('L');
+    expect(legacyCard.textContent).toContain('legacy-voice');
+
+    // 仅支持文件转换的角色显示「仅文件」标记。
+    const fileOnlyCard = voice.querySelector('[data-model-id="file-only-voice"]')!;
+    expect(fileOnlyCard.textContent).toContain('32k');
+    expect(fileOnlyCard.textContent).toContain('仅文件');
+    expect(fileOnlyCard.textContent).toContain('中性');
+
+    // 搜索支持按标签与备注过滤。
+    const search = voice.querySelector<HTMLInputElement>('#model-search')!;
+    search.value = '清冷'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
+    search.value = '慢语速'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
+    iconButton(voice, '清空搜索').click(); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(3);
+  });
+
+  it('编辑角色资料、上传与清除头像实时刷新列表且不中断变声', async () => {
+    const sha = 'a'.repeat(64);
+    const backend = mockBackend(false, [
+      modelFixture({
+        id: 'model-a',
+        loaded: true,
+        meta: { display_name: '星野示例', tags: ['动漫'], note: '原备注', voice_hint: 'female', source: '旧来源', avatar_version: sha },
+      }),
+    ]);
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    iconButton(voice, '编辑 model-a 资料').click(); await flush();
+    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
+    expect(dialog).not.toBeNull();
+
+    // 清除现有头像调用 DELETE /models/model-a/avatar。
+    button(dialog, '清除头像').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/model-a/avatar' && i?.method === 'DELETE')).toBe(true);
+
+    // 修改展示名、标签、清空备注并选新头像后保存。
+    const nameInput = dialog.querySelector<HTMLInputElement>('#meta-display-name')!;
+    nameInput.value = '新星野'; nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const tagsInput = dialog.querySelector<HTMLInputElement>('#meta-tags')!;
+    tagsInput.value = '清亮， 舞台'; tagsInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const noteInput = dialog.querySelector<HTMLTextAreaElement>('#meta-note')!;
+    noteInput.value = ''; noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const avatarInput = dialog.querySelector<HTMLInputElement>('input[aria-label="上传角色头像"]')!;
+    const avatarFile = new File(['pngdata'], 'new.png', { type: 'image/png' });
+    Object.defineProperty(avatarInput, 'files', { value: [avatarFile], configurable: true });
+    avatarInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+
+    button(dialog, '保存资料').click(); await flush();
+    const metaWrite = backend.fetcher.mock.calls.find(([p, i]) => p === '/api/v1/models/model-a/meta' && i?.method === 'PUT');
+    expect(metaWrite).toBeDefined();
+    expect(JSON.parse(String(metaWrite![1]!.body))).toEqual({
+      display_name: '新星野',
+      tags: ['清亮', '舞台'],
+      note: null,
+    });
+    const avatarWrite = backend.fetcher.mock.calls.find(([p, i]) => p === '/api/v1/models/model-a/avatar' && i?.method === 'PUT');
+    expect(avatarWrite).toBeDefined();
+    expect((avatarWrite![1]!.body as FormData).get('avatar')).toBe(avatarFile);
+    expect(voice.textContent).toContain('新星野');
+    expect(voice.textContent).toContain('舞台');
+  });
+
+  it('在用模型禁删，空闲模型经二次确认删除，支持重载注册表', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+
+    const delActive = iconButton(voice, '删除 model-a');
+    expect(delActive.disabled).toBe(true);
+    expect(delActive.title).toContain('不可删除');
+
+    const delIdle = iconButton(voice, '删除 model-b');
+    expect(delIdle.disabled).toBe(false);
+    delIdle.click(); await nextTick();
+    const confirmDialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
+    expect(confirmDialog.textContent).toContain('晴空男声');
+    button(confirmDialog, '确认删除').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/model-b' && i?.method === 'DELETE')).toBe(true);
+    expect(voice.querySelector('[data-model-id="model-b"]')).toBeNull();
+
+    iconButton(voice, '重载模型列表').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/reload' && i?.method === 'POST')).toBe(true);
+  });
+
+  it('导入表单自动生成英文与纯中文 model_id，提交前弹窗确认停服，完成自动刷新模型列表', async () => {
+    // 验证纯函数英文 slug、重名避让与纯中文日期随机标识。
+    expect(generateModelId('Frieren_40k.zip', ['model-a'])).toBe('frieren-40k');
+    expect(generateModelId('Frieren_40k.zip', ['frieren-40k'])).toBe('frieren-40k-2');
+    const cnId = generateModelId('芙莉莲角色.pth', ['model-a'], new Date(2026, 11, 4));
+    expect(cnId).toMatch(/^voice-20261204-[a-z0-9]{4}$/);
+
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+
+    // 选择纯中文模型文件并检查自动生成 voice-YYYYMMDD-xxxx 与折叠高级区。
+    const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
+    const pth = new File(['weights'], '星尘角色.pth');
+    Object.defineProperty(pkgInput, 'files', { value: [pth], configurable: true });
+    pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+
+    expect(voice.querySelector<HTMLInputElement>('#import-display-name')!.value).toBe('星尘角色');
+    expect(voice.querySelector('#import-model-id')).toBeNull();
+    const advBtn = [...voice.querySelectorAll('button')].find(el => el.textContent?.includes('模型标识（自动生成）'))!;
+    expect(advBtn.textContent).toMatch(/voice-\d{8}-[a-z0-9]{4}/);
+    advBtn.click(); await nextTick();
+    const idInput = voice.querySelector<HTMLInputElement>('#import-model-id')!;
+    expect(idInput.value).toMatch(/^voice-\d{8}-[a-z0-9]{4}$/);
+
+    // 手改标识校验非法与重名提示，然后改为合法标识。
+    idInput.value = 'model-a'; idInput.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(voice.textContent).toContain('该模型标识已存在');
+    expect(button(voice, '开始导入').disabled).toBe(true);
+    idInput.value = 'stardust-40k'; idInput.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(button(voice, '开始导入').disabled).toBe(false);
+
+    // 点击开始导入：先弹停服确认框，未确认前绝不发起 POST。
+    button(voice, '开始导入').click(); await nextTick();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/import' && i?.method === 'POST')).toBe(false);
+    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
+    expect(dialog.textContent).toContain('暂停实时音频、变声与语音服务数分钟，完成后自动恢复');
+    button(dialog, '确认停服并开始导入').click(); await flush();
+
+    const submitCall = backend.fetcher.mock.calls.find(([p, i]) => p === '/api/v1/models/import' && i?.method === 'POST');
+    expect(submitCall).toBeDefined();
+    const form = submitCall![1]!.body as FormData;
+    expect(form.get('file')).toBe(pth);
+    expect(form.get('model_id')).toBe('stardust-40k');
+    expect(form.get('confirm_stop_services')).toBe('true');
+
+    // 推送各阶段人话进度并验证取消按钮与不泄露工具链词。
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    for (const [stage, label] of Object.entries(MODEL_IMPORT_STAGE_LABELS)) {
+      const nextStatus = statusFixture();
+      nextStatus.model_import = modelImportFixture({
+        state: 'running', job_id: 'imp-1', model_id: 'stardust-40k', display_name: '星尘角色',
+        stage: stage as keyof typeof MODEL_IMPORT_STAGE_LABELS, percent: 50,
+      });
+      stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(nextStatus) })); await nextTick();
+      expect(voice.textContent).toContain(label);
+      expect(voice.textContent).not.toMatch(/python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
+    }
+
+    // 取消导入调用 POST /api/v1/models/import/cancel。
+    button(voice, '取消导入').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/import/cancel' && i?.method === 'POST')).toBe(true);
+
+    // 导入从 cancelling 转为 completed 时自动拉取 /api/v1/models 刷新列表。
+    backend.modelList.push(modelFixture({ id: 'stardust-40k', loaded: false, meta: { display_name: '星尘角色', tags: [], note: null, voice_hint: null, source: null, avatar_version: null } }));
+    const modelCallsBefore = backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length;
+    const completedStatus = statusFixture();
+    completedStatus.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-1', model_id: 'stardust-40k', display_name: '星尘角色', stage: 'restoring_services', percent: 100 });
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(completedStatus) })); await flush();
+    expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(modelCallsBefore + 1);
+    expect(voice.textContent).toContain('导入完成');
+    expect(button(voice, '立即使用该角色').disabled).toBe(false);
+  });
+
+  it('导入不可用与失败态严格屏蔽底层工具链名和本机路径', async () => {
+    expect(sanitizeImportError('trtexec failed on /home/user/mozart-assets/a.onnx')).not.toMatch(/trtexec|onnx|\/home\//i);
+    expect(sanitizeImportError('python venv missing /opt/rvc_source/import_model.py')).not.toMatch(/python|venv|rvc_source|import_model\.py|\/opt\//i);
+
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      available: false,
+      unavailable_reason: 'python venv /home/dev/rvc_source/.venv missing trtexec TensorRT import_model.py',
+      state: 'failed',
+      job_id: 'imp-bad',
+      model_id: 'bad-voice',
+      stage: 'compiling_realtime',
+      percent: 60,
+      error: 'trtexec exited 1 while compiling /home/dev/models/bad.onnx with TensorRT python venv',
+    });
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+
+    const text = voice.textContent ?? '';
+    expect(text).toContain('当前设备未启用本地模型导入功能，请检查设备配置后重试');
+    expect(text).not.toMatch(/python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py|\/home\//i);
+    expect(button(voice, '开始导入').disabled).toBe(true);
+  });
+
+  it('定制训练演示页完全隔离：零后端写请求、不向真实模型列表注入假角色、支持一键快进与跳转本地导入', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    const initialModelsCount = backend.modelList.length;
+    backend.fetcher.mockClear();
+
+    button(voice, '定制训练').click(); await nextTick();
+    expect(voice.textContent).toContain('演示预览');
+    expect(voice.textContent).toContain('不发起真实训练');
+    expect(button(voice, '开始演示定制').disabled).toBe(true);
+
+    button(voice, '载入示例干声').click(); await nextTick();
+    const consent = voice.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    consent.click(); await nextTick();
+    expect(button(voice, '开始演示定制').disabled).toBe(false);
+
+    button(voice, '开始演示定制').click(); await nextTick();
+    expect(voice.textContent).toContain('步骤 1/3');
+    button(voice, '一键快进').click(); await nextTick();
+    expect(voice.textContent).toContain('私有交付预览');
+    expect(voice.textContent).toContain('下载后自动销毁');
+
+    // 全程零真实后端请求，且真实模型清单未被修改。
+    expect(backend.fetcher).not.toHaveBeenCalled();
+    expect(backend.modelList).toHaveLength(initialModelsCount);
+
+    // 重置演示回到初始态，再次快进并点击跳转到「导入与管理」。
+    button(voice, '重置演示').click(); await nextTick();
+    expect(voice.textContent).not.toContain('私有交付预览');
+    button(voice, '开始演示定制').click(); await nextTick();
+    button(voice, '一键快进').click(); await nextTick();
+    button(voice, '前往导入与管理').click(); await nextTick();
+    expect(voice.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+    expect(voice.textContent).toContain('开始导入');
+
+    // 切回角色切换页确认真实模型数量未增假项。
+    button(voice, '角色切换').click(); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(initialModelsCount);
+    expect(backend.fetcher).not.toHaveBeenCalled();
+  });
+
+  it('导入提交结果未知且停服期 GET /models 返回 409 时不死锁，刷新后可核对且运行中可直接取消', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let servicesStoppedForImport = false;
+    backend.fetcher.mockImplementation(async (path, init) => {
+      if (path === '/api/v1/models/import' && init?.method === 'POST') {
+        servicesStoppedForImport = true;
+        backend.snapshot.model_import = modelImportFixture({
+          state: 'running', job_id: 'imp-stuck', model_id: 'new-voice', display_name: '新角色', stage: 'exporting', percent: 25,
+        });
+        throw new TypeError('connection lost after accept');
+      }
+      if (path === '/api/v1/models' && servicesStoppedForImport) {
+        return errorResponse('NotReady', '业务服务已暂停', 409);
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+
+    const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
+    Object.defineProperty(pkgInput, 'files', { value: [new File(['w'], 'new-voice.pth')], configurable: true });
+    pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    button(voice, '开始导入').click(); await nextTick();
+    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
+    button(dialog, '确认停服并开始导入').click(); await flush();
+
+    // 提交触发 resultUnknown：此时未刷新，核对按钮禁用。
+    expect(voice.textContent).toContain('执行结果未知');
+    expect(button(voice, '已核对状态').disabled).toBe(true);
+
+    // 刷新后 GET /status 成功（显示 running + job_id），但停服期间 GET /models 仍返回 409 NotReady。
+    iconButton(root, '刷新').click(); await flush();
+    expect(voice.textContent).toContain('正在解析模型结构');
+    // 核对按钮不依赖 modelsFresh，已可点击；且在运行中可直接点击「取消导入」止损！
+    expect(button(voice, '已核对状态').disabled).toBe(false);
+    expect(button(voice, '取消导入').disabled).toBe(false);
+    button(voice, '取消导入').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/import/cancel' && i?.method === 'POST' && String(i.body).includes('imp-stuck'))).toBe(true);
+
+    // 点击「已核对状态」解除未知锁。
+    button(voice, '已核对状态').click();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(voice.textContent).not.toContain('执行结果未知');
+  });
+
+  it('真实后端导入报错映射精准命中且彻底拦截 python_bin / models_dir / 各类绝对路径', () => {
+    const leakSamples = [
+      'model import python_bin not found or not executable',
+      'model import script import_model.py not found',
+      'model import rvc_source directory not found',
+      '[rvc].models_dir is not configured',
+      '[rvc].models_dir does not exist',
+      'configured trtexec executable not found or not executable',
+      'rvc_venv failed with onnxruntime in /run/mozart/state.sock',
+      'failed at /lib/x86_64-linux-gnu/libfoo.so and /bin/sh',
+    ];
+    for (const raw of leakSamples) {
+      const clean = sanitizeImportError(raw);
+      expect(clean).toBeTruthy();
+      expect(clean).not.toMatch(/python|venv|onnx|trtexec|tensorrt|rvc_source|import_model|models_dir|\.py|\/run\/|\/lib\/|\/bin\//i);
+    }
+
+    expect(sanitizeImportError("unsupported RVC version 'v1'; Mozart requires 'v2'")).toContain('RVC v2');
+    expect(sanitizeImportError('Mozart requires an F0-enabled RVC checkpoint (f0=1)')).toContain('音高特征');
+    expect(sanitizeImportError('unsupported sampling_rate 24000; expected one of: 32000, 40000, 48000')).toContain('采样率');
+    expect(sanitizeImportError('archive contains 2 .pth files; expected exactly 1')).toContain('恰好包含一个 .pth');
+    expect(sanitizeImportError('archive contains no .pth model file')).toContain('恰好包含一个 .pth');
+    expect(sanitizeImportError('archive contains 2 .index files; expected at most 1')).toContain('最多只能包含一个 .index');
+    expect(sanitizeImportError('zip entry escapes target directory: ../evil.pth')).toContain('安全校验');
+    expect(sanitizeImportError('zip contains symbolic link: bad.pth')).toContain('安全校验');
+    expect(sanitizeImportError('insufficient free disk space for model import: 500 MiB available, 2048 MiB required')).toContain('存储空间不足');
+    expect(sanitizeImportError('total upload size exceeds limit (536870912 bytes)')).toContain('上限');
+    expect(sanitizeImportError('zip extracted size exceeds limit (1073741824 bytes)')).toContain('上限');
+    const sculptorMsg = sanitizeImportError('sculptor.onnx and sculptor.json must appear as a pair');
+    expect(sculptorMsg).toContain('自动塑形');
+    expect(sculptorMsg).not.toMatch(/onnx/i);
+  });
+
+  it('导入错误与模型管理错误同时存在时完整保留两条文案不被吞掉', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation(async (path, init) => {
+      if (path === '/api/v1/models/import' && init?.method === 'POST') {
+        return errorResponse('Busy', '当前已有导入任务在执行', 409);
+      }
+      if (path === '/api/v1/models/model-b' && init?.method === 'DELETE') {
+        return errorResponse('Busy', '该模型仍被文件队列引用', 409);
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+
+    // 先触发导入提交错误。
+    const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
+    Object.defineProperty(pkgInput, 'files', { value: [new File(['w'], 'demo.pth')], configurable: true });
+    pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    button(voice, '开始导入').click(); await nextTick();
+    button(voice.querySelector('[role="dialog"]')!, '确认停服并开始导入').click(); await flush();
+
+    // 再触发删除空闲模型错误（同时验证删除弹窗内也直接显示 409 Busy 原因）。
+    const manageButtons = [...voice.querySelectorAll<HTMLButtonElement>('li button')].filter(el => el.textContent?.trim() === '删除' && !el.disabled);
+    manageButtons[0].click(); await nextTick();
+    const removeDialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
+    button(removeDialog, '确认删除').click(); await flush();
+    expect(removeDialog.textContent).toContain('该模型仍被文件队列引用');
+    button(removeDialog, '取消').click(); await nextTick();
+
+    expect(voice.textContent).toContain('当前已有导入任务在执行');
+    expect(voice.textContent).toContain('该模型仍被文件队列引用');
+  });
+
+  it('资料编辑弹窗在保存 resultUnknown 时展示核对框并禁用写按钮，慢 GET /meta 不覆盖已清除头像', async () => {
+    const sha = 'a'.repeat(64);
+    const backend = mockBackend(false, [
+      modelFixture({
+        id: 'model-a',
+        loaded: true,
+        meta: { display_name: '星野示例', tags: ['动漫'], note: '原备注', voice_hint: 'female', source: null, avatar_version: sha },
+      }),
+    ]);
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveSlowMeta!: (res: Response) => void;
+    let failMetaSaveUnknown = false;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/models/model-a/meta' && (init?.method ?? 'GET') === 'GET') {
+        return new Promise<Response>(resolve => { resolveSlowMeta = resolve; });
+      }
+      if (path === '/api/v1/models/model-a/meta' && init?.method === 'PUT' && failMetaSaveUnknown) {
+        return Promise.reject(new TypeError('network lost on save'));
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    const voice = section(root, '变声音色');
+    iconButton(voice, '编辑 model-a 资料').click(); await nextTick();
+    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
+    expect(dialog.querySelector('img')).not.toBeNull();
+
+    // 慢 GET /meta 尚未返回时先清除头像，随后慢响应到达不应把头像覆盖回来。
+    button(dialog, '清除头像').click(); await flush();
+    expect(dialog.querySelector('img')).toBeNull();
+    resolveSlowMeta(jsonResponse({
+      model_id: 'model-a',
+      meta: { version: 1, display_name: '星野示例', tags: ['动漫'], note: '原备注', voice_hint: 'female', source: null, avatar: { file: 'avatar.png', mime: 'image/png', sha256: sha }, updated_at: null },
+    }));
+    await flush();
+    expect(dialog.querySelector('img')).toBeNull();
+
+    // 触发保存 resultUnknown：弹窗内立即显示未知结果提示并禁用保存与头像按钮。
+    failMetaSaveUnknown = true;
+    const nameInput = dialog.querySelector<HTMLInputElement>('#meta-display-name')!;
+    nameInput.value = '改动后名字'; nameInput.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    button(dialog, '保存资料').click(); await flush();
+    expect(dialog.textContent).toContain('执行结果未知');
+    expect(button(dialog, '保存资料').disabled).toBe(true);
+    expect(button(dialog, '上传头像').disabled).toBe(true);
+  });
+
+  it('导入进行中锁住系统重启与设备写入，systemBlocked 时禁用立即使用该角色按钮', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'running', job_id: 'imp-live', model_id: 'model-b', display_name: '晴空男声', stage: 'compiling_realtime', percent: 45,
+    });
+    const root = mount(); await flush();
+    expect(iconButton(section(root, '服务'), '重启 pre').disabled).toBe(true);
+    expect(iconButton(section(root, '设备'), '设置输入设备').disabled).toBe(true);
+    expect(section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.disabled).toBe(true);
+
+    // 转为完成后，若系统存在未知写入锁（systemBlocked），「立即使用该角色」同样禁用。
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const completed = statusFixture();
+    completed.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-live', model_id: 'model-b', display_name: '晴空男声', stage: 'restoring_services', percent: 100 });
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(completed) })); await flush();
+
+    const voice = section(root, '变声音色');
+    button(voice, '导入与管理').click(); await nextTick();
+    expect(button(voice, '立即使用该角色').disabled).toBe(false);
+
+    // 触发一次系统区域 resultUnknown（静音超时）。
+    const original = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation((p, i) => p === '/api/v1/mute' ? Promise.resolve(errorResponse('GatewayTimeout', '超时', 504)) : original(p, i));
+    section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
+    expect(button(voice, '立即使用该角色').disabled).toBe(true);
+  });
+
+  it('快速完成的未见终态 job_id 自动刷新模型列表，首屏历史终态不重复触发', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'completed', job_id: 'hist-job', model_id: 'model-a', display_name: '星野示例', stage: 'restoring_services', percent: 100,
+    });
+    const root = mount(); await flush();
+    const initialModelFetches = backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length;
+    expect(root.textContent).not.toContain('模型导入完成：星野示例');
+
+    // 跳过 running 态直接推送新 job_id 的 completed 终态：自动刷新 /models 并提示完成。
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const fast = statusFixture();
+    fast.model_import = modelImportFixture({
+      state: 'completed', job_id: 'fast-job-2', model_id: 'model-b', display_name: '晴空男声', stage: 'restoring_services', percent: 100,
+    });
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
+    expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(initialModelFetches + 1);
+    expect(root.textContent).toContain('模型导入完成：晴空男声');
+
+    // 重复收到同一 fast-job-2 不重复刷新。
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
+    expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(initialModelFetches + 1);
+  });
+
+  it('无障碍与降级细节：本地坏预览图降级、弹窗首开按 Escape 关闭、Tab 方向键移动焦点且无嵌套同名 landmark', async () => {
+    // 1. ModelAvatar previewUrl 加载失败也能降级到首字占位。
+    const avatarRoot = mount(defineComponent({
+      render: () => h(ModelAvatar, { modelId: 'bad-img', displayName: '晴空', previewUrl: 'blob:corrupt' }),
+    }));
+    await nextTick();
+    const previewImg = avatarRoot.querySelector('img')!;
+    expect(previewImg).not.toBeNull();
+    previewImg.dispatchEvent(new Event('error')); await nextTick();
+    expect(avatarRoot.querySelector('img')).toBeNull();
+    expect(avatarRoot.querySelector('.model-avatar-initial')?.textContent).toBe('晴');
+
+    // 2. 控制台无嵌套同名「变声参数」landmark，Tab roving tabindex + 键盘焦点移动，弹窗按 Escape 可直接关闭。
+    mockBackend();
+    const root = mount(); await flush();
+    expect(root.querySelectorAll('section[aria-label="变声参数"]')).toHaveLength(1);
+
+    const voice = section(root, '变声音色');
+    const tabs = [...voice.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs.map(t => t.tabIndex)).toEqual([0, -1, -1]);
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); await nextTick();
+    expect(tabs.map(t => t.tabIndex)).toEqual([-1, 0, -1]);
+    expect(document.activeElement).toBe(tabs[1]);
+
+    // 切回角色切换页，打开删除弹窗后直接按 Escape（无需点击弹窗内部）即可关闭。
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); await nextTick();
+    expect(document.activeElement).toBe(tabs[0]);
+    iconButton(voice, '删除 model-b').click(); await nextTick();
+    expect(voice.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await nextTick();
+    expect(voice.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).toBeNull();
   });
 });
