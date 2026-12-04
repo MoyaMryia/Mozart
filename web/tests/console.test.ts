@@ -1204,7 +1204,7 @@ describe('设备草稿', () => {
 });
 
 describe('模型管理、导入与定制训练演示', () => {
-  it('展示头像与能力标记，老模型无 meta 回退首字占位，头像加载失败优雅降级', async () => {
+  it('有头像时展示图片，无头像或图片加载失败时隐藏头像容器', async () => {
     const sha = 'a'.repeat(64);
     mockBackend(false, [
       modelFixture({
@@ -1231,6 +1231,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const frierenCard = voice.querySelector('[data-model-id="frieren-40k"]')!;
     const img = frierenCard.querySelector('img')!;
     expect(img.getAttribute('src')).toBe(`/api/v1/models/frieren-40k/avatar?v=${sha}`);
+    expect(frierenCard.querySelector('.model-avatar')).not.toBeNull();
     expect(frierenCard.textContent).toContain('芙莉莲');
     expect(frierenCard.textContent).toContain('当前');
     expect(frierenCard.textContent).toContain('40k');
@@ -1239,15 +1240,15 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(frierenCard.textContent).toContain('清冷');
     expect(frierenCard.textContent).toContain('轻柔慢语速女声');
 
-    // 图片加载失败后降级回首字占位。
+    // 图片加载失败后直接隐藏头像容器与图片，不渲染首字占位方块。
     img.dispatchEvent(new Event('error')); await nextTick();
     expect(frierenCard.querySelector('img')).toBeNull();
-    expect(frierenCard.querySelector('.model-avatar-initial')?.textContent).toBe('芙');
+    expect(frierenCard.querySelector('.model-avatar')).toBeNull();
 
-    // 无 meta 的老模型回退显示 id 与首字占位。
+    // 无 meta 的老模型回退显示 id，且不渲染头像容器与图片。
     const legacyCard = voice.querySelector('[data-model-id="legacy-voice"]')!;
     expect(legacyCard.querySelector('img')).toBeNull();
-    expect(legacyCard.querySelector('.model-avatar-initial')?.textContent).toBe('L');
+    expect(legacyCard.querySelector('.model-avatar')).toBeNull();
     expect(legacyCard.textContent).toContain('legacy-voice');
 
     // 仅支持文件转换的角色显示「仅文件」标记。
@@ -1728,8 +1729,15 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(initialModelFetches + 1);
   });
 
-  it('无障碍与降级细节：本地坏预览图降级、弹窗首开按 Escape 关闭、Tab 方向键移动焦点且无嵌套同名 landmark', async () => {
-    // 1. ModelAvatar previewUrl 加载失败也能降级到首字占位。
+  it('无障碍与降级细节：本地坏预览图隐藏头像、弹窗首开按 Escape 关闭、Tab 方向键移动焦点且无嵌套同名 landmark', async () => {
+    // 1. ModelAvatar 无图不渲染，previewUrl 加载失败后隐藏头像容器。
+    const emptyAvatarRoot = mount(defineComponent({
+      render: () => h(ModelAvatar, { modelId: 'no-img', displayName: '无图' }),
+    }));
+    await nextTick();
+    expect(emptyAvatarRoot.querySelector('.model-avatar')).toBeNull();
+    expect(emptyAvatarRoot.querySelector('img')).toBeNull();
+
     const avatarRoot = mount(defineComponent({
       render: () => h(ModelAvatar, { modelId: 'bad-img', displayName: '晴空', previewUrl: 'blob:corrupt' }),
     }));
@@ -1738,7 +1746,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(previewImg).not.toBeNull();
     previewImg.dispatchEvent(new Event('error')); await nextTick();
     expect(avatarRoot.querySelector('img')).toBeNull();
-    expect(avatarRoot.querySelector('.model-avatar-initial')?.textContent).toBe('晴');
+    expect(avatarRoot.querySelector('.model-avatar')).toBeNull();
 
     // 2. 控制台无嵌套同名「变声参数」landmark，进入独立模型页后 Tab roving tabindex + 键盘焦点移动，弹窗按 Escape 可直接关闭。
     mockBackend();

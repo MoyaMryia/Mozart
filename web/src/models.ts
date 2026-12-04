@@ -151,12 +151,6 @@ export function modelDisplayName(item: Pick<ModelEntry, 'id' | 'meta'>): string 
   return name || item.id;
 }
 
-export function modelInitial(name: string): string {
-  const trimmed = name.trim();
-  const first = Array.from(trimmed)[0];
-  return first ? first.toUpperCase() : '?';
-}
-
 export function formatSampleRate(sampleRate?: number | null): string {
   if (!sampleRate || sampleRate <= 0) return '';
   return `${Math.round(sampleRate / 1000)}k`;

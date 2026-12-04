@@ -881,18 +881,13 @@ button, a, input, select { touch-action: manipulation; }
   border-radius: 0.875rem;
   border: 1.5px solid var(--edge);
   background: var(--subtle);
-  color: var(--ink);
-  font-weight: 800;
 }
 .model-avatar.is-active {
   border-color: var(--state-ok);
-  background: var(--ok-bg);
-  color: var(--ok-text);
 }
-.model-avatar-sm { width: 2.125rem; height: 2.125rem; font-size: 12px; border-radius: 0.625rem; }
-.model-avatar-md { width: 2.875rem; height: 2.875rem; font-size: 16px; }
-.model-avatar-lg { width: 3.375rem; height: 3.375rem; font-size: 19px; border-radius: 0.95rem; }
-.model-avatar-initial { line-height: 1; user-select: none; }
+.model-avatar-sm { width: 2.125rem; height: 2.125rem; border-radius: 0.625rem; }
+.model-avatar-md { width: 2.875rem; height: 2.875rem; }
+.model-avatar-lg { width: 3.375rem; height: 3.375rem; border-radius: 0.95rem; }
 
 /* 独立模型整页的角色卡片网格：移动端 1 列 / 平板 2 列 / ≥960px 桌面 3 列 */
 .model-card-grid {

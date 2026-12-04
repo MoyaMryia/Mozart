@@ -399,7 +399,7 @@ function isModelActive(item: ModelEntry) {
         <div class="p-3 rounded-xl border border-edge bg-surface/70 flex items-center gap-3">
           <ModelAvatar
             :model-id="modelId || 'new'"
-            :display-name="displayName || modelId || '新'"
+            :display-name="displayName || modelId || '新角色'"
             :preview-url="avatarPreview"
             size="md"
           />

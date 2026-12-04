@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { modelAvatarUrl } from '../api';
-import { modelInitial } from '../models';
 
 const props = withDefaults(defineProps<{
   modelId: string;
@@ -29,7 +28,6 @@ const imageSrc = computed(() => {
   return null;
 });
 
-const initial = computed(() => modelInitial(props.displayName || props.modelId));
 const sizeClass = computed(() => {
   if (props.size === 'sm') return 'model-avatar-sm';
   if (props.size === 'lg') return 'model-avatar-lg';
@@ -38,9 +36,8 @@ const sizeClass = computed(() => {
 </script>
 
 <template>
-  <span :class="['model-avatar', sizeClass, { 'is-active': active }]" :title="displayName || modelId">
+  <span v-if="imageSrc" :class="['model-avatar', sizeClass, { 'is-active': active }]" :title="displayName || modelId">
     <img
-      v-if="imageSrc"
       :src="imageSrc"
       :alt="`${displayName || modelId} 头像`"
       class="w-full h-full object-cover"
@@ -48,6 +45,5 @@ const sizeClass = computed(() => {
       decoding="async"
       @error="imageFailed = true"
     >
-    <span v-else class="model-avatar-initial" aria-hidden="true">{{ initial }}</span>
   </span>
 </template>

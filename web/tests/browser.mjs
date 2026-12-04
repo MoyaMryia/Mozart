@@ -266,6 +266,7 @@ try {
   assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
   const homeVoiceCard = card('变声音色');
   await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+  assert.equal(await homeVoiceCard.locator('.model-avatar').count(), 0);
   assert.equal(await page.locator('[data-model-id]').count(), 0);
   assert.equal(await homeVoiceCard.getByText('晴空男声', { exact: true }).count(), 0);
   const subtitleAboveFold = await page.evaluate(() => {
@@ -286,6 +287,7 @@ try {
   assert.equal(await page.locator('nav.mobile-nav').count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  assert.equal(await modelsPage.locator('[data-model-id="model-b"] .model-avatar').count(), 0);
   await page.screenshot({ path: join(evidence, 'models-desktop.png'), fullPage: true });
 
   await modelsPage.getByLabel('切换模型 model-b', { exact: true }).click();

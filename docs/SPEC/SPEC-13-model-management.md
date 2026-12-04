@@ -35,7 +35,7 @@
 
 - 位置：`~/mozart-assets/models/rvc/<model_id>/meta/`，与 `presets/` 并列作为资产树受管可写子目录，保持单个模型目录自包含。
 - `daemon` 是唯一写者，写 `meta/info.json` 与替换头像均采用临时文件加 `rename` 原子落盘；拒绝目录内符号链接与路径穿越。
-- 兼容老模型：缺少 `meta/` 或 `meta/info.json` 不报错，读视图回退为 `display_name = model_id`、空标签、空备注与默认占位头像。
+- 兼容老模型：缺少 `meta/` 或 `meta/info.json` 不报错，读视图回退为 `display_name = model_id`、空标签、空备注与无头像（前端仅在有有效头像图片时展示，无图或加载失败时不渲染占位头像）。
 
 ### `meta/info.json` 字段
 

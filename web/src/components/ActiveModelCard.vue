@@ -80,8 +80,8 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
         :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
       >
         <ModelAvatar
-          :model-id="currentModel?.id ?? (ready && activeModelId ? activeModelId : 'none')"
-          :display-name="currentModel ? modelDisplayName(currentModel) : (ready ? '未' : '?')"
+          :model-id="currentModel?.id ?? ''"
+          :display-name="currentModel ? modelDisplayName(currentModel) : ''"
           :avatar-version="currentModel?.meta?.avatar_version ?? null"
           size="lg"
           :active="ready && Boolean(currentModel || activeModelId)"
