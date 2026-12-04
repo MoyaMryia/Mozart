@@ -11,8 +11,6 @@ import json
 import subprocess
 from pathlib import Path
 
-import onnx
-
 from realtime_chain_params import (
     PARAMS_PATH,
     RealtimeGeometry,
@@ -25,6 +23,8 @@ from trtexec import resolve as resolve_trtexec
 
 
 def _input_dims(model_path: Path) -> dict[str, list[int]]:
+    import onnx
+
     model = onnx.load(str(model_path))
     dims_by_name: dict[str, list[int]] = {}
     for inp in model.graph.input:
@@ -68,15 +68,27 @@ def validate_fixed_shapes(
             )
 
 
-def build(trtexec: str, model_path: Path, engine_path: Path, extra: list[str]) -> None:
+def build(
+    trtexec: str,
+    model_path: Path,
+    engine_path: Path,
+    extra: list[str],
+    log_stream=None,
+) -> None:
     command = [
         trtexec,
         f"--onnx={model_path}",
         f"--saveEngine={engine_path}",
         *extra,
     ]
-    print("[realtime-engine]", " ".join(command), flush=True)
-    subprocess.run(command, check=True, timeout=1800)
+    print("[realtime-engine]", " ".join(command), file=log_stream, flush=True)
+    subprocess.run(
+        command,
+        stdout=log_stream,
+        stderr=subprocess.STDOUT if log_stream is not None else None,
+        check=True,
+        timeout=1800,
+    )
 
 
 def main() -> None:

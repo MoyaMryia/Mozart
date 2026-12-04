@@ -160,7 +160,7 @@ def load_generator(model_path, rvc_source):
     sys.path.insert(0, str(rvc_source))
     from infer.module.models import SynthesizerTrnMs768NSFsid
 
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     if checkpoint.get("version") != "v2" or checkpoint.get("f0", 1) != 1:
         raise ValueError("Mozart requires an RVC v2 F0 checkpoint")
 
