@@ -200,12 +200,12 @@ mozart-ctl model reload
 ### 页面布局与模型切换
 
 - **不新增顶栏导航**：保持现有顶栏（标题与状态、启动/停止系统、刷新、硬件资源、主题切换）不变。
-- **左侧主工作区上方放模型区**：将模型切换从右侧窄栏的下拉框升级并移至左侧宽区顶部，展示角色头像、展示名、标签、备注与能力标记（如采样率、自动塑形、已加载状态），支持直接点卡切换与就地编辑资料/头像。
-- **左侧模型区内设分页入口**：在模型区头部提供轻分页切换（如「角色切换 / 导入与管理 / 定制训练」），共享左侧主工作区空间承载：
-  - 「角色切换」：带头像的角色卡片列表、搜索与一键切换；
-  - 「导入与管理」：拖拽上传 `.pth` / `.zip`（加可选 `.index` 与头像）、填写展示名与标注、折叠高级区可改自动生成的 `model_id`、提交前明确停服提示确认弹窗、用户友好导入进度条与取消按钮、空闲模型删除与资料编辑；
+- **主页左侧上方放「当前模型」紧凑卡片**：主页只展示**当前正在使用的这 1 个模型**（头像、展示名、`model_id`、音域/采样率/自动塑形等能力标记、标签与简短备注，导入进行中显示简洁进度提示），不把全量模型列表、导入表单或训练页面铺在主页，保障首屏聚焦实时字幕与文件转换。
+- **卡片旁设入口按钮跳转至独立模型整页**：在主页当前模型卡片旁放「切换/管理」「导入」「定制训练」三个跳转按钮；点击任一按钮后进入**占满主内容整页的独立模型视图**（顶栏保留状态与启停，隐藏主页字幕、文件转换与右侧控制栏，页顶带「返回控制台」按钮与三个分页切换）：
+  - 「角色切换」：带头像的多列角色卡片列表、搜索、一键切换、就地编辑资料/头像与空闲模型删除；
+  - 「导入与管理」：拖拽上传 `.pth` / `.zip`（加可选 `.index` 与头像）、填写展示名与标注、折叠高级区可改自动生成的 `model_id`、提交前明确停服提示确认弹窗、用户友好导入进度条与取消按钮、已登记角色管理；
   - 「定制训练」：线上训练前端演示页。
-- **右侧栏保持聚焦**：继续保留路由与翻译开关、条件展开的播报设置、设备与麦克风调校、当前模型的变声参数（`ParamsPanel`）以及系统服务状态。
+- **主页右侧栏保持聚焦**：在主控制台视图继续保留路由与翻译开关、条件展开的播报设置、设备与麦克风调校、当前模型的变声参数（`ParamsPanel`）以及系统服务状态。
 
 ### 线上训练前端演示页边界
 
@@ -233,7 +233,7 @@ mozart-ctl model reload
 
 ### 4. HTTP 适配与前端控制台（web-adapter / web）
 - [x] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web-adapter/tests/models.rs`、`web-adapter/tests/daemon.rs`）
-- [x] 重构前端左侧主区上方模型切换卡片与分页入口（不加顶栏）：支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。（`web/src/contracts.ts`、`web/src/api.ts`、`web/src/models.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/ModelMetaEditor.vue`、`web/src/components/ModelAvatar.vue`、`web/src/components/TrainingDemoTab.vue`、`web/tests/api.test.ts`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
+- [x] 重构前端模型入口与独立模型整页（不加顶栏）：主页左侧上方以紧凑卡片展示当前在用模型（头像、标注与能力）并附「切换/管理」「导入」「定制训练」跳转按钮；点击进入占满主内容整页的独立模型视图（带「返回控制台」与三分页切换），支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。（`web/src/contracts.ts`、`web/src/api.ts`、`web/src/models.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/ModelMetaEditor.vue`、`web/src/components/ModelAvatar.vue`、`web/src/components/TrainingDemoTab.vue`、`web/tests/api.test.ts`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 
 ### 5. 板端实机验收
 - [x] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。
