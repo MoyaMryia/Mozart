@@ -260,7 +260,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 ## 改进点
 
-- [ ] 闭环一键试音校准（`RVC_CALIBRATE`，`0x0309`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 17 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
+- [ ] 闭环一键试音校准（`RVC_CALIBRATE`，`0x0309`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 21 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
 
 - [x] 校验融合导出后原子发布；约束续窗感受野；实时意图每帧只推进一次；拒绝异常短输出并补边界回归。用例见 `tools/model/test_export_sculptor_onnx.py`、`tests/test_rvc_sculptor.cpp`。
 

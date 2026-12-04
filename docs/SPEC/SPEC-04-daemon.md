@@ -120,14 +120,14 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
     5. `DAEMON_GET_STATUS` 不获取 `transition` 锁，校准期间保持非阻塞状态查询；`poller` 先轮询 `rvc` 并释放句柄后再调用 `try_transition()`，与「`transition` → `services.rvc()`」锁序不相交、无死锁，且校准持锁期间 `poller` 自动跳过 `reconcile` 与 `reconcile_pre_mode`。
   - **三路由适配与“停输出、不停进程”静音恢复**：
     - 全程**严禁修改 `State::mute`**（仅在局部读取 `saved_mute = state.mute()`），保持 `State::mute` 作为静音权威不变。
-    - **Step 1（静音扬声器）**：向 `pre` 发送 `PRE_SET_MUTE { mute: true }`（`0x0203`，`pre` 不可达则立即中止回 `NotReady`），覆盖 `Direct`、`Rvc` 与 `Broadcast` 三路由（`Broadcast` 下仅静音外放、不改变 `output_mode` 或 `speech_enabled`），等待 **`40 ms`** 使 `pre` 10 ms 淡出与采播帧稳定；期间 `pre` 保持 `rvc_ai_active = true` 并继续向 `rvc-in.sock` 发送 16 kHz 干声。
+    - **Step 1（断言 `pre` AI 发送并静音扬声器）**：在 `PRE_SET_MUTE` 前先查询 `pre` 状态确认 `pre.mode_asserted && !pre.file_mode`（`pre` 不可达则立即中止回 `NotReady`）；若 `!pre.mode_asserted || pre.file_mode`，先向 `pre` 发送 `PRE_SET_FILE_MODE { active: false }`（`0x0206`，失败回 `NotReady`），避免刚完成 `services start` 或 `pre` 刚重启、尚未等到 1 s `poller` `reconcile_pre_mode` 对账时因 `rvc_ai_active == false` 在 `rvc-in.sock` 空等 `4 s`。随后发送 `PRE_SET_MUTE { mute: true }`（`0x0203`，`pre` 不可达则立即中止回 `NotReady`），覆盖 `Direct`、`Rvc` 与 `Broadcast` 三路由（`Broadcast` 下仅静音外放、不改变 `output_mode` 或 `speech_enabled`），等待 **`40 ms`** 使 `pre` 10 ms 淡出与采播帧稳定；期间 `pre` 保持 `rvc_ai_active = true` 并继续向 `rvc-in.sock` 发送 16 kHz 干声。
     - **Step 2（按需暂挂实时流）**：若 `rvc_status` 为实时流运行中（`state == "streaming" && stream_kind == "realtime"`，即 `Rvc` 路由），调用 `RVC_STOP_STREAM`（`0x0304`）释放 `rvc-in.sock` 与 C++ 单推理线程；若停流失败或超时，调用 `record_realtime_return` 标记租约待对账，并**无条件执行 `PRE_SET_MUTE(saved_mute)` 恢复**后返回错误。`Direct` 与 `Broadcast` 空闲态跳过停流。
     - **Step 3（有界校准执行）**：通过 `ServiceLink` 以 `15_000 ms` 有界超时调用 `RVC_CALIBRATE`（`0x0309`，`{}`）。
     - **Step 4（无条件恢复清理 — 覆盖 `Ok`、`Err` 与超时）**：
       1. 若 Step 2 曾停实时流：以原 `saved_model_id` 与**未修改的生效 `config.rvc`** 调用 `StartStream` 恢复实时流（不写回 TOML/预设）；恢复失败则调用 `record_realtime_return` 与 `push_degraded`，交由下一轮 1 s `poller` 自动重连恢复。
       2. **无条件**向 `pre` 发送 `PRE_SET_MUTE { mute: saved_mute }`；若恢复 RPC 失败，写入持久降级原因（`"rvc calibrate mute restore: ..."`），利用未改动的 `State::mute` 由 `poller` 在下一秒 `reconcile` 自动将 `pre` 追平回 `saved_mute`。
   - **零写回不变量**：本命令**绝不**写入 `mozart.toml`、`state.json` 或模型 `presets/default.toml`，也不更改 `rvc.manual_params` 与当前生效的 `rvc_params`；参数应用仅在用户于前端显式点击「应用推荐参数」后由后续写请求触发（见 [SPEC-06](SPEC-06-web.md)）。
-  - **验收标准**：`daemon` 单测与协议桩覆盖 `Direct` / `Rvc`（含 `StopStream` → `StartStream`） / `Broadcast` 三路由校准、`NotLoaded` / `NotReady` / `Busy` 准入拒绝、`RVC_CALIBRATE` 报错或 `15_000 ms` 超时下 `PRE_SET_MUTE(saved_mute)` 与实时流恢复、`pre` 静音恢复失败时 `degraded` 上报与 `poller` 1 s 追平、`DAEMON_GET_STATUS` 校准期间非阻塞响应，以及 `mozart.toml` / `state.json` / `presets/default.toml` 零改动。
+  - **验收标准**：`daemon` 单测与协议桩覆盖 `Direct` / `Rvc`（含 `StopStream` → `StartStream`） / `Broadcast` 三路由校准、`services start` / `pre` 重启后 `!pre.mode_asserted` 首轮窗口先补发 `PRE_SET_FILE_MODE { active: false }`、`NotLoaded` / `NotReady` / `Busy` 准入拒绝、`RVC_CALIBRATE` 报错或 `15_000 ms` 超时下 `PRE_SET_MUTE(saved_mute)` 与实时流恢复、`pre` 静音恢复失败时 `degraded` 上报与 `poller` 1 s 追平、`DAEMON_GET_STATUS` 校准期间非阻塞响应，以及 `mozart.toml` / `state.json` / `presets/default.toml` 零改动。
 
 - [x] 参数下发结果未知时标记未确认，同值重写可对账恢复（热更重发、结构参数重建）；验证切模型不改变手动开关。用例见 `daemon/tests/rvc_params.rs`、`daemon/tests/preset.rs`。
 
