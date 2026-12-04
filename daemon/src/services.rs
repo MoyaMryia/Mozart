@@ -8,8 +8,8 @@ use crate::state::{lock_state, RvcParamsUnconfirmed, State, RVC_SESSION_REASON};
 use crate::state_file::{BridgeRestore, SpeechStop, StateFile};
 use mozart_core::config::{Config, RvcConfig};
 use mozart_core::ctl::schema::{
-    Activity, AsrStatus, BridgeStatus, EnhanceStatus, ModelEntry, PreStatus, Response, Route,
-    RvcStatus, TtsStatus,
+    Activity, AsrStatus, BridgeStatus, EnhanceStatus, ModelEntry, ModelReloadData, PreStatus,
+    Response, Route, RvcRegistryEntry, RvcReloadRegistryRequest, RvcStatus, TtsStatus,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
@@ -723,6 +723,60 @@ pub(crate) fn list_models(services: &Services) -> Result<Vec<ModelEntry>, (Strin
     })?;
     serde_json::from_value::<Vec<ModelEntry>>(models)
         .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))
+}
+
+/// 热重载 `rvc` 模型注册表（SPEC-13，`RVC_RELOAD_REGISTRY` `0x0309`）：
+/// 从最新配置收集全部 `type == "rvc"` 的 `[[models]]` 条目；若业务服务已停或
+/// `rvc` 尚未运行，不强行连接 `rvc`，仅返回最新注册数（下次起服直读最新 TOML）。
+/// 调用方须已持 transition 锁。
+pub(crate) fn reload_rvc_registry(
+    state: &Mutex<State>,
+    services: &Services,
+    config: &Config,
+) -> Result<u32, (String, String)> {
+    let mut models = Vec::new();
+    for entry in &config.models {
+        if entry.model_type != "rvc" {
+            continue;
+        }
+        let path = entry.path.to_str().ok_or_else(|| {
+            (
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                format!("model '{}' path is not valid UTF-8", entry.id),
+            )
+        })?;
+        models.push(RvcRegistryEntry {
+            id: entry.id.clone(),
+            path: path.to_string(),
+        });
+    }
+    let count = u32::try_from(models.len()).map_err(|_| {
+        (
+            ctl::CODE_INTERNAL.to_string(),
+            "registered rvc model count exceeds u32".to_string(),
+        )
+    })?;
+    let should_notify = {
+        let current = lock_state(state);
+        current.rvc_ready() || current.rvc_process_active()
+    };
+    if !should_notify {
+        return Ok(count);
+    }
+    let request = RvcReloadRegistryRequest { models };
+    let body = serde_json::to_vec(&request)
+        .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))?;
+    let response = services
+        .rvc()
+        .call_ok(ctl::RVC_RELOAD_REGISTRY, &body)
+        .map_err(CallError::into_rejection)?;
+    let data: ModelReloadData = serde_json::from_value(response.data).map_err(|err| {
+        (
+            ctl::CODE_INTERNAL.to_string(),
+            format!("ReloadRegistry invalid response: {err}"),
+        )
+    })?;
+    Ok(data.count)
 }
 
 fn switch_rvc(

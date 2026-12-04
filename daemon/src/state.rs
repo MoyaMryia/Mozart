@@ -286,6 +286,17 @@ impl State {
         self.rvc.is_some()
     }
 
+    pub fn rvc_process_active(&self) -> bool {
+        matches!(
+            self.processes.rvc.state,
+            ProcessState::Starting | ProcessState::Running
+        )
+    }
+
+    pub fn rvc_model_id(&self) -> Option<&str> {
+        self.rvc.as_ref().and_then(|status| status.model_id.as_deref())
+    }
+
     pub fn mute(&self) -> bool {
         self.mute
     }

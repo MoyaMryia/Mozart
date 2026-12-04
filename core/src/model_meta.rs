@@ -56,6 +56,17 @@ pub fn validate_model_id(id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 注册表 `model_id` 安全校验：非空、非 `"."`、不含路径分隔符 / `".."` / ASCII 控制字符；
+/// 兼容历史手写 `[[models]]` 条目，同时拦截路径穿越与控制字符注入（与 C++ `rvc` 同口径）。
+pub fn is_valid_registry_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// 音域或声线提示枚举（SPEC-13：`female` / `male` / `child` / `neutral`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -832,5 +843,27 @@ mod tests {
         };
         assert!(bad.apply_to(&mut info).is_err());
         assert_eq!(info.display_name.as_deref(), Some("稳定值"));
+    }
+
+    #[test]
+    fn is_valid_registry_model_id_allows_legacy_ids_and_blocks_traversal_or_controls() {
+        for valid in ["demo", "frieren-40k", "Legacy_Voice_01", "v2.0"] {
+            assert!(is_valid_registry_model_id(valid), "应接受：{valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a..b",
+            "dir/model",
+            "dir\\model",
+            "bad\0id",
+            "bad\nid",
+            "bad\x1fid",
+            "bad\x7fid",
+        ] {
+            assert!(!is_valid_registry_model_id(invalid), "应拒绝：{invalid:?}");
+        }
     }
 }

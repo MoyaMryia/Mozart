@@ -265,6 +265,12 @@ impl FileQueue {
             .collect()
     }
 
+    pub fn has_unfinished_for_model(&self, model_id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| is_unfinished(job.state) && job.model_id == model_id)
+    }
+
     /// 仅 queued → processing。与取消并发（任务已离开 queued）时让位，
     /// 返回 false；调用方不得再 claim GPU。
     pub fn mark_processing(&mut self, job_id: &str) -> Result<bool, QueueError> {
@@ -640,6 +646,41 @@ mod tests {
         assert!(reloaded.paused());
         let ids: Vec<String> = reloaded.list().into_iter().map(|job| job.job_id).collect();
         assert_eq!(ids, vec![a.job_id, b.job_id]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn has_unfinished_for_model_tracks_only_active_states() {
+        let (dir, mut queue, storage) = setup("model-ref", 50);
+        assert!(!queue.has_unfinished_for_model("m1"));
+
+        let q = queue.reserve_job_id();
+        queue.submit(q.clone(), "a.wav".into(), "m1".into()).unwrap();
+        assert!(queue.has_unfinished_for_model("m1"));
+        assert!(!queue.has_unfinished_for_model("m2"));
+
+        // processing 与 cancelling 仍视为引用中。
+        queue.mark_processing(&q).unwrap();
+        assert!(queue.has_unfinished_for_model("m1"));
+        queue.cancel(&storage, &q).unwrap();
+        assert!(queue.has_unfinished_for_model("m1"));
+
+        // 进入终态（cancelled/completed/failed）后释放引用。
+        queue.mark_cancelled(&q).unwrap();
+        assert!(!queue.has_unfinished_for_model("m1"));
+
+        let c = queue.reserve_job_id();
+        queue.submit(c.clone(), "b.wav".into(), "m2".into()).unwrap();
+        queue.mark_processing(&c).unwrap();
+        queue.mark_completed(&c, false).unwrap();
+        assert!(!queue.has_unfinished_for_model("m2"));
+
+        let f = queue.reserve_job_id();
+        queue.submit(f.clone(), "c.wav".into(), "m3".into()).unwrap();
+        queue.mark_processing(&f).unwrap();
+        queue.mark_failed(&f, "boom".into()).unwrap();
+        assert!(!queue.has_unfinished_for_model("m3"));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

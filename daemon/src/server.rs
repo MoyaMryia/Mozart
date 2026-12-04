@@ -1,5 +1,6 @@
 use crate::device;
 use crate::file::{worker::FileWorker, FileCoordinator};
+use crate::model_meta;
 use crate::poller::Poller;
 use crate::preset::PresetManager;
 use crate::runtime::SharedConfig;
@@ -8,14 +9,16 @@ use crate::state::{lock_state, Role, State, SERVICES_STOP_TIMEOUT_REASON};
 use crate::state_file::{self, BridgeRestore, StateFile};
 use crate::supervisor::{RestartHandle, Supervisor};
 use mozart_core::config::{
-    device_key_kind, ensure_log_dir, ensure_run_dir, get_key, runtime_key_owner, save_overrides,
-    set_key, state_file_path, validate_device_name, Config,
+    append_model_entry, device_key_kind, ensure_log_dir, ensure_run_dir, get_key,
+    remove_model_entry, runtime_key_owner, save_overrides, set_key, state_file_path,
+    validate_device_name, Config,
 };
 use mozart_core::ctl::schema::{
     self, Activity, ConfigGetRequest, ConfigSetRequest, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileStatusRequest, FileSubmitRequest,
-    MicMixerSetRequest, MuteSetRequest, RestartRequest, RouteSetRequest, RvcParams,
-    SwitchSetRequest,
+    MicMixerSetRequest, ModelAvatarFetchRequest, ModelMetaData, ModelMetaGetRequest,
+    ModelMetaInfo, ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest,
+    MuteSetRequest, RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
 };
 use mozart_core::ctl::{self, Message, Seqpacket};
 use serde_json::json;
@@ -24,7 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,8 +46,10 @@ struct Ctx {
     bridge_restore: Arc<Mutex<BridgeRestore>>,
     config_path: Option<PathBuf>,
     restarts: Arc<Vec<RestartHandle>>,
-    /// TOML 写回串行锁：config set / config save 的读改写不得交错。
+    /// TOML 写回串行锁：config set / config save / model reload / model remove 的读改写不得交错。
     toml_lock: Arc<Mutex<()>>,
+    /// 模型 `meta/` 读写锁：读端共享、写/删盘独占，消除读/写撕裂竞态且不阻塞实时路由与 transition 锁。
+    meta_lock: Arc<RwLock<()>>,
     running: Arc<AtomicBool>,
     services_active: Arc<AtomicBool>,
 }
@@ -83,6 +88,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
     let services_active = Arc::new(AtomicBool::new(true));
     // 预设载入与 config set/save 共用 TOML 串行锁与 transition 锁。
     let toml_lock = Arc::new(Mutex::new(()));
+    let meta_lock = Arc::new(RwLock::new(()));
     let presets = Arc::new(PresetManager::new(
         shared.clone(),
         state.clone(),
@@ -157,6 +163,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         config_path,
         restarts,
         toml_lock,
+        meta_lock,
         running,
         services_active,
     };
@@ -373,15 +380,26 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
             Err(reply) => (reply, false),
         },
         ctl::DAEMON_FILE_LIST => file_reply(ctx.file.list()),
-        ctl::DAEMON_MODEL_LIST => {
-            let _transition = ctx.services.transition();
-            if let Err(reply) = ensure_services_active(ctx) {
-                return (reply, false);
-            }
-            file_reply(services::list_models(&ctx.services).map(|models| json!({"models": models})))
-        }
+        ctl::DAEMON_MODEL_LIST => (model_list_reply(ctx), false),
         ctl::DAEMON_MODEL_USE => match parse_body::<schema::ModelUseRequest>(&msg.body) {
             Ok(request) => (model_use_reply(ctx, &request.model_id), false),
+            Err(reply) => (reply, false),
+        },
+        ctl::DAEMON_MODEL_META_GET => match parse_body::<ModelMetaGetRequest>(&msg.body) {
+            Ok(request) => (model_meta_get_reply(ctx, &request.model_id), false),
+            Err(reply) => (reply, false),
+        },
+        ctl::DAEMON_MODEL_META_SET => match parse_body::<ModelMetaSetRequest>(&msg.body) {
+            Ok(request) => (model_meta_set_reply(ctx, &request), false),
+            Err(reply) => (reply, false),
+        },
+        ctl::DAEMON_MODEL_AVATAR_FETCH => match parse_body::<ModelAvatarFetchRequest>(&msg.body) {
+            Ok(request) => (model_avatar_fetch_reply(ctx, &request.model_id), false),
+            Err(reply) => (reply, false),
+        },
+        ctl::DAEMON_MODEL_RELOAD => (model_reload_reply(ctx, &msg.body), false),
+        ctl::DAEMON_MODEL_REMOVE => match parse_body::<ModelRemoveRequest>(&msg.body) {
+            Ok(request) => (model_remove_reply(ctx, &request.model_id), false),
             Err(reply) => (reply, false),
         },
         ctl::DAEMON_RESTART => match parse_body::<RestartRequest>(&msg.body) {
@@ -796,6 +814,248 @@ fn model_use_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
             "previous_model_id": previous,
         })),
         Err((code, reason)) => schema::error_body(&code, &reason),
+    }
+}
+
+/// `DAEMON_MODEL_LIST`（`0x0117`）：在 `rvc` 返回列表上叠加 `meta` 与能力摘要（SPEC-13）。
+/// 停服期保持既有 `NotReady` 准入；叠加在释放 transition 锁后持 meta 读锁执行，不阻塞路由切换。
+fn model_list_reply(ctx: &Ctx) -> Vec<u8> {
+    let (models, config) = {
+        let _transition = ctx.services.transition();
+        if let Err(reply) = ensure_services_active(ctx) {
+            return reply;
+        }
+        match services::list_models(&ctx.services) {
+            Ok(models) => (models, ctx.config.snapshot()),
+            Err((code, reason)) => return schema::error_body(&code, &reason),
+        }
+    };
+    let _meta = ctx
+        .meta_lock
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let enriched = model_meta::enrich_model_list(models, &config);
+    schema::ok_body(json!({"models": enriched}))
+}
+
+/// `DAEMON_MODEL_META_GET`（`0x0126`）：持 `meta_lock` 读锁只读 `<model_dir>/meta/info.json`，
+/// 不依赖 `rvc` 进程且不持 transition 锁；老模型缺 `meta/info.json` 时返回版本 1 默认空结构。
+fn model_meta_get_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
+    let _meta = ctx
+        .meta_lock
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config = ctx.config.snapshot();
+    let model_dir = match model_meta::resolve_rvc_model_dir(&config, model_id) {
+        Ok(dir) => dir,
+        Err((code, reason)) => return schema::error_body(&code, &reason),
+    };
+    match model_meta::read_meta(&model_dir) {
+        Ok(meta) => {
+            let data = ModelMetaData {
+                model_id: model_id.to_string(),
+                meta: meta.unwrap_or_else(ModelMetaInfo::new_empty),
+            };
+            serialize_ok_reply(data)
+        }
+        Err(err) => {
+            let (code, reason) = err.into_rejection();
+            schema::error_body(&code, &reason)
+        }
+    }
+}
+
+/// `DAEMON_MODEL_META_SET`（`0x0127`）：持 `meta_lock` 写锁原子更新元数据与头像，
+/// 不碰 `rvc` 进程、不持 transition 锁，改完即时生效。
+fn model_meta_set_reply(ctx: &Ctx, request: &ModelMetaSetRequest) -> Vec<u8> {
+    let _meta = ctx
+        .meta_lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config = ctx.config.snapshot();
+    let model_dir = match model_meta::resolve_rvc_model_dir(&config, &request.model_id) {
+        Ok(dir) => dir,
+        Err((code, reason)) => return schema::error_body(&code, &reason),
+    };
+    match model_meta::update_meta(&request.model_id, &model_dir, request) {
+        Ok(data) => serialize_ok_reply(data),
+        Err(err) => {
+            let (code, reason) = err.into_rejection();
+            schema::error_body(&code, &reason)
+        }
+    }
+}
+
+/// `DAEMON_MODEL_AVATAR_FETCH`（`0x012D`）：持 `meta_lock` 读锁校验并返回受管头像路径、MIME 与 sha256，
+/// 不依赖 `rvc` 且不持 transition 锁；错误原因绝不泄露本机绝对路径。
+fn model_avatar_fetch_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
+    let _meta = ctx
+        .meta_lock
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config = ctx.config.snapshot();
+    let model_dir = match model_meta::resolve_rvc_model_dir(&config, model_id) {
+        Ok(dir) => dir,
+        Err((code, reason)) => return schema::error_body(&code, &reason),
+    };
+    match model_meta::fetch_avatar(model_id, &model_dir) {
+        Ok(data) => serialize_ok_reply(data),
+        Err(err) => {
+            let (code, reason) = err.into_rejection();
+            schema::error_body(&code, &reason)
+        }
+    }
+}
+
+/// `DAEMON_MODEL_RELOAD`（`0x012C`）：重读 TOML 中的 `[[models]]` 更新共享配置并热刷 `rvc`。
+/// 锁序：transition → toml_lock。
+fn model_reload_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    if let Err(reply) = parse_empty_body(body, "model reload body must be an empty object") {
+        return reply;
+    }
+    let _transition = ctx.services.transition();
+    let _toml = ctx
+        .toml_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let old = ctx.config.snapshot();
+    let mut live = (*old).clone();
+    if let Some(path) = ctx.config_path.as_deref() {
+        let reloaded = match Config::load_from(Some(path)) {
+            Ok(cfg) => cfg,
+            Err(err) => return schema::error_body(ctl::CODE_INVALID_ARGUMENT, &err.to_string()),
+        };
+        live.models = reloaded.models;
+    }
+    let count = match services::reload_rvc_registry(&ctx.state, &ctx.services, &live) {
+        Ok(count) => count,
+        Err((code, reason)) => return schema::error_body(&code, &reason),
+    };
+    ctx.config.replace(live);
+    serialize_ok_reply(ModelReloadData { count })
+}
+
+/// `DAEMON_MODEL_REMOVE`（`0x012B`）：校验目标模型空闲且未被文件队列引用后，原子摘除
+/// `[[models]]`、热刷 `rvc`，并仅在目标目录严格位于受管 `models_dir` 直接子目录且
+/// 非符号链接时删除磁盘目录。锁序：transition → toml_lock，释放后 transition → meta_lock。
+fn model_remove_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
+    if model_id.trim().is_empty() {
+        return schema::error_body(ctl::CODE_INVALID_ARGUMENT, "model_id must not be empty");
+    }
+    let _transition = ctx.services.transition();
+    let old = ctx.config.snapshot();
+    let Some(registered_path) = old.model_path(model_id, "rvc").map(Path::to_path_buf) else {
+        return schema::error_body(
+            ctl::CODE_INVALID_ARGUMENT,
+            &format!("model not found in [[models]] registry: {model_id}"),
+        );
+    };
+    if old.rvc.model_id == model_id {
+        return schema::error_body(
+            ctl::CODE_BUSY,
+            &format!("model '{model_id}' is the active configured target ([rvc].model_id)"),
+        );
+    }
+    let should_query_rvc = {
+        let state = lock_state(&ctx.state);
+        if state.rvc_model_id() == Some(model_id) {
+            return schema::error_body(
+                ctl::CODE_BUSY,
+                &format!("model '{model_id}' is currently loaded in rvc"),
+            );
+        }
+        state.rvc_ready() || state.rvc_process_active()
+    };
+    if should_query_rvc {
+        match ctx.services.rvc_status() {
+            Ok(status) => {
+                if status.model_id.as_deref() == Some(model_id) {
+                    return schema::error_body(
+                        ctl::CODE_BUSY,
+                        &format!("model '{model_id}' is currently loaded in rvc"),
+                    );
+                }
+            }
+            Err((code, reason)) => return schema::error_body(&code, &reason),
+        }
+    }
+    if ctx.file.has_unfinished_for_model(model_id) {
+        return schema::error_body(
+            ctl::CODE_BUSY,
+            &format!("model '{model_id}' is referenced by an unfinished file job"),
+        );
+    }
+    let Some(path) = ctx.config_path.as_deref() else {
+        return schema::error_body(
+            ctl::CODE_UNSUPPORTED,
+            "removing a model requires a config file baseline; start daemon with --config",
+        );
+    };
+
+    let remaining_models = {
+        let _toml = ctx
+            .toml_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match remove_model_entry(path, model_id, "rvc") {
+            Ok(true) => {}
+            Ok(false) => {
+                return schema::error_body(
+                    ctl::CODE_INVALID_ARGUMENT,
+                    &format!("model not found in config file: {model_id}"),
+                );
+            }
+            Err(err) => return schema::error_body(ctl::CODE_INTERNAL, &err.to_string()),
+        }
+        let mut fresh = (*old).clone();
+        fresh
+            .models
+            .retain(|entry| !(entry.id == model_id && entry.model_type == "rvc"));
+        if let Err((code, reason)) = services::reload_rvc_registry(&ctx.state, &ctx.services, &fresh)
+        {
+            if let Err(restore_err) = append_model_entry(path, model_id, "rvc", &registered_path) {
+                lock_state(&ctx.state).push_degraded(format!(
+                    "model remove rollback '{model_id}': {restore_err}; TOML baseline may have removed entry while rvc kept it"
+                ));
+            }
+            return schema::error_body(&code, &reason);
+        }
+        let remaining = fresh.models.clone();
+        ctx.config.replace(fresh);
+        remaining
+    };
+
+    let deleted_files = {
+        let _meta = ctx
+            .meta_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match model_meta::remove_managed_model_dir(
+            &old.rvc.models_dir,
+            &registered_path,
+            &remaining_models,
+        ) {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                let (code, reason) = err.into_rejection();
+                lock_state(&ctx.state).push_degraded(format!(
+                    "model remove files '{model_id}': {reason}; registry entry was already removed"
+                ));
+                return schema::error_body(&code, &reason);
+            }
+        }
+    };
+
+    serialize_ok_reply(ModelRemoveData {
+        model_id: model_id.to_string(),
+        deleted_files,
+    })
+}
+
+fn serialize_ok_reply<T: serde::Serialize>(data: T) -> Vec<u8> {
+    match serde_json::to_value(data) {
+        Ok(value) => schema::ok_body(value),
+        Err(err) => schema::error_body(ctl::CODE_INTERNAL, &err.to_string()),
     }
 }
 

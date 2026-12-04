@@ -387,6 +387,11 @@ impl FileCoordinator {
         Ok(json!({"jobs": queue.list(), "paused": queue.paused()}))
     }
 
+    /// 检查队列中是否存在引用该模型的未完成任务（queued/processing/cancelling）。
+    pub fn has_unfinished_for_model(&self, model_id: &str) -> bool {
+        lock_queue(&self.queue).has_unfinished_for_model(model_id)
+    }
+
     /// 取结果（v1 同机）：daemon 不复制文件，回受管结果的绝对路径与缺省名
     /// （源文件名主干 + `.wav`），由 CLI 复制到目标；请求里的 `output` 是
     /// CLI 的目标路径，daemon 不使用。未知 job 拒绝 InvalidArgument（同

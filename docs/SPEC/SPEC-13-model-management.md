@@ -227,7 +227,7 @@ mozart-ctl model reload
 - [x] 新增 `tools/model/import_model.py`：实现 `.zip` 安全解压、单 `.pth` 校验、`weights_only=True` 安全探测与 RVC v2+f0 校验、自动生成 `config.json`、串行调用现有离线/实时导出与 `trtexec` 编译、结构化 JSON 阶段输出与退出码，补主机单元测试（含坏包、路径穿越、非 v2/无 f0 拒载用例）。（`tools/model/import_model.py`、`tools/model/test_import_model.py`，主机 21/21 单测与 `ci-local.sh native` 通过）
 
 ### 3. 元数据、导入托管与删除编排（daemon / ctl）
-- [ ] 实现 `daemon` 模型元数据 `meta/` 读写与头像校验（`info.json` 原子写、魔数与大小校验、老模型缺省回退），在 `DAEMON_MODEL_LIST` 叠加 `meta` 与能力摘要。
+- [x] 实现 `daemon` 模型元数据 `meta/` 读写与头像校验（`info.json` 原子写、魔数与大小校验、老模型缺省回退），在 `DAEMON_MODEL_LIST` 叠加 `meta` 与能力摘要，并实现空闲模型删除与 `DAEMON_MODEL_RELOAD`。（`daemon/src/model_meta.rs`、`daemon/src/server.rs`、`daemon/tests/model_meta.rs`）
 - [ ] 实现 `daemon` 单实例模型导入托管：停服前预检、与文件队列/活动导入互斥、自动 `services_stop` 释放内存、子进程组取消与暂存清理、原子发布与 `[[models]]` 写回、结束后按原状自动 `services_start` 恢复。
 - [ ] 实现空闲模型删除与 `DAEMON_MODEL_RELOAD`，在 `mozart-ctl` 补齐 `model import / import-status / import-cancel / meta / avatar / remove / reload` 子命令与主机集成测试（使用桩脚本覆盖成功、失败、取消、停服恢复与热重载）。
 

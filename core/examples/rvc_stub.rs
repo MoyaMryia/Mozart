@@ -140,7 +140,19 @@ fn main() {
         })
         .ok()
         .filter(|models| !models.is_empty())
-        .unwrap_or_else(|| vec![STUB_MODEL.to_string()]);
+        .unwrap_or_else(|| {
+            let configured: Vec<String> = config
+                .models
+                .iter()
+                .filter(|entry| entry.model_type == "rvc")
+                .map(|entry| entry.id.clone())
+                .collect();
+            if configured.is_empty() {
+                vec![STUB_MODEL.to_string()]
+            } else {
+                configured
+            }
+        });
     let preload = std::env::var("MOZART_RVC_STUB_PRELOAD")
         .ok()
         .filter(|id| models.iter().any(|known| known == id));
@@ -207,6 +219,7 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
         ctl::RVC_GET_STATUS,
         ctl::RVC_LIST_MODELS,
         ctl::RVC_SET_PARAMS,
+        ctl::RVC_RELOAD_REGISTRY,
     ];
     if let Err(reply) = expect_known(msg, &known) {
         return reply;
@@ -391,6 +404,39 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
             state.manual_params = manual;
             eprintln!("SetParams manual_params={manual}");
             ok(json!({}))
+        }
+        ctl::RVC_RELOAD_REGISTRY => {
+            let req: mozart_core::ctl::schema::RvcReloadRegistryRequest =
+                match serde_json::from_value(body) {
+                    Ok(req) => req,
+                    Err(err) => return fail(ctl::CODE_INVALID_ARGUMENT, &err.to_string()),
+                };
+            let mut ids = Vec::with_capacity(req.models.len());
+            let mut seen = std::collections::HashSet::with_capacity(req.models.len());
+            for entry in req.models {
+                if !mozart_core::model_meta::is_valid_registry_model_id(&entry.id) {
+                    return fail(
+                        ctl::CODE_INVALID_ARGUMENT,
+                        &format!("invalid model id: {}", entry.id),
+                    );
+                }
+                if entry.path.is_empty() || entry.path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return fail(
+                        ctl::CODE_INVALID_ARGUMENT,
+                        "model path must be a non-empty string without control characters",
+                    );
+                }
+                if !seen.insert(entry.id.clone()) {
+                    return fail(
+                        ctl::CODE_INVALID_ARGUMENT,
+                        &format!("duplicate model id: {}", entry.id),
+                    );
+                }
+                ids.push(entry.id);
+            }
+            let count = ids.len() as u32;
+            state.models = ids;
+            ok(json!({ "count": count }))
         }
         _ => unreachable!("expect_known covers all commands"),
     }
