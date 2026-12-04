@@ -106,8 +106,16 @@ pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
     rpc_timeout_ms.saturating_mul(6).max(15_000)
 }
 
+/// 模型导入 `--check-only` 预检子进程超时上限（单一定义源；严于客户端提交 RPC 最小预算）。
+pub const MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS: u64 = 60_000;
+/// `DAEMON_MODEL_IMPORT_SUBMIT` 客户端 RPC 最小超时预算（覆盖受管副本复制、冷启预检与门控）。
+pub const MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS: u64 = 90_000;
+
 pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
     match command {
+        DAEMON_MODEL_IMPORT_SUBMIT => {
+            config_set_timeout_ms(rpc_timeout_ms).max(MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS)
+        }
         DAEMON_CONFIG_SET
         | DAEMON_PRESET_SAVE
         | DAEMON_PRESET_USE
@@ -119,7 +127,6 @@ pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
         | DAEMON_SERVICES_START
         | DAEMON_SERVICES_STOP
         | DAEMON_MODEL_USE
-        | DAEMON_MODEL_IMPORT_SUBMIT
         | DAEMON_MODEL_IMPORT_CANCEL
         | DAEMON_MODEL_REMOVE
         | DAEMON_MODEL_RELOAD => config_set_timeout_ms(rpc_timeout_ms),
@@ -646,13 +653,25 @@ mod tests {
     #[test]
     fn request_budgets_cover_long_commands() {
         use super::*;
+        assert!(MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS < MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS);
+        assert_eq!(
+            request_timeout_ms(1000, DAEMON_MODEL_IMPORT_SUBMIT),
+            MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS
+        );
+        assert_eq!(
+            request_timeout_ms(20_000, DAEMON_MODEL_IMPORT_SUBMIT),
+            120_000
+        );
+        assert_eq!(
+            request_timeout_ms(u64::MAX, DAEMON_MODEL_IMPORT_SUBMIT),
+            u64::MAX
+        );
         for command in [
             DAEMON_CONFIG_SET,
             DAEMON_PRESET_SAVE,
             DAEMON_PRESET_USE,
             DAEMON_PRESET_LIST,
             DAEMON_MODEL_USE,
-            DAEMON_MODEL_IMPORT_SUBMIT,
             DAEMON_MODEL_IMPORT_CANCEL,
             DAEMON_MODEL_REMOVE,
             DAEMON_MODEL_RELOAD,

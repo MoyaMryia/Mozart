@@ -228,8 +228,8 @@ mozart-ctl model reload
 
 ### 3. 元数据、导入托管与删除编排（daemon / ctl）
 - [x] 实现 `daemon` 模型元数据 `meta/` 读写与头像校验（`info.json` 原子写、魔数与大小校验、老模型缺省回退），在 `DAEMON_MODEL_LIST` 叠加 `meta` 与能力摘要，并实现空闲模型删除与 `DAEMON_MODEL_RELOAD`。（`daemon/src/model_meta.rs`、`daemon/src/server.rs`、`daemon/tests/model_meta.rs`）
-- [ ] 实现 `daemon` 单实例模型导入托管：停服前预检、与文件队列/活动导入互斥、自动 `services_stop` 释放内存、子进程组取消与暂存清理、原子发布与 `[[models]]` 写回、结束后按原状自动 `services_start` 恢复。
-- [ ] 实现空闲模型删除与 `DAEMON_MODEL_RELOAD`，在 `mozart-ctl` 补齐 `model import / import-status / import-cancel / meta / avatar / remove / reload` 子命令与主机集成测试（使用桩脚本覆盖成功、失败、取消、停服恢复与热重载）。
+- [x] 实现 `daemon` 单实例模型导入托管：停服前预检、与文件队列/活动导入互斥、自动 `services_stop` 释放内存、子进程组取消与暂存清理、原子发布与 `[[models]]` 写回、结束后按原状自动 `services_start` 恢复。（`daemon/src/model_import.rs`、`daemon/tests/model_import.rs`）
+- [x] 实现空闲模型删除与 `DAEMON_MODEL_RELOAD`，在 `mozart-ctl` 补齐 `model import / import-status / import-cancel / meta / avatar / remove / reload` 子命令与主机集成测试（使用桩脚本覆盖成功、失败、取消、停服恢复与热重载）。（`ctl/src/main.rs`、`ctl/tests/cli.rs`）
 
 ### 4. HTTP 适配与前端控制台（web-adapter / web）
 - [ ] 在 `web-adapter` 新增元数据、头像上传/流式下载、模型导入上传、状态查询、取消、删除与重载路由，严格隔离本机路径并复用上传临时目录回收机制，补适配器集成测试。

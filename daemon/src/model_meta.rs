@@ -184,14 +184,14 @@ pub fn detect_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-struct PreparedAvatar {
-    bytes: Vec<u8>,
-    file_name: String,
-    mime: &'static str,
-    sha256: String,
+pub(crate) struct PreparedAvatar {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) file_name: String,
+    pub(crate) mime: &'static str,
+    pub(crate) sha256: String,
 }
 
-fn read_and_validate_avatar(raw_path: &str) -> Result<PreparedAvatar, MetaError> {
+pub(crate) fn read_and_validate_avatar(raw_path: &str) -> Result<PreparedAvatar, MetaError> {
     if raw_path.trim().is_empty() {
         return Err(MetaError::InvalidInput(
             "avatar_path must not be empty".to_string(),
@@ -745,15 +745,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn now_rfc3339_utc() -> String {
-    let secs = SystemTime::now()
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_rfc3339_utc(secs)
+        .unwrap_or(0)
 }
 
-fn format_rfc3339_utc(unix_secs: u64) -> String {
+fn now_rfc3339_utc() -> String {
+    format_rfc3339_utc(now_unix_secs())
+}
+
+pub(crate) fn now_yyyymmdd_utc() -> String {
+    let (year, month, day, _, _, _) = civil_from_unix_secs(now_unix_secs());
+    format!("{year:04}{month:02}{day:02}")
+}
+
+fn civil_from_unix_secs(unix_secs: u64) -> (i64, u64, u64, u64, u64, u64) {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let hour = secs_of_day / 3600;
@@ -771,6 +779,11 @@ fn format_rfc3339_utc(unix_secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
+    (year, m, d, hour, minute, second)
+}
+
+fn format_rfc3339_utc(unix_secs: u64) -> String {
+    let (year, m, d, hour, minute, second) = civil_from_unix_secs(unix_secs);
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 

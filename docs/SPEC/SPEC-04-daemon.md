@@ -27,8 +27,8 @@
 - v1 的 daemon 不含 HTTP/SSE；对外接口推迟到语言与前端模块。
 - 控制面形式：daemon 单一权威 + Unix 控制 socket + CLI 瘦客户端（`mozart-ctl`）。CLI 只把命令翻译成控制消息，决策全在 daemon；程序集成直连 socket 用同一协议。网页接口作为独立 HTTP 适配器客户端接入，daemon 自身不起 HTTP；后续硬件控制复用同一协议与权威。
 - 以 CLI 为统一启动入口，拉起 daemon 与各服务，便于 pipeline 封装。
-- CLI 设计范式（参考 clig.dev 与 git plumbing/porcelain）：名词-动词语法 `mozart-ctl <对象> <动作>`，加整机聚合动词（up/down/status）。CLI 零决策，只解析、组消息、发 socket、格式化回复。（`ctl/src/main.rs:36-197@070c2c1`）
-- 输出契约：stdout 放数据、stderr 放日志与错误；`--json` 的 schema 是稳定机器契约，人读输出可变；退出码分类（成功 / 连接失败 / 参数错 / 拒绝 / 超时）。（`ctl/src/main.rs:18-21@e059177`，退出码 0/1/2/3/4/5）
+- CLI 设计范式（参考 clig.dev 与 git plumbing/porcelain）：名词-动词语法 `mozart-ctl <对象> <动作>`，加整机聚合动词（up/down/status）。CLI 零决策，只解析、组消息、发 socket、格式化回复。（`ctl/src/main.rs`）
+- 输出契约：stdout 放数据、stderr 放日志与错误；`--json` 的 schema 是稳定机器契约，人读输出可变；退出码分类（成功 / 连接失败 / 参数错 / 拒绝 / 超时）。（`ctl/src/main.rs`，退出码 0/1/2/3/4/5）
 - 标志用全名，常用才给短名；非终端不出颜色与动画（认 `NO_COLOR`）；改状态要告知，危险操作确认或 `--force`，命令幂等。
 - 启动方式：CLI 直接 spawn 控制 daemon；daemon 拉起并监管 pre、rvc 等服务进程。不依赖 systemd，systemd 部署留到流水线阶段再议。daemon spawn 子进程时传 `--socket`（控制面）与 `--config`（同一 TOML），子进程各读自己的配置段。（`daemon/src/supervisor.rs`）
 - `--config` 传的是 daemon 自己解析出的 TOML 路径；内置默认启动（无配置文件）时不传，子进程按同一解析顺序得到同一默认值。（`daemon/src/supervisor.rs:260-269@27627ff`）
@@ -44,7 +44,7 @@
 - `SetParams` 失败时返回错误，保留旧生效配置，TOML 保留新基线。传输失败且执行结果不确定时，在 `degraded` 记录未确认原因。下一次写 RVC 参数携带新的完整快照，即使写回旧值也重新下发。应答成功或确认旧流结束后清除未确认原因。实时路由下无法联系 rvc 时，手动开关同样返回错误，不确认生效；rvc 恢复后可用同键重试。其他键写入或载入预设不会应用待生效的手动开关。非开关参数沿用降级行为：rvc 不可达时只更新生效配置并记录 `rvc session params: rvc status unavailable; config updated, stream not verified`。结构旋钮的新 `StartStream` 丢失应答且未确认恢复旧参时，标记重建未确认。下一次写 RVC 参数执行停流和起流对账，不能用 `SetParams` 修复流缓冲结构。明确拒绝后的恢复若遇 Busy，也记录原因。
 - 直出或空闲只更新配置。文件任务在 GPU 交接、加载模型及载入预设之后取参数快照；已启动的任务不中断，改动留给下一任务。`status.rvc_params` 报告预设五键的生效配置，`status.rvc_manual_params` 单独报告开关。两者都不是在跑流的应答。`status.rvc.manual_params` 由推理进程报告活动流最后接受的值；应答丢失或文件流沿用启动快照时，它可与 daemon 配置不同。
 - 模型预设（SPEC-11）：`preset save/use/list` 命令（0x011D–0x011F）与载入编排见 [SPEC-11](SPEC-11-preset.md)。daemon 记录当前 `[rvc]` 参数来自哪个模型预设；模型切换时先读并校验该模型 `presets/default.toml`，`LoadModel` 成功后写基线（实时路由与文件链同序），复用 `config set rvc.<会话参数>` 的基线写回与 Stop/Start 判据；文件链参数快照后移到交接后。预设目录无法解析时降级用 live 参数并记录原因。`model use` 是唯一写 `[rvc].model_id` 基线的路径（见下条）。
-- 换模型命令 `model use <id>`（`DAEMON_MODEL_USE` 0x0120）：体 `{"model_id"}`，data `{"model_id","previous_model_id"}`。`model_id` 为空回 InvalidArgument；文件任务占 GPU 时回 Busy「cannot switch realtime model while file job owns GPU」。`config set rvc.model_id` 仍拒绝，只有本命令改它。CLI 用长超时 `config_set_timeout_ms`：预算 7 次串行 RPC、下限 15 s，覆盖失败恢复路径。（`core/include/mozart/ctl.h:72@f8a46ff`、`core/src/ctl/schema.rs:787-792@72f2655`、`daemon/src/server.rs`、`daemon/src/services.rs`、`ctl/src/main.rs:24-28,645-664,1103-1109@d8ef383`）
+- 换模型命令 `model use <id>`（`DAEMON_MODEL_USE` 0x0120）：体 `{"model_id"}`，data `{"model_id","previous_model_id"}`。`model_id` 为空回 InvalidArgument；文件任务占 GPU 时回 Busy「cannot switch realtime model while file job owns GPU」。`config set rvc.model_id` 仍拒绝，只有本命令改它。CLI 用长超时 `config_set_timeout_ms`：预算 7 次串行 RPC、下限 15 s，覆盖失败恢复路径。（`core/include/mozart/ctl.h:72@f8a46ff`、`core/src/ctl/schema.rs:787-792@72f2655`、`daemon/src/server.rs`、`daemon/src/services.rs`、`ctl/src/main.rs`）
 - `model use` 编排为断流切换，全程持 transition 锁：resolve 读校验目标预设 → `StopStream` → `LoadModel` → 预设提交 → `StartStream`。选断流是为避免 8 GB 设备双引擎驻留 OOM，并支持跨采样率重建 `StreamingRvc`。读校验在停流前，损坏预设不打断在跑的流。提交在同一把 toml 锁内先写 `[rvc].model_id` 基线再写五键基线，然后重建生效配置、编排、记录 applied，并返回 `SwitchUndo` 回退快照。提交时流已停，编排只更新配置，成功路径复用 `LoadModel` 的 handle 只起一次流。两步契约见 [SPEC-11](SPEC-11-preset.md)，推理侧见 SPEC-03。（`daemon/src/services.rs`、`daemon/src/preset.rs:139-195@d8ef383`）
 - `model use` 失败一律用旧模型 + 旧参数恢复流，不套用目标预设参数。起流失败先按 `SwitchUndo` 整体回退 TOML 基线、生效配置与 applied，再恢复旧流。恢复失败记持久降级原因，前缀 `rvc model use`；恢复遇 Busy 记「restore busy, running params unknown」。唯一残留窗口是回退时 TOML 写回本身失败，记降级 `preset: model switch baseline restore: …; TOML baseline may still name the target model`。（`daemon/src/services.rs`、`daemon/src/preset.rs:348-359@d8ef383`）
 - 重启提示契约：`config set` 重启生效键的响应带稳定字段 `restart_required` 与 `affected`（受影响服务）；daemon 判定，CLI 与以后 HTTP 适配器读同一字段提示，不各自实现。写了重启键后 TOML 与运行值分歧，`status` 显示该服务待重启。（已实现：`ctl/src/main.rs` config_set 与 print_status；待重启集合见下条）
@@ -126,7 +126,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - 文件驱逐仅删除队列已知任务的受管产物，保留其他文件与符号链接，报告访问错误。
 
 - [ ] （文档）职责行 `HTTP/SSE` 为残留措辞，v1 daemon 不起 HTTP，待删。
-- 实时换模型命令与编排：`model use <id>`（0x0120）落地 [docs/config.md](../config.md)「运行时换模型走控制命令」的设计意图。编排定为断流切换（StopStream→LoadModel→预设提交→StartStream），失败用旧模型旧参数恢复并回报原因；`[rvc].model_id` 由本命令写回基线，`config set` 继续拒绝。命令契约、次序与回退见本文件「已确认」三条。推理侧状态语义见 SPEC-03。板端切换延迟、接缝与帧守恒未验证，见 SPEC-03 板端条目。（`ctl/src/main.rs:278,645-664@5dc2cbf`、`daemon/src/server.rs`）
+- 实时换模型命令与编排：`model use <id>`（0x0120）落地 [docs/config.md](../config.md)「运行时换模型走控制命令」的设计意图。编排定为断流切换（StopStream→LoadModel→预设提交→StartStream），失败用旧模型旧参数恢复并回报原因；`[rvc].model_id` 由本命令写回基线，`config set` 继续拒绝。命令契约、次序与回退见本文件「已确认」三条。推理侧状态语义见 SPEC-03。板端切换延迟、接缝与帧守恒未验证，见 SPEC-03 板端条目。（`ctl/src/main.rs`、`daemon/src/server.rs`）
 - 实时原生多采样率（控制面）：不做播放采样率协商，播放固定 48 kHz、边界重采样归 pre（SPEC-02）；跨采样率换模型走 `model use` 断流切换，几何随 `StartStream` 重建。主条见 SPEC-03，板端断流代价与多采样率验收见 SPEC-03 板端条目。
 - 音频设备实时热切换命令 `device use <capture|playback> <设备名>`（`DAEMON_DEVICE_USE` `0x0121`）：体 `{"kind","device"}`，data `{"kind","device","previous_device"}`。入口按设备清单校验存在性与方向匹配，再经 `PRE_SET_DEVICE`（`0x0208`）下发 pre 实时生效；不写回 `mozart.toml`、不进 `state.json`，`config set pre.capture_device/playback_device` 维持 S 类。daemon 内存保留当前临时生效设备，pre 意外崩溃自愈重启时通过 `--effective-capture-device` / `--effective-playback-device` 沿用；显式 `restart pre` 或 `down`/`up` 清空临时覆盖、恢复 `mozart.toml` 基线。（`daemon/src/server.rs`、`daemon/src/supervisor.rs`、`daemon/src/runtime.rs`、`ctl/src/main.rs`、`daemon/tests/device_use.rs`）
 - 文件租约归还：文件结果与数据面归还分开；确认停流、释放输出 socket、确认 pre 恢复，才释放文件租约。未知结果由 daemon 对账，可查询且阻止新任务与实时起流。 `arbiter.file_return_pending` 与降级原因区分文件终态和资源状态；停流前、停流后丢应答及 pre 归还失败均有本机故障注入回归。
@@ -137,7 +137,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - [ ] 设备清单过滤的板端验收：部署后 `mozart-ctl device list` 应只剩 `default`、Loopback、USB 与已接通的 APE 通道（当前 ADMAIF1/2），`--all` 仍含全部 APE 与 HDMI。接 HDMI 显示器时 jack 是否实时刷新未验证（阻塞：当前未接显示器；解除：接显示器后对比 `amixer -c 1 contents` 的 `HDMI/DP,pcm=<n> Jack` 与设备清单）。
 - [ ] 控制面超时表与连接队列加固：将 `DAEMON_MODEL_USE`、`DAEMON_FILE_SUBMIT` 纳入 `core::ctl::request_timeout_ms` 共用长超时预算，避免切模型与大文件入队误超时；将 `daemon.sock` 的 `listen` 队列上限由 `8` 调大至 `64`，保留 `transition` 互斥锁串行语义。
 - [ ] 优雅关停与停机超时加固：关停标志置位后 `poller` 立即提前退出、不再继续对已停子服务做轮询等待；`mozart-ctl down` 停机等待时限与 `start_timeout_ms` 解耦并给足缓冲（至少 `10–15 s`），避免满载停栈误超时。
-- [ ] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。
+- [x] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`daemon/src/model_meta.rs`、`daemon/src/model_import.rs`、`ctl/src/main.rs`、`daemon/tests/model_import.rs`）
 
 ## 待讨论
 

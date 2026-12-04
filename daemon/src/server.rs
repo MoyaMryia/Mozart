@@ -1,5 +1,6 @@
 use crate::device;
 use crate::file::{worker::FileWorker, FileCoordinator};
+use crate::model_import::{ModelImportManager, IMPORT_IN_PROGRESS_REASON};
 use crate::model_meta;
 use crate::poller::Poller;
 use crate::preset::PresetManager;
@@ -16,9 +17,10 @@ use mozart_core::config::{
 use mozart_core::ctl::schema::{
     self, Activity, ConfigGetRequest, ConfigSetRequest, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileStatusRequest, FileSubmitRequest,
-    MicMixerSetRequest, ModelAvatarFetchRequest, ModelMetaData, ModelMetaGetRequest,
-    ModelMetaInfo, ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest,
-    MuteSetRequest, RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
+    MicMixerSetRequest, ModelAvatarFetchRequest, ModelImportCancelRequest,
+    ModelImportSubmitRequest, ModelMetaData, ModelMetaGetRequest, ModelMetaInfo,
+    ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest, MuteSetRequest,
+    RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
 };
 use mozart_core::ctl::{self, Message, Seqpacket};
 use serde_json::json;
@@ -40,15 +42,16 @@ struct Ctx {
     state: Arc<Mutex<State>>,
     services: Arc<Services>,
     file: Arc<FileCoordinator>,
+    model_import: Arc<ModelImportManager>,
     presets: Arc<PresetManager>,
     config: SharedConfig,
     state_file: Arc<Mutex<StateFile>>,
     bridge_restore: Arc<Mutex<BridgeRestore>>,
     config_path: Option<PathBuf>,
     restarts: Arc<Vec<RestartHandle>>,
-    /// TOML 写回串行锁：config set / config save / model reload / model remove 的读改写不得交错。
+    /// TOML 写回串行锁：config set / config save / model reload / model remove / model import 的读改写不得交错。
     toml_lock: Arc<Mutex<()>>,
-    /// 模型 `meta/` 读写锁：读端共享、写/删盘独占，消除读/写撕裂竞态且不阻塞实时路由与 transition 锁。
+    /// 模型 `meta/` 读写锁：读端共享、写/删盘/导入发布独占，消除读/写撕裂竞态且不阻塞实时路由与 transition 锁。
     meta_lock: Arc<RwLock<()>>,
     running: Arc<AtomicBool>,
     services_active: Arc<AtomicBool>,
@@ -140,6 +143,18 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         running.clone(),
         Arc::new(FileWorker),
     )?);
+    let model_import = Arc::new(ModelImportManager::new(
+        shared.clone(),
+        config_path.clone(),
+        state.clone(),
+        services.clone(),
+        file.clone(),
+        bridge_restore.clone(),
+        toml_lock.clone(),
+        meta_lock.clone(),
+        running.clone(),
+        services_active.clone(),
+    ));
     let poller = Poller::spawn(
         shared.clone(),
         state.clone(),
@@ -156,6 +171,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         state,
         services,
         file,
+        model_import,
         presets,
         config: shared,
         state_file,
@@ -169,6 +185,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
     };
     let outcome = accept_loop(&listener, &ctx);
     ctx.running.store(false, Ordering::Release);
+    ctx.model_import.shutdown();
     for supervisor in supervisors {
         supervisor.join();
     }
@@ -283,6 +300,7 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
                 protect: rvc.protect,
                 f0_method: rvc.f0_method.clone(),
             });
+            status.model_import = Some(ctx.model_import.status());
             match serde_json::to_value(status) {
                 Ok(mut status) => {
                     status["daemon"]["poll_interval_ms"] = json!(effective.daemon.poll_interval_ms);
@@ -300,6 +318,9 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
         ctl::DAEMON_OUTPUT_MODE_SET => match parse_body::<schema::OutputModeSetRequest>(&msg.body) {
             Ok(request) => {
                 let _transition = ctx.services.transition();
+                if let Err(reply) = ensure_no_active_model_import(ctx) {
+                    return (reply, false);
+                }
                 if let Err(reply) = ensure_services_active(ctx) {
                     return (reply, false);
                 }
@@ -315,6 +336,9 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
         ctl::DAEMON_ROUTE_SET => match parse_body::<RouteSetRequest>(&msg.body) {
             Ok(request) => {
                 let _transition = ctx.services.transition();
+                if let Err(reply) = ensure_no_active_model_import(ctx) {
+                    return (reply, false);
+                }
                 if let Err(reply) = ensure_services_active(ctx) {
                     return (reply, false);
                 }
@@ -362,7 +386,12 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
         ctl::DAEMON_SPEECH_STOP => (speech_stop_reply(ctx, &msg.body), false),
         ctl::DAEMON_SPEECH_CLEAR => (speech_clear_reply(ctx, &msg.body), false),
         ctl::DAEMON_FILE_SUBMIT => match parse_body::<FileSubmitRequest>(&msg.body) {
-            Ok(request) => file_reply(ctx.file.submit(request)),
+            Ok(request) => {
+                if let Err(reply) = ensure_no_active_model_import(ctx) {
+                    return (reply, false);
+                }
+                file_reply(ctx.file.submit(request))
+            }
             Err(reply) => (reply, false),
         },
         ctl::DAEMON_FILE_PAUSE => file_reply(ctx.file.pause()),
@@ -393,6 +422,15 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
             Ok(request) => (model_meta_set_reply(ctx, &request), false),
             Err(reply) => (reply, false),
         },
+        ctl::DAEMON_MODEL_IMPORT_SUBMIT => match parse_body::<ModelImportSubmitRequest>(&msg.body) {
+            Ok(request) => match ctx.model_import.submit(request) {
+                Ok(data) => (serialize_ok_reply(data), false),
+                Err((code, reason)) => (schema::error_body(&code, &reason), false),
+            },
+            Err(reply) => (reply, false),
+        },
+        ctl::DAEMON_MODEL_IMPORT_STATUS => (model_import_status_reply(ctx, &msg.body), false),
+        ctl::DAEMON_MODEL_IMPORT_CANCEL => (model_import_cancel_reply(ctx, &msg.body), false),
         ctl::DAEMON_MODEL_AVATAR_FETCH => match parse_body::<ModelAvatarFetchRequest>(&msg.body) {
             Ok(request) => (model_avatar_fetch_reply(ctx, &request.model_id), false),
             Err(reply) => (reply, false),
@@ -456,6 +494,15 @@ fn ensure_services_active(ctx: &Ctx) -> Result<(), Vec<u8>> {
         .map_err(|(code, reason)| schema::error_body(&code, &reason))
 }
 
+/// 活跃模型导入期准入（SPEC-13）：统一返回 `Busy`；调用方须在 `ensure_services_active` 之前检查，
+/// 避免停服期间误报 `NotReady`。
+fn ensure_no_active_model_import(ctx: &Ctx) -> Result<(), Vec<u8>> {
+    if ctx.model_import.is_active() {
+        return Err(schema::error_body(ctl::CODE_BUSY, IMPORT_IN_PROGRESS_REASON));
+    }
+    Ok(())
+}
+
 fn parse_empty_body(body: &[u8], reason: &str) -> Result<(), Vec<u8>> {
     if !body.is_empty()
         && !serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
@@ -466,19 +513,30 @@ fn parse_empty_body(body: &[u8], reason: &str) -> Result<(), Vec<u8>> {
     Ok(())
 }
 
-/// 在保持 daemon 与 web 在线前提下恢复启动音频与 AI 业务子服务组（SPEC-04 方案 1）。
-fn services_start_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
-    if let Err(reply) = parse_empty_body(body, "services start body must be an empty object") {
-        return reply;
+pub(crate) enum ServicesStartOutcome {
+    Running,
+    AlreadyRunning,
+}
+
+pub(crate) enum ServicesStopOutcome {
+    Stopped,
+    NotRunning,
+}
+
+/// 业务子服务组启服原语（`services start` 与模型导入恢复共用）。调用方须已持 transition 锁。
+pub(crate) fn start_business_services_locked(
+    config: &SharedConfig,
+    state: &Mutex<State>,
+    bridge_restore: &Mutex<BridgeRestore>,
+    services_active: &AtomicBool,
+) -> ServicesStartOutcome {
+    if services_active.load(Ordering::Acquire) {
+        return ServicesStartOutcome::AlreadyRunning;
     }
-    let _transition = ctx.services.transition();
-    if ctx.services_active.load(Ordering::Acquire) {
-        return schema::ok_body(json!({"state": "already-running"}));
-    }
-    let effective = ctx.config.snapshot();
+    let effective = config.snapshot();
     {
-        let mut restore = lock_bridge_restore(&ctx.bridge_restore);
-        let mut state = lock_state(&ctx.state);
+        let mut restore = lock_bridge_restore(bridge_restore);
+        let mut state = lock_state(state);
         state.finalize_services_stopped();
         crate::mode::initialize(&mut state, &effective);
         if state.output_mode.is_some() {
@@ -489,8 +547,69 @@ fn services_start_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
         restore.clear_fence = None;
         state.set_services_active(true);
     }
-    ctx.services_active.store(true, Ordering::Release);
-    schema::ok_body(json!({"state": "running"}))
+    services_active.store(true, Ordering::Release);
+    ServicesStartOutcome::Running
+}
+
+/// 业务子服务组停服原语（`services stop` 与模型导入停服释放内存共用）。调用方须已持 transition 锁。
+pub(crate) fn stop_business_services_locked(
+    state: &Mutex<State>,
+    bridge_restore: &Mutex<BridgeRestore>,
+    services_active: &AtomicBool,
+) -> Result<ServicesStopOutcome, (String, String)> {
+    {
+        let mut restore = lock_bridge_restore(bridge_restore);
+        let mut guard = lock_state(state);
+        if !services_active.load(Ordering::Acquire) && guard.all_business_stopped() {
+            // 超时后进程才停完：重试路径同样收尾，不让旧快照与超时原因长留 status。
+            guard.finalize_services_stopped();
+            restore.speech_stop = None;
+            restore.clear_fence = None;
+            return Ok(ServicesStopOutcome::NotRunning);
+        }
+        if guard.gpu_owner() == Some(Activity::File) || guard.file_return_pending() {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "cannot stop business services while file job is active".to_string(),
+            ));
+        }
+    }
+    services_active.store(false, Ordering::Release);
+    lock_state(state).set_services_active(false);
+    let deadline = Instant::now() + SERVICES_STOP_TIMEOUT;
+    loop {
+        if lock_state(state).all_business_stopped() {
+            lock_state(state).finalize_services_stopped();
+            return Ok(ServicesStopOutcome::Stopped);
+        }
+        if Instant::now() >= deadline {
+            let reason = SERVICES_STOP_TIMEOUT_REASON.to_string();
+            lock_state(state).push_degraded(reason.clone());
+            return Err((ctl::CODE_INTERNAL.to_string(), reason));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// 在保持 daemon 与 web 在线前提下恢复启动音频与 AI 业务子服务组（SPEC-04 方案 1）。
+fn services_start_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    if let Err(reply) = parse_empty_body(body, "services start body must be an empty object") {
+        return reply;
+    }
+    let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
+    let label = match start_business_services_locked(
+        &ctx.config,
+        &ctx.state,
+        &ctx.bridge_restore,
+        &ctx.services_active,
+    ) {
+        ServicesStartOutcome::AlreadyRunning => "already-running",
+        ServicesStartOutcome::Running => "running",
+    };
+    schema::ok_body(json!({"state": label}))
 }
 
 /// 在保持 daemon 与 web 在线前提下停止全部音频与 AI 业务子服务组以释放资源（SPEC-04 方案 1）。
@@ -499,37 +618,10 @@ fn services_stop_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
         return reply;
     }
     let _transition = ctx.services.transition();
-    {
-        let mut restore = lock_bridge_restore(&ctx.bridge_restore);
-        let mut state = lock_state(&ctx.state);
-        if !ctx.services_active.load(Ordering::Acquire) && state.all_business_stopped() {
-            // 超时后进程才停完：重试路径同样收尾，不让旧快照与超时原因长留 status。
-            state.finalize_services_stopped();
-            restore.speech_stop = None;
-            restore.clear_fence = None;
-            return schema::ok_body(json!({"state": "not-running"}));
-        }
-        if state.gpu_owner() == Some(Activity::File) || state.file_return_pending() {
-            return schema::error_body(
-                ctl::CODE_BUSY,
-                "cannot stop business services while file job is active",
-            );
-        }
-    }
-    ctx.services_active.store(false, Ordering::Release);
-    lock_state(&ctx.state).set_services_active(false);
-    let deadline = Instant::now() + SERVICES_STOP_TIMEOUT;
-    loop {
-        if lock_state(&ctx.state).all_business_stopped() {
-            lock_state(&ctx.state).finalize_services_stopped();
-            return schema::ok_body(json!({"state": "stopped"}));
-        }
-        if Instant::now() >= deadline {
-            let reason = SERVICES_STOP_TIMEOUT_REASON.to_string();
-            lock_state(&ctx.state).push_degraded(reason.clone());
-            return schema::error_body(ctl::CODE_INTERNAL, &reason);
-        }
-        thread::sleep(Duration::from_millis(25));
+    match stop_business_services_locked(&ctx.state, &ctx.bridge_restore, &ctx.services_active) {
+        Ok(ServicesStopOutcome::NotRunning) => schema::ok_body(json!({"state": "not-running"})),
+        Ok(ServicesStopOutcome::Stopped) => schema::ok_body(json!({"state": "stopped"})),
+        Err((code, reason)) => schema::error_body(&code, &reason),
     }
 }
 
@@ -803,6 +895,9 @@ fn config_set_reply(ctx: &Ctx, request: &ConfigSetRequest) -> Vec<u8> {
 /// 一律用切换前的生效配置（旧模型 + 旧参数），不套用目标预设。
 fn model_use_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
     let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
     if let Err(reply) = ensure_services_active(ctx) {
         return reply;
     }
@@ -907,6 +1002,30 @@ fn model_avatar_fetch_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
     }
 }
 
+/// `DAEMON_MODEL_IMPORT_STATUS`（`0x0129`）：查询导入可用性与当前/最近任务快照。
+fn model_import_status_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    if let Err(reply) = parse_empty_body(body, "model import status body must be an empty object") {
+        return reply;
+    }
+    serialize_ok_reply(ctx.model_import.status())
+}
+
+/// `DAEMON_MODEL_IMPORT_CANCEL`（`0x012A`）：取消活跃的模型导入任务。
+fn model_import_cancel_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    let request = if body.is_empty() {
+        ModelImportCancelRequest::default()
+    } else {
+        match parse_body::<ModelImportCancelRequest>(body) {
+            Ok(req) => req,
+            Err(reply) => return reply,
+        }
+    };
+    match ctx.model_import.cancel(request) {
+        Ok(data) => serialize_ok_reply(data),
+        Err((code, reason)) => schema::error_body(&code, &reason),
+    }
+}
+
 /// `DAEMON_MODEL_RELOAD`（`0x012C`）：重读 TOML 中的 `[[models]]` 更新共享配置并热刷 `rvc`。
 /// 锁序：transition → toml_lock。
 fn model_reload_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
@@ -914,6 +1033,9 @@ fn model_reload_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
         return reply;
     }
     let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
     let _toml = ctx
         .toml_lock
         .lock()
@@ -943,6 +1065,9 @@ fn model_remove_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
         return schema::error_body(ctl::CODE_INVALID_ARGUMENT, "model_id must not be empty");
     }
     let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
     let old = ctx.config.snapshot();
     let Some(registered_path) = old.model_path(model_id, "rvc").map(Path::to_path_buf) else {
         return schema::error_body(

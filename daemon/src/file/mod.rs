@@ -209,7 +209,7 @@ impl FileCoordinator {
     pub fn tick(self: &Arc<Self>) {
         self.reap_job_thread();
         let _transition = self.services.transition();
-        if !self.running.load(Ordering::Acquire) {
+        if !self.running.load(Ordering::Acquire) || lock_state(&self.state).model_import_active() {
             return;
         }
         let settled = self.retry_settlement();
@@ -390,6 +390,25 @@ impl FileCoordinator {
     /// 检查队列中是否存在引用该模型的未完成任务（queued/processing/cancelling）。
     pub fn has_unfinished_for_model(&self, model_id: &str) -> bool {
         lock_queue(&self.queue).has_unfinished_for_model(model_id)
+    }
+
+    /// 检查是否有文件任务正在执行或待收尾（供模型导入在 transition 锁内互斥复核）。
+    pub fn has_active_job(&self) -> bool {
+        let thread_active = self
+            .job_thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|(_, handle)| !handle.is_finished());
+        if thread_active {
+            return true;
+        }
+        let settling = self
+            .pending_settlement
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        settling || lock_queue(&self.queue).has_active_job()
     }
 
     /// 取结果（v1 同机）：daemon 不复制文件，回受管结果的绝对路径与缺省名

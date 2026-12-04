@@ -68,7 +68,7 @@ Python 脚本，居 `tools/model/`，直接调用。导出依赖 PyTorch，不�
 - 加载注册表优先，入口不硬拼 `models_dir/<id>`（`rvc/control/stream_session.cpp`，提交 09e396c）。
 - LoadModel 三态枚举：NotFound / Failed / Ok（`rvc/control/stream_session.h`）。
 - model not found 只在推理层运行时报错：NotFound → InvalidArgument（`rvc/control/stream_session.cpp`），不做复杂回退。
-- model list 可选自动过滤资产缺失的模型（滤空）：CLI `model list --available` 只列 exists=true，缺省列全部；CLI 侧过滤，不改 ListModels 协议（`ctl/src/main.rs:584-613@5dc2cbf`）。运行时请求缺失模型再报错。
+- model list 可选自动过滤资产缺失的模型（滤空）：CLI `model list --available` 只列 exists=true，缺省列全部；CLI 侧过滤，不改 ListModels 协议（`ctl/src/main.rs`）。运行时请求缺失模型再报错。
 - [ ] 资产根与编译产出路径：资产根由 runtime 配置 `models_dir` 给定，编译输出走脚本参数。
 
 ## 待决策

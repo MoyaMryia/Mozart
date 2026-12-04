@@ -271,6 +271,12 @@ impl FileQueue {
             .any(|job| is_unfinished(job.state) && job.model_id == model_id)
     }
 
+    pub fn has_active_job(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| matches!(job.state, FileJobState::Processing | FileJobState::Cancelling))
+    }
+
     /// 仅 queued → processing。与取消并发（任务已离开 queued）时让位，
     /// 返回 false；调用方不得再 claim GPU。
     pub fn mark_processing(&mut self, job_id: &str) -> Result<bool, QueueError> {
