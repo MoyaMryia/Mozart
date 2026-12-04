@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-02。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
 
 ## 边界
 
@@ -107,6 +107,7 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 - `LoadModel(model_id)` 在注册表中按 id + type=rvc 查找 path，不再拼 `models_dir/model_id`；注册表为空时回退 `models_dir/model_id`。入口不预检目录，路径解析与报错归 ModelManager。（`rvc/control/stream_session.cpp:465-484@0d67491`、`rvc/src/rvc/model_loader.cpp:262-292@5c302cf`）
 - `ListModels` 返回注册表中 type=rvc 的全部条目；注册表为空时回退扫描 `models_dir` 子目录。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
 - 注册表为空时保持旧行为，向后兼容。
+- [ ] 注册表热重载（`RVC_RELOAD_REGISTRY` `0x0309`）：接收 daemon 下发的最新 `type = "rvc"` 模型列表，在控制锁内原子替换 `ModelManager::registry_` 并清理已移除的空闲缓存条目，不中断活动流、不重载共享特征引擎；元数据不进入推理进程，详见 [SPEC-13](SPEC-13-model-management.md)。
 - 特征引擎路径（hubert_path / rmvpe_path / realtime_hubert_path / realtime_rmvpe_path）可选；缺省时从 `models_dir` 按约定文件名自动发现（`hubert_base_dynamic.onnx`、`rmvpe_dynamic.onnx`、`hubert-realtime.onnx`、`rmvpe-realtime.onnx`），找到即用，找不到报错。显式配置优先。见 `rvc/config/rvc_config.cpp` 的 `load_rvc_config`。
 
 ## 实时几何与资产参数

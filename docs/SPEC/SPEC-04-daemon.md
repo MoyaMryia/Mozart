@@ -1,6 +1,6 @@
 # daemon：入口与控制面
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-02。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
 
 ## 职责
 
@@ -137,6 +137,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - [ ] 设备清单过滤的板端验收：部署后 `mozart-ctl device list` 应只剩 `default`、Loopback、USB 与已接通的 APE 通道（当前 ADMAIF1/2），`--all` 仍含全部 APE 与 HDMI。接 HDMI 显示器时 jack 是否实时刷新未验证（阻塞：当前未接显示器；解除：接显示器后对比 `amixer -c 1 contents` 的 `HDMI/DP,pcm=<n> Jack` 与设备清单）。
 - [ ] 控制面超时表与连接队列加固：将 `DAEMON_MODEL_USE`、`DAEMON_FILE_SUBMIT` 纳入 `core::ctl::request_timeout_ms` 共用长超时预算，避免切模型与大文件入队误超时；将 `daemon.sock` 的 `listen` 队列上限由 `8` 调大至 `64`，保留 `transition` 互斥锁串行语义。
 - [ ] 优雅关停与停机超时加固：关停标志置位后 `poller` 立即提前退出、不再继续对已停子服务做轮询等待；`mozart-ctl down` 停机等待时限与 `start_timeout_ms` 解耦并给足缓冲（至少 `10–15 s`），避免满载停栈误超时。
+- [ ] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。
 
 ## 待讨论
 

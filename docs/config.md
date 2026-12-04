@@ -330,10 +330,29 @@ context_window = 2
 文件字节限额只引用 daemon 的生效 `file.max_upload_bytes`，不在 web 段另设限额。
 上传、SSE 与访问边界见 [SPEC-06](SPEC/SPEC-06-web.md)。
 
+### [model_import]（可选）
+
+配置模型资产本地导入（`.pth` / `.zip` 转为完整 Mozart 模型）所需的离线构建工具链与资源上限；详契约见 [SPEC-13](SPEC/SPEC-13-model-management.md)。未配置且约定路径不可用时，不影响主系统启动，仅关闭导入能力。
+
+| 键 | 类型 | 默认 | 范围 | 类别 |
+| --- | --- | --- | --- | --- |
+| enabled | bool | true（段存在时） | — | S |
+| python_bin | path | ~/mozart-toolkit/rvc-env/bin/python | 可执行文件 | S |
+| tools_dir | path | ~/Mozart/tools/model | 含 `import_model.py` 的目录 | S |
+| rvc_source | path | ~/mozart-assets/RVC | RVC 源码目录 | S |
+| trtexec | path | 空（探测 PATH / 标准路径） | 可执行文件 | S |
+| staging_dir | path | 空（默认 `<models_dir>/.import-staging`） | 与成品目录同文件系统以保证原子发布 | S |
+| max_upload_bytes | int | 536870912（512 MiB） | >0 | R |
+| max_extract_bytes | int | 1073741824（1 GiB） | >0 | R |
+| min_free_disk_bytes | int | 2147483648（2 GiB） | >0 | R |
+| timeout_ms | int | 1800000（30 分钟） | >0 | R |
+
+前端控制台不暴露此段底层工具链路径，只依据可用性状态展示简明提示；CLI 可直接调用同一导入能力。
+
 ## 特殊机制说明
 
 - **RVC 参数**：`config set` 与 `preset use` 写 TOML 持久基线。`manual_params` 经 `SetParams`（`0x0308`）在下一推理块边界无中断生效；已启动的文件任务保留原快照。其他参数的生效时机、失败恢复与状态语义见 [SPEC-04](SPEC/SPEC-04-daemon.md)。
-- **模型预设**（SPEC-11）：每个 RVC 模型目录 `presets/default.toml` 保存五个会话参数。模型切换时 daemon 载入该文件到 `[rvc]` 并应用；`preset save` 把当前 live 五参数写回当前模型，`preset use` 重新载入，`preset list` 显示预设值、live 值与 dirty。`presets/` 是资产树唯一可写目录；daemon 是唯一写者，原子写。命令细节见 [SPEC-11](SPEC/SPEC-11-preset.md)。
+- **模型预设与展示元数据**（SPEC-11、SPEC-13）：每个 RVC 模型目录 `presets/default.toml` 保存五个会话参数，`meta/` 保存展示名称、标签、备注与头像。模型切换时 daemon 载入预设到 `[rvc]` 并应用；`presets/` 与 `meta/` 是资产树受管可写目录，daemon 是唯一写者，原子写。命令细节见 [SPEC-11](SPEC/SPEC-11-preset.md) 与 [SPEC-13](SPEC/SPEC-13-model-management.md)。
 - **pre DSP 与降噪后端**：`pre.dsp.{denoise,gate,agc,limiter}` 经 `SetDsp`（`0x0207`）运行时生效；`pre.dsp.backend` 与复合键 `pre.dsp.denoise_mode` 经 `PRE_SET_DENOISE`（`0x020D`）运行时切换。启用/切换 48 kHz WOLA 时重置流式状态，切向 16 kHz IPC 后端时开启新 priming 会话，关闭降噪时退回能量型 VAD。（见 [SPEC-02](SPEC/SPEC-02-pre.md)）
 - **pre AEC 开关**经 `SetAec`（0x020A，体 `{"enabled": bool}`）运行时生效；重置条件与可观测指标见 [SPEC-02](SPEC/SPEC-02-pre.md)。
 - **逻辑上限 vs 预分配环**：`[file].queue_capacity` 是入队时查的逻辑上限（未预分配）→ R；`[pre].capture_queue_frames` 与 asr/tts/bridge 的 `*_capacity` 是预分配环/队列 → S。
