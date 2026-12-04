@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { client } from './api';
 import { useConsole } from './useConsole';
 import { requestSelect } from './inputs';
@@ -40,6 +40,7 @@ const ERROR_GROUPS = {
   devices: ['mute', 'devices', 'deviceList', 'captureBaseline', 'playbackBaseline'],
   voiceSwitch: ['model', 'models', 'modelManage'],
   voiceImport: ['modelImport', 'modelManage'],
+  activeCard: ['model', 'models', 'modelManage', 'modelImport'],
 } as const;
 
 const ui = useConsole();
@@ -88,7 +89,7 @@ const filesError = computed(() => joinErrors(ERROR_GROUPS.files));
 const devicesError = computed(() => joinErrors(ERROR_GROUPS.devices));
 const voiceSwitchError = computed(() => joinErrors(ERROR_GROUPS.voiceSwitch));
 const voiceImportError = computed(() => joinErrors(ERROR_GROUPS.voiceImport));
-const activeCardError = computed(() => joinErrors(['model', 'models', 'modelManage', 'modelImport']));
+const activeCardError = computed(() => joinErrors(ERROR_GROUPS.activeCard));
 const subtitleProblem = computed(() => [subtitleError.value, subtitleStorageError.value].filter(Boolean).join('；'));
 // 与默认预设的差异同时看服务端标记和当前生效参数，页面外的改动也能及时反映。
 const presetDirty = computed(() => !!preset.value && presetFresh.value &&
@@ -122,8 +123,12 @@ function dismissToast(id: string) {
 function dismissErrorGroup(group: keyof typeof ERROR_GROUPS) {
   for (const key of ERROR_GROUPS[group]) ui.dismissError(key);
 }
-function dismissActiveCardErrors() {
-  for (const key of ['model', 'models', 'modelManage', 'modelImport'] as const) ui.dismissError(key);
+
+function skipToContent(event: MouseEvent) {
+  event.preventDefault();
+  const main = document.getElementById('content');
+  main?.focus();
+  main?.scrollIntoView?.({ block: 'start' });
 }
 
 function openModels(tab: ModelWorkspaceTab) {
@@ -152,6 +157,7 @@ function closeModels() {
 
 function syncFromHash() {
   if (typeof window === 'undefined') return;
+  if (window.location.hash === '#content') return;
   const tab = parseModelsHash(window.location.hash);
   if (tab) {
     modelTab.value = tab;
@@ -209,10 +215,9 @@ function connectSectionObserver() {
     if (el) sectionObserver.observe(el);
   }
 }
-watch(view, async () => {
-  await nextTick();
+watch(view, () => {
   connectSectionObserver();
-});
+}, { flush: 'post' });
 onMounted(() => {
   try {
     const saved = localStorage.getItem('mozart-theme');
@@ -241,19 +246,23 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <a href="#content" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 skip-link focus:px-4 focus:py-2 focus:z-50 rounded-sm text-xs font-mono shadow-md">跳到控制台</a>
+  <a href="#content" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 skip-link focus:px-4 focus:py-2 focus:z-50 rounded-sm text-xs font-mono shadow-md" @click="skipToContent">跳到控制台</a>
 
   <div class="app-frame md:flex-1 md:min-h-0">
   <!-- 顶部状态导航条：移动端 3 行清晰分组，桌面端单行居中。 -->
   <header class="app-header grid grid-cols-[1fr_auto_auto] md:flex md:flex-nowrap items-center md:justify-center gap-x-2 gap-y-3.5 md:gap-3 px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-3.5 md:px-8 md:py-3.5 bg-app shrink-0">
     <div class="flex items-center gap-2.5 md:gap-2 min-w-0 pl-2.5 md:pl-0 md:order-1">
-      <h1
-        class="text-2xl md:text-lg font-extrabold tracking-tight text-ink shrink-0"
-        :class="{ 'cursor-pointer': view === 'models' }"
-        :title="view === 'models' ? '返回控制台' : undefined"
-        translate="no"
-        @click="view === 'models' && closeModels()"
-      >MOZART</h1>
+      <h1 class="text-2xl md:text-lg font-extrabold tracking-tight text-ink shrink-0" translate="no">
+        <button
+          v-if="view === 'models'"
+          type="button"
+          class="bg-transparent border-0 p-0 text-inherit font-inherit tracking-inherit cursor-pointer rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color:var(--ink)] focus-visible:outline-offset-2"
+          aria-label="MOZART，返回控制台"
+          title="返回控制台"
+          @click="closeModels"
+        >MOZART</button>
+        <template v-else>MOZART</template>
+      </h1>
       <div class="flex items-center gap-1.5 min-w-0" :title="activity.stateText" :aria-label="activity.stateText" role="img">
         <span class="relative inline-flex items-center justify-center shrink-0">
           <svg v-if="activity.running || activity.starting" :class="['system-state-icon', activity.stateTone, { 'state-pulse': activity.starting }]" aria-hidden="true" fill="currentColor" viewBox="0 0 48 48"><path d="M24 2a22 22 0 1 0 0 44 22 22 0 0 0 0-44Z"/><path fill="#fff" d="m20 15 14 9-14 9V15Z"/></svg>
@@ -287,7 +296,7 @@ onUnmounted(() => {
   </header>
 
   <!-- 独立模型整页视图：保留顶栏，隐藏主页字幕/文件/右侧栏与底部导航 -->
-  <main v-if="view === 'models'" id="content" class="flex-1 min-h-0 flex flex-col px-4 pt-1.5 pb-6 md:px-5 md:py-4 bg-app overflow-visible md:overflow-y-auto">
+  <main v-if="view === 'models'" id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col px-4 pt-1.5 pb-6 md:px-5 md:py-4 bg-app overflow-visible md:overflow-y-auto outline-none">
     <ModelsWorkspace
       :active-tab="modelTab"
       :models="models"
@@ -309,6 +318,9 @@ onUnmounted(() => {
       :ack-ready="ui.canAcknowledge('modelOps')"
       :import-unknowns="unknowns.modelImport"
       :ack-import-ready="ui.canAcknowledge('modelImport')"
+      :system-unknowns="unknowns.system"
+      :ack-system-ready="ui.canAcknowledge('system')"
+      :busy-system="busy.system || busy.model || busy.lifecycle"
       @update:active-tab="setModelTab"
       @back="closeModels"
       @use-model="id => ui.perform('model', () => client.useModel(id), { context: '切换模型' })"
@@ -321,6 +333,7 @@ onUnmounted(() => {
       @reload-models="() => void ui.reloadModels()"
       @acknowledge="ui.acknowledge('modelOps')"
       @acknowledge-import="ui.acknowledge('modelImport')"
+      @acknowledge-system="ui.acknowledge('system')"
       @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
       @dismiss-meta-error="ui.dismissError('modelMeta')"
       @dismiss-import-error="dismissErrorGroup('voiceImport')"
@@ -329,7 +342,7 @@ onUnmounted(() => {
   </main>
 
   <!-- 主页控制台：移动端按实时操作优先级单列排布；桌面端左会话文件 / 右控制设备 -->
-  <main v-else id="content" class="flex-1 min-h-0 flex flex-col gap-5 px-4 pt-1.5 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-0 md:gap-0 md:grid md:grid-cols-[1fr_340px] bg-app overflow-visible md:overflow-hidden">
+  <main v-else id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col gap-5 px-4 pt-1.5 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-0 md:gap-0 md:grid md:grid-cols-[1fr_340px] bg-app overflow-visible md:overflow-hidden outline-none">
 
     <div class="workspace contents md:flex md:flex-col md:flex-1 md:min-h-0 md:gap-3 md:px-5 md:py-4 md:w-full md:overflow-y-auto md:h-full">
       <ActiveModelCard
@@ -350,7 +363,7 @@ onUnmounted(() => {
         @open-models="openModels"
         @acknowledge="ui.acknowledge('modelOps')"
         @acknowledge-import="ui.acknowledge('modelImport')"
-        @dismiss-error="dismissActiveCardErrors"
+        @dismiss-error="dismissErrorGroup('activeCard')"
       />
       <SubtitlesPanel class="order-2 md:order-none" :records="records" :state="subtitleState" />
       <div id="sec-files" class="order-5 md:order-none scroll-mt-4">

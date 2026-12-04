@@ -3,8 +3,8 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload, ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  MODEL_IMPORT_STAGE_LABELS,
   VOICE_HINT_LABELS,
+  activeImportStageLabel,
   findCurrentModel,
   formatSampleRate,
   matchesModelQuery,
@@ -42,6 +42,9 @@ const props = defineProps<{
   ackReady: boolean;
   importUnknowns: string[];
   ackImportReady: boolean;
+  systemUnknowns: string[];
+  ackSystemReady: boolean;
+  busySystem: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -57,6 +60,7 @@ const emit = defineEmits<{
   reloadModels: [];
   acknowledge: [];
   acknowledgeImport: [];
+  acknowledgeSystem: [];
   dismissSwitchError: [];
   dismissMetaError: [];
   dismissImportError: [];
@@ -87,11 +91,7 @@ const editingModel = computed(() => editingModelId.value ? (props.models.find(it
 const opsBlocked = computed(() => !!props.unknowns.length);
 const importBlocked = computed(() => !!props.importUnknowns.length);
 const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
-const activeImportStageText = computed(() => {
-  const stage = props.modelImport?.stage;
-  if (stage && stage in MODEL_IMPORT_STAGE_LABELS) return MODEL_IMPORT_STAGE_LABELS[stage];
-  return '正在处理模型导入';
-});
+const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
 
 function setTab(tab: ModelWorkspaceTab) {
   emit('update:activeTab', tab);
@@ -223,6 +223,12 @@ onUnmounted(() => {
       <button type="button" class="btn btn-outline btn-sm shrink-0" @click="setTab('import')">查看进度</button>
     </div>
 
+    <PendingResult
+      :messages="systemUnknowns"
+      :enabled="ackSystemReady"
+      :busy="busySystem"
+      @acknowledge="emit('acknowledgeSystem')"
+    />
     <PendingResult
       :messages="unknowns"
       :enabled="ackReady"

@@ -1816,8 +1816,8 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
     expect(root.querySelector('aside.right-sidebar')).toBeNull();
 
-    // 点击顶栏 MOZART 标题亦可快捷返回控制台。
-    root.querySelector<HTMLElement>('header.app-header h1')!.click(); await nextTick();
+    // 点击顶栏 MOZART 语义化按钮亦可快捷返回控制台。
+    iconButton(root, 'MOZART，返回控制台').click(); await nextTick();
     expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
 
     // 3. 点击「定制训练」→ 直达 training 分页。
@@ -1855,5 +1855,80 @@ describe('模型管理、导入与定制训练演示', () => {
     window.dispatchEvent(new HashChangeEvent('hashchange')); await nextTick();
     expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
     expect(section(root, '变声音色').textContent).toContain('切换 / 管理');
+  });
+
+  it('独立模型页切模遇 resultUnknown 时原地展示系统未知结果提示条，刷新后可原地核对解锁', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let failModelUse = true;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/model' && init?.method === 'PUT' && failModelUse) {
+        failModelUse = false;
+        return Promise.reject(new TypeError('network lost on model switch'));
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const page = section(root, '变声音色与模型管理');
+
+    iconButton(page, '切换模型 model-b').click(); await flush();
+    expect(page.textContent).toContain('执行结果未知');
+    expect(iconButton(page, '切换模型 model-b').disabled).toBe(true);
+    expect(button(page, '已核对状态').disabled).toBe(true);
+
+    iconButton(root, '刷新').click(); await flush();
+    expect(button(page, '已核对状态').disabled).toBe(false);
+    button(page, '已核对状态').click();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(page.textContent).not.toContain('执行结果未知');
+    expect(iconButton(page, '切换模型 model-b').disabled).toBe(false);
+  });
+
+  it('离线或状态未就绪时主页当前模型卡片不渲染陈旧角色详情与头像', async () => {
+    const sha = 'a'.repeat(64);
+    mockBackend(false, [
+      modelFixture({
+        id: 'model-a',
+        loaded: true,
+        meta: { display_name: '星野示例', tags: ['动漫', '清亮'], note: '在线备注内容', voice_hint: 'female', source: '测试', avatar_version: sha },
+      }),
+    ]);
+    const root = mount(); await flush();
+    const card = section(root, '变声音色');
+    expect(card.textContent).toContain('星野示例');
+    expect(card.textContent).toContain('在线备注内容');
+    expect(card.querySelector('img')).not.toBeNull();
+
+    // 状态流中断使 ready 变为 false：卡片切换为状态未知占位，不残留旧模型详情。
+    const source = sources.find(item => item.url.endsWith('/events/status'))!;
+    source.onerror?.(new Event('error')); await nextTick();
+    expect(card.textContent).toContain('状态未知');
+    expect(card.textContent).toContain('等待设备状态连接');
+    expect(card.textContent).not.toContain('星野示例');
+    expect(card.textContent).not.toContain('在线备注内容');
+    expect(card.textContent).not.toContain('清亮');
+    expect(card.querySelector('img')).toBeNull();
+  });
+
+  it('独立模型页触发跳过链接 #content 不会意外跳回控制台主页', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    openModelsPage(root, '导入'); await nextTick();
+    expect(window.location.hash).toBe('#models/import');
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+
+    // 1. 点击键盘跳过链接：阻止默认 hash 改写，仍停留在独立模型页且保留 #models/import。
+    const skipLink = root.querySelector<HTMLAnchorElement>('a.skip-link')!;
+    skipLink.click(); await nextTick();
+    expect(window.location.hash).toBe('#models/import');
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+    expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+
+    // 2. 即便直接触发 #content 的 hashchange，也不会将用户踢回主页。
+    window.location.hash = '#content';
+    window.dispatchEvent(new HashChangeEvent('hashchange')); await nextTick();
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+    expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
   });
 });

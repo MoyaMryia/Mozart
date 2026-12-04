@@ -2,8 +2,8 @@
 import { computed } from 'vue';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  MODEL_IMPORT_STAGE_LABELS,
   VOICE_HINT_LABELS,
+  activeImportStageLabel,
   findCurrentModel,
   formatSampleRate,
   modelDisplayName,
@@ -39,17 +39,15 @@ const emit = defineEmits<{
   dismissError: [];
 }>();
 
-const currentModel = computed(() => findCurrentModel(props.models, props.activeModelId));
+const currentModel = computed(() => props.ready ? findCurrentModel(props.models, props.activeModelId) : null);
 const displayName = computed(() => {
   if (!props.ready) return '状态未知';
   if (currentModel.value) return modelDisplayName(currentModel.value);
   return props.activeModelId || '未加载角色模型';
 });
-const subId = computed(() => {
+const emptySubtext = computed(() => {
   if (!props.ready) return '等待设备状态连接';
-  if (currentModel.value) return currentModel.value.id;
-  if (props.activeModelId) return props.activeModelId;
-  return '点击右侧入口切换或导入本地模型';
+  return props.activeModelId || '点击右侧入口切换或导入本地模型';
 });
 const statusChip = computed(() => {
   if (!props.ready) return { text: '未知', cls: 'chip-muted' };
@@ -60,11 +58,7 @@ const statusChip = computed(() => {
 const allTags = computed(() => currentModel.value ? modelVisibleTags(currentModel.value) : []);
 const shownTags = computed(() => allTags.value.slice(0, MAX_COMPACT_TAGS));
 const overflowTagCount = computed(() => Math.max(0, allTags.value.length - MAX_COMPACT_TAGS));
-const activeImportStageText = computed(() => {
-  const stage = props.modelImport?.stage;
-  if (stage && stage in MODEL_IMPORT_STAGE_LABELS) return MODEL_IMPORT_STAGE_LABELS[stage];
-  return '正在处理模型导入';
-});
+const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
 </script>
 
 <template>
@@ -83,12 +77,12 @@ const activeImportStageText = computed(() => {
     <div class="flex flex-col sm:flex-row sm:items-center gap-3 min-w-0">
       <div
         class="flex items-center gap-3 min-w-0 flex-1"
-        :data-active-model-id="currentModel?.id ?? (activeModelId || undefined)"
+        :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
       >
         <ModelAvatar
-          :model-id="currentModel?.id ?? (activeModelId || 'none')"
+          :model-id="currentModel?.id ?? (ready && activeModelId ? activeModelId : 'none')"
           :display-name="currentModel ? modelDisplayName(currentModel) : (ready ? '未' : '?')"
-          :avatar-version="currentModel?.meta?.avatar_version"
+          :avatar-version="currentModel?.meta?.avatar_version ?? null"
           size="lg"
           :active="ready && Boolean(currentModel || activeModelId)"
         />
@@ -97,7 +91,7 @@ const activeImportStageText = computed(() => {
             <h3 class="text-sm md:text-base font-extrabold text-ink truncate" :title="displayName">{{ displayName }}</h3>
             <span v-if="currentModel" class="text-micro font-mono text-ink-3 truncate shrink-0" translate="no">{{ currentModel.id }}</span>
           </div>
-          <p v-if="!currentModel" class="text-xs text-ink-3 truncate mt-0.5">{{ subId }}</p>
+          <p v-if="!currentModel" class="text-xs text-ink-3 truncate mt-0.5">{{ emptySubtext }}</p>
           <template v-else>
             <div class="flex flex-wrap items-center gap-1 mt-1">
               <span v-if="currentModel.capabilities?.sample_rate" class="chip chip-muted">{{ formatSampleRate(currentModel.capabilities.sample_rate) }}</span>

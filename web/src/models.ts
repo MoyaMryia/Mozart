@@ -60,6 +60,12 @@ export const MODEL_IMPORT_STATE_LABELS: Record<ModelImportState, string> = {
   cancelled: '已取消',
 };
 
+export function activeImportStageLabel(stage?: ModelImportStage | null): string {
+  return (stage && stage in MODEL_IMPORT_STAGE_LABELS)
+    ? MODEL_IMPORT_STAGE_LABELS[stage]
+    : '正在处理模型导入';
+}
+
 export const MODEL_IMPORT_UNAVAILABLE_MESSAGE = '当前设备未启用本地模型导入功能，请检查设备配置后重试';
 
 // 拦截底层编译工具链词（含下划线复合词如 python_bin / rvc_venv / onnxruntime）与本机绝对路径，
