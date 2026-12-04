@@ -9,7 +9,7 @@ polarity, and RMS mix/limiter math from the C++ RVC backend:
   - rvc/src/rvc/sculptor.cpp:124-150
 
 Modes:
-  1. Default deterministic 17-scenario verification suite (`S1..S17`):
+  1. Default deterministic 21-scenario verification suite (`S1..S21`):
        python3 tools/simulate_rvc_calibrate.py [--json]
   2. External WAV + FAISS .index evaluation:
        python3 tools/simulate_rvc_calibrate.py --wav <file.wav> \
@@ -1093,26 +1093,28 @@ def calibrate_rvc(
     else:
         speech_dbfs = float(np.percentile(frame_e_db, 85.0)) if len(frame_e_db) > 0 else -240.0
 
-    # Exclude near-digital-zero dropout/mute frames (<= -100 dBFS, below 16-bit PCM
-    # floor) so brief digital silence cannot collapse p3 to -240 dBFS and hide noise.
-    active_e = frame_e_db[frame_e_db > -100.0]
+    # Exclude near-digital-zero dropout/mute frames (<= -120 dBFS) so brief digital
+    # silence cannot collapse p3 to -240 dBFS while preserving 16-bit (-95 dBFS) and
+    # 24-bit (-105 dBFS) quiet pauses.
+    active_e = frame_e_db[frame_e_db > -120.0]
     if len(active_e) == 0:
         active_e = frame_e_db
 
-    p3_e = float(np.percentile(active_e, 3.0)) if len(active_e) > 0 else -100.0
-    p5_e = float(np.percentile(active_e, 5.0)) if len(active_e) > 0 else -100.0
-    p10_e = float(np.percentile(active_e, 10.0)) if len(active_e) > 0 else -100.0
+    p3_e = float(np.percentile(active_e, 3.0)) if len(active_e) > 0 else -120.0
+    p5_e = float(np.percentile(active_e, 5.0)) if len(active_e) > 0 else -120.0
+    p10_e = float(np.percentile(active_e, 10.0)) if len(active_e) > 0 else -120.0
 
     # If the bottom 10% jumps > 6 dB above the bottom 3%, the clip has <10% true pauses
-    # (e.g. dense unvoiced consonants / legato singing), so use p3 as the noise floor.
+    # (e.g. dense unvoiced consonants / legato singing), so use p3 as the noise floor,
+    # unless it is a 16-bit 1-LSB dithered dropout cliff (p3 < -80 dBFS & p10 > -55 dBFS).
     # Otherwise p10 (or p5 for high voiced ratio) gives an unbiased stationary noise floor.
-    if (p10_e - p3_e) > 6.0:
+    if (p10_e - p3_e) > 6.0 and not (p3_e < -80.0 and p10_e > -55.0):
         noise_floor_dbfs = p3_e
     elif voiced_ratio > 0.70:
         noise_floor_dbfs = p5_e
     else:
         noise_floor_dbfs = p10_e
-        unvoiced_e = frame_e_db[(~voiced_mask) & (frame_e_db > -100.0)]
+        unvoiced_e = frame_e_db[(~voiced_mask) & (frame_e_db > -120.0)]
         if len(unvoiced_e) >= 20:
             noise_floor_dbfs = min(noise_floor_dbfs, float(np.percentile(unvoiced_e, 15.0)))
     snr_db = speech_dbfs - noise_floor_dbfs
@@ -1146,9 +1148,11 @@ def calibrate_rvc(
         )
 
     # Only relax the < 10 dB SNR gate for >90% continuous voiced singing when either
-    # the noise floor is quiet (<= -40 dBFS) or YIN periodicity is clean (CMNDF <= 0.08,
-    # zero-pause singing where p5 reflects voice level); loud noisy continuous speech fails.
-    relax_continuous_snr = voiced_ratio > 0.90 and (noise_floor_dbfs <= -40.0 or voiced_cmndf_med <= 0.08)
+    # the noise floor is quiet (<= -40 dBFS) or YIN periodicity is clean (CMNDF <= 0.08
+    # with noise_floor <= -25 dBFS to block 10 Hz subsonic rumble bypassing 48 Hz HPF).
+    relax_continuous_snr = voiced_ratio > 0.90 and (
+        noise_floor_dbfs <= -40.0 or (voiced_cmndf_med <= 0.08 and noise_floor_dbfs <= -25.0)
+    )
     if not relax_continuous_snr and noise_floor_dbfs > -55.0 and snr_db < 10.0:
         return _err(
             CODE_INVALID_ARGUMENT,
@@ -1349,10 +1353,7 @@ def calibrate_rvc(
         in_rms_db_g = 20.0 * math.log10(max(float(in_rms_30[g]), 1e-12))
         if in_rms_30[g] >= 0.02 and has_voiced:
             g_voiced.append(g)
-        elif in_rms_30[g] < 0.05 and (
-            in_rms_30[g] < 0.015
-            or (in_rms_db_g <= quiet_ceil_db and not has_voiced)
-        ):
+        elif in_rms_30[g] < 0.015 or (in_rms_db_g <= quiet_ceil_db and not has_voiced):
             g_quiet.append(g)
     if not g_voiced:
         g_voiced = [int(np.argmax(in_rms_30))]
@@ -1437,7 +1438,8 @@ def _err(code: str, reason: str, diagnostics: dict[str, Any] | None = None) -> d
         "code": code,
         "http_status": HTTP_STATUS_MAP.get(code, 500),
         "reason": reason,
-        "data": {"diagnostics": diagnostics or {}},
+        "data": None,
+        "sim_diagnostics": diagnostics or {},
     }
 
 
@@ -1585,7 +1587,7 @@ def _build_synthetic_ivf_index(
 
 
 # ---------------------------------------------------------------------------
-# 17-Scenario Deterministic Verification Suite (S1..S12 + S13..S17 regressions)
+# 21-Scenario Deterministic Verification Suite (S1..S12 + S13..S21 regressions)
 # ---------------------------------------------------------------------------
 
 def run_verification_suite() -> dict[str, Any]:
@@ -1703,6 +1705,7 @@ def run_verification_suite() -> dict[str, Any]:
     record("S7", "Missing sculptor.json", r7, [
         ("code == NotReady", r7["code"] == CODE_NOT_READY),
         ("http_status == 409", r7["http_status"] == 409),
+        ("data is None", r7.get("data") is None),
         ("reason mentions missing", "sculptor.json missing" in r7["reason"]),
     ])
 
@@ -1712,6 +1715,7 @@ def run_verification_suite() -> dict[str, Any]:
     record("S8", "Malformed sculptor.json", r8, [
         ("code == NotReady", r8["code"] == CODE_NOT_READY),
         ("http_status == 409", r8["http_status"] == 409),
+        ("data is None", r8.get("data") is None),
         ("reason mentions malformed", "sculptor.json malformed" in r8["reason"]),
     ])
 
@@ -1726,7 +1730,8 @@ def run_verification_suite() -> dict[str, Any]:
     record("S9", "Insufficient voiced frames", r9, [
         ("code == InvalidArgument", r9["code"] == CODE_INVALID_ARGUMENT),
         ("http_status == 400", r9["http_status"] == 400),
-        ("voiced_frames < 50", r9["data"]["diagnostics"].get("voiced_frames", 999) < 50),
+        ("data is None", r9.get("data") is None),
+        ("voiced_frames < 50", r9.get("sim_diagnostics", {}).get("voiced_frames", 999) < 50),
     ])
 
     # S10: Low SNR noisy input (SNR ~ 6.6 dB < 10 dB, still >= 50 voiced frames)
@@ -1735,7 +1740,8 @@ def run_verification_suite() -> dict[str, Any]:
     record("S10", "Low SNR noisy input", r10, [
         ("code == InvalidArgument", r10["code"] == CODE_INVALID_ARGUMENT),
         ("http_status == 400", r10["http_status"] == 400),
-        ("snr_db < 10", r10["data"]["diagnostics"].get("snr_db", 99.0) < 10.0),
+        ("data is None", r10.get("data") is None),
+        ("snr_db < 10", r10.get("sim_diagnostics", {}).get("snr_db", 99.0) < 10.0),
         ("reason mentions low SNR", "low SNR" in r10.get("reason", "")),
     ])
 
@@ -1749,7 +1755,9 @@ def run_verification_suite() -> dict[str, Any]:
     r11_combined = {"silence": r11a, "clipping": r11b}
     record("S11", "Pure silence & Clipping", r11_combined, [
         ("silence -> InvalidArgument", r11a["code"] == CODE_INVALID_ARGUMENT),
+        ("silence data is None", r11a.get("data") is None),
         ("clipping -> InvalidArgument", r11b["code"] == CODE_INVALID_ARGUMENT),
+        ("clipping data is None", r11b.get("data") is None),
     ])
 
     # S12a: High-sibilance singing with distant index -> protect <= 0.15
@@ -1798,6 +1806,7 @@ def run_verification_suite() -> dict[str, Any]:
     record("S13", "Frame-misaligned input (len % 320 != 0)", r13, [
         ("code == InvalidArgument", r13["code"] == CODE_INVALID_ARGUMENT),
         ("http_status == 400", r13["http_status"] == 400),
+        ("data is None", r13.get("data") is None),
         ("reason mentions 320", "320" in r13.get("reason", "")),
     ])
 
@@ -1807,6 +1816,7 @@ def run_verification_suite() -> dict[str, Any]:
     record("S14", "JSON boolean in sculptor.json", r14, [
         ("code == NotReady", r14["code"] == CODE_NOT_READY),
         ("http_status == 409", r14["http_status"] == 409),
+        ("data is None", r14.get("data") is None),
         ("reason mentions malformed", "sculptor.json malformed" in r14.get("reason", "")),
     ])
 
@@ -1815,10 +1825,11 @@ def run_verification_suite() -> dict[str, Any]:
     s15_drop = int(round(len(s15_audio) * 0.04))
     s15_audio[:s15_drop] = 0.0
     r15 = calibrate_rvc(s15_audio, sculptor_json_text=s1_sc, index=s1_idx)
-    diag15 = r15.get("data", {}).get("diagnostics", {})
+    diag15 = r15.get("sim_diagnostics", {})
     record("S15", "4% digital-silence dropout low-SNR gate", r15, [
         ("code == InvalidArgument", r15["code"] == CODE_INVALID_ARGUMENT),
         ("http_status == 400", r15["http_status"] == 400),
+        ("data is None", r15.get("data") is None),
         ("reason mentions low SNR", "low SNR" in r15.get("reason", "")),
         ("noise_floor > -40 dBFS", diag15.get("noise_floor_dbfs", -240.0) > -40.0),
         ("snr_db < 10.0", diag15.get("snr_db", 99.0) < 10.0),
@@ -1843,11 +1854,12 @@ def run_verification_suite() -> dict[str, Any]:
     ])
 
     # S17: Regression — voiced_ratio > 0.90 relaxes SNR only when noise_floor <= -40 dBFS
+    # or clean periodic singing has noise_floor <= -25 dBFS (blocking 10 Hz rumble)
     s17a_clean = _synth_singing_or_speech(
         150.0,
         voiced_spans=[(0.0, 3.0)],
         consonant_spans=[],
-        amp=0.25,
+        amp=0.14,
         noise_rms=0.0015,
         seed=171,
     )
@@ -1861,14 +1873,80 @@ def run_verification_suite() -> dict[str, Any]:
         seed=172,
     )
     r17b = calibrate_rvc(s17b_noisy, sculptor_json_text=s1_sc, index=s1_idx)
-    diag17b = r17b.get("data", {}).get("diagnostics", {})
+    diag17b = r17b.get("sim_diagnostics", {})
     r17_combined = {"clean_continuous": r17a, "loud_noise_continuous": r17b}
     record("S17", "Continuous >90% voiced SNR gate vs quiet floor", r17_combined, [
         ("clean_continuous -> Ok", r17a["code"] == CODE_OK),
         ("loud_noise_continuous -> InvalidArgument", r17b["code"] == CODE_INVALID_ARGUMENT),
+        ("loud_noise data is None", r17b.get("data") is None),
         ("loud_noise reason mentions low SNR", "low SNR" in r17b.get("reason", "")),
         ("loud_noise noise_floor > -40 dBFS", diag17b.get("noise_floor_dbfs", -99.0) > -40.0),
         ("loud_noise snr_db < 10.0", diag17b.get("snr_db", 99.0) < 10.0),
+    ])
+
+    # S18: Regression — 5% 1-LSB (-90.3 dBFS) dithered dropout on S10 does not collapse noise floor
+    rng_18 = np.random.default_rng(180)
+    s18_audio = s10_audio.copy()
+    s18_drop = int(round(len(s18_audio) * 0.05))
+    s18_audio[:s18_drop] = rng_18.choice([-1.0, 1.0], size=s18_drop).astype(np.float32) / 32768.0
+    r18 = calibrate_rvc(s18_audio, sculptor_json_text=s1_sc, index=s1_idx)
+    diag18 = r18.get("sim_diagnostics", {})
+    record("S18", "5% 1-LSB (-90.3 dBFS) dithered dropout low-SNR gate", r18, [
+        ("code == InvalidArgument", r18["code"] == CODE_INVALID_ARGUMENT),
+        ("http_status == 400", r18["http_status"] == 400),
+        ("data is None", r18.get("data") is None),
+        ("reason mentions low SNR", "low SNR" in r18.get("reason", "")),
+        ("noise_floor > -40 dBFS", diag18.get("noise_floor_dbfs", -240.0) > -40.0),
+        ("snr_db < 10.0", diag18.get("snr_db", 99.0) < 10.0),
+    ])
+
+    # S19: Regression — -24 dBFS steady noise (no <0.05 cap in g_quiet) selects rms_mix_rate > 0
+    s19_audio = _synth_singing_or_speech(
+        150.0,
+        amp=0.50,
+        noise_rms=0.063,
+        seed=42,
+    )
+    s19_idx = _build_synthetic_ivf_index(s19_audio, speaker_shift_scale=0.50, seed=19)
+    r19 = calibrate_rvc(s19_audio, sculptor_json_text=s1_sc, index=s19_idx)
+    d19 = r19.get("data") or {}
+    diag19 = d19.get("diagnostics", {})
+    record("S19", "Steady -24 dBFS noise adaptive G_quiet (no <0.05 cap)", r19, [
+        ("code == Ok", r19["code"] == CODE_OK),
+        ("noise_floor > -26.0 dBFS", diag19.get("noise_floor_dbfs", -99.0) > -26.0),
+        ("snr_db >= 10.0", diag19.get("snr_db", 0.0) >= 10.0),
+        ("rms_mix_rate > 0.0", d19.get("rms_mix_rate", 0.0) > 0.0),
+    ])
+
+    # S20: Regression — 24-bit soft whisper over -105 dBFS pause preserves genuine low floor
+    s20_audio = _synth_singing_or_speech(
+        150.0,
+        amp=0.015,
+        noise_rms=10.0 ** (-105.0 / 20.0),
+        seed=20,
+    )
+    s20_idx = _build_synthetic_ivf_index(s20_audio, speaker_shift_scale=0.50, seed=21)
+    r20 = calibrate_rvc(s20_audio, sculptor_json_text=s1_sc, index=s20_idx)
+    d20 = r20.get("data") or {}
+    diag20 = d20.get("diagnostics", {})
+    record("S20", "24-bit soft whisper over -105 dBFS pause floor", r20, [
+        ("code == Ok", r20["code"] == CODE_OK),
+        ("noise_floor <= -100.0 dBFS", diag20.get("noise_floor_dbfs", 0.0) <= -100.0),
+        ("snr_db >= 10.0", diag20.get("snr_db", 0.0) >= 10.0),
+    ])
+
+    # S21: Regression — 10 Hz subsonic rumble (-20.1 dBFS) on continuous speech rejected
+    t21 = np.arange(3 * SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
+    rumble21 = (10.0 ** (-20.1 / 20.0)) * math.sqrt(2.0) * np.sin(2.0 * math.pi * 10.0 * t21)
+    s21_audio = np.clip(s17a_clean.astype(np.float64) + rumble21, -0.9999, 0.9999).astype(np.float32)
+    r21 = calibrate_rvc(s21_audio, sculptor_json_text=s1_sc, index=s1_idx)
+    diag21 = r21.get("sim_diagnostics", {})
+    record("S21", "10 Hz subsonic rumble (-20.1 dBFS) on continuous speech", r21, [
+        ("code == InvalidArgument", r21["code"] == CODE_INVALID_ARGUMENT),
+        ("http_status == 400", r21["http_status"] == 400),
+        ("data is None", r21.get("data") is None),
+        ("reason mentions low SNR", "low SNR" in r21.get("reason", "")),
+        ("noise_floor > -25.0 dBFS", diag21.get("noise_floor_dbfs", -99.0) > -25.0),
     ])
 
     return {"all_passed": all_passed, "scenarios": results}
@@ -1908,7 +1986,7 @@ def main(argv: list[str] | None = None) -> int:
                 res = sc["result"]
                 if "code" in res:
                     code = res["code"]
-                    data = res.get("data", {})
+                    data = res.get("data") or {}
                     if code == CODE_OK:
                         info = (
                             f"pitch={data['pitch_shift']:+d}, idx={data['index_rate']:.2f}, "
