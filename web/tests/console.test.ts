@@ -194,10 +194,18 @@ beforeEach(() => { vi.useFakeTimers(); sources.length = 0; vi.stubGlobal('EventS
 afterEach(() => {
   for (const { app, root } of mounts.splice(0)) { app.unmount(); root.remove(); }
   expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
   delete document.documentElement.dataset.theme;
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+function openModelsPage(root: HTMLElement, entry: '切换 / 管理' | '导入' | '定制训练' = '切换 / 管理') {
+  const card = section(root, '变声音色');
+  const btn = [...card.querySelectorAll('button')].find(item => item.textContent?.trim() === entry || (entry === '导入' && item.textContent?.includes('导入中')));
+  if (!btn) throw new Error(`主页变声音色卡没有入口按钮：${entry}`);
+  btn.click();
+}
 
 // 适配器的真实响应带 Date 头，页面用它得到设备时钟。
 function withDeviceClock(backend: ReturnType<typeof mockBackend>) {
@@ -286,16 +294,18 @@ describe('控制台', () => {
   it('模型和预设读取失败后禁止使用旧数据，关闭告警也不解除，恢复读取后才解除', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
     const root = mount(); await flush();
+    openModelsPage(root, '切换 / 管理'); await nextTick();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/models' || path === '/api/v1/preset' ? Promise.resolve(errorResponse('Unavailable', '读取失败', 503)) : original(path, init));
     iconButton(root, '刷新').click(); await flush();
     expect(root.textContent).toContain('读取失败');
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
-    expect(root.querySelector('.preset-actions.is-visible')).toBeNull();
-    iconButton(section(root, '变声音色'), '关闭提示').click();
+    iconButton(section(root, '变声音色与模型管理'), '关闭提示').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
+    button(root, '返回控制台').click(); await nextTick();
     expect(root.querySelector('.preset-actions.is-visible')).toBeNull();
+    openModelsPage(root, '切换 / 管理'); await nextTick();
     backend.fetcher.mockImplementation(original); iconButton(root, '刷新').click(); await flush();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
   });
@@ -457,8 +467,10 @@ describe('控制台', () => {
     const actions = () => root.querySelector('.preset-actions')!;
     expect(actions().classList.contains('is-visible')).toBe(false);
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(true);
+    openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
     expect(backend.fetcher.mock.calls.some(([path, init]) => path === '/api/v1/model' && init?.method === 'PUT')).toBe(true);
+    button(root, '返回控制台').click(); await nextTick();
     backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
     expect(actions().classList.contains('is-visible')).toBe(true);
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(false);
@@ -753,7 +765,10 @@ describe('控制台', () => {
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
     expect(section(root, '设备').textContent).toContain('NotReady：静音拒绝');
     expect(section(root, '路由').textContent).not.toContain('静音拒绝');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
+    expect(section(root, '变声音色与模型管理').textContent).toContain('NotLoaded：模型损坏');
+    button(root, '返回控制台').click(); await nextTick();
     expect(section(root, '变声音色').textContent).toContain('NotLoaded：模型损坏');
     expect(section(root, '路由').textContent).not.toContain('模型损坏');
     iconButton(section(root, '变声音色'), '关闭提示').click();
@@ -791,12 +806,17 @@ describe('控制台', () => {
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.snapshot.rvc_params!.protect).toBe(0.5);
   });
-  it('左侧模型区高亮当前角色，刷新时不丢失搜索词与分页选择', async () => {
+  it('左侧模型区仅展示当前角色，进入独立模型页后高亮当前角色且刷新不丢失搜索词', async () => {
     mockBackend();
     const root = mount(); await flush();
     expect(root.querySelector('#model-select')).toBeNull();
     expect(root.querySelector('header.app-header [role="tablist"]')).toBeNull();
     expect(root.querySelector('.workspace > #sec-voice')).not.toBeNull();
+    expect(root.querySelectorAll('[data-model-id]')).toHaveLength(0);
+    expect(section(root, '变声音色').textContent).toContain('星野示例');
+    expect(section(root, '变声音色').textContent).not.toContain('晴空男声');
+
+    openModelsPage(root, '切换 / 管理'); await nextTick();
     expect(iconButton(root, '切换模型 model-a').disabled).toBe(true);
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
     const search = root.querySelector<HTMLInputElement>('#model-search')!;
@@ -1206,7 +1226,8 @@ describe('模型管理、导入与定制训练演示', () => {
       }),
     ]);
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
     const frierenCard = voice.querySelector('[data-model-id="frieren-40k"]')!;
     const img = frierenCard.querySelector('img')!;
     expect(img.getAttribute('src')).toBe(`/api/v1/models/frieren-40k/avatar?v=${sha}`);
@@ -1255,7 +1276,8 @@ describe('模型管理、导入与定制训练演示', () => {
       }),
     ]);
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
     iconButton(voice, '编辑 model-a 资料').click(); await flush();
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
     expect(dialog).not.toBeNull();
@@ -1296,7 +1318,8 @@ describe('模型管理、导入与定制训练演示', () => {
   it('在用模型禁删，空闲模型经二次确认删除，支持重载注册表', async () => {
     const backend = mockBackend();
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     const delActive = iconButton(voice, '删除 model-a');
     expect(delActive.disabled).toBe(true);
@@ -1325,8 +1348,8 @@ describe('模型管理、导入与定制训练演示', () => {
 
     const backend = mockBackend();
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
+    openModelsPage(root, '导入'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     // 选择纯中文模型文件并检查自动生成 voice-YYYYMMDD-xxxx 与折叠高级区。
     const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
@@ -1396,8 +1419,8 @@ describe('模型管理、导入与定制训练演示', () => {
     const backend = mockBackend();
     backend.snapshot.model_import = modelImportFixture({ max_upload_bytes: 1024 });
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
+    openModelsPage(root, '导入'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
     const pth = new File([new Uint8Array(600)], 'fit.pth');
@@ -1438,8 +1461,8 @@ describe('模型管理、导入与定制训练演示', () => {
       error: 'trtexec exited 1 while compiling /home/dev/models/bad.onnx with TensorRT python venv',
     });
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
+    openModelsPage(root, '导入'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     const text = voice.textContent ?? '';
     expect(text).toContain('当前设备未启用本地模型导入功能，请检查设备配置后重试');
@@ -1450,11 +1473,11 @@ describe('模型管理、导入与定制训练演示', () => {
   it('定制训练演示页完全隔离：零后端写请求、不向真实模型列表注入假角色、支持一键快进与跳转本地导入', async () => {
     const backend = mockBackend();
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
     const initialModelsCount = backend.modelList.length;
     backend.fetcher.mockClear();
 
-    button(voice, '定制训练').click(); await nextTick();
+    openModelsPage(root, '定制训练'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
     expect(voice.textContent).toContain('演示预览');
     expect(voice.textContent).toContain('不发起真实训练');
     expect(button(voice, '开始演示定制').disabled).toBe(true);
@@ -1507,8 +1530,8 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
+    openModelsPage(root, '导入'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
     Object.defineProperty(pkgInput, 'files', { value: [new File(['w'], 'new-voice.pth')], configurable: true });
@@ -1582,8 +1605,8 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
+    openModelsPage(root, '导入'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
 
     // 先触发导入提交错误。
     const pkgInput = voice.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!;
@@ -1627,7 +1650,8 @@ describe('模型管理、导入与定制训练演示', () => {
     });
 
     const root = mount(); await flush();
-    const voice = section(root, '变声音色');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
     iconButton(voice, '编辑 model-a 资料').click(); await nextTick();
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
     expect(dialog.querySelector('img')).not.toBeNull();
@@ -1668,15 +1692,16 @@ describe('模型管理、导入与定制训练演示', () => {
     completed.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-live', model_id: 'model-b', display_name: '晴空男声', stage: 'restoring_services', percent: 100 });
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(completed) })); await flush();
 
-    const voice = section(root, '变声音色');
-    button(voice, '导入与管理').click(); await nextTick();
-    expect(button(voice, '立即使用该角色').disabled).toBe(false);
+    openModelsPage(root, '导入'); await nextTick();
+    expect(button(section(root, '变声音色与模型管理'), '立即使用该角色').disabled).toBe(false);
 
-    // 触发一次系统区域 resultUnknown（静音超时）。
+    // 回到主页触发一次系统区域 resultUnknown（静音超时），再进入导入页校验按钮禁用。
+    button(root, '返回控制台').click(); await nextTick();
     const original = backend.fetcher.getMockImplementation()!;
     backend.fetcher.mockImplementation((p, i) => p === '/api/v1/mute' ? Promise.resolve(errorResponse('GatewayTimeout', '超时', 504)) : original(p, i));
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
-    expect(button(voice, '立即使用该角色').disabled).toBe(true);
+    openModelsPage(root, '导入'); await nextTick();
+    expect(button(section(root, '变声音色与模型管理'), '立即使用该角色').disabled).toBe(true);
   });
 
   it('快速完成的未见终态 job_id 自动刷新模型列表，首屏历史终态不重复触发', async () => {
@@ -1715,12 +1740,13 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(avatarRoot.querySelector('img')).toBeNull();
     expect(avatarRoot.querySelector('.model-avatar-initial')?.textContent).toBe('晴');
 
-    // 2. 控制台无嵌套同名「变声参数」landmark，Tab roving tabindex + 键盘焦点移动，弹窗按 Escape 可直接关闭。
+    // 2. 控制台无嵌套同名「变声参数」landmark，进入独立模型页后 Tab roving tabindex + 键盘焦点移动，弹窗按 Escape 可直接关闭。
     mockBackend();
     const root = mount(); await flush();
     expect(root.querySelectorAll('section[aria-label="变声参数"]')).toHaveLength(1);
 
-    const voice = section(root, '变声音色');
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    const voice = section(root, '变声音色与模型管理');
     const tabs = [...voice.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
     expect(tabs.map(t => t.tabIndex)).toEqual([0, -1, -1]);
     tabs[0].focus();
@@ -1736,5 +1762,98 @@ describe('模型管理、导入与定制训练演示', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await nextTick();
     expect(document.body.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).toBeNull();
     expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
+  });
+
+  it('主页仅展示当前 1 个模型，3 个入口分别直达独立整页对应分页并隐藏右侧栏与字幕，返回控制台恢复', async () => {
+    const manyModels = Array.from({ length: 6 }, (_, idx) => modelFixture({
+      id: idx === 0 ? 'model-a' : `voice-${idx}`,
+      loaded: idx === 0,
+      meta: {
+        display_name: idx === 0 ? '当前主角' : `其他角色 ${idx}`,
+        tags: idx === 0 ? ['动漫', '清亮', '柔和', '48k', '测试'] : ['旁白'],
+        note: idx === 0 ? '主页单行截断备注示例' : '不应铺在主页',
+        voice_hint: 'female',
+        source: '自备素材',
+        avatar_version: null,
+      },
+    }));
+    const backend = mockBackend(false, manyModels); withDeviceClock(backend);
+    const root = mount(); await flush();
+    sendSubtitle('g1:100', { received_at: Date.now() / 1000, zh: '首屏实时字幕', en: 'live', translation_status: 'completed' });
+    await nextTick();
+
+    // 主页：顶栏不变、右侧栏与实时字幕和移动端导航可见，变声音色卡仅展示当前 1 个模型与 3 个跳转入口。
+    expect(root.querySelector('header.app-header [role="tablist"]')).toBeNull();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+    expect(root.querySelector('section[aria-label="实时字幕"]')).not.toBeNull();
+    expect(root.querySelector('nav.mobile-nav')).not.toBeNull();
+    const activeCard = section(root, '变声音色');
+    expect(activeCard.textContent).toContain('当前主角');
+    expect(activeCard.textContent).toContain('共 6 个角色');
+    expect(activeCard.textContent).toContain('+1');
+    expect(activeCard.textContent).not.toContain('其他角色 1');
+    expect(root.querySelectorAll('[data-model-id]')).toHaveLength(0);
+
+    // 1. 点击「切换 / 管理」→ 独立模型页 switch 分页，隐藏右侧栏、字幕、文件转换与底栏。
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    expect(window.location.hash).toBe('#models/switch');
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+    expect(root.querySelector('section[aria-label="实时字幕"]')).toBeNull();
+    expect(root.querySelector('nav.mobile-nav')).toBeNull();
+    expect(root.querySelector('#tab-models-switch')?.getAttribute('aria-selected')).toBe('true');
+    expect(root.querySelectorAll('[data-model-id]')).toHaveLength(6);
+
+    // 点击「返回控制台」恢复主页与右侧栏和字幕。
+    button(root, '返回控制台').click(); await nextTick();
+    expect(window.location.hash).toBe('');
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+    expect(root.querySelector('section[aria-label="实时字幕"]')).not.toBeNull();
+    expect(root.querySelector('nav.mobile-nav')).not.toBeNull();
+
+    // 2. 点击「导入」→ 直达 import 分页。
+    openModelsPage(root, '导入'); await nextTick();
+    expect(window.location.hash).toBe('#models/import');
+    expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+
+    // 点击顶栏 MOZART 标题亦可快捷返回控制台。
+    root.querySelector<HTMLElement>('header.app-header h1')!.click(); await nextTick();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+
+    // 3. 点击「定制训练」→ 直达 training 分页。
+    openModelsPage(root, '定制训练'); await nextTick();
+    expect(window.location.hash).toBe('#models/training');
+    expect(root.querySelector('#tab-models-training')?.getAttribute('aria-selected')).toBe('true');
+    expect(root.textContent).toContain('演示预览');
+  });
+
+  it('后台导入进行中时主页卡片显示进度并可一键跳转查看导入页', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'running', job_id: 'imp-bg', model_id: 'new-voice', display_name: '后台角色', stage: 'compiling_realtime', percent: 45,
+    });
+    const root = mount(); await flush();
+    const activeCard = section(root, '变声音色');
+    expect(activeCard.textContent).toContain('导入中 45%');
+    expect(activeCard.textContent).toContain('正在优化实时变声适配');
+    button(activeCard, '查看进度').click(); await nextTick();
+    expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+    expect(section(root, '变声音色与模型管理').textContent).toContain('45%');
+  });
+
+  it('URL hashchange 同步独立模型页与控制台主页切换', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+
+    window.location.hash = '#models/training';
+    window.dispatchEvent(new HashChangeEvent('hashchange')); await nextTick();
+    expect(root.querySelector('aside.right-sidebar')).toBeNull();
+    expect(root.querySelector('#tab-models-training')?.getAttribute('aria-selected')).toBe('true');
+
+    window.location.hash = '';
+    window.dispatchEvent(new HashChangeEvent('hashchange')); await nextTick();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+    expect(section(root, '变声音色').textContent).toContain('切换 / 管理');
   });
 });

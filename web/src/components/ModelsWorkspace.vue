@@ -9,7 +9,9 @@ import {
   formatSampleRate,
   matchesModelQuery,
   modelDisplayName,
+  modelVisibleTags,
   resolveCurrentModelId,
+  type ModelWorkspaceTab,
 } from '../models';
 import AlertBanner from './AlertBanner.vue';
 import ModelAvatar from './ModelAvatar.vue';
@@ -19,9 +21,8 @@ import PendingResult from './PendingResult.vue';
 import RefreshIcon from './RefreshIcon.vue';
 import TrainingDemoTab from './TrainingDemoTab.vue';
 
-export type ModelWorkspaceTab = 'switch' | 'import' | 'train';
-
 const props = defineProps<{
+  activeTab: ModelWorkspaceTab;
   models: ModelEntry[];
   activeModelId: string;
   modelImport: ModelImportStatus | null;
@@ -44,6 +45,8 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  'update:activeTab': [tab: ModelWorkspaceTab];
+  back: [];
   useModel: [id: string];
   saveMeta: [id: string, patch: ModelMetaPatch, done: (ok: boolean) => void];
   uploadAvatar: [id: string, file: File, done: (ok: boolean) => void];
@@ -63,10 +66,9 @@ const emit = defineEmits<{
 const TABS: ReadonlyArray<{ id: ModelWorkspaceTab; label: string }> = [
   { id: 'switch', label: '角色切换' },
   { id: 'import', label: '导入与管理' },
-  { id: 'train', label: '定制训练' },
+  { id: 'training', label: '定制训练' },
 ];
 
-const activeTab = ref<ModelWorkspaceTab>('switch');
 const searchQuery = ref('');
 const editingModelId = ref<string | null>(null);
 const removingModel = ref<ModelEntry | null>(null);
@@ -91,14 +93,12 @@ const activeImportStageText = computed(() => {
   return '正在处理模型导入';
 });
 
-function setTabRef(index: number, el: unknown) {
-  tabRefs.value[index] = el instanceof HTMLButtonElement ? el : null;
+function setTab(tab: ModelWorkspaceTab) {
+  emit('update:activeTab', tab);
 }
 
-function visibleTags(item: ModelEntry): string[] {
-  const sr = formatSampleRate(item.capabilities?.sample_rate).toLowerCase();
-  const tags = item.meta?.tags ?? [];
-  return sr ? tags.filter(tag => tag.trim().toLowerCase() !== sr) : tags;
+function setTabRef(index: number, el: unknown) {
+  tabRefs.value[index] = el instanceof HTMLButtonElement ? el : null;
 }
 
 function isModelCurrent(item: ModelEntry) {
@@ -141,7 +141,7 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
   else if (event.key === 'End') next = TABS.length - 1;
   if (next === null) return;
   event.preventDefault();
-  activeTab.value = TABS[next].id;
+  setTab(TABS[next].id);
   tabRefs.value[next]?.focus();
 }
 
@@ -165,11 +165,21 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section id="sec-voice" class="card p-5 md:p-4 space-y-4 scroll-mt-4" aria-label="变声音色">
-    <!-- 区域头部：标题 + 当前角色徽章 + 轻分页切换 -->
-    <div class="flex flex-wrap items-center gap-2.5 min-w-0">
-      <div class="flex items-center gap-2 min-w-0">
-        <h2 class="text-base md:text-lg font-extrabold text-ink shrink-0">变声音色</h2>
+  <section class="card p-5 md:p-5 space-y-4" aria-label="变声音色与模型管理">
+    <!-- 独立模型页顶部栏：左侧返回控制台 + 标题 + 当前角色徽章，右侧 3 分页切换 -->
+    <div class="flex flex-wrap items-center gap-2.5 min-w-0 pb-3 border-b border-edge-soft">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm shrink-0"
+          @click="emit('back')"
+        >
+          <svg class="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+            <path d="m15 18-6-6 6-6"/>
+          </svg>
+          <span>返回控制台</span>
+        </button>
+        <h2 class="text-base md:text-lg font-extrabold text-ink shrink-0">变声音色与模型管理</h2>
         <span
           class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[14rem] truncate"
           :title="currentBadge"
@@ -190,7 +200,7 @@ onUnmounted(() => {
           :aria-selected="activeTab === tab.id"
           :aria-controls="`panel-models-${tab.id}`"
           :class="['model-tab', { 'is-active': activeTab === tab.id }]"
-          @click="activeTab = tab.id"
+          @click="setTab(tab.id)"
           @keydown="onTabKeydown($event, idx)"
         >
           <span>{{ tab.label }}</span>
@@ -210,7 +220,7 @@ onUnmounted(() => {
           {{ activeImportStageText }}（{{ modelImport?.percent ?? 0 }}%）· 导入期间暂不可切换角色
         </p>
       </div>
-      <button type="button" class="btn btn-outline btn-sm shrink-0" @click="activeTab = 'import'">查看进度</button>
+      <button type="button" class="btn btn-outline btn-sm shrink-0" @click="setTab('import')">查看进度</button>
     </div>
 
     <PendingResult
@@ -226,18 +236,18 @@ onUnmounted(() => {
       @acknowledge="emit('acknowledgeImport')"
     />
 
-    <!-- 分页 1：角色切换 -->
+    <!-- 分页 1：角色切换（整页 1 / 2 / 3 列舒展网格） -->
     <div
       v-if="activeTab === 'switch'"
       id="panel-models-switch"
       role="tabpanel"
       aria-labelledby="tab-models-switch"
-      class="space-y-3"
+      class="space-y-3.5"
     >
       <AlertBanner :message="switchError" dismissible @dismiss="emit('dismissSwitchError')" />
 
       <div class="flex items-center gap-2 min-w-0">
-        <div class="relative flex-1 min-w-0">
+        <div class="relative flex-1 max-w-md min-w-0">
           <label for="model-search" class="sr-only">搜索角色</label>
           <input
             id="model-search"
@@ -257,7 +267,7 @@ onUnmounted(() => {
             <svg class="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
           </button>
         </div>
-        <span class="text-micro font-mono text-ink-3 tabular-nums shrink-0">
+        <span class="text-micro font-mono text-ink-3 tabular-nums shrink-0 ml-auto">
           {{ searchQuery.trim() ? `${filteredModels.length}/${models.length}` : `${models.length} 个` }}
         </span>
         <button
@@ -272,15 +282,15 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div v-if="!models.length" class="rounded-xl border border-edge bg-surface px-4 py-7 text-center space-y-2">
+      <div v-if="!models.length" class="rounded-xl border border-edge bg-surface px-4 py-8 text-center space-y-2">
         <p class="text-xs text-ink-3">暂无可用角色模型</p>
-        <button type="button" class="btn btn-outline btn-sm" @click="activeTab = 'import'">前往导入模型</button>
+        <button type="button" class="btn btn-outline btn-sm" @click="setTab('import')">前往导入模型</button>
       </div>
-      <div v-else-if="!filteredModels.length" class="rounded-xl border border-edge bg-surface px-4 py-6 text-center space-y-1.5">
+      <div v-else-if="!filteredModels.length" class="rounded-xl border border-edge bg-surface px-4 py-7 text-center space-y-1.5">
         <p class="text-xs text-ink-3">未找到匹配「{{ searchQuery }}」的角色</p>
         <button type="button" class="link-muted text-xs" @click="searchQuery = ''">清空搜索条件</button>
       </div>
-      <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div v-else class="model-card-grid">
         <article
           v-for="item in filteredModels"
           :key="item.id"
@@ -307,7 +317,7 @@ onUnmounted(() => {
                 <span v-if="item.capabilities?.has_sculptor" class="chip chip-info">自动塑形</span>
                 <span v-if="item.capabilities?.has_file && !item.capabilities?.has_realtime" class="chip chip-warn">仅文件</span>
                 <span v-if="item.meta?.voice_hint" class="chip chip-muted">{{ VOICE_HINT_LABELS[item.meta.voice_hint] }}</span>
-                <span v-for="tag in visibleTags(item)" :key="tag" class="chip chip-muted">{{ tag }}</span>
+                <span v-for="tag in modelVisibleTags(item)" :key="tag" class="chip chip-muted">{{ tag }}</span>
               </div>
             </div>
           </div>
@@ -372,10 +382,11 @@ onUnmounted(() => {
         :error="importError"
         @submit-import="(payload, done) => emit('submitImport', payload, done)"
         @cancel-import="jobId => emit('cancelImport', jobId)"
-        @use-model="id => { emit('useModel', id); activeTab = 'switch'; }"
+        @use-model="id => { emit('useModel', id); setTab('switch'); }"
         @edit-model="openEditor"
         @request-remove="openRemoveConfirm"
-        @go-switch="activeTab = 'switch'"
+        @go-switch="setTab('switch')"
+        @back-console="emit('back')"
         @dismiss-error="emit('dismissImportError')"
       />
     </div>
@@ -383,11 +394,11 @@ onUnmounted(() => {
     <!-- 分页 3：定制训练（纯前端隔离演示） -->
     <div
       v-else
-      id="panel-models-train"
+      id="panel-models-training"
       role="tabpanel"
-      aria-labelledby="tab-models-train"
+      aria-labelledby="tab-models-training"
     >
-      <TrainingDemoTab @go-import="activeTab = 'import'" />
+      <TrainingDemoTab @go-import="setTab('import')" />
     </div>
 
     <!-- 资料与头像编辑器（Teleport 至 body 顶层） -->
@@ -406,7 +417,7 @@ onUnmounted(() => {
       @dismiss-error="emit('dismissMetaError')"
     />
 
-    <!-- 删除空闲模型二次确认弹窗（挂载至 body 顶层，避免受工作区 mask-image 层叠上下文裁切） -->
+    <!-- 删除空闲模型二次确认弹窗（Teleport 至 body 顶层） -->
     <Teleport to="body">
       <div
         v-if="removingModel"

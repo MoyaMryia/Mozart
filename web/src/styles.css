@@ -891,8 +891,45 @@ button, a, input, select { touch-action: manipulation; }
 }
 .model-avatar-sm { width: 2.125rem; height: 2.125rem; font-size: 12px; border-radius: 0.625rem; }
 .model-avatar-md { width: 2.875rem; height: 2.875rem; font-size: 16px; }
-.model-avatar-lg { width: 3.75rem; height: 3.75rem; font-size: 20px; border-radius: 1rem; }
+.model-avatar-lg { width: 3.375rem; height: 3.375rem; font-size: 19px; border-radius: 0.95rem; }
 .model-avatar-initial { line-height: 1; user-select: none; }
+
+/* 独立模型整页的角色卡片网格：移动端 1 列 / 平板 2 列 / ≥960px 桌面 3 列 */
+.model-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+@media (min-width: 640px) {
+  .model-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 960px) {
+  .model-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* 独立模型页「导入与管理」：移动端单列堆叠，≥960px 桌面左导入右管理两栏舒展排布 */
+.model-import-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.model-import-manage {
+  border-top: 1px solid var(--edge-soft);
+  padding-top: 1rem;
+}
+@media (min-width: 960px) {
+  .model-import-layout {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+    gap: 1.5rem;
+  }
+  .model-import-manage {
+    border-top: 0;
+    border-left: 1px solid var(--edge-soft);
+    padding-top: 0;
+    padding-left: 1.25rem;
+  }
+}
 
 .model-card {
   display: flex;

@@ -54,6 +54,7 @@ const emit = defineEmits<{
   editModel: [model: ModelEntry];
   requestRemove: [model: ModelEntry];
   goSwitch: [];
+  backConsole: [];
   dismissError: [];
 }>();
 
@@ -291,7 +292,8 @@ function isModelActive(item: ModelEntry) {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="model-import-layout">
+    <div class="space-y-4 min-w-0">
     <AlertBanner v-if="modelImport && !modelImport.available" tone="warn" :message="MODEL_IMPORT_UNAVAILABLE_MESSAGE" />
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
     <AlertBanner :message="formError" dismissible @dismiss="formError = ''" />
@@ -333,7 +335,6 @@ function isModelActive(item: ModelEntry) {
           取消导入
         </button>
         <template v-if="modelImport.state === 'completed'">
-          <button type="button" class="btn btn-outline btn-sm" @click="emit('goSwitch')">查看角色列表</button>
           <button
             v-if="completedModelEntry && !isModelActive(completedModelEntry)"
             type="button"
@@ -343,6 +344,8 @@ function isModelActive(item: ModelEntry) {
           >
             立即使用该角色
           </button>
+          <button type="button" class="btn btn-outline btn-sm" @click="emit('goSwitch')">查看角色列表</button>
+          <button type="button" class="btn btn-outline btn-sm" @click="emit('backConsole')">返回控制台</button>
         </template>
       </div>
     </div>
@@ -521,14 +524,15 @@ function isModelActive(item: ModelEntry) {
         </button>
       </div>
     </form>
+    </div>
 
-    <!-- 已登记模型管理列表 -->
-    <div class="border-t border-edge-soft pt-4 space-y-2.5">
+    <!-- 已登记模型管理列表（宽屏右侧独立栏，窄屏自动堆叠） -->
+    <div class="model-import-manage space-y-2.5 min-w-0">
       <div class="flex items-center justify-between gap-2">
         <h3 class="text-xs font-extrabold tracking-wider text-ink uppercase section-title">已登记角色管理</h3>
         <span class="text-micro font-mono text-ink-3 tabular-nums">{{ models.length }} 项</span>
       </div>
-      <ul class="bg-surface border border-edge rounded-xl overflow-hidden divide-y divide-[color:var(--edge-soft)] list-none">
+      <ul class="bg-surface border border-edge rounded-xl overflow-hidden divide-y divide-[color:var(--edge-soft)] max-h-[34rem] overflow-y-auto list-none">
         <li v-if="!models.length" class="px-3 py-5 text-center text-xs text-ink-3">暂无已登记角色</li>
         <li v-for="item in models" :key="item.id" class="px-3 py-2.5 flex items-center gap-2.5">
           <ModelAvatar :model-id="item.id" :display-name="modelDisplayName(item)" :avatar-version="item.meta?.avatar_version" size="sm" :active="isModelActive(item)" />

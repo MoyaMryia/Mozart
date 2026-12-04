@@ -108,7 +108,7 @@ function resetDemo() {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="space-y-4 max-w-4xl mx-auto">
     <!-- 醒目演示标识与隔离声明 -->
     <div class="alert-box alert-box-warn" role="status">
       <div class="flex-1 min-w-0 space-y-1">

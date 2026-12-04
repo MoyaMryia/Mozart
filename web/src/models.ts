@@ -108,6 +108,20 @@ export function sanitizeImportError(raw?: string | null): string {
   return text;
 }
 
+export type ModelWorkspaceTab = 'switch' | 'import' | 'training';
+
+export function parseModelsHash(hash: string): ModelWorkspaceTab | null {
+  const normalized = hash.replace(/^#/, '').trim().toLowerCase();
+  if (normalized === 'models' || normalized === 'models/switch') return 'switch';
+  if (normalized === 'models/import') return 'import';
+  if (normalized === 'models/training') return 'training';
+  return null;
+}
+
+export function modelsHashFor(tab: ModelWorkspaceTab): string {
+  return `#models/${tab}`;
+}
+
 export function findCurrentModel(models: readonly ModelEntry[], activeModelId: string): ModelEntry | null {
   if (activeModelId) {
     const matched = models.find(item => item.id === activeModelId);
@@ -118,6 +132,12 @@ export function findCurrentModel(models: readonly ModelEntry[], activeModelId: s
 
 export function resolveCurrentModelId(models: readonly ModelEntry[], activeModelId: string): string {
   return findCurrentModel(models, activeModelId)?.id ?? activeModelId;
+}
+
+export function modelVisibleTags(item: Pick<ModelEntry, 'meta' | 'capabilities'>): string[] {
+  const sr = formatSampleRate(item.capabilities?.sample_rate).toLowerCase();
+  const tags = item.meta?.tags ?? [];
+  return sr ? tags.filter(tag => tag.trim().toLowerCase() !== sr) : tags;
 }
 
 export function modelDisplayName(item: Pick<ModelEntry, 'id' | 'meta'>): string {

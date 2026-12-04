@@ -21,6 +21,18 @@ const modelList = [
     meta: { display_name: '晴空男声', tags: ['旁白', '40k'], note: '沉稳自然男声', voice_hint: 'male', source: '测试素材', avatar_version: null },
     capabilities: { sample_rate: 40000, has_realtime: true, has_file: true, has_sculptor: false },
   }),
+  modelFixture({
+    id: 'model-c',
+    loaded: false,
+    meta: { display_name: '晨露童声', tags: ['活泼'], note: '清脆明朗声线', voice_hint: 'child', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 48000, has_realtime: true, has_file: true, has_sculptor: true },
+  }),
+  modelFixture({
+    id: 'model-d',
+    loaded: false,
+    meta: { display_name: '播音中性', tags: ['新闻'], note: '仅离线文件示范', voice_hint: 'neutral', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 32000, has_realtime: false, has_file: true, has_sculptor: false },
+  }),
 ];
 const writes = [];
 let running = true;
@@ -249,30 +261,58 @@ try {
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
 
-  // 左侧模型工作区回归：顶栏不新增导航，支持角色搜索切换、导入管理分页与完全隔离的定制训练演示页。
+  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型且实时字幕完整落在首屏视口内。
   assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
   assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
-  const voiceCard = card('变声音色');
-  await voiceCard.getByText('星野示例', { exact: true }).first().waitFor();
-  await voiceCard.getByLabel('切换模型 model-b', { exact: true }).click();
+  const homeVoiceCard = card('变声音色');
+  await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+  assert.equal(await page.locator('[data-model-id]').count(), 0);
+  assert.equal(await homeVoiceCard.getByText('晴空男声', { exact: true }).count(), 0);
+  const subtitleAboveFold = await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    if (!sub) return { ok: false };
+    const rect = sub.getBoundingClientRect();
+    return { ok: rect.top >= 0 && rect.bottom <= window.innerHeight, top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+  });
+  assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布。
+  await homeVoiceCard.getByRole('button', { name: '切换 / 管理', exact: true }).click();
+  const modelsPage = card('变声音色与模型管理');
+  await modelsPage.waitFor({ state: 'visible' });
+  assert.equal(await page.locator('aside.right-sidebar').count(), 0);
+  assert.equal(await page.locator('section[aria-label="实时字幕"]').count(), 0);
+  assert.equal(await page.locator('nav.mobile-nav').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  await page.screenshot({ path: join(evidence, 'models-desktop.png'), fullPage: true });
+
+  await modelsPage.getByLabel('切换模型 model-b', { exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[data-model-id="model-b"]')?.textContent?.includes('当前使用中'));
-  await voiceCard.getByLabel('切换模型 model-a', { exact: true }).click();
+  await modelsPage.getByLabel('切换模型 model-a', { exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[data-model-id="model-a"]')?.textContent?.includes('当前使用中'));
 
+  // 返回控制台后再分别从主页「定制训练」「导入」按钮直达对应独立分页。
+  await modelsPage.getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('aside.right-sidebar').waitFor({ state: 'visible' });
+
   const writesBeforeDemo = writes.length;
-  await voiceCard.getByRole('tab', { name: '定制训练', exact: true }).click();
-  await voiceCard.getByText('演示预览', { exact: true }).waitFor();
-  await voiceCard.getByRole('button', { name: '载入示例干声', exact: true }).click();
-  await voiceCard.locator('input[type="checkbox"]').check();
-  await voiceCard.getByRole('button', { name: '开始演示定制', exact: true }).click();
-  await voiceCard.getByRole('button', { name: '一键快进', exact: true }).click();
-  await voiceCard.getByRole('button', { name: '前往导入与管理', exact: true }).click();
+  await homeVoiceCard.getByRole('button', { name: '定制训练', exact: true }).click();
+  await modelsPage.getByText('演示预览', { exact: true }).waitFor();
+  assert.equal(await page.locator('aside.right-sidebar').count(), 0);
+  await modelsPage.getByRole('button', { name: '载入示例干声', exact: true }).click();
+  await modelsPage.locator('input[type="checkbox"]').check();
+  await modelsPage.getByRole('button', { name: '开始演示定制', exact: true }).click();
+  await modelsPage.getByRole('button', { name: '一键快进', exact: true }).click();
+  await modelsPage.getByRole('button', { name: '前往导入与管理', exact: true }).click();
   assert.equal(writes.length, writesBeforeDemo);
-  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).waitFor();
-  const importText = await voiceCard.innerText();
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const importText = await modelsPage.innerText();
   assert.doesNotMatch(importText, /python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
 
-  // 回归断言：三处模态弹窗通过 Teleport 挂在 body 顶层，在 1366x900 与 960x846 窄桌面视口均水平居中且主按钮中心/右缘不被 .right-sidebar 遮挡。
+  // 回归断言：三处模态弹窗通过 Teleport 挂在 body 顶层，在 1366x900 与 960x846 桌面视口均水平居中且主按钮中心/右缘不被遮挡。
   async function assertModalUnobstructed(dialogLabel, primaryButtonText) {
     const dialog = page.locator(`[role="dialog"][aria-label="${dialogLabel}"]`);
     await dialog.waitFor({ state: 'visible' });
@@ -308,42 +348,52 @@ try {
   }
 
   // 1366x900 视口校验停服确认弹窗、编辑资料弹窗与删除确认弹窗。
-  await voiceCard.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
-  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).click();
+  await modelsPage.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).click();
   await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
   await page.locator('[role="dialog"][aria-label="确认暂停服务并开始导入"]').getByRole('button', { name: '取消', exact: true }).click();
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
 
-  await voiceCard.getByRole('tab', { name: '角色切换', exact: true }).click();
-  await voiceCard.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  await modelsPage.getByRole('tab', { name: '角色切换', exact: true }).click();
+  await modelsPage.getByLabel('编辑 model-a 资料', { exact: true }).click();
   await assertModalUnobstructed('编辑角色资料', '保存资料');
   await page.locator('[role="dialog"][aria-label="编辑角色资料"]').getByRole('button', { name: '取消', exact: true }).click();
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
 
-  await voiceCard.getByLabel('删除 model-b', { exact: true }).click();
+  await modelsPage.getByLabel('删除 model-b', { exact: true }).click();
   await assertModalUnobstructed('确认删除空闲模型', '确认删除');
   await page.locator('[role="dialog"][aria-label="确认删除空闲模型"]').getByRole('button', { name: '取消', exact: true }).click();
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
 
-  // 960x846 窄桌面视口复验：右侧栏紧邻弹窗右侧时，弹窗仍居中且保存/删除按钮右缘不被遮挡。
+  // 960x846 窄桌面视口复验：整页无横向溢出、3 列排布正常，三处弹窗均居中且主按钮右缘不被遮挡。
   await page.setViewportSize({ width: 960, height: 846 });
-  await voiceCard.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  await modelsPage.getByLabel('编辑 model-a 资料', { exact: true }).click();
   await assertModalUnobstructed('编辑角色资料', '保存资料');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
 
-  await voiceCard.getByLabel('删除 model-b', { exact: true }).click();
+  await modelsPage.getByLabel('删除 model-b', { exact: true }).click();
   await assertModalUnobstructed('确认删除空闲模型', '确认删除');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
 
-  await voiceCard.getByRole('tab', { name: '导入与管理', exact: true }).click();
-  await voiceCard.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
-  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).click();
+  await modelsPage.getByRole('tab', { name: '导入与管理', exact: true }).click();
+  await modelsPage.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).click();
   await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.modal-backdrop').count(), 0);
-  await voiceCard.getByRole('tab', { name: '角色切换', exact: true }).click();
+
+  // 返回控制台在 960x846 下同样确认主页首屏字幕可见、无横向溢出，再切回 1366x900。
+  await modelsPage.getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('aside.right-sidebar').waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    return Boolean(sub && sub.getBoundingClientRect().top < window.innerHeight);
+  }), true);
   await page.setViewportSize({ width: 1366, height: 900 });
 
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
@@ -381,6 +431,18 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: join(evidence, 'mobile.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.locator('nav.mobile-nav').count(), 1);
+  assert.equal(await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    return Boolean(sub && sub.getBoundingClientRect().top < window.innerHeight);
+  }), true);
+  await card('变声音色').getByRole('button', { name: '切换 / 管理', exact: true }).click();
+  await card('变声音色与模型管理').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('nav.mobile-nav').count(), 0);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await card('变声音色与模型管理').getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('nav.mobile-nav').waitFor({ state: 'visible' });
   await page.getByRole('button', { name: '切换亮暗主题' }).click(); assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.screenshot({ path: join(evidence, 'mobile-dark.png'), fullPage: true });
 
