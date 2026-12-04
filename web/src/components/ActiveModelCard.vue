@@ -2,19 +2,14 @@
 import { computed } from 'vue';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  VOICE_HINT_LABELS,
   activeImportStageLabel,
   findCurrentModel,
-  formatSampleRate,
   modelDisplayName,
-  modelVisibleTags,
   type ModelWorkspaceTab,
 } from '../models';
 import AlertBanner from './AlertBanner.vue';
 import ModelAvatar from './ModelAvatar.vue';
 import PendingResult from './PendingResult.vue';
-
-const MAX_COMPACT_TAGS = 3;
 
 const props = defineProps<{
   models: ModelEntry[];
@@ -55,9 +50,6 @@ const statusChip = computed(() => {
   if (currentModel.value || props.activeModelId) return { text: '当前', cls: 'chip-ok' };
   return { text: '未加载', cls: 'chip-muted' };
 });
-const allTags = computed(() => currentModel.value ? modelVisibleTags(currentModel.value) : []);
-const shownTags = computed(() => allTags.value.slice(0, MAX_COMPACT_TAGS));
-const overflowTagCount = computed(() => Math.max(0, allTags.value.length - MAX_COMPACT_TAGS));
 const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
 </script>
 
@@ -76,7 +68,7 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
     <!-- 紧凑主体：左侧当前 1 个模型，右侧 3 个独立页跳转入口 -->
     <div class="flex flex-col sm:flex-row sm:items-center gap-3 min-w-0">
       <div
-        class="flex items-center gap-3 min-w-0 flex-1"
+        class="flex items-center gap-3.5 min-w-0 flex-1"
         :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
       >
         <ModelAvatar
@@ -92,17 +84,7 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
             <span v-if="currentModel" class="text-micro font-mono text-ink-3 truncate shrink-0" translate="no">{{ currentModel.id }}</span>
           </div>
           <p v-if="!currentModel" class="text-xs text-ink-3 truncate mt-0.5">{{ emptySubtext }}</p>
-          <template v-else>
-            <div class="flex flex-wrap items-center gap-1 mt-1">
-              <span v-if="currentModel.capabilities?.sample_rate" class="chip chip-muted">{{ formatSampleRate(currentModel.capabilities.sample_rate) }}</span>
-              <span v-if="currentModel.capabilities?.has_sculptor" class="chip chip-info">自动塑形</span>
-              <span v-if="currentModel.capabilities?.has_file && !currentModel.capabilities?.has_realtime" class="chip chip-warn">仅文件</span>
-              <span v-if="currentModel.meta?.voice_hint" class="chip chip-muted">{{ VOICE_HINT_LABELS[currentModel.meta.voice_hint] }}</span>
-              <span v-for="tag in shownTags" :key="tag" class="chip chip-muted">{{ tag }}</span>
-              <span v-if="overflowTagCount" class="chip chip-muted">+{{ overflowTagCount }}</span>
-            </div>
-            <p v-if="currentModel.meta?.note" class="text-xs text-ink-2 truncate mt-1" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
-          </template>
+          <p v-else-if="currentModel.meta?.note" class="text-xs text-ink-2 model-card-note mt-1" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
         </div>
       </div>
 

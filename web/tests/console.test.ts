@@ -1231,14 +1231,15 @@ describe('模型管理、导入与定制训练演示', () => {
     const frierenCard = voice.querySelector('[data-model-id="frieren-40k"]')!;
     const img = frierenCard.querySelector('img')!;
     expect(img.getAttribute('src')).toBe(`/api/v1/models/frieren-40k/avatar?v=${sha}`);
-    expect(frierenCard.querySelector('.model-avatar')).not.toBeNull();
+    expect(frierenCard.querySelector('.model-avatar.model-avatar-md')).not.toBeNull();
     expect(frierenCard.textContent).toContain('芙莉莲');
-    expect(frierenCard.textContent).toContain('当前');
-    expect(frierenCard.textContent).toContain('40k');
-    expect(frierenCard.textContent).toContain('自动塑形');
-    expect(frierenCard.textContent).toContain('女声');
-    expect(frierenCard.textContent).toContain('清冷');
+    expect(frierenCard.textContent).toContain('frieren-40k');
     expect(frierenCard.textContent).toContain('轻柔慢语速女声');
+    // 卡片仅保留状态指示（当前/缺失），不展示采样率、能力、音域与标签徽章。
+    expect([...frierenCard.querySelectorAll('.chip')].map(el => el.textContent?.trim())).toEqual(['当前']);
+    expect(frierenCard.textContent).not.toContain('自动塑形');
+    expect(frierenCard.textContent).not.toContain('动漫');
+    expect(frierenCard.textContent).not.toContain('清冷');
 
     // 图片加载失败后直接隐藏头像容器与图片，不渲染首字占位方块。
     img.dispatchEvent(new Event('error')); await nextTick();
@@ -1251,15 +1252,21 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(legacyCard.querySelector('.model-avatar')).toBeNull();
     expect(legacyCard.textContent).toContain('legacy-voice');
 
-    // 仅支持文件转换的角色显示「仅文件」标记。
+    // 仅文件模型卡片同样不渲染采样率、仅文件、音域或标签徽章。
     const fileOnlyCard = voice.querySelector('[data-model-id="file-only-voice"]')!;
-    expect(fileOnlyCard.textContent).toContain('32k');
-    expect(fileOnlyCard.textContent).toContain('仅文件');
-    expect(fileOnlyCard.textContent).toContain('中性');
+    expect(fileOnlyCard.textContent).toContain('离线播音');
+    expect(fileOnlyCard.querySelectorAll('.chip')).toHaveLength(0);
+    expect(fileOnlyCard.textContent).not.toContain('32k');
+    expect(fileOnlyCard.textContent).not.toContain('仅文件');
+    expect(fileOnlyCard.textContent).not.toContain('中性');
+    expect(fileOnlyCard.textContent).not.toContain('旁白');
 
-    // 搜索支持按标签与备注过滤。
+    // 尽管卡片不显示标签徽章，搜索仍支持按标签、音域与备注过滤。
     const search = voice.querySelector<HTMLInputElement>('#model-search')!;
     search.value = '清冷'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
+    expect(voice.querySelector('[data-model-id="frieren-40k"]')).not.toBeNull();
+    search.value = '动漫'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
     expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
     search.value = '慢语速'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
     expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
@@ -1301,7 +1308,8 @@ describe('模型管理、导入与定制训练演示', () => {
     avatarInput.dispatchEvent(new Event('change', { bubbles: true }));
     await nextTick();
 
-    button(dialog, '保存资料').click(); await flush();
+    button(dialog, '保存资料').click(); await flush(); await flush();
+    expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
     const metaWrite = backend.fetcher.mock.calls.find(([p, i]) => p === '/api/v1/models/model-a/meta' && i?.method === 'PUT');
     expect(metaWrite).toBeDefined();
     expect(JSON.parse(String(metaWrite![1]!.body))).toEqual({
@@ -1313,7 +1321,15 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(avatarWrite).toBeDefined();
     expect((avatarWrite![1]!.body as FormData).get('avatar')).toBe(avatarFile);
     expect(voice.textContent).toContain('新星野');
-    expect(voice.textContent).toContain('舞台');
+    expect(voice.textContent).not.toContain('舞台');
+    // 标签虽不在卡片上展示，但仍被持久化并可用于搜索与重新编辑回显。
+    const search = voice.querySelector<HTMLInputElement>('#model-search')!;
+    search.value = '舞台'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(voice.querySelectorAll('[data-model-id]')).toHaveLength(1);
+    iconButton(voice, '编辑 model-a 资料').click(); await flush();
+    const reopened = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
+    expect(reopened.querySelector<HTMLInputElement>('#meta-tags')!.value).toContain('舞台');
+    button(reopened, '取消').click(); await nextTick();
   });
 
   it('在用模型禁删，空闲模型经二次确认删除，支持重载注册表', async () => {
@@ -1797,8 +1813,14 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(root.querySelector('nav.mobile-nav')).not.toBeNull();
     const activeCard = section(root, '变声音色');
     expect(activeCard.textContent).toContain('当前主角');
+    expect(activeCard.textContent).toContain('主页单行截断备注示例');
     expect(activeCard.textContent).toContain('共 6 个角色');
-    expect(activeCard.textContent).toContain('+1');
+    expect([...activeCard.querySelectorAll('.chip')].map(el => el.textContent?.trim())).toEqual(['当前']);
+    expect(activeCard.textContent).not.toContain('48k');
+    expect(activeCard.textContent).not.toContain('自动塑形');
+    expect(activeCard.textContent).not.toContain('女声');
+    expect(activeCard.textContent).not.toContain('动漫');
+    expect(activeCard.textContent).not.toContain('+1');
     expect(activeCard.textContent).not.toContain('其他角色 1');
     expect(root.querySelectorAll('[data-model-id]')).toHaveLength(0);
 

@@ -878,16 +878,16 @@ button, a, input, select { touch-action: manipulation; }
   justify-content: center;
   flex: none;
   overflow: hidden;
-  border-radius: 0.875rem;
+  border-radius: 1rem;
   border: 1.5px solid var(--edge);
   background: var(--subtle);
 }
 .model-avatar.is-active {
   border-color: var(--state-ok);
 }
-.model-avatar-sm { width: 2.125rem; height: 2.125rem; border-radius: 0.625rem; }
-.model-avatar-md { width: 2.875rem; height: 2.875rem; }
-.model-avatar-lg { width: 3.375rem; height: 3.375rem; border-radius: 0.95rem; }
+.model-avatar-sm { width: 2.5rem; height: 2.5rem; border-radius: 0.65rem; }
+.model-avatar-md { width: 4.5rem; height: 4.5rem; border-radius: 1rem; }
+.model-avatar-lg { width: 4.75rem; height: 4.75rem; border-radius: 1.05rem; }
 
 /* 独立模型整页的角色卡片网格：移动端 1 列 / 平板 2 列 / ≥960px 桌面 3 列 */
 .model-card-grid {

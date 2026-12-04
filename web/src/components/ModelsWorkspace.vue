@@ -3,13 +3,10 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload, ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  VOICE_HINT_LABELS,
   activeImportStageLabel,
   findCurrentModel,
-  formatSampleRate,
   matchesModelQuery,
   modelDisplayName,
-  modelVisibleTags,
   resolveCurrentModelId,
   type ModelWorkspaceTab,
 } from '../models';
@@ -303,7 +300,7 @@ onUnmounted(() => {
           :data-model-id="item.id"
           :class="['model-card', { 'is-active': isModelCurrent(item), 'is-missing': !item.exists }]"
         >
-          <div class="flex items-start gap-3 min-w-0">
+          <div class="flex items-center gap-3.5 min-w-0">
             <ModelAvatar
               :model-id="item.id"
               :display-name="modelDisplayName(item)"
@@ -318,17 +315,9 @@ onUnmounted(() => {
                 <span v-if="!item.exists" class="chip chip-err shrink-0">缺失</span>
               </div>
               <p class="text-micro font-mono text-ink-3 truncate mt-0.5" translate="no">{{ item.id }}</p>
-              <div class="flex flex-wrap items-center gap-1 mt-1.5">
-                <span v-if="item.capabilities?.sample_rate" class="chip chip-muted">{{ formatSampleRate(item.capabilities.sample_rate) }}</span>
-                <span v-if="item.capabilities?.has_sculptor" class="chip chip-info">自动塑形</span>
-                <span v-if="item.capabilities?.has_file && !item.capabilities?.has_realtime" class="chip chip-warn">仅文件</span>
-                <span v-if="item.meta?.voice_hint" class="chip chip-muted">{{ VOICE_HINT_LABELS[item.meta.voice_hint] }}</span>
-                <span v-for="tag in modelVisibleTags(item)" :key="tag" class="chip chip-muted">{{ tag }}</span>
-              </div>
+              <p v-if="item.meta?.note" class="text-xs text-ink-2 model-card-note mt-1.5" :title="item.meta.note">{{ item.meta.note }}</p>
             </div>
           </div>
-
-          <p v-if="item.meta?.note" class="text-xs text-ink-2 model-card-note mt-2.5">{{ item.meta.note }}</p>
 
           <div class="flex items-center gap-1.5 mt-auto pt-3">
             <div class="flex items-center gap-1.5 w-full pt-2.5 border-t border-edge-soft">

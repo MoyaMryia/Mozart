@@ -27,7 +27,7 @@ export function formatBytes(bytes: number): string {
 
 export const MODEL_AVATAR_MAX_LABEL = formatBytes(MODEL_AVATAR_MAX_BYTES);
 
-export const VOICE_HINT_LABELS: Record<VoiceHint, string> = {
+const VOICE_HINT_LABELS: Record<VoiceHint, string> = {
   female: '女声',
   male: '男声',
   child: '童声',
@@ -140,20 +140,9 @@ export function resolveCurrentModelId(models: readonly ModelEntry[], activeModel
   return findCurrentModel(models, activeModelId)?.id ?? activeModelId;
 }
 
-export function modelVisibleTags(item: Pick<ModelEntry, 'meta' | 'capabilities'>): string[] {
-  const sr = formatSampleRate(item.capabilities?.sample_rate).toLowerCase();
-  const tags = item.meta?.tags ?? [];
-  return sr ? tags.filter(tag => tag.trim().toLowerCase() !== sr) : tags;
-}
-
 export function modelDisplayName(item: Pick<ModelEntry, 'id' | 'meta'>): string {
   const name = item.meta?.display_name?.trim();
   return name || item.id;
-}
-
-export function formatSampleRate(sampleRate?: number | null): string {
-  if (!sampleRate || sampleRate <= 0) return '';
-  return `${Math.round(sampleRate / 1000)}k`;
 }
 
 export function stripModelExtension(filename: string): string {

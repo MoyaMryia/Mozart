@@ -13,8 +13,14 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const evidence = process.env.MOZART_WEB_EVIDENCE_DIR ?? await mkdtemp(join(tmpdir(), 'mozart-web-browser-'));
 const snapshot = statusFixture();
 const presetValues = { ...snapshot.rvc_params };
+const modelAvatarSha = 'a'.repeat(64);
+const modelAvatarPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 const modelList = [
-  modelFixture({ id: 'model-a', loaded: true }),
+  modelFixture({
+    id: 'model-a',
+    loaded: true,
+    meta: { display_name: '星野示例', tags: ['动漫', '48k'], note: '清亮女声示例角色', voice_hint: 'female', source: '测试素材', avatar_version: modelAvatarSha },
+  }),
   modelFixture({
     id: 'model-b',
     loaded: false,
@@ -64,6 +70,15 @@ async function handleApi(req, res) {
     if (path === '/status') return running ? response(res, snapshot) : failure(res, 'UpstreamUnavailable', 'daemon 未运行', 503);
     if (path === '/models') return response(res, { models: modelList });
     if (path === '/models/import') return response(res, snapshot.model_import ?? modelImportFixture());
+    const avatarMatch = /^\/models\/([^/]+)\/avatar$/.exec(path);
+    if (avatarMatch) {
+      const id = decodeURIComponent(avatarMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target?.meta?.avatar_version) return failure(res, 'NotFound', '头像不存在', 404);
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': modelAvatarPng.length, 'Cache-Control': 'public, max-age=3600' });
+      res.end(modelAvatarPng);
+      return;
+    }
     const metaMatch = /^\/models\/([^/]+)\/meta$/.exec(path);
     if (metaMatch) {
       const id = decodeURIComponent(metaMatch[1]);
@@ -79,7 +94,7 @@ async function handleApi(req, res) {
           note: m?.note ?? null,
           voice_hint: m?.voice_hint ?? null,
           source: m?.source ?? null,
-          avatar: null,
+          avatar: m?.avatar_version ? { file: 'avatar.png', mime: 'image/png', sha256: m.avatar_version } : null,
           updated_at: '2026-12-04T12:00:00Z',
         },
       });
@@ -261,12 +276,17 @@ try {
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
 
-  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型且实时字幕完整落在首屏视口内。
+  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型（大头像、无标签徽章）且实时字幕完整落在首屏视口内。
   assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
   assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
   const homeVoiceCard = card('变声音色');
   await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
-  assert.equal(await homeVoiceCard.locator('.model-avatar').count(), 0);
+  const homeAvatarBox = await homeVoiceCard.locator('.model-avatar.model-avatar-lg').boundingBox();
+  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 76 && Math.round(homeAvatarBox.height) === 76, `主页头像尺寸应为 76px：${JSON.stringify(homeAvatarBox)}`);
+  const homeChips = await homeVoiceCard.locator('.chip').allTextContents();
+  assert.deepEqual(homeChips.map(text => text.trim()), ['当前']);
+  const homeCardText = await homeVoiceCard.innerText();
+  assert.doesNotMatch(homeCardText, /48k|自动塑形|动漫/);
   assert.equal(await page.locator('[data-model-id]').count(), 0);
   assert.equal(await homeVoiceCard.getByText('晴空男声', { exact: true }).count(), 0);
   const subtitleAboveFold = await page.evaluate(() => {
@@ -278,7 +298,7 @@ try {
   assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
-  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布。
+  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 72px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
   await homeVoiceCard.getByRole('button', { name: '切换 / 管理', exact: true }).click();
   const modelsPage = card('变声音色与模型管理');
   await modelsPage.waitFor({ state: 'visible' });
@@ -287,7 +307,19 @@ try {
   assert.equal(await page.locator('nav.mobile-nav').count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  const gridAvatarBox = await modelsPage.locator('[data-model-id="model-a"] .model-avatar.model-avatar-md').boundingBox();
+  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 72 && Math.round(gridAvatarBox.height) === 72, `卡片头像尺寸应为 72px：${JSON.stringify(gridAvatarBox)}`);
   assert.equal(await modelsPage.locator('[data-model-id="model-b"] .model-avatar').count(), 0);
+  assert.deepEqual((await modelsPage.locator('[data-model-id="model-a"] .chip').allTextContents()).map(t => t.trim()), ['当前']);
+  assert.equal(await modelsPage.locator('[data-model-id="model-d"] .chip').count(), 0);
+  const gridText = await modelsPage.locator('.model-card-grid').innerText();
+  assert.doesNotMatch(gridText, /40k|48k|32k|自动塑形|仅文件|动漫|旁白|活泼|新闻/);
+  // 按标签搜索仍生效（如搜「旁白」筛出 model-b）。
+  await modelsPage.locator('#model-search').fill('旁白');
+  assert.equal(await modelsPage.locator('[data-model-id]').count(), 1);
+  assert.equal(await modelsPage.locator('[data-model-id="model-b"]').count(), 1);
+  await modelsPage.getByLabel('清空搜索', { exact: true }).click();
+  assert.equal(await modelsPage.locator('[data-model-id]').count(), 4);
   await page.screenshot({ path: join(evidence, 'models-desktop.png'), fullPage: true });
 
   await modelsPage.getByLabel('切换模型 model-b', { exact: true }).click();
@@ -310,6 +342,8 @@ try {
   await modelsPage.getByRole('button', { name: '前往导入与管理', exact: true }).click();
   assert.equal(writes.length, writesBeforeDemo);
   await modelsPage.getByRole('button', { name: '开始导入', exact: true }).waitFor();
+  const listAvatarBox = await modelsPage.locator('.model-import-manage .model-avatar.model-avatar-sm').first().boundingBox();
+  assert.ok(listAvatarBox && Math.round(listAvatarBox.width) === 40 && Math.round(listAvatarBox.height) === 40, `导入管理列表头像尺寸应为 40px：${JSON.stringify(listAvatarBox)}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   const importText = await modelsPage.innerText();
   assert.doesNotMatch(importText, /python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
