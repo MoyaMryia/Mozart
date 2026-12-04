@@ -85,7 +85,7 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 - [x] 实时与文件变声统一选择自动塑形或备用手动调参；保留五键模型预设，贯通配置、状态与控制台（[SPEC-03](SPEC-03-rvc.md#塑形与备用手动调参)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)、[SPEC-11](SPEC-11-preset.md)）。
 - [x] 修复默认塑形复审项：资产发布、实时参数对账、意图帧轴及控制台切换竞态（[SPEC-03](SPEC-03-rvc.md)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)）。
 - [x] 本机 `all` 检查显式运行独立的 `adapter` 阶段（`tools/ci-local.sh`）。
-- [ ] 变声手动参数正向百分比滑块交互与 3 s 闭环一键试音校准（[SPEC-03](SPEC-03-rvc.md)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)）：`DAEMON_RVC_CALIBRATE`（`0x0126`，控制面总预算 `>= 20_000 ms`）经 `PRE_SET_MUTE` 停输出不停进程（不改 `State::mute`，无论成功、报错或超时均无条件恢复），由 `rvc` 的 `RVC_CALIBRATE`（`0x0309`，`daemon` 内部超时 `15_000 ms`）直绑 `rvc-in.sock` 采集 150 帧（3.0 s）16 kHz 干声闭环评分并返回推荐四参数与 8 项诊断摘要，不改 [SPEC-02](SPEC-02-pre.md) 协议、不写回 TOML/预设；前端仅在用户点击「应用推荐参数」后先写四参数再置 `manual_params = true`（不自动保存预设）；多预设继续归 [SPEC-11](SPEC-11-preset.md) 独立后续项（不阻塞主线）。
+- [ ] 变声手动参数正向百分比滑块交互与 5 s 闭环一键试音校准（[SPEC-03](SPEC-03-rvc.md)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)）：`DAEMON_RVC_CALIBRATE`（`0x0126`，控制面总预算 `>= 20_000 ms`）经 `PRE_SET_MUTE` 停输出不停进程（不改 `State::mute`，无论成功、报错或超时均无条件恢复），由 `rvc` 的 `RVC_CALIBRATE`（`0x0309`，`daemon` 内部超时 `15_000 ms`）直绑 `rvc-in.sock` 采集 250 帧（5.0 s）16 kHz 干声闭环评分并返回推荐四参数与 8 项诊断摘要，不改 [SPEC-02](SPEC-02-pre.md) 协议、不写回 TOML/预设；前端仅在用户点击「应用推荐参数」后先写四参数再置 `manual_params = true`（不自动保存预设）；多预设继续归 [SPEC-11](SPEC-11-preset.md) 独立后续项（不阻塞主线）。
 
 ### 输出模式转换研究
 
@@ -104,7 +104,7 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 只做索引：一行写日期、对象与动词，不复述方案内容；换方案的理由写在提交说明正文里。
 取全文用 `git log -S <关键词>`，按日取用 `git log --grep=2026-11-12`。
 
-- 2026-12-04：定稿变声参数正向百分比滑块交互与 3 s 闭环一键试音校准规格（SPEC-03、SPEC-04、SPEC-06；`RVC_CALIBRATE` `0x0309`、`DAEMON_RVC_CALIBRATE` `0x0126` 与 `rvc-in.sock` 干声直采）。
+- 2026-12-04：定稿变声参数正向百分比滑块交互与 5 s 闭环一键试音校准规格（SPEC-03、SPEC-04、SPEC-06；`RVC_CALIBRATE` `0x0309`、`DAEMON_RVC_CALIBRATE` `0x0126` 与 `rvc-in.sock` 干声直采）。
 - 2026-12-02：统一实时与文件变声的塑形和备用手动调参路径（SPEC-03、SPEC-04、SPEC-06、SPEC-11）。复审后仅发布通过对拍的融合资产，并按应答状态补发实时参数。
 - 2026-12-01：双后端压测与互补性对照后，ASR 默认切句后端切换为 SAVA 联合软切（SPEC-05）。
 - 2026-12-01：SAVA 路径升级为声学-文本联合提前软切并补齐离线 FFI 尾字段（SPEC-05）。

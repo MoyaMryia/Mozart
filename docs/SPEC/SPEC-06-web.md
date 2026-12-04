@@ -115,7 +115,7 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `GET /config` | 可选查询参数 `key` | `DAEMON_CONFIG_GET`，`{"value":...}`；读取 TOML 基线 |
 | `PUT /config` | `{"key":"rvc.pitch_shift","value":"3"}` | `DAEMON_CONFIG_SET`；value 必须是字符串 |
 | `POST /config/save` | `{}` | `DAEMON_CONFIG_SAVE` |
-| `POST /rvc/calibrate` | `{}` | `DAEMON_RVC_CALIBRATE`（`0x0126`）；停输出不停进程采 3 s 干声闭环校准四参数，返回推荐值与诊断摘要 |
+| `POST /rvc/calibrate` | `{}` | `DAEMON_RVC_CALIBRATE`（`0x0126`）；停输出不停进程采 5 s 干声闭环校准四参数，返回推荐值与诊断摘要 |
 | `POST /services/{service}/restart` | `{}` | `DAEMON_RESTART`，由路径构造 `{"service":...}` |
 | `POST /files` | multipart，见下节 | `DAEMON_FILE_SUBMIT`；成功返回 202 与 `job_id/state/queue_position` |
 | `GET /files` | 无 | `DAEMON_FILE_LIST`，`{"jobs":[...],"paused":...}` |
@@ -184,7 +184,7 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 
 3. **前端一键试音校准与「应用推荐参数」交互流程**：
    - **入口可见性**：`"一键试音校准"` 按钮置于 `v-if="manual"` 条件块之外，在 `manual_params === false`（自动塑形 / 默认基线）与 `true` 时均保持可见与可操作；仅在 `!ready || !status.rvc?.model_id || inputsBlocked || presetBusy` 或校准/应用中时禁用（**不以 `capabilities` 是否包含 `sculptor` 隐藏或禁用**，以便模型缺失/损坏 `sculptor.json` 时明确触发并展示 `409 NotReady`）。
-   - **引导与进度展示**：旁注持续发声提示（引导用户点击后立即连续唱/发声 3 s，避免前导静音拉偏 `user_median_f0_hz`）。点击触发 `POST /api/v1/rvc/calibrate` 期间，界面展示确定性 **3 s 采音倒计时**（并提示扬声器输出已临时静音）与随后的 **闭环分析评分阶段**，同时锁定参数滑块、模型切换与路由切换等冲突控件。
+   - **引导与进度展示**：旁注自然发声提示（引导用户点击后自然说几句话或唱几句，约 5 s，不强制固定念词）。点击触发 `POST /api/v1/rvc/calibrate` 期间，界面展示确定性 **5 s 采音倒计时**（并提示扬声器输出已临时静音）与随后的 **闭环分析评分阶段**，同时锁定参数滑块、模型切换与路由切换等冲突控件。
    - **推荐结果预览卡**：`200 Ok` 后展示以 UI 正向百分比/半音为单位的四项推荐值，并列展示 8 项 `diagnostics` 字段；`has_index === false` 时明确提示已跳过索引与保护搜索并保持默认回退（`0%` / `34%`）。此阶段尚未修改后端参数或 `manual_params`。
    - **「应用推荐参数」串行写回顺序**：仅在用户显式点击 `"应用推荐参数"` 后执行（**绝不自动调用 `POST /api/v1/preset/save`**），取消未发防抖后按序串行调用 `PUT /api/v1/config`：
      1. `rvc.pitch_shift`
@@ -330,7 +330,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 ## 七、实现与验收待办
 
 - [ ] 变声参数正向百分比滑块交互：后端与 `default.toml` 数值契约不变；`pitch_shift`（`-12..+12` 步进 `1` + `-12 / 0 / +12` 快捷按钮）、`index_rate`（`0%–100%` 步进 `1%`）、`protect`（`清辅音保护 0%–100%`，`1 - x/0.5` 步进 `1%` / `0.005`，`toFixed(3)` 精确往返 `0.33 ↔ 34%`、`0.15 ↔ 70%`、`0.0 ↔ 100%`、`0.5 ↔ 0%`、`0.005 ↔ 99%`）、`rms_mix_rate`（`原声响度跟随 0%–100%`，`1 - x` 步进 `1%` / `0.01`）双向转换正确，保留 `200 ms` 防抖、单键回滚及 `unknowns.params` / `manualPending` 锁定语义（在 `web/src/components/ParamsPanel.vue`、`web/tests/console.test.ts` 与 `web/tests/browser.mjs` 覆盖）。
-- [ ] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x0126`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、3 s 持续发声引导、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
+- [ ] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x0126`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、5 s 自然说/唱提示（不强制固定念词）、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
 - [ ] 试音边界、静音恢复与「应用推荐参数」验收：覆盖 `sculptor.json` 缺失或损坏返回 `409 NotReady`、有效人声不足 / 低信噪比 / 静音 / 削波返回 `400 InvalidArgument`、无 `.index` 回退（`0%` / `34%`）并提示、校准成功/报错/超时后原静音状态与实时流均无条件恢复；仅用户点击「应用推荐参数」后按「四参数先行、`rvc.manual_params = "true"` 最后」顺序串行写 `PUT /api/v1/config`（绝不自动调 `POST /api/v1/preset/save`），更新 `default.toml` dirty 标记并覆盖部分失败保留重试与 `resultUnknown` 锁定；[SPEC-11](SPEC-11-preset.md) 多预设继续作为不阻塞主线的后续项。
 
 - [x] 开关请求在途或结果未知时锁定手动输入；发起关闭时取消待提交的旋钮修改。用例见 `web/tests/console.test.ts`。

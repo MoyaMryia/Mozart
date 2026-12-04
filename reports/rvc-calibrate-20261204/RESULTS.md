@@ -133,6 +133,13 @@ python3 tools/simulate_rvc_calibrate.py --wav <wav-path> --start-s 3 --duration-
 6. **Jetson Orin Nano Super 8 GB 算力与超时预算**：
    - 依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径（`hubert-realtime 9.73 ms`、`rmvpe-realtime 4.92 ms`、`front 4.72 ms`、`decoder 5.18 ms`、`IndexSearch ~6 ms`），采用“单次特征提取 + 单次 `r=1.0` `IndexSearch` 缓存”后：RMVPE（~`49 ms`）+ HuBERT（~`10 ms`）+ `IndexSearch`（`6..37 ms`）+ Step 2/3 共 `8–9` 次 Generator 合成（~`456–513 ms`）+ Step 4 纯 CPU RMS（~`8 ms`），`RVC_CALIBRATE` 推理总耗时约 **0.62–0.65 s**（动态 ONNX 回退约 **1.6–2.0 s**）。叠加 `3.0 s` 干声采集与 `~0.3 s` 流停/恢复，端到端 `DAEMON_RVC_CALIBRATE` 墙钟约 **4.0–5.3 s**，可稳妥落入 `15,000 ms` 内部超时与 `>= 20,000 ms` 控制面总预算内。
 
+## 6. 5.0 s 口径补充复测（2026-12-04）
+
+按用户确认将生产采集时长由 `3.0 s`（`150` 帧 / `4,000 ms` 截止）调整为 **`5.0 s`（`250` 帧 / `80,000` 样本 / `6,000 ms` 截止）**，前端改为自然说几句话或唱几句（不强制固定试音句）。同步调整 `tools/simulate_rvc_calibrate.py` 默认时长后重跑全套确定性回归：
+
+- `python3 tools/simulate_rvc_calibrate.py`：`21/21` 全部通过（`Suite status: ALL PASSED`，退出码 `0`）；其中 `S13` 非对齐长度断言同步覆盖 `80,100` 样本，`S1..S21` 门控与参数选择保持稳定。
+- Jetson Orin Nano Super 8 GB 预算相应缩放：`5.0 s` 干声 FP16 TRT 推理耗时约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），叠加 `5.0 s` 采音与 `~0.3 s` 流停/恢复，墙钟约 **`6.3–8.5 s`**，仍远低于 `15,000 ms` 内部超时与 `>= 20,000 ms` 控制面总预算。
+
 ## 适用范围
 
 - 本报告量化数据基于宿主机离线仿真器 `tools/simulate_rvc_calibrate.py`（声源-滤波器合成声码器 + 768 维正交投影替代真实 TensorRT HuBERT/NSF-HiFiGAN 权重），结合真实干声 WAV 与真实 FAISS `IndexIVFFlat`（`.index`）资产执行。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline simulator & verifier for Mozart 3 s closed-loop RVC calibration.
+"""Offline simulator & verifier for Mozart 5 s closed-loop RVC calibration.
 
 Replicates the exact DSP, FAISS IndexIVFFlat binary parser/search, protect
 polarity, and RMS mix/limiter math from the C++ RVC backend:
@@ -388,7 +388,7 @@ class FaissIVFFlatIndex:
 # ---------------------------------------------------------------------------
 
 def load_audio_16k_mono(
-    path: Path, start_s: float = 0.0, duration_s: float = 3.0
+    path: Path, start_s: float = 0.0, duration_s: float = 5.0
 ) -> np.ndarray:
     """Decode external WAV/audio to 16 kHz mono float32 slice."""
     if path.suffix.lower() == ".wav":
@@ -1449,7 +1449,7 @@ def _err(code: str, reason: str, diagnostics: dict[str, Any] | None = None) -> d
 
 def _synth_singing_or_speech(
     f0_base: float,
-    duration_s: float = 3.0,
+    duration_s: float = 5.0,
     vibrato_cents: float = 35.0,
     voiced_spans: list[tuple[float, float]] | None = None,
     consonant_spans: list[tuple[float, float]] | None = None,
@@ -1465,9 +1465,13 @@ def _synth_singing_or_speech(
     x = rng.standard_normal(n) * noise_rms
 
     if voiced_spans is None:
-        voiced_spans = [(0.25, 1.25), (1.70, 2.70)]
+        voiced_spans = [(0.35, 1.55), (2.05, 3.25), (3.65, 4.65)]
     if consonant_spans is None:
-        consonant_spans = [(0.16, 0.24), (1.26, 1.34), (1.61, 1.69), (2.71, 2.79)]
+        consonant_spans = [
+            (0.24, 0.34), (1.56, 1.66),
+            (1.94, 2.04), (3.26, 3.36),
+            (3.54, 3.64), (4.66, 4.76),
+        ]
 
     # Phase-continuous vibrato + vowel formants (F1=520 Hz, F2=1450 Hz)
     vib_ratio = 2.0 ** ((vibrato_cents * np.sin(2.0 * math.pi * 5.2 * t)) / 1200.0)
@@ -1747,7 +1751,7 @@ def run_verification_suite() -> dict[str, Any]:
 
     # S11a & S11b: Pure silence & Clipping
     rng_11 = np.random.default_rng(110)
-    s11a_silence = (rng_11.standard_normal(3 * SAMPLE_RATE) * 0.0004).astype(np.float32)  # ~ -68 dBFS
+    s11a_silence = (rng_11.standard_normal(5 * SAMPLE_RATE) * 0.0004).astype(np.float32)  # ~ -68 dBFS
     r11a = calibrate_rvc(s11a_silence, sculptor_json_text=s1_sc, index=s1_idx)
 
     s11b_clip = np.clip(s1_audio * 8.0, -1.0, 1.0).astype(np.float32)
@@ -1857,7 +1861,7 @@ def run_verification_suite() -> dict[str, Any]:
     # or clean periodic singing has noise_floor <= -25 dBFS (blocking 10 Hz rumble)
     s17a_clean = _synth_singing_or_speech(
         150.0,
-        voiced_spans=[(0.0, 3.0)],
+        voiced_spans=[(0.0, 5.0)],
         consonant_spans=[],
         amp=0.14,
         noise_rms=0.0015,
@@ -1866,7 +1870,7 @@ def run_verification_suite() -> dict[str, Any]:
     r17a = calibrate_rvc(s17a_clean, sculptor_json_text=s1_sc, index=s1_idx)
     s17b_noisy = _synth_singing_or_speech(
         150.0,
-        voiced_spans=[(0.0, 3.0)],
+        voiced_spans=[(0.0, 5.0)],
         consonant_spans=[],
         amp=0.20,
         noise_rms=0.042,
@@ -1936,7 +1940,7 @@ def run_verification_suite() -> dict[str, Any]:
     ])
 
     # S21: Regression — 10 Hz subsonic rumble (-20.1 dBFS) on continuous speech rejected
-    t21 = np.arange(3 * SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
+    t21 = np.arange(5 * SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
     rumble21 = (10.0 ** (-20.1 / 20.0)) * math.sqrt(2.0) * np.sin(2.0 * math.pi * 10.0 * t21)
     s21_audio = np.clip(s17a_clean.astype(np.float64) + rumble21, -0.9999, 0.9999).astype(np.float32)
     r21 = calibrate_rvc(s21_audio, sculptor_json_text=s1_sc, index=s1_idx)
@@ -1961,11 +1965,11 @@ run_12_scenarios = run_verification_suite
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Simulate Mozart 3 s closed-loop RVC calibration."
+        description="Simulate Mozart 5 s closed-loop RVC calibration."
     )
     parser.add_argument("--wav", type=Path, help="External WAV audio path (16 kHz or resampled via ffmpeg)")
     parser.add_argument("--start-s", type=float, default=0.0, help="Start offset in seconds for --wav (default: 0.0)")
-    parser.add_argument("--duration-s", type=float, default=3.0, help="Slice duration in seconds for --wav (default: 3.0)")
+    parser.add_argument("--duration-s", type=float, default=5.0, help="Slice duration in seconds for --wav (default: 5.0)")
     parser.add_argument("--index", type=Path, help="External FAISS IndexIVFFlat .index path")
     parser.add_argument("--no-index", action="store_true", help="Force has_index=False")
     parser.add_argument("--sculptor-json", type=Path, help="External sculptor.json path")

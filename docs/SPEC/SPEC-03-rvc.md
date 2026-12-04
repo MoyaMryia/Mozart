@@ -94,7 +94,7 @@
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
 - `StartStream` 携带参数边界表中的会话参数；已有活动流时返回 `Busy`，daemon 须先 `StopStream`。`SetParams` 在实时流活动期间于下一推理块边界无中断生效：未加载模型返回 `NotLoaded`，无活动流返回 `NotReady`，文件流活动返回 `Busy`，参数越界或类型不符返回 `InvalidArgument`（`rvc/control/stream_session.cpp`、`rvc/src/rvc/inferencer.cpp`、`rvc/src/rvc/streaming_pipeline.cpp`）。`StopStream` 停止收新帧，等当前推理块结束后返回：实时约 240 ms，文件停在下一个检查点（整段 F0 前后、Generator 窗/引擎调用前后）；`GetStatus` 只读原子快照，不阻塞推理线程。（`rvc/control/stream_session.cpp:295-303@a34e0a6`、`rvc/src/rvc/audio_worker.cpp:63@938e788`、`rvc/src/rvc/file_worker.cpp:38-46@857ba46`、`rvc/src/rvc/inferencer.cpp`）
-- `Calibrate`（`RVC_CALIBRATE`，`0x0309`）接收空对象 `{}`，要求已加载模型（否则 `NotLoaded`）且无活动流或文件任务（否则 `Busy`），先强校验 `sculptor.json` 再绑定 `rvc-in.sock` 采集 150 个 `InputFrame`（3.0 s 干声，4,000 ms 截止），在 `15,000 ms` 预算内单次特征提取并完成四步闭环评估，返回推荐四参数与 8 项 `diagnostics`；全程不写配置文件、不改流或路由状态（详情见「闭环一键试音校准（RVC_CALIBRATE）」）。
+- `Calibrate`（`RVC_CALIBRATE`，`0x0309`）接收空对象 `{}`，要求已加载模型（否则 `NotLoaded`）且无活动流或文件任务（否则 `Busy`），先强校验 `sculptor.json` 再绑定 `rvc-in.sock` 采集 250 个 `InputFrame`（5.0 s 干声，6,000 ms 截止），在 `15,000 ms` 预算内单次特征提取并完成四步闭环评估，返回推荐四参数与 8 项 `diagnostics`；全程不写配置文件、不改流或路由状态（详情见「闭环一键试音校准（RVC_CALIBRATE）」）。
 - `ListModels` 返回模型目录清单，每项含 `id`、`exists`（资产齐全可加载）、`loaded`（当前已加载）。只读，不加载模型、不阻塞推理线程；供 CLI `model list`（入队不预检，见 SPEC-10）。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
 - 状态字段：`state`、`model_id`、`model_version`、`capabilities`、`stream_kind`、`manual_params`、`frames_in`、`frames_out`、`frames_dropped`、`blocks`、`inference_ms_last` / `avg` / `p95`、`queue_depth`、`last_error`。`manual_params` 是活动流最后接受的开关值，供 daemon 观察；没有活动流时为 `null`。（`rvc/control/stream_session.cpp`）
 - 文件模式下 `blocks` 按 Generator 窗计数，供 daemon 推导文件转换推理进度（见 SPEC-04）。（`rvc/src/rvc/file_worker.cpp:59,150@c56bb88`）
@@ -163,22 +163,22 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 1. **请求体校验**：`RVC_CALIBRATE`（`0x0309`）请求体必须为空 JSON 对象 `{}`（拒绝非对象或未知字段，回 `InvalidArgument`）。
 2. **模型与引擎就绪校验**：已加载模型 `model_id` 非空且处于就绪态（否则 `NotLoaded`）；至少一套可用合成引擎已加载（实时 `front` + `decoder` 或离线生成器，否则 `NotReady`）。
 3. **单推理线程互斥校验**：`worker_ == nullptr`（当前无实时流或文件任务在运行；否则回 `Busy`）。
-4. **`sculptor.json` 快速失败校验（必须在绑定 `rvc-in.sock` 等待 3 s 之前执行）**：从已加载模型目录无条件读取并解析 `sculptor.json`（不依赖 `sculptor.onnx` 或 `sculptor.engine` 是否存在，**严禁回退 `228.0f` 默认值**）：
+4. **`sculptor.json` 快速失败校验（必须在绑定 `rvc-in.sock` 等待 5 s 之前执行）**：从已加载模型目录无条件读取并解析 `sculptor.json`（不依赖 `sculptor.onnx` 或 `sculptor.engine` 是否存在，**严禁回退 `228.0f` 默认值**）：
    - 文件缺失或不可读 → 返回 `NotReady`（`reason` 前缀 `"sculptor.json missing"`）。
    - 严格 JSON 类型校验（对齐 `rvc/src/rvc/sculptor.cpp` 并阻断布尔隐式强转）：`gender` 必须为严格 JSON 整数 `+1` 或 `-1`（**显式拒绝布尔值 `true`/`false`**）；`target_f0 > 0`、`target_f0_std >= 0`、`softness ∈ [0, 1]` 必须为有限 JSON 数值（显式拒绝布尔值与字符串）→ 任一项不符返回 `NotReady`（`reason` 前缀 `"sculptor.json malformed: ..."`）。
 
 ### B. 干声传输契约（方案 A：`rvc-in.sock` 直采）
 
 - 干声传输不经由控制面 JSON 载荷（避开 `MOZART_CTL_MAX_BODY_BYTES = 65536` 上限）、不改动 [SPEC-02](SPEC-02-pre.md) 协议，并恪守「C++ 不碰文件」。
-- `RVC_CALIBRATE` 直接对配置的 `input_socket`（默认 `rvc-in.sock`）执行 `unlink` + `bind`（`AF_UNIX` `SOCK_DGRAM`，增大 `SO_RCVBUF` 至少容纳 `>= 150` 帧），**不连接也不触碰 `rvc-out.sock`**。
-- 在 **`4,000 ms`** 采集截止时限内接收 **`150`** 个有效 `mozart_input_frame_t` 数据包（`MOZART_INPUT_PACKET_MAGIC`，16 kHz 单声道 `f32`，每帧 `320` 样本 / `20 ms`，总计 `48,000` 样本 = `3.0 s`）；超时仍不足 `150` 帧返回 `NotReady`（`"insufficient dry audio frames captured"`）。收齐或失败后**立即 `close(fd)`**，再进入质量门控与闭环评估。
+- `RVC_CALIBRATE` 直接对配置的 `input_socket`（默认 `rvc-in.sock`）执行 `unlink` + `bind`（`AF_UNIX` `SOCK_DGRAM`，增大 `SO_RCVBUF` 至少容纳 `>= 250` 帧），**不连接也不触碰 `rvc-out.sock`**。
+- 在 **`6,000 ms`** 采集截止时限内接收 **`250`** 个有效 `mozart_input_frame_t` 数据包（`MOZART_INPUT_PACKET_MAGIC`，16 kHz 单声道 `f32`，每帧 `320` 样本 / `20 ms`，总计 `80,000` 样本 = `5.0 s`）；超时仍不足 `250` 帧返回 `NotReady`（`"insufficient dry audio frames captured"`）。收齐或失败后**立即 `close(fd)`**，再进入质量门控与闭环评估。
 - 可测试性：独立单测或协议桩可直接向 `rvc-in.sock` 注入符合 `InputFrame` 线格式的 `320` 样本整数倍合成帧，无需依赖 ALSA 或 `pre` 进程。
 
 ### C. 输入质量与有效人声 / 信噪比门控（`InvalidArgument`）
 
 所有电平、峰值与 RMS 门控均基于**未归一化的原始 16 kHz PCM** $x[0\dots N-1]$；F0 与 mel 特征在 `48 Hz` 高通副本上提取（单次前向提取并跨四步复用）。门控严格按以下顺序执行：
 
-1. **有限性、对齐与时长校验**：全部样本须 `isfinite`，采样数满足 `N % 320 == 0` 且时长 `1.0 s <= N / 16000 <= 10.0 s`（实时 `rvc-in.sock` 采集固定 `48,000` 样本 / `3.0 s`）；任一不符返回 `InvalidArgument`。
+1. **有限性、对齐与时长校验**：全部样本须 `isfinite`，采样数满足 `N % 320 == 0` 且时长 `1.0 s <= N / 16000 <= 10.0 s`（实时 `rvc-in.sock` 采集固定 `80,000` 样本 / `5.0 s`）；任一不符返回 `InvalidArgument`。
 2. **削波检测**：计算 `peak = max(|x|)` 与 `clip_ratio = mean(|x| >= 0.999)`；若 `peak >= 0.999` 且 `clip_ratio >= 0.001` → 返回 `InvalidArgument`（`"input audio is clipping ..."`）。
 3. **静音检测**：按 `100 Hz` 网格（hop `160`、居中 `320` 样本 RMS $E_t$）计算 `input_peak_dbfs = 20 * log10(max(peak, 1e-12))` 与 `max_t E_t`；若 `input_peak_dbfs < -50.0 dBFS` 或 `max_t E_t < -55.0 dBFS` → 返回 `InvalidArgument`（`"input audio is silent or too quiet"`）。
 4. **单次特征与索引提取**：提取 `100 Hz` RMVPE F0（`[50, 1100] Hz`，`salience > 0.03f`）与 `50 Hz` HuBERT 特征 $h_k$；若模型已加载有效且维度匹配（`d = 768`、`ntotal > 0`）的 FAISS `.index`，单次执行 `r = 1.0` `IndexSearch`（`nprobe = 1`、`k = 8` 平方反距离加权，倒排列表候选不足 `8` 时跳过该帧），缓存检索特征 $\hat{h}_k$ 与最近质心 $c_k^*$。
@@ -250,13 +250,13 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 | --- | --- | --- |
 | 请求体非 `{}` 或含未知键；采样非有限值 / 长度非 320 倍数 / 时长越界；削波；静音；`< 50` 有声帧；低 SNR（含高噪压垮 F0 优先） | `InvalidArgument` | 含具体数值（如帧数、时长、SNR、底噪 dBFS） |
 | 未加载模型（`model_id` 为空） | `NotLoaded` | `"no model loaded"` |
-| `sculptor.json` 缺失或不可读 / 含布尔或越界畸形；模型缺少合成引擎；`4,000 ms` 内 `rvc-in.sock` 不足 150 帧 | `NotReady` | `"sculptor.json missing"` / `"sculptor.json malformed: ..."` / 引擎或采帧不足说明 |
+| `sculptor.json` 缺失或不可读 / 含布尔或越界畸形；模型缺少合成引擎；`6,000 ms` 内 `rvc-in.sock` 不足 250 帧 | `NotReady` | `"sculptor.json missing"` / `"sculptor.json malformed: ..."` / 引擎或采帧不足说明 |
 | `worker_ != nullptr`（实时流或文件任务运行中） | `Busy` | `"realtime or file worker is active"` |
 | RMVPE / HuBERT / Generator 推理异常或未知内部错误 | `InferenceFailed` / `Internal` | 引擎或异常详情 |
 
-**Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.62–0.65 s`**（动态 ONNX 回退约 **`1.6–2.0 s`**），必须稳定保持在 `daemon` `15,000 ms` 内部调用超时预算以内。
+**Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），5.0 s 干声单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），加上 5.0 s 采音总耗时仍远低于 `daemon` `15,000 ms` 内部调用超时预算。
 
-- [ ] `RVC_CALIBRATE`（`0x0309`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 150 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测推理耗时 `< 2.5 s`（预算上限 `15 s`）。
+- [ ] `RVC_CALIBRATE`（`0x0309`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。
 
 ## 改进点
 
