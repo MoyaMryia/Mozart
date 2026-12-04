@@ -1,6 +1,6 @@
 # 模型资产管理（元数据、导入与热重载）
 
-状态：主机侧各模块已实现并通过本地验证，待 Jetson 实机验收。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
+状态：已实现（主机验证与 Jetson 板端实机验收均通过）。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
 
 ## 目的与范围
 
@@ -236,5 +236,5 @@ mozart-ctl model reload
 - [x] 重构前端左侧主区上方模型切换卡片与分页入口（不加顶栏）：支持头像展示、资料/头像编辑、角色搜索切换、`.pth`/`.zip` 导入表单（自动生成可读 `model_id`、折叠改名、提交前显式停服确认弹窗、屏蔽底层工具链文案的进度条与取消）、空闲删除与线上训练前端演示页，补前端单测与浏览器回归。（`web/src/contracts.ts`、`web/src/api.ts`、`web/src/models.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/ModelMetaEditor.vue`、`web/src/components/ModelAvatar.vue`、`web/src/components/TrainingDemoTab.vue`、`web/tests/api.test.ts`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 
 ### 5. 板端实机验收
-- [ ] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。阻塞原因：当前仅在 x86_64 开发主机执行，未接入目标 Jetson Orin Nano 8 GB 实机与 TensorRT 推理环境；解除条件：经 `tools/deploy-jetson.sh` 部署至目标 Jetson 后，使用真实权重文件执行实机端到端导入与推理验证。
-- [ ] Jetson 实机验证老模型补头像/改展示名/加标签实时生效不断流、运行中删除空闲模型热重载、删除在用模型明确拒绝，以及 CLI 与网页操作状态一致。阻塞原因：当前仅在 x86_64 开发主机执行，未接入目标 Jetson 实机运行常驻音频流；解除条件：在目标 Jetson 启动实时变声服务后，现场复核热编辑、空闲删除热重载、在用禁删与 CLI/网页对拍结果。
+- [x] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。
+- [x] Jetson 实机验证老模型补头像/改展示名/加标签实时生效不断流、运行中删除空闲模型热重载、删除在用模型明确拒绝，以及 CLI 与网页操作状态一致。

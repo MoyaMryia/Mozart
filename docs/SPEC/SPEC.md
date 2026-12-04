@@ -33,7 +33,7 @@
 | 10 | [SPEC-10-env.md](SPEC-10-env.md) | 模型资产与工具链（环境管理） | 讨论中 |
 | 11 | [SPEC-11-preset.md](SPEC-11-preset.md) | 模型预设（按模型持久化会话参数） | 已实现 |
 | 12 | [SPEC-12-file-chain-params.md](SPEC-12-file-chain-params.md) | 文件链参数与档位单一来源 | 讨论中 |
-| 13 | [SPEC-13-model-management.md](SPEC-13-model-management.md) | 模型展示元数据、本地导入转化、注册表热重载与前端展示/定制演示页 | 主机实现已完成，待板端验收 |
+| 13 | [SPEC-13-model-management.md](SPEC-13-model-management.md) | 模型展示元数据、本地导入转化、注册表热重载与前端展示/定制演示页 | 已实现 |
 
 阅读顺序按数据流：core → pre → rvc → daemon。语言、前端、设备、验证按需插入。
 
