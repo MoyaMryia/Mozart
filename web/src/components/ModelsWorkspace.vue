@@ -390,7 +390,7 @@ onUnmounted(() => {
       <TrainingDemoTab @go-import="activeTab = 'import'" />
     </div>
 
-    <!-- 资料与头像编辑器（保留在本 section 内便于无障碍与检索） -->
+    <!-- 资料与头像编辑器（Teleport 至 body 顶层） -->
     <ModelMetaEditor
       v-if="editingModel"
       :model="editingModel"
@@ -406,29 +406,31 @@ onUnmounted(() => {
       @dismiss-error="emit('dismissMetaError')"
     />
 
-    <!-- 删除空闲模型二次确认弹窗 -->
-    <div
-      v-if="removingModel"
-      class="modal-backdrop"
-      @click.self="!busyManage && (removingModel = null)"
-    >
-      <div ref="removeDialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="确认删除空闲模型">
-        <div class="space-y-1.5">
-          <h3 class="text-base font-extrabold text-ink">确认删除空闲模型</h3>
-          <p class="text-xs text-ink-2 leading-relaxed">
-            将从设备模型列表中移除「{{ modelDisplayName(removingModel) }}」（<span class="font-mono">{{ removingModel.id }}</span>）。
-            位于受管模型目录的资产文件会一并删除；指向外部自定义目录的模型仅摘除注册记录。
-          </p>
-        </div>
-        <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busyManage" @acknowledge="emit('acknowledge')" />
-        <AlertBanner :message="manageError" dismissible @dismiss="emit('dismissManageError')" />
-        <div class="flex items-center justify-end gap-2">
-          <button type="button" class="btn btn-outline btn-md" :disabled="busyManage" @click="removingModel = null">取消</button>
-          <button type="button" class="btn btn-danger btn-md" :disabled="busyManage || opsBlocked" @click="confirmRemove">
-            {{ busyManage ? '删除中…' : '确认删除' }}
-          </button>
+    <!-- 删除空闲模型二次确认弹窗（挂载至 body 顶层，避免受工作区 mask-image 层叠上下文裁切） -->
+    <Teleport to="body">
+      <div
+        v-if="removingModel"
+        class="modal-backdrop"
+        @click.self="!busyManage && (removingModel = null)"
+      >
+        <div ref="removeDialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="确认删除空闲模型">
+          <div class="space-y-1.5">
+            <h3 class="text-base font-extrabold text-ink">确认删除空闲模型</h3>
+            <p class="text-xs text-ink-2 leading-relaxed">
+              将从设备模型列表中移除「{{ modelDisplayName(removingModel) }}」（<span class="font-mono">{{ removingModel.id }}</span>）。
+              位于受管模型目录的资产文件会一并删除；指向外部自定义目录的模型仅摘除注册记录。
+            </p>
+          </div>
+          <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busyManage" @acknowledge="emit('acknowledge')" />
+          <AlertBanner :message="manageError" dismissible @dismiss="emit('dismissManageError')" />
+          <div class="flex items-center justify-end gap-2">
+            <button type="button" class="btn btn-outline btn-md" :disabled="busyManage" @click="removingModel = null">取消</button>
+            <button type="button" class="btn btn-danger btn-md" :disabled="busyManage || opsBlocked" @click="confirmRemove">
+              {{ busyManage ? '删除中…' : '确认删除' }}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </Teleport>
   </section>
 </template>

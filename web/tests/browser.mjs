@@ -271,7 +271,80 @@ try {
   await voiceCard.getByRole('button', { name: '开始导入', exact: true }).waitFor();
   const importText = await voiceCard.innerText();
   assert.doesNotMatch(importText, /python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
+
+  // 回归断言：三处模态弹窗通过 Teleport 挂在 body 顶层，在 1366x900 与 960x846 窄桌面视口均水平居中且主按钮中心/右缘不被 .right-sidebar 遮挡。
+  async function assertModalUnobstructed(dialogLabel, primaryButtonText) {
+    const dialog = page.locator(`[role="dialog"][aria-label="${dialogLabel}"]`);
+    await dialog.waitFor({ state: 'visible' });
+    const metrics = await page.evaluate(({ label, btnText }) => {
+      const el = document.querySelector(`[role="dialog"][aria-label="${label}"]`);
+      const backdrop = el?.closest('.modal-backdrop');
+      const btn = [...(el?.querySelectorAll('button') ?? [])].find(item => item.textContent?.trim() === btnText);
+      if (!el || !backdrop || !btn) return { found: false };
+      const dRect = el.getBoundingClientRect();
+      const bRect = btn.getBoundingClientRect();
+      const centerHit = document.elementFromPoint(bRect.left + bRect.width / 2, bRect.top + bRect.height / 2);
+      const rightEdgeHit = document.elementFromPoint(bRect.right - 2, bRect.top + bRect.height / 2);
+      const sidebar = document.querySelector('aside.right-sidebar');
+      return {
+        found: true,
+        mountedToBody: backdrop.parentElement === document.body,
+        inViewport: dRect.left >= 0 && dRect.right <= window.innerWidth && dRect.top >= 0 && dRect.bottom <= window.innerHeight,
+        centerDelta: Math.abs((dRect.left + dRect.right) / 2 - window.innerWidth / 2),
+        centerHitsBtn: centerHit === btn || btn.contains(centerHit),
+        rightEdgeHitsBtn: rightEdgeHit === btn || btn.contains(rightEdgeHit),
+        centerHitsSidebar: Boolean(sidebar && centerHit && sidebar.contains(centerHit)),
+        rightEdgeHitsSidebar: Boolean(sidebar && rightEdgeHit && sidebar.contains(rightEdgeHit)),
+      };
+    }, { label: dialogLabel, btnText: primaryButtonText });
+    assert.equal(metrics.found, true, `未找到弹窗 ${dialogLabel} 或按钮 ${primaryButtonText}`);
+    assert.equal(metrics.mountedToBody, true, `${dialogLabel} 必须挂载在 document.body 顶层`);
+    assert.equal(metrics.inViewport, true, `${dialogLabel} 超出视口边界`);
+    assert.ok(metrics.centerDelta <= 2, `${dialogLabel} 未水平居中（偏差 ${metrics.centerDelta}px）`);
+    assert.equal(metrics.centerHitsBtn, true, `${dialogLabel} 主按钮中心未命中自身`);
+    assert.equal(metrics.rightEdgeHitsBtn, true, `${dialogLabel} 主按钮右缘被遮挡`);
+    assert.equal(metrics.centerHitsSidebar, false, `${dialogLabel} 主按钮中心被 right-sidebar 遮挡`);
+    assert.equal(metrics.rightEdgeHitsSidebar, false, `${dialogLabel} 主按钮右缘被 right-sidebar 遮挡`);
+  }
+
+  // 1366x900 视口校验停服确认弹窗、编辑资料弹窗与删除确认弹窗。
+  await voiceCard.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).click();
+  await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
+  await page.locator('[role="dialog"][aria-label="确认暂停服务并开始导入"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
   await voiceCard.getByRole('tab', { name: '角色切换', exact: true }).click();
+  await voiceCard.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  await assertModalUnobstructed('编辑角色资料', '保存资料');
+  await page.locator('[role="dialog"][aria-label="编辑角色资料"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await voiceCard.getByLabel('删除 model-b', { exact: true }).click();
+  await assertModalUnobstructed('确认删除空闲模型', '确认删除');
+  await page.locator('[role="dialog"][aria-label="确认删除空闲模型"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  // 960x846 窄桌面视口复验：右侧栏紧邻弹窗右侧时，弹窗仍居中且保存/删除按钮右缘不被遮挡。
+  await page.setViewportSize({ width: 960, height: 846 });
+  await voiceCard.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  await assertModalUnobstructed('编辑角色资料', '保存资料');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await voiceCard.getByLabel('删除 model-b', { exact: true }).click();
+  await assertModalUnobstructed('确认删除空闲模型', '确认删除');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await voiceCard.getByRole('tab', { name: '导入与管理', exact: true }).click();
+  await voiceCard.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await voiceCard.getByRole('button', { name: '开始导入', exact: true }).click();
+  await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+  await voiceCard.getByRole('tab', { name: '角色切换', exact: true }).click();
+  await page.setViewportSize({ width: 1366, height: 900 });
 
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
   await page.getByText('已受理 job-new · queued，转换尚未完成。', { exact: true }).waitFor();

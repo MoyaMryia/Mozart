@@ -191,7 +191,13 @@ function mockBackend(manual = false, initialModels?: ModelEntry[]) {
 }
 
 beforeEach(() => { vi.useFakeTimers(); sources.length = 0; vi.stubGlobal('EventSource', Source); localStorage.clear(); sessionStorage.clear(); });
-afterEach(() => { for (const { app, root } of mounts.splice(0)) { app.unmount(); root.remove(); } delete document.documentElement.dataset.theme; vi.unstubAllGlobals(); vi.useRealTimers(); });
+afterEach(() => {
+  for (const { app, root } of mounts.splice(0)) { app.unmount(); root.remove(); }
+  expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
+  delete document.documentElement.dataset.theme;
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 // 适配器的真实响应带 Date 头，页面用它得到设备时钟。
 function withDeviceClock(backend: ReturnType<typeof mockBackend>) {
@@ -1251,8 +1257,9 @@ describe('模型管理、导入与定制训练演示', () => {
     const root = mount(); await flush();
     const voice = section(root, '变声音色');
     iconButton(voice, '编辑 model-a 资料').click(); await flush();
-    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
     expect(dialog).not.toBeNull();
+    expect(dialog.closest('.modal-backdrop')?.parentElement).toBe(document.body);
 
     // 清除现有头像调用 DELETE /models/model-a/avatar。
     button(dialog, '清除头像').click(); await flush();
@@ -1298,9 +1305,10 @@ describe('模型管理、导入与定制训练演示', () => {
     const delIdle = iconButton(voice, '删除 model-b');
     expect(delIdle.disabled).toBe(false);
     delIdle.click(); await nextTick();
-    const confirmDialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
+    const confirmDialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
     expect(confirmDialog.textContent).toContain('晴空男声');
     button(confirmDialog, '确认删除').click(); await flush();
+    expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
     expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/model-b' && i?.method === 'DELETE')).toBe(true);
     expect(voice.querySelector('[data-model-id="model-b"]')).toBeNull();
 
@@ -1344,9 +1352,10 @@ describe('模型管理、导入与定制训练演示', () => {
     // 点击开始导入：先弹停服确认框，未确认前绝不发起 POST。
     button(voice, '开始导入').click(); await nextTick();
     expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/models/import' && i?.method === 'POST')).toBe(false);
-    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
     expect(dialog.textContent).toContain('暂停实时音频、变声与语音服务数分钟，完成后自动恢复');
     button(dialog, '确认停服并开始导入').click(); await flush();
+    expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
 
     const submitCall = backend.fetcher.mock.calls.find(([p, i]) => p === '/api/v1/models/import' && i?.method === 'POST');
     expect(submitCall).toBeDefined();
@@ -1505,7 +1514,7 @@ describe('模型管理、导入与定制训练演示', () => {
     Object.defineProperty(pkgInput, 'files', { value: [new File(['w'], 'new-voice.pth')], configurable: true });
     pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     button(voice, '开始导入').click(); await nextTick();
-    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="确认暂停服务并开始导入"]')!;
     button(dialog, '确认停服并开始导入').click(); await flush();
 
     // 提交触发 resultUnknown：此时未刷新，核对按钮禁用。
@@ -1581,12 +1590,12 @@ describe('模型管理、导入与定制训练演示', () => {
     Object.defineProperty(pkgInput, 'files', { value: [new File(['w'], 'demo.pth')], configurable: true });
     pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     button(voice, '开始导入').click(); await nextTick();
-    button(voice.querySelector('[role="dialog"]')!, '确认停服并开始导入').click(); await flush();
+    button(document.body.querySelector('[role="dialog"]')!, '确认停服并开始导入').click(); await flush();
 
     // 再触发删除空闲模型错误（同时验证删除弹窗内也直接显示 409 Busy 原因）。
     const manageButtons = [...voice.querySelectorAll<HTMLButtonElement>('li button')].filter(el => el.textContent?.trim() === '删除' && !el.disabled);
     manageButtons[0].click(); await nextTick();
-    const removeDialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
+    const removeDialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="确认删除空闲模型"]')!;
     button(removeDialog, '确认删除').click(); await flush();
     expect(removeDialog.textContent).toContain('该模型仍被文件队列引用');
     button(removeDialog, '取消').click(); await nextTick();
@@ -1620,7 +1629,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const root = mount(); await flush();
     const voice = section(root, '变声音色');
     iconButton(voice, '编辑 model-a 资料').click(); await nextTick();
-    const dialog = voice.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="编辑角色资料"]')!;
     expect(dialog.querySelector('img')).not.toBeNull();
 
     // 慢 GET /meta 尚未返回时先清除头像，随后慢响应到达不应把头像覆盖回来。
@@ -1723,8 +1732,9 @@ describe('模型管理、导入与定制训练演示', () => {
     tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); await nextTick();
     expect(document.activeElement).toBe(tabs[0]);
     iconButton(voice, '删除 model-b').click(); await nextTick();
-    expect(voice.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).not.toBeNull();
+    expect(document.body.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).not.toBeNull();
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await nextTick();
-    expect(voice.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"][aria-label="确认删除空闲模型"]')).toBeNull();
+    expect(document.body.querySelectorAll('.modal-backdrop')).toHaveLength(0);
   });
 });

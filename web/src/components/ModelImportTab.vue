@@ -563,34 +563,36 @@ function isModelActive(item: ModelEntry) {
       </ul>
     </div>
 
-    <!-- 显式停服确认弹窗 -->
-    <div v-if="confirmOpen" class="modal-backdrop" @click.self="confirmOpen = false">
-      <div ref="confirmDialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="确认暂停服务并开始导入">
-        <div class="space-y-1.5">
-          <h3 class="text-base font-extrabold text-ink">确认暂停服务并开始导入</h3>
-          <p class="text-xs text-ink-2 leading-relaxed">
-            导入并适配本机需要暂停实时音频、变声与语音服务数分钟，完成后自动恢复。
-          </p>
-        </div>
-        <dl class="rounded-xl bg-subtle/70 border border-edge p-3 text-xs space-y-1.5">
-          <div class="flex justify-between gap-2">
-            <dt class="text-ink-3 shrink-0">模型文件</dt>
-            <dd class="font-mono text-ink truncate">{{ packageFile?.name }}</dd>
+    <!-- 显式停服确认弹窗（挂载至 body 顶层，避免受工作区 mask-image 层叠上下文裁切） -->
+    <Teleport to="body">
+      <div v-if="confirmOpen" class="modal-backdrop" @click.self="confirmOpen = false">
+        <div ref="confirmDialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="确认暂停服务并开始导入">
+          <div class="space-y-1.5">
+            <h3 class="text-base font-extrabold text-ink">确认暂停服务并开始导入</h3>
+            <p class="text-xs text-ink-2 leading-relaxed">
+              导入并适配本机需要暂停实时音频、变声与语音服务数分钟，完成后自动恢复。
+            </p>
           </div>
-          <div class="flex justify-between gap-2">
-            <dt class="text-ink-3 shrink-0">展示名称</dt>
-            <dd class="font-bold text-ink truncate">{{ displayName.trim() || modelId }}</dd>
+          <dl class="rounded-xl bg-subtle/70 border border-edge p-3 text-xs space-y-1.5">
+            <div class="flex justify-between gap-2">
+              <dt class="text-ink-3 shrink-0">模型文件</dt>
+              <dd class="font-mono text-ink truncate">{{ packageFile?.name }}</dd>
+            </div>
+            <div class="flex justify-between gap-2">
+              <dt class="text-ink-3 shrink-0">展示名称</dt>
+              <dd class="font-bold text-ink truncate">{{ displayName.trim() || modelId }}</dd>
+            </div>
+            <div class="flex justify-between gap-2">
+              <dt class="text-ink-3 shrink-0">模型标识</dt>
+              <dd class="font-mono text-ink truncate">{{ modelId }}</dd>
+            </div>
+          </dl>
+          <div class="flex items-center justify-end gap-2">
+            <button type="button" class="btn btn-outline btn-md" @click="confirmOpen = false">取消</button>
+            <button type="button" class="btn btn-accent btn-md" @click="confirmAndSubmit">确认停服并开始导入</button>
           </div>
-          <div class="flex justify-between gap-2">
-            <dt class="text-ink-3 shrink-0">模型标识</dt>
-            <dd class="font-mono text-ink truncate">{{ modelId }}</dd>
-          </div>
-        </dl>
-        <div class="flex items-center justify-end gap-2">
-          <button type="button" class="btn btn-outline btn-md" @click="confirmOpen = false">取消</button>
-          <button type="button" class="btn btn-accent btn-md" @click="confirmAndSubmit">确认停服并开始导入</button>
         </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>

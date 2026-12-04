@@ -253,8 +253,9 @@ function onSubmit() {
 </script>
 
 <template>
-  <div class="modal-backdrop" @click.self="!busy && emit('close')">
-    <div ref="dialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="编辑角色资料">
+  <Teleport to="body">
+    <div class="modal-backdrop" @click.self="!busy && emit('close')">
+      <div ref="dialogRef" tabindex="-1" class="modal-panel card p-5 space-y-4 outline-none" role="dialog" aria-modal="true" aria-label="编辑角色资料">
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
           <h3 class="text-base font-extrabold text-ink truncate">编辑角色资料</h3>
@@ -393,6 +394,7 @@ function onSubmit() {
           </button>
         </div>
       </form>
+      </div>
     </div>
-  </div>
+  </Teleport>
 </template>
