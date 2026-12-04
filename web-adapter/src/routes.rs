@@ -1,6 +1,6 @@
 use std::{path::{PathBuf, Component}, sync::Arc};
-use axum::{body::{Body, to_bytes}, extract::{DefaultBodyLimit, Request, State as AxumState}, http::{header, HeaderMap, HeaderValue, Method}, response::{IntoResponse, Response}, routing::any, Router};
-use mozart_core::{config::WebAdapterConfig, ctl::{self, schema}};
+use axum::{body::{Body, to_bytes}, extract::{DefaultBodyLimit, Request, State as AxumState}, http::{header, HeaderMap, HeaderValue, Method, StatusCode}, response::{IntoResponse, Response}, routing::any, Router};
+use mozart_core::{config::WebAdapterConfig, ctl::{self, schema}, model_meta};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
@@ -15,6 +15,21 @@ pub struct State {
     pub uploads: Arc<UploadStore>,
     pub origins: Vec<url::Url>,
     pub logs_dir: Option<PathBuf>,
+}
+
+/// 脱敏 HTTP/SSE 出口的 `ModelImportStatus`（SPEC-13）：
+/// 保留 daemon/CLI 侧完整诊断原因，向 HTTP/SSE 统一将 `unavailable_reason` 置为 `null`。
+pub(crate) fn sanitize_model_import_for_http(model_import: &mut Value) {
+    if let Some(obj) = model_import.as_object_mut() {
+        obj.insert("unavailable_reason".to_string(), Value::Null);
+    }
+}
+
+/// 脱敏 HTTP/SSE 出口的 `GetStatus` 快照。
+pub(crate) fn sanitize_status_for_http(status: &mut Value) {
+    if let Some(model_import) = status.get_mut("model_import") {
+        sanitize_model_import_for_http(model_import);
+    }
 }
 
 fn bad(reason: impl Into<String>) -> ApiError { ApiError::code("BadRequest", reason) }
@@ -55,7 +70,9 @@ async fn dispatch(AxumState(s): AxumState<State>, req: Request) -> Response {
         Err(e) => e.into_response(),
         Ok(()) => match serve(&s, req, api).await { Ok(r) => r, Err(e) => e.into_response() },
     };
-    if api { response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store")); }
+    if api && !response.headers().contains_key(header::CACHE_CONTROL) {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 fn decode(s: &str) -> Result<String, ApiError> {
@@ -80,14 +97,40 @@ fn query(q: Option<&str>, allowed: &[&str]) -> Result<std::collections::HashMap<
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-async fn body<T: DeserializeOwned>(req: Request) -> Result<Value, ApiError> {
-    let ct = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") { return Err(ApiError::code("UnsupportedMediaType", "expected application/json")); }
-    let bytes = to_bytes(req.into_body(), ctl::MAX_BODY_BYTES).await.map_err(|_| ApiError::code("PayloadTooLarge", "JSON body exceeds limit"))?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
+fn ensure_json_content_type(ct: &str) -> Result<(), ApiError> {
+    if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
+        return Err(ApiError::code("UnsupportedMediaType", "expected application/json"));
+    }
+    Ok(())
+}
+fn parse_json_object(bytes: &[u8]) -> Result<Value, ApiError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
     if !value.is_object() { return Err(bad("JSON body must be an object")); }
+    Ok(value)
+}
+async fn read_json_object(req: Request) -> Result<Value, ApiError> {
+    let ct = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    ensure_json_content_type(ct)?;
+    let bytes = to_bytes(req.into_body(), ctl::MAX_BODY_BYTES).await.map_err(|_| ApiError::code("PayloadTooLarge", "JSON body exceeds limit"))?;
+    parse_json_object(&bytes)
+}
+async fn body<T: DeserializeOwned>(req: Request) -> Result<Value, ApiError> {
+    let value = read_json_object(req).await?;
     let _: T = serde_json::from_value(value.clone()).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
     Ok(value)
+}
+async fn body_typed<T: DeserializeOwned>(req: Request) -> Result<T, ApiError> {
+    let value = read_json_object(req).await?;
+    serde_json::from_value(value).map_err(|e| bad(format!("invalid JSON body: {e}")))
+}
+async fn optional_empty_body(req: Request) -> Result<(), ApiError> {
+    let ct = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let bytes = to_bytes(req.into_body(), ctl::MAX_BODY_BYTES).await.map_err(|_| ApiError::code("PayloadTooLarge", "JSON body exceeds limit"))?;
+    if bytes.is_empty() { return Ok(()); }
+    ensure_json_content_type(&ct)?;
+    let value = parse_json_object(&bytes)?;
+    let _: Empty = serde_json::from_value(value).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
+    Ok(())
 }
 fn method(allowed: &str) -> Response {
     let mut r = ApiError::code("MethodNotAllowed", "method not allowed").into_response();
@@ -103,16 +146,36 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     let p: Vec<&str> = parts[2..].iter().map(String::as_str).collect();
     let m = req.method().clone();
     let allow = match p.as_slice() {
-        ["preset", "save" | "use"] | ["system", "up" | "down"] | ["speech", "stop" | "clear"] | ["config", "save"] | ["services", _, "restart"] | ["files", "pause" | "resume"] | ["files", _, "cancel"] => "POST",
-        ["health" | "status" | "models" | "devices" | "preset"] | ["events", "status" | "subtitles"] | ["files", _, "result"] | ["files", _] => "GET",
-        ["logs"] => "GET",
-        ["route" | "mute" | "translate" | "speech" | "model" | "mode"] | ["devices", "capture-mixer"] => "PUT",
-        ["config"] => "GET, PUT",
-        ["files"] => "GET, POST",
+        ["preset", "save" | "use"]
+        | ["system", "up" | "down"]
+        | ["speech", "stop" | "clear"]
+        | ["config", "save"]
+        | ["services", _, "restart"]
+        | ["files", "pause" | "resume"]
+        | ["files", _, "cancel"]
+        | ["models", "import", "cancel"]
+        | ["models", "reload"] => "POST",
+        ["health" | "status" | "models" | "devices" | "preset" | "logs"]
+        | ["events", "status" | "subtitles"]
+        | ["files", _, "result"]
+        | ["files", _] => "GET",
+        ["route" | "mute" | "translate" | "speech" | "model" | "mode"]
+        | ["devices", "capture-mixer"] => "PUT",
+        ["config"] | ["models", _, "meta"] => "GET, PUT",
+        ["files"] | ["models", "import"] => "GET, POST",
+        ["models", _, "avatar"] => "GET, PUT, DELETE",
+        ["models", _] => "DELETE",
         _ => return Err(ApiError::code("NotFound", "API route not found")),
     };
     if !allow.split(", ").any(|x| x == m.as_str()) { return Ok(method(allow)); }
-    let keys: &[&str] = match p.as_slice() { ["devices"] => &["all"], ["config"] if m == Method::GET => &["key"], ["events", "subtitles"] => &["cursor"], ["logs"] => &["name"], _ => &[] };
+    let keys: &[&str] = match p.as_slice() {
+        ["devices"] => &["all"],
+        ["config"] if m == Method::GET => &["key"],
+        ["events", "subtitles"] => &["cursor"],
+        ["logs"] => &["name"],
+        ["models", _, "avatar"] if m == Method::GET => &["v"],
+        _ => &[],
+    };
     let q = query(req.uri().query(), keys)?;
     match (m, p.as_slice()) {
         (Method::GET, ["health"]) => Ok(ok(json!({"adapter":"running", "uploads":s.uploads.health(), "transport":crate::transport::health()}))),
@@ -122,6 +185,9 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
             s.streams.subtitles_for(id, transport).await
         }
         (Method::POST, ["files"]) => s.uploads.clone().handle(req).await,
+        (Method::POST, ["models", "import"]) => s.uploads.clone().handle_model_import(req).await,
+        (Method::PUT, ["models", id, "avatar"]) => s.uploads.clone().handle_avatar_upload((*id).to_owned(), req).await,
+        (Method::GET, ["models", id, "avatar"]) => avatar(s, id, q.get("v").map(String::as_str), req.headers()).await,
         (Method::GET, ["files", id, "result"]) => download(s, id).await,
         (Method::GET, ["logs"]) => read_log(s, q.get("name").map(String::as_str)).await,
         (method, path) => {
@@ -130,6 +196,41 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::POST, ["system", "down"]) => { body::<Empty>(req).await?; (ctl::DAEMON_SERVICES_STOP, json!({})) },
                 (Method::GET, ["status"]) => (ctl::DAEMON_GET_STATUS, json!({})),
                 (Method::GET, ["models"]) => (ctl::DAEMON_MODEL_LIST, json!({})),
+                (Method::GET, ["models", "import"]) => (ctl::DAEMON_MODEL_IMPORT_STATUS, json!({})),
+                (Method::POST, ["models", "import", "cancel"]) => (ctl::DAEMON_MODEL_IMPORT_CANCEL, body::<schema::ModelImportCancelRequest>(req).await?),
+                (Method::POST, ["models", "reload"]) => { body::<Empty>(req).await?; (ctl::DAEMON_MODEL_RELOAD, json!({})) },
+                (Method::DELETE, ["models", id]) => { optional_empty_body(req).await?; (ctl::DAEMON_MODEL_REMOVE, json!({"model_id": id})) },
+                (Method::GET, ["models", id, "meta"]) => (ctl::DAEMON_MODEL_META_GET, json!({"model_id": id})),
+                (Method::PUT, ["models", id, "meta"]) => {
+                    let input: schema::ModelMetaInput = body_typed(req).await?;
+                    let payload = serde_json::to_value(schema::ModelMetaSetRequest {
+                        model_id: (*id).to_owned(),
+                        display_name: input.display_name,
+                        tags: input.tags,
+                        note: input.note,
+                        voice_hint: input.voice_hint,
+                        source: input.source,
+                        avatar_path: None,
+                        clear_avatar: false,
+                    })
+                    .map_err(|e| ApiError::code("Internal", e.to_string()))?;
+                    (ctl::DAEMON_MODEL_META_SET, payload)
+                }
+                (Method::DELETE, ["models", id, "avatar"]) => {
+                    optional_empty_body(req).await?;
+                    let payload = serde_json::to_value(schema::ModelMetaSetRequest {
+                        model_id: (*id).to_owned(),
+                        display_name: None,
+                        tags: None,
+                        note: None,
+                        voice_hint: None,
+                        source: None,
+                        avatar_path: None,
+                        clear_avatar: true,
+                    })
+                    .map_err(|e| ApiError::code("Internal", e.to_string()))?;
+                    (ctl::DAEMON_MODEL_META_SET, payload)
+                }
                 (Method::GET, ["preset"]) => (ctl::DAEMON_PRESET_LIST, json!({})),
                 (Method::PUT, ["model"]) => (ctl::DAEMON_MODEL_USE, body::<schema::ModelUseRequest>(req).await?),
                 (Method::PUT, ["mode"]) => (ctl::DAEMON_OUTPUT_MODE_SET, body::<schema::OutputModeSetRequest>(req).await?),
@@ -154,9 +255,101 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::POST, ["files", "resume"]) => { body::<Empty>(req).await?; (ctl::DAEMON_FILE_RESUME, json!({})) },
                 _ => unreachable!(),
             };
-            Ok(control(s.rpc.call(cmd, data).await?))
+            let mut response = s.rpc.call(cmd, data).await?;
+            if response.status == "ok" {
+                match cmd {
+                    ctl::DAEMON_GET_STATUS => sanitize_status_for_http(&mut response.data),
+                    ctl::DAEMON_MODEL_IMPORT_STATUS => sanitize_model_import_for_http(&mut response.data),
+                    _ => {}
+                }
+            }
+            Ok(control(response))
         }
     }
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|item| {
+                let token = item.trim();
+                token == "*" || token == etag || token.strip_prefix("W/") == Some(etag)
+            })
+        })
+    })
+}
+
+async fn avatar(
+    s: &State,
+    id: &str,
+    version: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let data = s
+        .rpc
+        .data(ctl::DAEMON_MODEL_AVATAR_FETCH, json!({"model_id": id}))
+        .await?;
+    let fetched: schema::ModelAvatarFetchData = serde_json::from_value(data)
+        .map_err(|_| ApiError::code("BadGateway", "invalid avatar fetch response"))?;
+    if fetched.avatar_path.trim().is_empty() {
+        return Err(ApiError::code("BadGateway", "missing avatar path"));
+    }
+    model_meta::validate_avatar_mime(&fetched.mime)
+        .map_err(|_| ApiError::code("BadGateway", "unsupported avatar media type"))?;
+    model_meta::validate_avatar_sha256(&fetched.sha256)
+        .map_err(|_| ApiError::code("BadGateway", "invalid avatar digest"))?;
+
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = PathBuf::from(fetched.avatar_path);
+    let (file, len) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        Ok::<_, std::io::Error>((file, metadata.len()))
+    })
+    .await
+    .map_err(|err| {
+        eprintln!("avatar open task error: {err}");
+        ApiError::code("ResultUnavailable", "avatar cannot be opened")
+    })?
+    .map_err(|err| {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("avatar open error: {err}");
+        }
+        ApiError::code("ResultUnavailable", "avatar cannot be opened")
+    })?;
+
+    let etag = format!("\"{}\"", fetched.sha256);
+    let cache_control = if version == Some(fetched.sha256.as_str()) {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    if if_none_match_matches(headers, &etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(Body::empty())
+            .map_err(|e| ApiError::code("Internal", e.to_string()));
+    }
+
+    let file = tokio::fs::File::from_std(file);
+    let stream = ReaderStream::new(file).inspect_err(|e| eprintln!("avatar read error: {e}"));
+    Response::builder()
+        .header(header::CONTENT_TYPE, fetched.mime)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(Body::from_stream(stream))
+        .map_err(|e| ApiError::code("Internal", e.to_string()))
 }
 
 async fn download(s: &State, id: &str) -> Result<Response, ApiError> {

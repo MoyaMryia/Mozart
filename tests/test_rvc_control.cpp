@@ -1,6 +1,6 @@
-// test_rvc_control.cpp — StreamSession 八命令语义单测（无 GPU 依赖）
+// test_rvc_control.cpp — StreamSession 九命令语义单测（无 GPU 依赖）
 // ============================================================================
-// 用桩后端（SessionBackend seam）覆盖控制面契约：
+// 用桩后端（SessionBackend seam）与真实 ModelManager/InferenceBackend 覆盖控制面契约：
 //   1. Hello 版本报告与请求体校验
 //   2. LoadModel 三态：NotFound→InvalidArgument / Failed→InferenceFailed / 成功
 //   3. StartStream：NotLoaded / 参数边界 / 句柄校验 / Busy / 能力不足拒绝；
@@ -10,7 +10,9 @@
 //      目录扫描与 LoadModel 注册表路径解析（InferenceBackend，无 GPU）
 //   5. GetStatus：流式与停流后的原子快照字段（字段名 = RvcStatus 契约）
 //   6. StopStream 幂等、ResetStream 断续重置透传
-//   7. 线上往返：应答信封回显 type/request_id；版本不兼容拒绝并断链；
+//   7. ReloadRegistry：热新增、热移除、路径变更、活动流无中断、非法请求体拒载，
+//      以及真实 ModelManager 缓存清理与 current_model/shared_ptr 活跃保护
+//   8. 线上往返：应答信封回显 type/request_id；版本不兼容拒绝并断链；
 //      坏帧断链；未知命令 UnknownCommand
 #include "control/stream_session.h"
 
@@ -68,8 +70,10 @@ struct FakeBackend : SessionBackend {
     std::atomic<int> reset_calls{0};
     std::atomic<int> set_params_calls{0};
     std::atomic<int> skip_silence_calls{0};
+    std::atomic<int> reload_calls{0};
     bool last_skip_silence = true;
     std::vector<ModelListing> listing{{"alpha", true}, {"beta", false}};
+    std::vector<ModelEntry> last_reloaded;
 
     LoadResult load_model(const std::string& model_id, bool, std::string& reason) override {
         if (model_id == "missing") {
@@ -92,6 +96,15 @@ struct FakeBackend : SessionBackend {
         return caps;
     }
     std::vector<ModelListing> list_models() const override { return listing; }
+    size_t reload_registry(std::vector<ModelEntry> entries) override {
+        reload_calls.fetch_add(1);
+        last_reloaded = entries;
+        listing.clear();
+        for (const auto& entry : entries) {
+            listing.push_back({entry.id, true});
+        }
+        return last_reloaded.size();
+    }
     bool supports_realtime() const override { return allow_realtime; }
     bool supports_file() const override { return allow_file; }
     std::unique_ptr<StreamWorker> start_worker(
@@ -235,6 +248,41 @@ ReplyHeader parse_frame(const uint8_t* buffer, ssize_t n) {
         | (static_cast<uint32_t>(buffer[11]) << 24);
     out.body.assign(buffer + MOZART_CTL_HEADER_BYTES, buffer + n);
     return out;
+}
+
+struct StubLoadedEngine final : IEngine {
+    explicit StubLoadedEngine(std::function<void()> on_destroy = {})
+        : on_destroy_(std::move(on_destroy)) {}
+    ~StubLoadedEngine() override {
+        if (on_destroy_) on_destroy_();
+    }
+    bool load(const std::filesystem::path&) override { return true; }
+    bool loaded() const override { return true; }
+    std::optional<OnnxInput::Type> input_type(const std::string&) const override {
+        return OnnxInput::Type::Float;
+    }
+    std::vector<float> run(
+        const std::vector<const char*>&,
+        const std::vector<std::vector<int64_t>>&,
+        const std::vector<std::vector<float>>&,
+        const std::vector<const char*>&) override {
+        return {};
+    }
+    std::vector<float> run(const std::vector<OnnxInput>&,
+                           const std::vector<const char*>&) override {
+        return {};
+    }
+    void unload() override {}
+
+private:
+    std::function<void()> on_destroy_;
+};
+
+void create_fake_model_assets(const std::filesystem::path& model_dir,
+                              const std::string& model_id) {
+    std::filesystem::create_directories(model_dir);
+    { std::ofstream(model_dir / "config.json") << "{}"; }
+    { std::ofstream(model_dir / (model_id + ".onnx")); }
 }
 
 } // namespace
@@ -924,6 +972,353 @@ int main() {
         std::filesystem::remove_all(dir);
     }
 
+    std::printf("test_reload_registry_validation_and_active_stream\n");
+    {
+        auto [session, backend] = make_session();
+        const auto list_ids = [&] {
+            std::vector<std::string> ids;
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_LIST_MODELS, nlohmann::json::object())));
+            for (const auto& entry : r.data.at("models")) {
+                ids.push_back(entry.at("id").get<std::string>());
+            }
+            return ids;
+        };
+        const auto original_ids = list_ids();
+
+        const auto reject = [&](const nlohmann::json& bad_body, const char* msg) {
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_RELOAD_REGISTRY, bad_body)));
+            CHECK(r.code == MOZART_CTL_CODE_INVALID_ARGUMENT
+                  && backend->reload_calls.load() == 0
+                  && list_ids() == original_ids,
+                  msg);
+        };
+
+        reject(nlohmann::json::object(), "missing models field is rejected");
+        reject({{"models", nlohmann::json::array()}, {"extra", true}},
+               "unknown top-level field is rejected");
+        reject({{"models", "alpha"}}, "non-array models string is rejected");
+        reject({{"models", nlohmann::json::object()}}, "non-array models object is rejected");
+        reject({{"models", nullptr}}, "null models is rejected");
+        reject({{"models", {"alpha"}}}, "non-object model entry is rejected");
+        reject({{"models", {{{"path", "/tmp/a"}}}}}, "entry missing id is rejected");
+        reject({{"models", {{{"id", "a"}}}}}, "entry missing path is rejected");
+        reject({{"models", {{{"id", 1}, {"path", "/tmp/a"}}}}}, "non-string id is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", 1}}}}}, "non-string path is rejected");
+        reject({{"models", {{{"id", ""}, {"path", "/tmp/a"}}}}}, "empty id is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", ""}}}}}, "empty path is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", std::string("/tmp/a\0b", 8)}}}}},
+               "path with NUL control character is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", "/tmp/a\nb"}}}}},
+               "path with newline control character is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", "/tmp/a\rb"}}}}},
+               "path with carriage return control character is rejected");
+        reject({{"models", {{{"id", "a/b"}, {"path", "/tmp/a"}}}}}, "id with slash is rejected");
+        reject({{"models", {{{"id", "a\\b"}, {"path", "/tmp/a"}}}}}, "id with backslash is rejected");
+        reject({{"models", {{{"id", ".."}, {"path", "/tmp/a"}}}}}, "dot-dot id is rejected");
+        reject({{"models", {{{"id", "a..b"}, {"path", "/tmp/a"}}}}}, "id containing '..' is rejected");
+        reject({{"models", {{{"id", "."}, {"path", "/tmp/a"}}}}}, "single-dot id is rejected");
+        reject({{"models", {{{"id", "a\nb"}, {"path", "/tmp/a"}}}}}, "id with newline is rejected");
+        reject({{"models", {{{"id", std::string("a\0b", 3)}, {"path", "/tmp/a"}}}}},
+               "id with NUL control character is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", "/tmp/1"}},
+                            {{"id", "a"}, {"path", "/tmp/2"}}}}},
+               "duplicate id is rejected");
+        reject({{"models", {{{"id", "a"}, {"path", "/tmp/a"}, {"type", "rvc"}}}}},
+               "unknown entry field is rejected");
+
+        // 启动活动实时流后执行热重载：流必须不被中断，状态保持 streaming。
+        parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "alpha"}})));
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(1)))).status == "ok",
+              "realtime stream starts before registry reload");
+        const int stops_before = backend->stop_calls.load();
+
+        const Reply reload_ok = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_RELOAD_REGISTRY,
+            {{"models", {
+                {{"id", "Frieren_v2.40k"}, {"path", "/models/frieren"}},
+                {{"id", "delta"}, {"path", "/models/delta"}},
+            }}})));
+        CHECK(reload_ok.status == "ok" && reload_ok.data.at("count") == 2,
+              "valid reload during active stream succeeds and returns count");
+        CHECK(backend->reload_calls.load() == 1
+              && backend->last_reloaded.size() == 2
+              && backend->last_reloaded[0].type == "rvc",
+              "backend receives normalized rvc ModelEntry list");
+        CHECK(backend->stop_calls.load() == stops_before,
+              "reload_registry does not stop or interrupt active stream");
+
+        const Reply status = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())));
+        CHECK(status.data.at("state") == "streaming"
+              && status.data.at("model_id") == "alpha"
+              && status.data.at("stream_kind") == "realtime",
+              "active stream stays streaming with original loaded model after reload");
+        CHECK(list_ids() == std::vector<std::string>({"Frieren_v2.40k", "delta"}),
+              "ListModels immediately reflects reloaded registry");
+
+        // 活动流在热重载后仍可正常在线调参。
+        const Reply set_ok = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_SET_PARAMS,
+            {{"pitch_shift", 2}, {"index_rate", 0.3}, {"rms_mix_rate", 0.9},
+             {"protect", 0.33}, {"f0_method", "rmvpe"}})));
+        CHECK(set_ok.status == "ok" && backend->stop_calls.load() == stops_before,
+              "active stream continues accepting SetParams after reload");
+
+        // 允许重载为空注册表（count == 0）。
+        const Reply empty_ok = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_RELOAD_REGISTRY, {{"models", nlohmann::json::array()}})));
+        CHECK(empty_ok.status == "ok" && empty_ok.data.at("count") == 0,
+              "empty models array reload succeeds with count 0");
+    }
+
+    std::printf("test_reload_registry_inference_backend\n");
+    {
+        const auto dir = std::filesystem::temp_directory_path()
+            / ("mozart-rvc-reload-backend-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        create_fake_model_assets(dir / "models" / "alpha", "alpha");
+        create_fake_model_assets(dir / "models" / "beta", "beta");
+        std::filesystem::create_directories(dir / "models" / "gamma_empty");
+        create_fake_model_assets(dir / "ext" / "gamma_ready", "gamma");
+
+        InferenceBackendConfig config;
+        config.models_dir = dir / "models";
+        config.models = {{"alpha", "rvc", dir / "models" / "alpha"}};
+        StreamSession session(std::make_unique<InferenceBackend>(config));
+
+        // 1. 热新增 beta（资产齐全）与 gamma（空目录）。
+        Reply reply = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_RELOAD_REGISTRY,
+            {{"models", {
+                {{"id", "alpha"}, {"path", (dir / "models" / "alpha").string()}},
+                {{"id", "beta"}, {"path", (dir / "models" / "beta").string()}},
+                {{"id", "gamma"}, {"path", (dir / "models" / "gamma_empty").string()}},
+            }}})));
+        CHECK(reply.status == "ok" && reply.data.at("count") == 3,
+              "InferenceBackend reload adds new models");
+
+        Reply list = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_LIST_MODELS, nlohmann::json::object())));
+        CHECK(list.data.at("models").size() == 3
+              && list.data.at("models")[0].at("id") == "alpha"
+              && list.data.at("models")[0].at("exists") == true
+              && list.data.at("models")[1].at("id") == "beta"
+              && list.data.at("models")[1].at("exists") == true
+              && list.data.at("models")[2].at("id") == "gamma"
+              && list.data.at("models")[2].at("exists") == false,
+              "ListModels immediately reflects disk assets after hot add");
+
+        // 2. 路径变更热重载：gamma 切换到带资产的新路径后 exists 立即变 true。
+        reply = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_RELOAD_REGISTRY,
+            {{"models", {
+                {{"id", "alpha"}, {"path", (dir / "models" / "alpha").string()}},
+                {{"id", "gamma"}, {"path", (dir / "ext" / "gamma_ready").string()}},
+            }}})));
+        CHECK(reply.status == "ok" && reply.data.at("count") == 2,
+              "InferenceBackend reload removes beta and repoints gamma");
+
+        list = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_LIST_MODELS, nlohmann::json::object())));
+        CHECK(list.data.at("models").size() == 2
+              && list.data.at("models")[0].at("id") == "alpha"
+              && list.data.at("models")[1].at("id") == "gamma"
+              && list.data.at("models")[1].at("exists") == true,
+              "ListModels drops removed beta and updates gamma exists for new path");
+
+        // 3. 非空注册表下，即使 beta 目录仍在 models_dir，LoadModel 必须返回 NotFound/InvalidArgument。
+        const Reply removed_load = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "beta"}})));
+        CHECK(removed_load.code == MOZART_CTL_CODE_INVALID_ARGUMENT
+              && removed_load.reason.rfind("model not found", 0) == 0,
+              "removed model does not fall back to models_dir when registry is non-empty");
+
+        std::filesystem::remove_all(dir);
+    }
+
+    std::printf("test_model_manager_reload_registry_cache_and_protection\n");
+    {
+        const auto dir = std::filesystem::temp_directory_path()
+            / ("mozart-rvc-mm-reload-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        create_fake_model_assets(dir / "models" / "active", "active");
+        create_fake_model_assets(dir / "v2" / "active", "active");
+        create_fake_model_assets(dir / "models" / "pinned", "pinned");
+        create_fake_model_assets(dir / "models" / "idle", "idle");
+        create_fake_model_assets(dir / "v1" / "moved", "moved");
+        create_fake_model_assets(dir / "v2" / "moved", "moved");
+        create_fake_model_assets(dir / "v1" / "rebound", "rebound");
+        create_fake_model_assets(dir / "v2" / "rebound", "rebound");
+        create_fake_model_assets(dir / "v3" / "rebound", "rebound");
+        create_fake_model_assets(dir / "ext" / "fresh", "fresh");
+        create_fake_model_assets(dir / "models" / "evictable", "evictable");
+
+        ModelManager* manager_ptr = nullptr;
+        std::atomic<bool> check_unlock_on_destroy{false};
+        std::atomic<int> destroyed_outside_lock{0};
+        auto stub_factory = [&](const std::filesystem::path&) -> std::unique_ptr<IEngine> {
+            return std::make_unique<StubLoadedEngine>([&] {
+                if (check_unlock_on_destroy.load() && manager_ptr != nullptr) {
+                    // 若析构仍持 mutex_，此处调用 cached_model_count() 会死锁。
+                    (void)manager_ptr->cached_model_count();
+                    destroyed_outside_lock.fetch_add(1);
+                }
+            });
+        };
+
+        ModelManager manager(
+            dir / "models", "cpu", false, /*cache_limit=*/8,
+            {
+                {"active", "rvc", dir / "models" / "active"},
+                {"pinned", "rvc", dir / "models" / "pinned"},
+                {"idle", "rvc", dir / "models" / "idle"},
+                {"moved", "rvc", dir / "v1" / "moved"},
+                {"rebound", "rvc", dir / "v1" / "rebound"},
+                {"evictable", "rvc", dir / "models" / "evictable"},
+            },
+            stub_factory);
+        manager_ptr = &manager;
+
+        // 0. 先加载 evictable 再切到 active，让 evictable 作为已加载空闲项滞留缓存，
+        //    验证 reload_registry 淘汰时在释放 mutex_ 后才析构引擎。
+        CHECK(manager.load_model("evictable"), "stub engine loads evictable model");
+        {
+            auto keep_evictable = manager.get_model("evictable");
+            CHECK(manager.load_model("active"), "stub engine loads active model");
+            CHECK(keep_evictable && keep_evictable->loaded(),
+                  "evictable stays loaded while switching to active");
+        }
+        CHECK(manager.current_model() && manager.current_model()->id() == "active",
+              "active becomes current_model");
+
+        // 2. pinned 由外部 shared_ptr 持有（模拟活动流 worker 持有）。
+        auto pinned = manager.get_model("pinned");
+        CHECK(pinned && pinned->model_dir() == dir / "models" / "pinned"
+              && pinned.use_count() == 2,
+              "pinned model cached and externally held");
+
+        // 3. idle 与 moved 仅缓存，释放局部 shared_ptr 后变为空闲。
+        {
+            auto idle = manager.get_model("idle");
+            auto moved_v1 = manager.get_model("moved");
+            CHECK(idle && moved_v1 && moved_v1->model_dir() == dir / "v1" / "moved",
+                  "idle and moved_v1 enter cache");
+        }
+        CHECK(manager.cached_model_count() == 5,
+              "all 5 models (active/evictable/pinned/idle/moved) reside in cache before reload");
+
+        // 4. 热重载：移除 active/evictable/pinned/idle，变更 moved 路径到 v2，新增 fresh。
+        check_unlock_on_destroy.store(true);
+        const size_t count = manager.reload_registry({
+            {"moved", "rvc", dir / "v2" / "moved"},
+            {"fresh", "rvc", dir / "ext" / "fresh"},
+        });
+        check_unlock_on_destroy.store(false);
+        CHECK(count == 2, "reload_registry returns new entry count");
+        CHECK(destroyed_outside_lock.load() == 1,
+              "evicted loaded engine is destroyed outside mutex_ lock");
+        CHECK(manager.cached_model_count() == 2,
+              "idle removed models and path-changed idle model are evicted, active/pinned kept");
+        CHECK(manager.current_model() && manager.current_model()->id() == "active"
+              && manager.current_model()->loaded(),
+              "current_model_id_ is protected from eviction even when use_count == 1");
+        CHECK(pinned.use_count() == 2,
+              "externally held shared_ptr model stays alive in cache after reload");
+        CHECK(manager.get_model("pinned") == nullptr && pinned.use_count() == 2,
+              "removed pinned model is not returned by get_model and stays alive externally");
+        CHECK(manager.get_model("active") == nullptr
+              && manager.current_model() && manager.current_model()->id() == "active",
+              "removed current model is not returned by get_model while current_model stays intact");
+        CHECK(manager.get_model("idle") == nullptr,
+              "evicted idle model is not found via models_dir fallback while registry is non-empty");
+
+        // 5. 路径变更后的 moved 重新构造，指向新路径 v2。
+        {
+            auto moved_v2 = manager.get_model("moved");
+            CHECK(moved_v2 && moved_v2->model_dir() == dir / "v2" / "moved",
+                  "re-fetching path-changed model resolves to new directory");
+            auto fresh = manager.get_model("fresh");
+            CHECK(fresh && fresh->model_dir() == dir / "ext" / "fresh",
+                  "newly registered model resolves to its registered path");
+        }
+        CHECK(manager.cached_model_count() == 4, "active + pinned + moved_v2 + fresh cached");
+
+        // 6. 路径变更时被 pinned 保护的模型：重载时保护旧实例；释放后无需二次重载，
+        //    直接 get_model 即可解析到新路径 v2；未释放时 get_model 也解析到新路径 v3 且不破坏旧实例。
+        CHECK(manager.reload_registry({
+                  {"rebound", "rvc", dir / "v1" / "rebound"},
+                  {"fresh", "rvc", dir / "ext" / "fresh"},
+              }) == 2,
+              "reload registers rebound at v1");
+        {
+            auto pinned_v1 = manager.get_model("rebound");
+            CHECK(pinned_v1 && pinned_v1->model_dir() == dir / "v1" / "rebound"
+                  && pinned_v1.use_count() == 2,
+                  "rebound v1 is cached and externally pinned");
+            CHECK(manager.reload_registry({
+                      {"rebound", "rvc", dir / "v2" / "rebound"},
+                      {"fresh", "rvc", dir / "ext" / "fresh"},
+                  }) == 2,
+                  "reload repoints rebound to v2 while v1 is pinned");
+            CHECK(pinned_v1.use_count() == 2 && pinned_v1->model_dir() == dir / "v1" / "rebound",
+                  "pinned rebound v1 is protected during reload");
+            pinned_v1.reset();
+            // 释放后不再调用 reload_registry，直接 get_model 必须返回新路径 v2。
+            auto rebound_v2 = manager.get_model("rebound");
+            CHECK(rebound_v2 && rebound_v2->model_dir() == dir / "v2" / "rebound"
+                  && rebound_v2.use_count() == 2,
+                  "after releasing pinned v1, get_model resolves directly to v2 without second reload");
+
+            // 仍持有 rebound_v2 时再次变路径到 v3，直接 get_model 返回 v3，旧 v2 句柄仍安全存活。
+            CHECK(manager.reload_registry({
+                      {"rebound", "rvc", dir / "v3" / "rebound"},
+                      {"fresh", "rvc", dir / "ext" / "fresh"},
+                  }) == 2,
+                  "reload repoints rebound to v3 while v2 is pinned");
+            auto rebound_v3 = manager.get_model("rebound");
+            CHECK(rebound_v3 && rebound_v3->model_dir() == dir / "v3" / "rebound"
+                  && rebound_v2->model_dir() == dir / "v2" / "rebound"
+                  && rebound_v2.use_count() == 1,
+                  "get_model serves v3 while old pinned v2 stays alive until caller releases it");
+        }
+
+        // 7. current_model_id_ 仍在注册表但路径变更时：保持现有已加载保护，不覆写为未加载实例。
+        CHECK(manager.reload_registry({
+                  {"active", "rvc", dir / "v2" / "active"},
+                  {"fresh", "rvc", dir / "ext" / "fresh"},
+              }) == 2,
+              "reload repoints active to v2 while active is current_model");
+        {
+            auto current_active = manager.get_model("active");
+            CHECK(current_active && current_active->loaded()
+                  && current_active->model_dir() == dir / "models" / "active"
+                  && manager.current_model() == current_active,
+                  "current_model_id_ retains loaded instance on path change until switched");
+        }
+
+        // 8. 释放外部 pinned 句柄后再重载，pinned 变空闲并被清理。
+        pinned.reset();
+        CHECK(manager.reload_registry({{"fresh", "rvc", dir / "ext" / "fresh"}}) == 1,
+              "reload keeps only fresh");
+        CHECK(manager.cached_model_count() == 2,
+              "released pinned and removed rebound are evicted; active and fresh remain");
+        CHECK(manager.current_model() && manager.current_model()->id() == "active",
+              "active remains current_model across repeated reloads");
+
+        // 9. 清空注册表时，位于 models_dir 之外的空闲 fresh 被清理，active 仍受保护。
+        CHECK(manager.reload_registry({}) == 0, "empty reload returns 0");
+        CHECK(manager.cached_model_count() == 1
+              && manager.current_model() && manager.current_model()->id() == "active",
+              "empty reload evicts external-path idle cache while preserving active");
+
+        manager_ptr = nullptr;
+        std::filesystem::remove_all(dir);
+    }
+
     std::printf("test_wire_roundtrip_and_version_gate\n");
     {
         // 真实 socket 往返：serve 线程 + 裸 socket 客户端。
@@ -954,6 +1349,24 @@ int main() {
               "reply echoes version, type and request_id");
         CHECK(parse_reply(header.body).data.at("version") == kRvcVersion,
               "wire hello body carries the version");
+
+        // RVC_RELOAD_REGISTRY 线上往返：回显 0x0309、request_id 与 count。
+        const std::string reload_body =
+            R"({"models":[{"id":"wire-model","path":"/tmp/wire-model"}]})";
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                        MOZART_CTL_RVC_RELOAD_REGISTRY, 15,
+                        reinterpret_cast<const uint8_t*>(reload_body.data()),
+                        reload_body.size()) > 0,
+              "reload registry frame sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0, "reload registry reply arrives");
+        header = parse_frame(buffer, n);
+        CHECK(header.version == MOZART_CTL_VERSION
+              && header.type == MOZART_CTL_RVC_RELOAD_REGISTRY
+              && header.request_id == 15
+              && parse_reply(header.body).status == "ok"
+              && parse_reply(header.body).data.at("count") == 1,
+              "wire reload registry echoes type, request_id and count");
 
         // 版本不兼容：拒绝应答后断链。
         CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION + 1,

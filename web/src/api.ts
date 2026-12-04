@@ -1,11 +1,38 @@
 import { z } from 'zod';
 import {
   configEffectSchema, configSchema, deviceListSchema, envelopeSchema, fileListSchema,
-  healthSchema, lifecycleSchema, modelListSchema, outputModeStatusSchema, statusSchema, submitSchema, paramsSchema,
-  type OutputMode, type Route, type Service,
+  healthSchema, lifecycleSchema, modelImportCancelDataSchema, modelImportStatusSchema,
+  modelImportSubmitDataSchema, modelListSchema, modelMetaDataSchema, modelReloadDataSchema,
+  modelRemoveDataSchema, outputModeStatusSchema, statusSchema, submitSchema, paramsSchema,
+  type OutputMode, type Route, type Service, type VoiceHint,
 } from './contracts';
 
 export const API_ROOT = '/api/v1';
+
+export interface ModelMetaPatch {
+  display_name?: string | null;
+  tags?: string[] | null;
+  note?: string | null;
+  voice_hint?: VoiceHint | null;
+  source?: string | null;
+}
+
+export interface ModelImportSubmitPayload {
+  file: File;
+  index?: File | null;
+  avatar?: File | null;
+  model_id?: string;
+  display_name?: string;
+  tags?: string[];
+  note?: string;
+  voice_hint?: VoiceHint | '';
+  source?: string;
+  confirm_stop_services: true;
+}
+
+export function modelAvatarUrl(id: string, version: string) {
+  return `${API_ROOT}/models/${encodeURIComponent(id)}/avatar?v=${encodeURIComponent(version)}`;
+}
 let deviceClock: number | null = null;
 /** 最近一次响应时设备时钟的秒数，取自 Date 头；响应不带该头时为 null。 */
 export const deviceNow = () => deviceClock;
@@ -87,6 +114,33 @@ export const client = {
   health: (signal?: AbortSignal) => request('/health', healthSchema, { signal }),
   status: (signal?: AbortSignal) => request('/status', statusSchema, { signal }),
   models: (signal?: AbortSignal) => request('/models', modelListSchema, { signal }),
+  modelMeta: (id: string, signal?: AbortSignal) => request(`/models/${encodeURIComponent(id)}/meta`, modelMetaDataSchema, { signal }),
+  setModelMeta: (id: string, patch: ModelMetaPatch) => request(`/models/${encodeURIComponent(id)}/meta`, modelMetaDataSchema, json('PUT', patch)),
+  uploadModelAvatar: (id: string, file: File) => {
+    const body = new FormData();
+    body.append('avatar', file);
+    return request(`/models/${encodeURIComponent(id)}/avatar`, modelMetaDataSchema, { method: 'PUT', body });
+  },
+  clearModelAvatar: (id: string) => request(`/models/${encodeURIComponent(id)}/avatar`, modelMetaDataSchema, { method: 'DELETE' }),
+  modelAvatarUrl,
+  modelImportStatus: (signal?: AbortSignal) => request('/models/import', modelImportStatusSchema, { signal }),
+  submitModelImport: (payload: ModelImportSubmitPayload) => {
+    const body = new FormData();
+    body.append('file', payload.file);
+    if (payload.index) body.append('index', payload.index);
+    if (payload.avatar) body.append('avatar', payload.avatar);
+    if (payload.model_id !== undefined && payload.model_id !== '') body.append('model_id', payload.model_id);
+    if (payload.display_name !== undefined && payload.display_name !== '') body.append('display_name', payload.display_name);
+    if (payload.tags !== undefined) body.append('tags', JSON.stringify(payload.tags));
+    if (payload.note !== undefined && payload.note !== '') body.append('note', payload.note);
+    if (payload.voice_hint !== undefined && payload.voice_hint !== '') body.append('voice_hint', payload.voice_hint);
+    if (payload.source !== undefined && payload.source !== '') body.append('source', payload.source);
+    body.append('confirm_stop_services', String(payload.confirm_stop_services));
+    return request('/models/import', modelImportSubmitDataSchema, { method: 'POST', body });
+  },
+  cancelModelImport: (jobId?: string) => request('/models/import/cancel', modelImportCancelDataSchema, json('POST', jobId ? { job_id: jobId } : {})),
+  removeModel: (id: string) => request(`/models/${encodeURIComponent(id)}`, modelRemoveDataSchema, { method: 'DELETE' }),
+  reloadModels: () => request('/models/reload', modelReloadDataSchema, json('POST', {})),
   preset: (signal?: AbortSignal) => request('/preset', z.object({ model_id: z.string(), preset: z.literal('default'), preset_values: paramsSchema, live_values: paramsSchema, dirty: z.boolean() }), { signal }),
   useModel: (model_id: string) => request('/model', z.object({ model_id: z.string(), previous_model_id: z.string().nullable() }), json('PUT', { model_id })),
   savePreset: () => request('/preset/save', z.object({ model_id: z.string(), preset: z.literal('default'), values: paramsSchema }), json('POST', {})),

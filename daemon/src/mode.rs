@@ -70,7 +70,13 @@ pub fn tick(
     let Some(_transition) = services.try_transition() else {
         return;
     };
-    let current = lock_state(state).output_mode.clone();
+    let current = {
+        let state = lock_state(state);
+        if state.model_import_active() {
+            return;
+        }
+        state.output_mode.clone()
+    };
     let Some(mut current) = current else { return };
     if current.phase == OutputPhase::Applied {
         return;

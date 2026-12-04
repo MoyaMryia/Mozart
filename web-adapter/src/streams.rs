@@ -120,8 +120,11 @@ impl Streams {
                 let epoch = *signal.borrow_and_update();
                 let result = tokio::select! { _ = stop.changed() => break, result = inner.rpc.data(DAEMON_GET_STATUS, json!({})) => result };
                 let (result, delay) = match result {
-                    Ok(data) => match data.pointer("/daemon/poll_interval_ms").and_then(Value::as_u64).filter(|v| *v > 0) {
-                        Some(ms) => (Ok(data), Duration::from_millis(ms)),
+                    Ok(mut data) => match data.pointer("/daemon/poll_interval_ms").and_then(Value::as_u64).filter(|v| *v > 0) {
+                        Some(ms) => {
+                            crate::routes::sanitize_status_for_http(&mut data);
+                            (Ok(data), Duration::from_millis(ms))
+                        }
                         None => (Err(ApiError::code("Unsupported", "daemon does not expose its effective poll interval")), Duration::from_millis(inner.config.web.sse_heartbeat_ms)),
                     },
                     Err(error) => (Err(error), Duration::from_millis(inner.config.web.sse_heartbeat_ms)),

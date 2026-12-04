@@ -104,7 +104,7 @@ impl RvcParamsUnconfirmed {
 
 /// 停服收尾要清的持久降级前缀：都属已停的业务生命周期。租约与播报屏障复位后
 /// 不再有事件来清它们，留着会让 status 长期挂着已不存在的失败。
-const BUSINESS_LIFECYCLE_REASONS: [&str; 7] = [
+const BUSINESS_LIFECYCLE_REASONS: [&str; 8] = [
     SERVICES_STOP_TIMEOUT_REASON,
     REALTIME_RETURN_REASON,
     FILE_RETURN_REASON,
@@ -112,6 +112,7 @@ const BUSINESS_LIFECYCLE_REASONS: [&str; 7] = [
     RVC_SESSION_REASON,
     RvcParamsUnconfirmed::Hot.prefix(),
     RvcParamsUnconfirmed::Restart.prefix(),
+    crate::model_import::RESTORE_DEGRADED_PREFIX,
 ];
 
 pub struct State {
@@ -151,6 +152,9 @@ pub struct State {
     /// 一个键影响多个服务时，全部服务都重启后才算生效。
     pending_restart_keys: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     services_active: bool,
+    /// 模型导入活跃标志：由 `ModelImportManager` 在 `transition` 锁内维护，
+    /// 供 `mode::tick` 与 `FileCoordinator::tick` 在同一 `transition` 锁内互斥门控。
+    model_import_active: bool,
     shutting_down: bool,
 }
 
@@ -190,6 +194,7 @@ impl State {
             pending_restart: std::collections::BTreeSet::new(),
             pending_restart_keys: std::collections::BTreeMap::new(),
             services_active: true,
+            model_import_active: false,
             shutting_down: false,
         }
     }
@@ -225,6 +230,7 @@ impl State {
             asr: self.asr.clone(),
             tts: self.tts.clone(),
             bridge: self.bridge.clone(),
+            model_import: None,
             hw: self.hw.clone(),
             // 轮询原因在前，持久原因在后；同一原因两边都有时只报一次。
             degraded: self
@@ -283,6 +289,17 @@ impl State {
     /// 最近一次轮询是否拿到 rvc 状态（可接受 LoadModel/StartStream）。
     pub fn rvc_ready(&self) -> bool {
         self.rvc.is_some()
+    }
+
+    pub fn rvc_process_active(&self) -> bool {
+        matches!(
+            self.processes.rvc.state,
+            ProcessState::Starting | ProcessState::Running
+        )
+    }
+
+    pub fn rvc_model_id(&self) -> Option<&str> {
+        self.rvc.as_ref().and_then(|status| status.model_id.as_deref())
     }
 
     pub fn mute(&self) -> bool {
@@ -412,6 +429,14 @@ impl State {
 
     pub fn set_services_active(&mut self, active: bool) {
         self.services_active = active;
+    }
+
+    pub fn model_import_active(&self) -> bool {
+        self.model_import_active
+    }
+
+    pub fn set_model_import_active(&mut self, active: bool) {
+        self.model_import_active = active;
     }
 
     /// 停服期准入（SPEC-04）：读锁内权威标志，不用进程外的原子副本。
@@ -645,6 +670,10 @@ mod tests {
             "{} bridge: timed out",
             crate::services::SPEECH_STOP_REASON
         ));
+        state.push_degraded(format!(
+            "{} timed out waiting for business services to recover",
+            crate::model_import::RESTORE_DEGRADED_PREFIX
+        ));
         state.push_degraded("file stop stream: Busy".to_string());
         state.set_pre_status(Some(pre_status(false)));
         state.set_route_desired(Route::Rvc);
@@ -667,7 +696,8 @@ mod tests {
                 .degraded
                 .iter()
                 .any(|reason| reason.contains("rvc realtime return")
-                    || reason.contains("speech stop fence")),
+                    || reason.contains("speech stop fence")
+                    || reason.contains(crate::model_import::RESTORE_DEGRADED_PREFIX)),
             "{:?}",
             status.degraded
         );

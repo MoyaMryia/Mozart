@@ -266,12 +266,64 @@ ModelManager::ModelManager(
     const std::string& device,
     bool half,
     size_t cache_limit,
-    std::vector<ModelEntry> registry
-) : models_dir_(models_dir), registry_(std::move(registry)), device_(device), half_(half), cache_limit_(std::max(size_t{1}, cache_limit))
+    std::vector<ModelEntry> registry,
+    RVCModel::EngineFactory create_engine
+) : models_dir_(models_dir)
+  , registry_(std::move(registry))
+  , device_(device)
+  , half_(half)
+  , create_engine_(std::move(create_engine))
+  , cache_limit_(std::max(size_t{1}, cache_limit))
 {
     if (!models_dir_.empty()) {
         std::filesystem::create_directories(models_dir_);
     }
+}
+
+size_t ModelManager::reload_registry(std::vector<ModelEntry> registry) {
+    // 淘汰对象移到锁外析构，避免在持 mutex_ 期间释放 TensorRT/ONNX 引擎资源。
+    std::vector<std::shared_ptr<RVCModel>> evicted;
+    size_t entry_count = 0;
+    size_t cached_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        registry_ = std::move(registry);
+
+        for (auto it = models_.begin(); it != models_.end(); ) {
+            const std::string& id = it->first;
+            // 正在被 current_model_id_ 或外部 shared_ptr（活动流 worker / 正在加载）持有的模型绝不卸载。
+            if (id == current_model_id_ || it->second.use_count() != 1) {
+                ++it;
+                continue;
+            }
+            bool should_evict = false;
+            if (!registry_.empty()) {
+                const auto reg_it = std::find_if(
+                    registry_.begin(), registry_.end(),
+                    [&](const ModelEntry& entry) { return entry.id == id; });
+                should_evict = (reg_it == registry_.end())
+                    || (reg_it->path != it->second->model_dir());
+            } else {
+                should_evict = models_dir_.empty()
+                    || (it->second->model_dir() != (models_dir_ / id));
+            }
+            if (should_evict) {
+                spdlog::info("Evicting stale idle RVC model after registry reload: {}", id);
+                evicted.push_back(std::move(it->second));
+                last_used_.erase(id);
+                it = models_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        entry_count = registry_.size();
+        cached_count = models_.size();
+    }
+
+    spdlog::info("RVC model registry reloaded ({} entries, {} cached)",
+                 entry_count, cached_count);
+    return entry_count;
 }
 
 std::vector<std::map<std::string, std::string>> ModelManager::list_models() const {
@@ -309,55 +361,95 @@ std::vector<std::map<std::string, std::string>> ModelManager::list_models() cons
     return result;
 }
 
-std::shared_ptr<RVCModel> ModelManager::get_model_locked(const std::string& model_id) {
+std::shared_ptr<RVCModel> ModelManager::get_model_locked(
+    const std::string& model_id,
+    std::vector<std::shared_ptr<RVCModel>>& evicted) {
+    // 先按当前有效注册表解析并校验目标目录：非空时严格查表，空时回退 models_dir 并拦路径穿越。
+    std::filesystem::path model_dir;
+    if (!registry_.empty()) {
+        for (const auto& entry : registry_) {
+            if (entry.id == model_id) {
+                model_dir = entry.path;
+                break;
+            }
+        }
+        if (!model_dir.empty()) {
+            std::error_code error;
+            if (!std::filesystem::is_directory(model_dir, error)) {
+                model_dir.clear();
+            }
+        }
+    } else if (!models_dir_.empty()) {
+        std::filesystem::path candidate = models_dir_ / model_id;
+        std::error_code error;
+        if (std::filesystem::is_directory(candidate, error)) {
+            const auto root = std::filesystem::weakly_canonical(models_dir_, error);
+            if (!error) {
+                const auto resolved = std::filesystem::weakly_canonical(candidate, error);
+                if (!error) {
+                    const std::string root_text = root.generic_string();
+                    const std::string resolved_text = resolved.generic_string();
+                    if (resolved_text.compare(0, root_text.size(), root_text) == 0
+                        && (resolved_text.size() == root_text.size()
+                            || resolved_text[root_text.size()] == '/')) {
+                        model_dir = std::move(candidate);
+                    } else {
+                        spdlog::warn("Rejected model id outside models directory: {}", model_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 不在当前有效注册表或目标目录不存在：不得返回滞留缓存；
+    // 若缓存项已空闲则移入 evicted 以便锁外析构，绝不触碰 current_model_id_ 或外部持有项。
+    if (model_dir.empty()) {
+        auto it = models_.find(model_id);
+        if (it != models_.end()
+            && model_id != current_model_id_
+            && it->second.use_count() == 1) {
+            spdlog::info("Evicting stale idle RVC model: {}", model_id);
+            evicted.push_back(std::move(it->second));
+            last_used_.erase(model_id);
+            models_.erase(it);
+        }
+        return nullptr;
+    }
+
     auto it = models_.find(model_id);
     if (it != models_.end()) {
+        if (it->second->model_dir() == model_dir) {
+            last_used_[model_id] = ++access_sequence_;
+            return it->second;
+        }
+        // 路径已变更：若仍为 current_model_id_ 保持现有保护，避免加载完成前让
+        // current_model() 指向未加载实例；非 current 则替换为指向新路径的实例，
+        // 旧对象移入 evicted（外部若仍持有则继续存活，绝不中断活动流）。
+        if (model_id == current_model_id_) {
+            last_used_[model_id] = ++access_sequence_;
+            return it->second;
+        }
+        evicted.push_back(std::move(it->second));
+        auto model = std::make_shared<RVCModel>(model_id, model_dir, create_engine_);
+        it->second = model;
         last_used_[model_id] = ++access_sequence_;
-        return it->second;
+        return model;
     }
 
-    // Registry-first: resolve path from [[models]] entries.
-    std::filesystem::path model_dir;
-    for (const auto& entry : registry_) {
-        if (entry.id == model_id) {
-            model_dir = entry.path;
-            break;
-        }
-    }
-
-    if (model_dir.empty()) {
-        // Fallback: models_dir / model_id with path-traversal guard.
-        if (models_dir_.empty()) return nullptr;
-        model_dir = models_dir_ / model_id;
-        std::error_code error;
-        if (!std::filesystem::is_directory(model_dir, error)) return nullptr;
-        const auto root = std::filesystem::weakly_canonical(models_dir_, error);
-        if (error) return nullptr;
-        const auto resolved = std::filesystem::weakly_canonical(model_dir, error);
-        if (error) return nullptr;
-        const std::string root_text = root.generic_string();
-        const std::string resolved_text = resolved.generic_string();
-        if (resolved_text.compare(0, root_text.size(), root_text) != 0
-            || (resolved_text.size() > root_text.size()
-                && resolved_text[root_text.size()] != '/')) {
-            spdlog::warn("Rejected model id outside models directory: {}", model_id);
-            return nullptr;
-        }
-    } else {
-        std::error_code error;
-        if (!std::filesystem::is_directory(model_dir, error)) return nullptr;
-    }
-
-    auto model = std::make_shared<RVCModel>(model_id, model_dir);
+    auto model = std::make_shared<RVCModel>(model_id, model_dir, create_engine_);
     models_[model_id] = model;
     last_used_[model_id] = ++access_sequence_;
     return model;
 }
 
 std::shared_ptr<RVCModel> ModelManager::get_model(const std::string& model_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto model = get_model_locked(model_id);
-    trim_cache_locked(cache_limit_);
+    std::vector<std::shared_ptr<RVCModel>> evicted;
+    std::shared_ptr<RVCModel> model;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        model = get_model_locked(model_id, evicted);
+        trim_cache_locked(cache_limit_, evicted);
+    }
     return model;
 }
 
@@ -366,46 +458,61 @@ bool ModelManager::load_model(const std::string& model_id) {
     std::lock_guard<std::mutex> loading(load_mutex_);
     std::shared_ptr<RVCModel> model;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        model = get_model_locked(model_id);
-        // 加载新模型前淘汰旧 current（空闲切换已释放 inferencer），避免新旧
-        // 模型同时占用 GPU；随后把空闲缓存压到 limit-1，给新模型留一个槽位。
-        // 正在加载的模型由局部 shared_ptr 持有，不会被选为淘汰对象。
-        if (model && !model->loaded()) {
-            const std::string previous = current_model_id_;
-            current_model_id_.clear();
-            if (!previous.empty()) {
-                auto it = models_.find(previous);
-                if (it != models_.end() && it->second.use_count() == 1) {
-                    spdlog::info("Evicting idle RVC model: {}", previous);
-                    last_used_.erase(previous);
-                    models_.erase(it);
+        std::vector<std::shared_ptr<RVCModel>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            model = get_model_locked(model_id, evicted);
+            // 加载新模型前淘汰旧 current（空闲切换已释放 inferencer），避免新旧
+            // 模型同时占用 GPU；随后把空闲缓存压到 limit-1，给新模型留一个槽位。
+            // 正在加载的模型由局部 shared_ptr 持有，不会被选为淘汰对象。
+            if (model && !model->loaded()) {
+                const std::string previous = current_model_id_;
+                current_model_id_.clear();
+                if (!previous.empty()) {
+                    auto it = models_.find(previous);
+                    if (it != models_.end() && it->second.use_count() == 1) {
+                        spdlog::info("Evicting idle RVC model: {}", previous);
+                        evicted.push_back(std::move(it->second));
+                        last_used_.erase(previous);
+                        models_.erase(it);
+                    }
+                }
+                trim_cache_locked(cache_limit_ - 1, evicted);
+                if (!previous.empty() && models_.count(previous)) {
+                    current_model_id_ = previous;
                 }
             }
-            trim_cache_locked(cache_limit_ - 1);
-            if (!previous.empty() && models_.count(previous)) {
-                current_model_id_ = previous;
-            }
         }
+        // 在锁外、model->load() 分配新引擎前释放旧引擎。
     }
     if (!model) {
         spdlog::error("Model {} not found", model_id);
         return false;
     }
     const bool success = model->load(device_, half_);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (success) {
-        current_model_id_ = model_id;
-    } else {
-        models_.erase(model_id);
-        last_used_.erase(model_id);
+    {
+        std::vector<std::shared_ptr<RVCModel>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (success) {
+                current_model_id_ = model_id;
+            } else {
+                auto it = models_.find(model_id);
+                if (it != models_.end()) {
+                    evicted.push_back(std::move(it->second));
+                    models_.erase(it);
+                }
+                last_used_.erase(model_id);
+            }
+            trim_cache_locked(cache_limit_, evicted);
+        }
     }
-    model.reset();
-    trim_cache_locked(cache_limit_);
     return success;
 }
 
-void ModelManager::trim_cache_locked(size_t limit) {
+void ModelManager::trim_cache_locked(
+    size_t limit,
+    std::vector<std::shared_ptr<RVCModel>>& evicted) {
     while (models_.size() > limit) {
         auto victim = models_.end();
         for (auto candidate = models_.begin(); candidate != models_.end(); ++candidate) {
@@ -417,14 +524,18 @@ void ModelManager::trim_cache_locked(size_t limit) {
         }
         if (victim == models_.end()) break;
         spdlog::info("Evicting idle RVC model: {}", victim->first);
+        evicted.push_back(std::move(victim->second));
         last_used_.erase(victim->first);
         models_.erase(victim);
     }
 }
 
 void ModelManager::trim_cache() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    trim_cache_locked(cache_limit_);
+    std::vector<std::shared_ptr<RVCModel>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        trim_cache_locked(cache_limit_, evicted);
+    }
 }
 
 size_t ModelManager::cached_model_count() const {

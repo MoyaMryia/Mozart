@@ -115,7 +115,7 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `GET /config` | 可选查询参数 `key` | `DAEMON_CONFIG_GET`，`{"value":...}`；读取 TOML 基线 |
 | `PUT /config` | `{"key":"rvc.pitch_shift","value":"3"}` | `DAEMON_CONFIG_SET`；value 必须是字符串 |
 | `POST /config/save` | `{}` | `DAEMON_CONFIG_SAVE` |
-| `POST /rvc/calibrate` | `{}` | `DAEMON_RVC_CALIBRATE`（`0x0126`）；停输出不停进程采 5 s 干声闭环校准四参数，返回推荐值与诊断摘要 |
+| `POST /rvc/calibrate` | `{}` | `DAEMON_RVC_CALIBRATE`（`0x012E`）；停输出不停进程采 5 s 干声闭环校准四参数，返回推荐值与诊断摘要 |
 | `POST /services/{service}/restart` | `{}` | `DAEMON_RESTART`，由路径构造 `{"service":...}` |
 | `POST /files` | multipart，见下节 | `DAEMON_FILE_SUBMIT`；成功返回 202 与 `job_id/state/queue_position` |
 | `GET /files` | 无 | `DAEMON_FILE_LIST`，`{"jobs":[...],"paused":...}` |
@@ -142,7 +142,7 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 
 1. **`POST /api/v1/rvc/calibrate` 适配器契约**：
    - 请求方法仅允许 `POST`（其余返回 `405` + `Allow: POST`）；请求头须为 `Content-Type: application/json`（否则 `415`）；请求体必须为空对象 `{}`（`#[serde(deny_unknown_fields)]` 拒绝未知字段，非对象或非法 JSON 返回 `400 BadRequest`，体积受 `MOZART_CTL_MAX_BODY_BYTES` 限制，超限返回 `413`）。
-   - 适配器转发 `DAEMON_RVC_CALIBRATE`（`0x0126`），经 `core::ctl::request_timeout_ms` 分配 **至少 `20_000 ms`** 外层超时预算（严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`，覆盖 `daemon` 内部 `15_000 ms` `RVC_CALIBRATE` 超时及停/复流与静音恢复余量，不沿用 2 s 默认预算）。
+   - 适配器转发 `DAEMON_RVC_CALIBRATE`（`0x012E`），经 `core::ctl::request_timeout_ms` 分配 **至少 `20_000 ms`** 外层超时预算（严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`，覆盖 `daemon` 内部 `15_000 ms` `RVC_CALIBRATE` 超时及停/复流与静音恢复余量，不沿用 2 s 默认预算）。
    - HTTP 状态映射沿用 `web-adapter/src/error.rs`：
      - `200 Ok`：返回四字段成功信封，`data` 字段与 [SPEC-03](SPEC-03-rvc.md#闭环一键试音校准rvc_calibrate) / [SPEC-04](SPEC-04-daemon.md) 严格 1:1 一致：
        ```json
@@ -330,7 +330,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 ## 七、实现与验收待办
 
 - [ ] 变声参数正向百分比滑块交互：后端与 `default.toml` 数值契约不变；`pitch_shift`（`-12..+12` 步进 `1` + `-12 / 0 / +12` 快捷按钮）、`index_rate`（`0%–100%` 步进 `1%`）、`protect`（`清辅音保护 0%–100%`，`1 - x/0.5` 步进 `1%` / `0.005`，`toFixed(3)` 精确往返 `0.33 ↔ 34%`、`0.15 ↔ 70%`、`0.0 ↔ 100%`、`0.5 ↔ 0%`、`0.005 ↔ 99%`）、`rms_mix_rate`（`原声响度跟随 0%–100%`，`1 - x` 步进 `1%` / `0.01`）双向转换正确，保留 `200 ms` 防抖、单键回滚及 `unknowns.params` / `manualPending` 锁定语义（在 `web/src/components/ParamsPanel.vue`、`web/tests/console.test.ts` 与 `web/tests/browser.mjs` 覆盖）。
-- [ ] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x0126`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、5 s 自然说/唱提示（不强制固定念词）、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
+- [ ] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x012E`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、5 s 自然说/唱提示（不强制固定念词）、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
 - [ ] 试音边界、静音恢复与「应用推荐参数」验收：覆盖 `sculptor.json` 缺失或损坏返回 `409 NotReady`、有效人声不足 / 低信噪比 / 静音 / 削波返回 `400 InvalidArgument`、无 `.index` 回退（`0%` / `34%`）并提示、校准成功/报错/超时后原静音状态与实时流均无条件恢复；仅用户点击「应用推荐参数」后按「四参数先行、`rvc.manual_params = "true"` 最后」顺序串行写 `PUT /api/v1/config`（绝不自动调 `POST /api/v1/preset/save`），更新 `default.toml` dirty 标记并覆盖部分失败保留重试与 `resultUnknown` 锁定；[SPEC-11](SPEC-11-preset.md) 多预设继续作为不阻塞主线的后续项。
 
 - [x] 开关请求在途或结果未知时锁定手动输入；发起关闭时取消待提交的旋钮修改。用例见 `web/tests/console.test.ts`。
@@ -370,6 +370,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 实时模型选择已接入现有提供方；glossary 编辑和 subtitle clear 继续保留为接口欠账。
 两者先在提供方定义命令与状态所有权，再补 HTTP 映射；不得由适配器绕过 daemon 或修改桥正在写的字幕文件。
 - [ ] 补齐术语修改生效及安全清除字幕的提供方与 HTTP 契约。
+- [x] 模型管理、头像展示与线上训练演示页：补齐 `/api/v1/models/{id}/meta`、`/avatar`、`/import`、`DELETE /models/{id}`、`POST /models/reload` 路由（沿用安全上传与无本机路径泄露约束）；保持顶栏不变，主页左侧主工作区上方展示当前在用模型紧凑卡片并附「切换/管理」「导入」「定制训练」跳转按钮，点击进入占满主内容整页的独立模型视图（带返回控制台与三分页切换）；前端屏蔽底层编译工具链细节，提交导入前显式弹窗确认停服，演示页与真实设备状态及模型清单完全隔离；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/TrainingDemoTab.vue`）
 
 当前主线迁移和控制台复核记录见[2026-11-22 报告](../../reports/web-console-20261122/RESULTS.md)。
 

@@ -39,6 +39,7 @@ public:
              EngineFactory create_engine = make_engine);
 
     const std::string& id() const { return model_id_; }
+    const std::filesystem::path& model_dir() const { return model_dir_; }
     const RVCModelConfig& config() const { return config_; }
     bool exists() const;
     bool loaded() const { return loaded_; }
@@ -98,10 +99,12 @@ public:
         const std::string& device = "cuda",
         bool half = false,
         size_t cache_limit = 2,
-        std::vector<ModelEntry> registry = {}
+        std::vector<ModelEntry> registry = {},
+        RVCModel::EngineFactory create_engine = make_engine
     );
 
     std::vector<std::map<std::string, std::string>> list_models() const;
+    size_t reload_registry(std::vector<ModelEntry> registry);
     std::shared_ptr<RVCModel> get_model(const std::string& model_id);
     bool load_model(const std::string& model_id);
     std::shared_ptr<RVCModel> current_model() const;
@@ -110,13 +113,18 @@ public:
     size_t cache_limit() const { return cache_limit_; }
 
 private:
-    std::shared_ptr<RVCModel> get_model_locked(const std::string& model_id);
-    void trim_cache_locked(size_t limit);
+    std::shared_ptr<RVCModel> get_model_locked(
+        const std::string& model_id,
+        std::vector<std::shared_ptr<RVCModel>>& evicted);
+    void trim_cache_locked(
+        size_t limit,
+        std::vector<std::shared_ptr<RVCModel>>& evicted);
 
     std::filesystem::path models_dir_;
     std::vector<ModelEntry> registry_;
     std::string device_;
     bool half_;
+    RVCModel::EngineFactory create_engine_;
     mutable std::mutex mutex_;
     std::mutex load_mutex_;
     std::string current_model_id_;

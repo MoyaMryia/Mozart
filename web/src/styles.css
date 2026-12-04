@@ -828,6 +828,165 @@ button, a, input, select { touch-action: manipulation; }
 .mobile-nav-dot-err { background: var(--state-err); }
 .mobile-nav-dot-ok { background: var(--state-ok); }
 
+/* ---------- 左侧模型工作区：分页器、角色头像与卡片、弹窗 ---------- */
+.model-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border: 1.5px solid var(--edge);
+  border-radius: 999px;
+  background: var(--subtle);
+  max-width: 100%;
+  overflow-x: auto;
+}
+.model-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.75rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+.model-tab:hover { color: var(--ink); }
+.model-tab:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.model-tab.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--card-shadow);
+}
+.model-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--state-warn);
+  flex: none;
+}
+
+.model-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 1rem;
+  border: 1.5px solid var(--edge);
+  background: var(--subtle);
+}
+.model-avatar.is-active {
+  border-color: var(--state-ok);
+}
+.model-avatar-sm { width: 2.5rem; height: 2.5rem; border-radius: 0.65rem; }
+.model-avatar-md { width: 4.5rem; height: 4.5rem; border-radius: 1rem; }
+.model-avatar-lg { width: 4.75rem; height: 4.75rem; border-radius: 1.05rem; }
+
+/* 独立模型整页的角色卡片网格：移动端 1 列 / 平板 2 列 / ≥960px 桌面 3 列 */
+.model-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+@media (min-width: 640px) {
+  .model-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 960px) {
+  .model-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* 独立模型页「导入与管理」：移动端单列堆叠，≥960px 桌面左导入右管理两栏舒展排布 */
+.model-import-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.model-import-manage {
+  border-top: 1px solid var(--edge-soft);
+  padding-top: 1rem;
+}
+@media (min-width: 960px) {
+  .model-import-layout {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+    gap: 1.5rem;
+  }
+  .model-import-manage {
+    border-top: 0;
+    border-left: 1px solid var(--edge-soft);
+    padding-top: 0;
+    padding-left: 1.25rem;
+  }
+}
+
+.model-card {
+  display: flex;
+  flex-direction: column;
+  padding: 0.875rem;
+  border: 1.5px solid var(--edge);
+  border-radius: 1rem;
+  background: var(--surface);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.model-card:hover { border-color: var(--ink-4); }
+.model-card.is-active {
+  border-color: var(--state-ok);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--state-ok) 25%, transparent);
+}
+.model-card.is-missing { opacity: 0.72; }
+.model-card-note {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.45;
+}
+
+.demo-option-card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 0.65rem 0.75rem;
+  border: 1.5px solid var(--edge);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.demo-option-card:hover:not(:disabled) { border-color: var(--ink-4); }
+.demo-option-card:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.demo-option-card:disabled { opacity: 0.55; cursor: not-allowed; }
+.demo-option-card.is-active {
+  border-color: var(--state-ok);
+  background: var(--ok-bg);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(12, 18, 16, 0.55);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.modal-panel {
+  width: 100%;
+  max-width: 30rem;
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
 .muted { color: var(--ink-3); }
 progress { width: 100%; height: 6px; appearance: none; border: 0; border-radius: 999px; background: var(--subtle); accent-color: var(--accent); }
 progress::-webkit-progress-bar { background: var(--subtle); border-radius: 999px; }

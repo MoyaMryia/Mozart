@@ -3,6 +3,13 @@
 
 use crate::config::{PreDspConfig, RvcSessionValues};
 use crate::denoise::DenoiseBackend;
+use crate::model_meta::{
+    deserialize_string_patch, deserialize_tags_patch, deserialize_voice_hint_patch,
+};
+pub use crate::model_meta::{
+    ModelAvatarMeta, ModelCapabilitiesSummary, ModelMetaInfo, ModelMetaInput, ModelMetaSummary,
+    VoiceHint,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -429,6 +436,9 @@ pub struct Status {
     pub tts: Option<TtsStatus>,
     #[serde(default)]
     pub bridge: Option<BridgeStatus>,
+    /// 模型导入可用性与当前/最近任务摘要（SPEC-13）。旧快照缺此字段按 None 还原。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_import: Option<ModelImportStatus>,
     pub hw: Option<HardwareStatus>,
     pub degraded: Vec<String>,
     /// 写了重启键但尚未重启的服务名（SPEC-04 待重启显示）。旧快照缺此字段按空还原。
@@ -759,13 +769,19 @@ pub struct FileStatusRequest {
 }
 
 /// 模型清单条目（DAEMON_MODEL_LIST / RVC_LIST_MODELS 的 data.models 元素）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub id: String,
     /// 模型文件在 models_dir 下存在。
     pub exists: bool,
     /// 推理进程当前已加载。
     pub loaded: bool,
+    /// 展示元数据摘要（DAEMON_MODEL_LIST 叠加；旧版 rvc 三字段返回缺省为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ModelMetaSummary>,
+    /// 模型能力摘要（DAEMON_MODEL_LIST 叠加；旧版 rvc 三字段返回缺省为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilitiesSummary>,
 }
 
 /// DAEMON_MODEL_USE 请求体。
@@ -773,6 +789,215 @@ pub struct ModelEntry {
 #[serde(deny_unknown_fields)]
 pub struct ModelUseRequest {
     pub model_id: String,
+}
+
+/// DAEMON_MODEL_META_GET 请求体（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelMetaGetRequest {
+    pub model_id: String,
+}
+
+/// DAEMON_MODEL_META_GET / DAEMON_MODEL_META_SET 成功 data（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMetaData {
+    pub model_id: String,
+    pub meta: ModelMetaInfo,
+}
+
+/// DAEMON_MODEL_META_SET 请求体（SPEC-13）：局部更新元数据与头像。
+/// 元数据字段清除语义与 `ModelMetaInput` 一致（省略不变，`null`/空串/空数组清除）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelMetaSetRequest {
+    pub model_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_string_patch"
+    )]
+    pub display_name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tags_patch"
+    )]
+    pub tags: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_string_patch"
+    )]
+    pub note: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_voice_hint_patch"
+    )]
+    pub voice_hint: Option<Option<VoiceHint>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_string_patch"
+    )]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub clear_avatar: bool,
+}
+
+impl ModelMetaSetRequest {
+    /// 提取元数据局部更新部分，供复用 `ModelMetaInput::apply_to` 单点校验与应用。
+    pub fn meta_input(&self) -> ModelMetaInput {
+        ModelMetaInput {
+            display_name: self.display_name.clone(),
+            tags: self.tags.clone(),
+            note: self.note.clone(),
+            voice_hint: self.voice_hint,
+            source: self.source.clone(),
+        }
+    }
+}
+
+/// DAEMON_MODEL_AVATAR_FETCH 请求体（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAvatarFetchRequest {
+    pub model_id: String,
+}
+
+/// DAEMON_MODEL_AVATAR_FETCH 成功 data（SPEC-13，仅同机适配器打开，不向 HTTP JSON 透出绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAvatarFetchData {
+    pub model_id: String,
+    pub avatar_path: String,
+    pub mime: String,
+    pub sha256: String,
+}
+
+/// 模型导入任务六态（SPEC-13）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelImportState {
+    #[default]
+    Idle,
+    Running,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// 模型导入内部流水线阶段（SPEC-13）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelImportStage {
+    Preflight,
+    StoppingServices,
+    Exporting,
+    CompilingRealtime,
+    CompilingFile,
+    Publishing,
+    RestoringServices,
+}
+
+/// 模型导入可用性与当前/最近任务快照（DAEMON_MODEL_IMPORT_STATUS / Status.model_import）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportStatus {
+    pub available: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub state: ModelImportState,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub stage: Option<ModelImportStage>,
+    #[serde(default)]
+    pub percent: u8,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub max_upload_bytes: u64,
+}
+
+/// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelImportSubmitRequest {
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ModelMetaInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_path: Option<String>,
+    pub confirm_stop_services: bool,
+}
+
+/// DAEMON_MODEL_IMPORT_SUBMIT 成功 data（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportSubmitData {
+    pub job_id: String,
+    pub model_id: String,
+    pub state: ModelImportState,
+}
+
+/// DAEMON_MODEL_IMPORT_CANCEL 请求体（SPEC-13）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelImportCancelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+/// DAEMON_MODEL_IMPORT_CANCEL 成功 data（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportCancelData {
+    pub job_id: String,
+    pub state: ModelImportState,
+}
+
+/// DAEMON_MODEL_REMOVE 请求体（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRemoveRequest {
+    pub model_id: String,
+}
+
+/// DAEMON_MODEL_REMOVE 成功 data（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRemoveData {
+    pub model_id: String,
+    pub deleted_files: bool,
+}
+
+/// RVC 注册表热重载单条模型记录（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RvcRegistryEntry {
+    pub id: String,
+    pub path: String,
+}
+
+/// RVC_RELOAD_REGISTRY 请求体（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RvcReloadRegistryRequest {
+    pub models: Vec<RvcRegistryEntry>,
+}
+
+/// DAEMON_MODEL_RELOAD / RVC_RELOAD_REGISTRY 成功 data（SPEC-13）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReloadData {
+    pub count: u32,
 }
 
 /// 音频设备条目（DAEMON_DEVICE_LIST 的 data.devices 元素）。
@@ -1314,15 +1539,46 @@ mod tests {
 
     #[test]
     fn model_and_device_entries_round_trip() {
-        let model = ModelEntry {
-            id: "model-a".to_string(),
-            exists: true,
-            loaded: false,
-        };
-        let json = round_trip(&model);
+        // 旧版 rvc 三字段返回可无损反序列化，且 None 字段不额外序列化。
+        let legacy: ModelEntry =
+            serde_json::from_str(r#"{"id":"model-a","exists":true,"loaded":false}"#).unwrap();
+        assert_eq!(legacy.id, "model-a");
+        assert!(legacy.exists);
+        assert!(!legacy.loaded);
+        assert!(legacy.meta.is_none());
+        assert!(legacy.capabilities.is_none());
+        let json = round_trip(&legacy);
         assert_eq!(json["id"], "model-a");
         assert_eq!(json["exists"], true);
         assert_eq!(json["loaded"], false);
+        assert!(json.get("meta").is_none());
+        assert!(json.get("capabilities").is_none());
+
+        // 完整 DAEMON_MODEL_LIST 条目携带 meta 与 capabilities 摘要。
+        let enriched = ModelEntry {
+            id: "frieren-40k".to_string(),
+            exists: true,
+            loaded: true,
+            meta: Some(ModelMetaSummary {
+                display_name: "芙莉莲".to_string(),
+                tags: vec!["动漫".to_string(), "40k".to_string()],
+                note: Some("轻柔中音".to_string()),
+                voice_hint: Some(VoiceHint::Female),
+                source: Some("自备素材".to_string()),
+                avatar_version: Some("sha256hex".to_string()),
+            }),
+            capabilities: Some(ModelCapabilitiesSummary {
+                sample_rate: Some(40000),
+                has_realtime: true,
+                has_file: true,
+                has_sculptor: false,
+            }),
+        };
+        let enriched_json = round_trip(&enriched);
+        assert_eq!(enriched_json["meta"]["display_name"], "芙莉莲");
+        assert_eq!(enriched_json["meta"]["voice_hint"], "female");
+        assert_eq!(enriched_json["capabilities"]["sample_rate"], 40000);
+        assert_eq!(enriched_json["capabilities"]["has_realtime"], true);
 
         let capture = DeviceEntry {
             id: "plughw:0,0".to_string(),
@@ -1457,5 +1713,180 @@ mod tests {
                 "应拒绝：{bad}"
             );
         }
+    }
+
+    #[test]
+    fn model_meta_and_avatar_schemas_enforce_deny_unknown_and_clear_semantics() {
+        let get_req: ModelMetaGetRequest =
+            serde_json::from_str(r#"{"model_id":"voice-1"}"#).unwrap();
+        assert_eq!(get_req.model_id, "voice-1");
+        assert!(serde_json::from_str::<ModelMetaGetRequest>(r#"{"model_id":"a","x":1}"#).is_err());
+
+        // 省略 vs 空串 vs null 清除语义在 ModelMetaSetRequest 保持一致。
+        let patch: ModelMetaSetRequest = serde_json::from_str(
+            r#"{"model_id":"voice-1","display_name":"新名","note":null,"voice_hint":"","tags":[],"clear_avatar":true}"#,
+        )
+        .unwrap();
+        assert_eq!(patch.model_id, "voice-1");
+        assert_eq!(patch.display_name.as_deref(), Some("新名"));
+        assert_eq!(patch.note.as_deref(), Some(""));
+        assert_eq!(patch.voice_hint, Some(None));
+        assert_eq!(patch.tags, Some(Vec::new()));
+        assert_eq!(patch.source, None);
+        assert!(patch.clear_avatar);
+
+        // 序列化后再反序列化，清除语义无损保持。
+        let wire = serde_json::to_string(&patch).unwrap();
+        let back: ModelMetaSetRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, patch);
+
+        let mut target = ModelMetaInfo {
+            version: crate::model_meta::MODEL_META_VERSION,
+            display_name: Some("旧名".to_string()),
+            tags: vec!["旧标签".to_string()],
+            note: Some("旧注".to_string()),
+            voice_hint: Some(VoiceHint::Male),
+            source: Some("保留来源".to_string()),
+            avatar: None,
+            updated_at: None,
+        };
+        patch.meta_input().apply_to(&mut target).unwrap();
+        assert_eq!(target.display_name.as_deref(), Some("新名"));
+        assert!(target.tags.is_empty());
+        assert_eq!(target.note, None);
+        assert_eq!(target.voice_hint, None);
+        assert_eq!(target.source.as_deref(), Some("保留来源"));
+
+        for bad in [
+            "{}",
+            r#"{"model_id":"v","voice_hint":"alien"}"#,
+            r#"{"model_id":"v","extra":1}"#,
+            r#"{"model_id":"v","clear_avatar":"yes"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ModelMetaSetRequest>(bad).is_err(),
+                "应拒绝：{bad}"
+            );
+        }
+
+        let fetch_req: ModelAvatarFetchRequest =
+            serde_json::from_str(r#"{"model_id":"voice-1"}"#).unwrap();
+        assert_eq!(fetch_req.model_id, "voice-1");
+        assert!(
+            serde_json::from_str::<ModelAvatarFetchRequest>(r#"{"model_id":"v","x":1}"#).is_err()
+        );
+
+        let fetch_data = ModelAvatarFetchData {
+            model_id: "voice-1".to_string(),
+            avatar_path: "/assets/models/rvc/voice-1/meta/avatar.webp".to_string(),
+            mime: "image/webp".to_string(),
+            sha256: "abc123".to_string(),
+        };
+        round_trip(&fetch_data);
+    }
+
+    #[test]
+    fn model_import_remove_and_reload_schemas_round_trip_and_reject_unknowns() {
+        for (state, text) in [
+            (ModelImportState::Idle, "idle"),
+            (ModelImportState::Running, "running"),
+            (ModelImportState::Cancelling, "cancelling"),
+            (ModelImportState::Completed, "completed"),
+            (ModelImportState::Failed, "failed"),
+            (ModelImportState::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<ModelImportState>(json!(text)).unwrap(),
+                state
+            );
+        }
+
+        for (stage, text) in [
+            (ModelImportStage::Preflight, "preflight"),
+            (ModelImportStage::StoppingServices, "stopping_services"),
+            (ModelImportStage::Exporting, "exporting"),
+            (ModelImportStage::CompilingRealtime, "compiling_realtime"),
+            (ModelImportStage::CompilingFile, "compiling_file"),
+            (ModelImportStage::Publishing, "publishing"),
+            (ModelImportStage::RestoringServices, "restoring_services"),
+        ] {
+            assert_eq!(serde_json::to_value(stage).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<ModelImportStage>(json!(text)).unwrap(),
+                stage
+            );
+        }
+
+        let import_status = ModelImportStatus {
+            available: true,
+            unavailable_reason: None,
+            state: ModelImportState::Running,
+            job_id: Some("imp_1".to_string()),
+            model_id: Some("frieren-40k".to_string()),
+            display_name: Some("芙莉莲".to_string()),
+            stage: Some(ModelImportStage::CompilingRealtime),
+            percent: 45,
+            error: None,
+            max_upload_bytes: 536_870_912,
+        };
+        round_trip(&import_status);
+
+        // Status 向后兼容旧快照（缺 model_import 时为 None），填入后可往返。
+        let mut status: Status = serde_json::from_value(status_json()).unwrap();
+        assert!(status.model_import.is_none());
+        status.model_import = Some(import_status.clone());
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["model_import"]["stage"], "compiling_realtime");
+        let back: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(back.model_import, Some(import_status));
+
+        // ModelImportSubmitRequest 必须显式提供 confirm_stop_services 且拒绝未知字段。
+        let submit: ModelImportSubmitRequest = serde_json::from_str(
+            r#"{"source_path":"/tmp/m.zip","model_id":"m1","meta":{"display_name":"角色","voice_hint":"female"},"confirm_stop_services":true}"#,
+        )
+        .unwrap();
+        assert!(submit.confirm_stop_services);
+        assert_eq!(submit.model_id.as_deref(), Some("m1"));
+        assert_eq!(
+            submit.meta.as_ref().and_then(|m| m.voice_hint),
+            Some(Some(VoiceHint::Female))
+        );
+        for bad in [
+            r#"{"source_path":"/tmp/m.zip"}"#,
+            r#"{"source_path":"/tmp/m.zip","confirm_stop_services":true,"extra":1}"#,
+            r#"{"source_path":"/tmp/m.zip","meta":{"unknown":1},"confirm_stop_services":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ModelImportSubmitRequest>(bad).is_err(),
+                "应拒绝：{bad}"
+            );
+        }
+
+        let cancel_empty: ModelImportCancelRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(cancel_empty.job_id, None);
+        let cancel_id: ModelImportCancelRequest =
+            serde_json::from_str(r#"{"job_id":"imp_1"}"#).unwrap();
+        assert_eq!(cancel_id.job_id.as_deref(), Some("imp_1"));
+        assert!(serde_json::from_str::<ModelImportCancelRequest>(r#"{"x":1}"#).is_err());
+
+        let remove: ModelRemoveRequest = serde_json::from_str(r#"{"model_id":"old-v"}"#).unwrap();
+        assert_eq!(remove.model_id, "old-v");
+        assert!(serde_json::from_str::<ModelRemoveRequest>(r#"{"model_id":"a","x":1}"#).is_err());
+        round_trip(&ModelRemoveData {
+            model_id: "old-v".to_string(),
+            deleted_files: true,
+        });
+
+        let reload: RvcReloadRegistryRequest =
+            serde_json::from_str(r#"{"models":[{"id":"m1","path":"/assets/m1"}]}"#).unwrap();
+        assert_eq!(reload.models.len(), 1);
+        assert!(
+            serde_json::from_str::<RvcReloadRegistryRequest>(
+                r#"{"models":[{"id":"m1","path":"/a","x":1}]}"#
+            )
+            .is_err()
+        );
+        round_trip(&ModelReloadData { count: 1 });
     }
 }

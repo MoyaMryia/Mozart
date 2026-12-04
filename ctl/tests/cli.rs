@@ -1286,3 +1286,349 @@ fn restart_and_device_round_trip_with_daemon() {
     let devices = stdout_json(&env.run(&["device", "list", "--json"]));
     assert!(devices["devices"].is_array());
 }
+
+// ---- 模型管理全套子命令（SPEC-13）：桩 daemon 校验请求信封、确认守卫、JSON 与表格渲染 ----
+
+#[test]
+fn model_import_requires_yes_non_interactively_and_sends_full_envelope() {
+    let env = CtlEnv::new("model-import-cli");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![(
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            ok_body(json!({
+                "job_id": "import_42",
+                "model_id": "frieren-40k",
+                "state": "running"
+            })),
+        )],
+    );
+
+    // 非交互终端未传 --yes：直接退出码 2，且不得联系 daemon。
+    let missing_yes = env.run(&["model", "import", "voice.zip"]);
+    assert_eq!(
+        missing_yes.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_text(&missing_yes)
+    );
+    assert!(stub.requests().is_empty(), "无确认时不得发请求给 daemon");
+
+    // 传入相对路径与全量元数据选项，应解析为绝对路径并带上 confirm_stop_services=true。
+    let cwd = env.dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let json_out = env
+        .command()
+        .current_dir(&cwd)
+        .args([
+            "model",
+            "import",
+            "voice.zip",
+            "--index",
+            "voice.index",
+            "--id",
+            "frieren-40k",
+            "--name",
+            "芙莉莲",
+            "--tag",
+            "动漫",
+            "--tag",
+            "40k",
+            "--note",
+            "轻柔女声",
+            "--voice-hint",
+            "female",
+            "--source",
+            "自备素材",
+            "--avatar",
+            "face.png",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout_json(&json_out),
+        json!({"job_id": "import_42", "model_id": "frieren-40k", "state": "running"})
+    );
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].0, ctl::DAEMON_MODEL_IMPORT_SUBMIT);
+    assert_eq!(
+        reqs[0].1,
+        json!({
+            "source_path": cwd.join("voice.zip").to_string_lossy(),
+            "index_path": cwd.join("voice.index").to_string_lossy(),
+            "model_id": "frieren-40k",
+            "meta": {
+                "display_name": "芙莉莲",
+                "tags": ["动漫", "40k"],
+                "note": "轻柔女声",
+                "voice_hint": "female",
+                "source": "自备素材"
+            },
+            "avatar_path": cwd.join("face.png").to_string_lossy(),
+            "confirm_stop_services": true
+        })
+    );
+
+    let human = env.run(&["model", "import", "/tmp/voice.pth", "--yes"]);
+    assert_success(&human);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("import_42") && text.contains("frieren-40k") && text.contains("running"),
+        "stdout: {text}"
+    );
+}
+
+#[test]
+fn model_import_status_and_cancel_round_trip() {
+    let env = CtlEnv::new("model-import-ctl");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![
+            (
+                ctl::DAEMON_MODEL_IMPORT_STATUS,
+                ok_body(json!({
+                    "available": true,
+                    "unavailable_reason": null,
+                    "state": "running",
+                    "job_id": "import_9",
+                    "model_id": "frieren-40k",
+                    "display_name": "芙莉莲",
+                    "stage": "compiling_realtime",
+                    "percent": 60,
+                    "error": null,
+                    "max_upload_bytes": 536870912u64
+                })),
+            ),
+            (
+                ctl::DAEMON_MODEL_IMPORT_CANCEL,
+                ok_body(json!({
+                    "job_id": "import_9",
+                    "state": "cancelling"
+                })),
+            ),
+        ],
+    );
+
+    let st_json = env.run(&["model", "import-status", "--json"]);
+    assert_eq!(stdout_json(&st_json)["stage"], "compiling_realtime");
+    let st_human = env.run(&["model", "import-status"]);
+    assert_success(&st_human);
+    let text = String::from_utf8_lossy(&st_human.stdout);
+    assert!(
+        text.contains("available yes")
+            && text.contains("compiling_realtime 60%")
+            && text.contains("frieren-40k (芙莉莲)"),
+        "stdout: {text}"
+    );
+
+    let cancel_json = env.run(&["model", "import-cancel", "--job-id", "import_9", "--json"]);
+    assert_eq!(
+        stdout_json(&cancel_json),
+        json!({"job_id": "import_9", "state": "cancelling"})
+    );
+    let cancel_human = env.run(&["model", "import-cancel"]);
+    assert_success(&cancel_human);
+    assert!(String::from_utf8_lossy(&cancel_human.stdout).contains("cancelling"));
+
+    let reqs = stub.requests();
+    assert_eq!(reqs[0], (ctl::DAEMON_MODEL_IMPORT_STATUS, json!({})));
+    assert_eq!(
+        reqs[2],
+        (ctl::DAEMON_MODEL_IMPORT_CANCEL, json!({"job_id": "import_9"}))
+    );
+    assert_eq!(reqs[3], (ctl::DAEMON_MODEL_IMPORT_CANCEL, json!({})));
+}
+
+#[test]
+fn model_meta_and_avatar_commands_serialize_and_render() {
+    let env = CtlEnv::new("model-meta-cli");
+    let meta_reply = json!({
+        "model_id": "demo",
+        "meta": {
+            "version": 1,
+            "display_name": "示例角色",
+            "tags": ["动漫", "48k"],
+            "note": "柔和女声",
+            "voice_hint": "female",
+            "source": "自备素材",
+            "avatar": {
+                "file": "avatar.png",
+                "mime": "image/png",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            },
+            "updated_at": "2026-12-04T12:00:00Z"
+        }
+    });
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![
+            (ctl::DAEMON_MODEL_META_GET, ok_body(meta_reply.clone())),
+            (ctl::DAEMON_MODEL_META_SET, ok_body(meta_reply)),
+        ],
+    );
+
+    // meta set 未传任何修改项必须退出码 2 且不发请求。
+    let empty_set = env.run(&["model", "meta", "set", "demo"]);
+    assert_eq!(empty_set.status.code(), Some(2));
+    assert!(stub.requests().is_empty());
+
+    let get_human = env.run(&["model", "meta", "get", "demo"]);
+    assert_success(&get_human);
+    let text = String::from_utf8_lossy(&get_human.stdout);
+    assert!(
+        text.contains("示例角色")
+            && text.contains("动漫, 48k")
+            && text.contains("female")
+            && text.contains("avatar.png (image/png)"),
+        "stdout: {text}"
+    );
+
+    let set_json = env.run(&[
+        "model",
+        "meta",
+        "set",
+        "demo",
+        "--name",
+        "示例角色",
+        "--clear-tags",
+        "--voice-hint",
+        "",
+        "--json",
+    ]);
+    assert_eq!(stdout_json(&set_json)["model_id"], "demo");
+
+    let cwd = env.dir.join("imgcwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let avatar_set = env
+        .command()
+        .current_dir(&cwd)
+        .args(["model", "avatar", "set", "demo", "pic.png"])
+        .output()
+        .unwrap();
+    assert_success(&avatar_set);
+    assert!(
+        String::from_utf8_lossy(&avatar_set.stdout).contains("avatar updated: demo (avatar.png, image/png)")
+    );
+
+    let avatar_clear = env.run(&["model", "avatar", "clear", "demo", "--json"]);
+    assert_eq!(stdout_json(&avatar_clear)["model_id"], "demo");
+
+    let reqs = stub.requests();
+    assert_eq!(reqs[0], (ctl::DAEMON_MODEL_META_GET, json!({"model_id": "demo"})));
+    assert_eq!(
+        reqs[1],
+        (
+            ctl::DAEMON_MODEL_META_SET,
+            json!({
+                "model_id": "demo",
+                "display_name": "示例角色",
+                "tags": [],
+                "voice_hint": null,
+                "clear_avatar": false
+            })
+        )
+    );
+    assert_eq!(
+        reqs[2],
+        (
+            ctl::DAEMON_MODEL_META_SET,
+            json!({
+                "model_id": "demo",
+                "avatar_path": cwd.join("pic.png").to_string_lossy(),
+                "clear_avatar": false
+            })
+        )
+    );
+    assert_eq!(
+        reqs[3],
+        (
+            ctl::DAEMON_MODEL_META_SET,
+            json!({
+                "model_id": "demo",
+                "clear_avatar": true
+            })
+        )
+    );
+}
+
+#[test]
+fn model_remove_reload_and_enriched_list_render() {
+    let env = CtlEnv::new("model-remove-reload");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![
+            (
+                ctl::DAEMON_MODEL_REMOVE,
+                ok_body(json!({"model_id": "old-voice", "deleted_files": true})),
+            ),
+            (ctl::DAEMON_MODEL_RELOAD, ok_body(json!({"count": 3}))),
+            (
+                ctl::DAEMON_MODEL_LIST,
+                ok_body(json!({"models": [{
+                    "id": "frieren-40k",
+                    "exists": true,
+                    "loaded": true,
+                    "meta": {
+                        "display_name": "芙莉莲",
+                        "tags": ["动漫"],
+                        "note": null,
+                        "voice_hint": "female",
+                        "source": null,
+                        "avatar_version": null
+                    },
+                    "capabilities": {
+                        "sample_rate": 40000,
+                        "has_realtime": true,
+                        "has_file": true,
+                        "has_sculptor": false
+                    }
+                }]})),
+            ),
+        ],
+    );
+
+    // model remove 非交互未传 --yes 退出码 2 且不联系 daemon。
+    let no_yes = env.run(&["model", "remove", "old-voice"]);
+    assert_eq!(no_yes.status.code(), Some(2));
+    assert!(stub.requests().is_empty());
+
+    let rm_human = env.run(&["model", "remove", "old-voice", "--yes"]);
+    assert_success(&rm_human);
+    assert!(
+        String::from_utf8_lossy(&rm_human.stdout)
+            .contains("model removed: old-voice (files deleted: yes)")
+    );
+    let rm_json = env.run(&["model", "remove", "old-voice", "--yes", "--json"]);
+    assert_eq!(
+        stdout_json(&rm_json),
+        json!({"model_id": "old-voice", "deleted_files": true})
+    );
+
+    let reload_human = env.run(&["model", "reload"]);
+    assert_success(&reload_human);
+    assert!(String::from_utf8_lossy(&reload_human.stdout).contains("models reloaded: 3"));
+    let reload_json = env.run(&["model", "reload", "--json"]);
+    assert_eq!(stdout_json(&reload_json), json!({"count": 3}));
+
+    let list_human = env.run(&["model", "list"]);
+    assert_success(&list_human);
+    let text = String::from_utf8_lossy(&list_human.stdout);
+    assert!(
+        text.contains("frieren-40k") && text.contains("芙莉莲") && text.contains("40k,rt,file"),
+        "stdout: {text}"
+    );
+    let list_json = stdout_json(&env.run(&["model", "list", "--json"]));
+    assert_eq!(list_json["models"][0]["meta"]["display_name"], "芙莉莲");
+    assert_eq!(list_json["models"][0]["capabilities"]["sample_rate"], 40000);
+
+    let reqs = stub.requests();
+    assert_eq!(
+        reqs[0],
+        (ctl::DAEMON_MODEL_REMOVE, json!({"model_id": "old-voice"}))
+    );
+    assert_eq!(reqs[2], (ctl::DAEMON_MODEL_RELOAD, json!({})));
+}

@@ -829,6 +829,7 @@ dependencies = [
  "mozart-dsp",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
 ]
 

@@ -26,6 +26,81 @@ export const outputModeStatusSchema = z.object({
 export type OutputModeStatus = z.infer<typeof outputModeStatusSchema>;
 export type ConnectionState = 'connecting' | 'online' | 'offline';
 
+export const voiceHintSchema = z.enum(['female', 'male', 'child', 'neutral']);
+export type VoiceHint = z.infer<typeof voiceHintSchema>;
+
+export const modelAvatarMetaSchema = z.object({
+  file: z.string(),
+  mime: z.string(),
+  sha256: z.string(),
+}).passthrough();
+export type ModelAvatarMeta = z.infer<typeof modelAvatarMetaSchema>;
+
+export const modelMetaSummarySchema = z.object({
+  display_name: z.string(),
+  tags: z.array(z.string()).default([]),
+  note: z.string().nullable().optional().default(null),
+  voice_hint: voiceHintSchema.nullable().optional().default(null),
+  source: z.string().nullable().optional().default(null),
+  avatar_version: z.string().nullable().optional().default(null),
+}).passthrough();
+export type ModelMetaSummary = z.infer<typeof modelMetaSummarySchema>;
+
+export const modelMetaInfoSchema = z.object({
+  version: z.number(),
+  display_name: z.string().nullable().optional().default(null),
+  tags: z.array(z.string()).default([]),
+  note: z.string().nullable().optional().default(null),
+  voice_hint: voiceHintSchema.nullable().optional().default(null),
+  source: z.string().nullable().optional().default(null),
+  avatar: modelAvatarMetaSchema.nullable().optional().default(null),
+  updated_at: z.string().nullable().optional().default(null),
+}).passthrough();
+export type ModelMetaInfo = z.infer<typeof modelMetaInfoSchema>;
+
+export const modelCapabilitiesSchema = z.object({
+  sample_rate: z.number().nullable().optional().default(null),
+  has_realtime: z.boolean().default(false),
+  has_file: z.boolean().default(false),
+  has_sculptor: z.boolean().default(false),
+}).passthrough();
+export type ModelCapabilities = z.infer<typeof modelCapabilitiesSchema>;
+
+export const modelImportStateSchema = z.enum([
+  'idle',
+  'running',
+  'cancelling',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+export type ModelImportState = z.infer<typeof modelImportStateSchema>;
+
+export const modelImportStageSchema = z.enum([
+  'preflight',
+  'stopping_services',
+  'exporting',
+  'compiling_realtime',
+  'compiling_file',
+  'publishing',
+  'restoring_services',
+]);
+export type ModelImportStage = z.infer<typeof modelImportStageSchema>;
+
+export const modelImportStatusSchema = z.object({
+  available: z.boolean(),
+  unavailable_reason: z.string().nullable().optional().default(null),
+  state: modelImportStateSchema.default('idle'),
+  job_id: z.string().nullable().optional().default(null),
+  model_id: z.string().nullable().optional().default(null),
+  display_name: z.string().nullable().optional().default(null),
+  stage: modelImportStageSchema.nullable().optional().default(null),
+  percent: z.number().default(0),
+  error: z.string().nullable().optional().default(null),
+  max_upload_bytes: z.number().default(0),
+}).passthrough();
+export type ModelImportStatus = z.infer<typeof modelImportStatusSchema>;
+
 const processSchema = z.object({
   state: z.enum(['stopped', 'starting', 'running', 'restarting']),
   pid: z.number().nullable(), restarts: z.number(), last_error: z.string().nullable(),
@@ -115,6 +190,7 @@ export const statusSchema = z.object({
     tts_connected: z.boolean(), translated: z.number(), translate_failed: z.number(),
     translate_queue_depth: z.number(), speech_queue_depth: z.number(), degraded: z.array(z.string()),
   }).passthrough().nullable().optional(),
+  model_import: modelImportStatusSchema.nullable().optional().default(null),
   hw: z.object({
     cpu_percent: z.number().nullable(), memory: z.object({ total_bytes: z.number(), used_bytes: z.number() }).passthrough(),
     gpu: z.object({ available: z.boolean(), load_percent: z.number().nullable() }).passthrough(),
@@ -126,8 +202,39 @@ export const statusSchema = z.object({
 }).passthrough();
 export type Status = z.infer<typeof statusSchema>;
 
-export const modelSchema = z.object({ id: z.string(), exists: z.boolean(), loaded: z.boolean() }).passthrough();
+export const modelSchema = z.object({
+  id: z.string(),
+  exists: z.boolean(),
+  loaded: z.boolean(),
+  meta: modelMetaSummarySchema.nullable().optional(),
+  capabilities: modelCapabilitiesSchema.nullable().optional(),
+}).passthrough();
 export type ModelEntry = z.infer<typeof modelSchema>;
+export const modelMetaDataSchema = z.object({
+  model_id: z.string(),
+  meta: modelMetaInfoSchema,
+}).passthrough();
+export type ModelMetaData = z.infer<typeof modelMetaDataSchema>;
+export const modelImportSubmitDataSchema = z.object({
+  job_id: z.string(),
+  model_id: z.string(),
+  state: modelImportStateSchema,
+}).passthrough();
+export type ModelImportSubmitData = z.infer<typeof modelImportSubmitDataSchema>;
+export const modelImportCancelDataSchema = z.object({
+  job_id: z.string(),
+  state: modelImportStateSchema,
+}).passthrough();
+export type ModelImportCancelData = z.infer<typeof modelImportCancelDataSchema>;
+export const modelRemoveDataSchema = z.object({
+  model_id: z.string(),
+  deleted_files: z.boolean(),
+}).passthrough();
+export type ModelRemoveData = z.infer<typeof modelRemoveDataSchema>;
+export const modelReloadDataSchema = z.object({
+  count: z.number(),
+}).passthrough();
+export type ModelReloadData = z.infer<typeof modelReloadDataSchema>;
 export const deviceSchema = z.object({ id: z.string(), label: z.string(), kind: z.enum(['capture', 'playback']) }).passthrough();
 export type DeviceEntry = z.infer<typeof deviceSchema>;
 export const fileJobSchema = z.object({

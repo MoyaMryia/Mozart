@@ -2,6 +2,8 @@ mod device;
 mod file;
 mod hwmon;
 mod mode;
+mod model_import;
+mod model_meta;
 mod poller;
 mod preset;
 mod runtime;

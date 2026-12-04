@@ -3,20 +3,25 @@ use mozart_core::config::{ensure_log_dir, ensure_run_dir, Config, RvcSessionValu
 use mozart_core::ctl::schema::{
     Activity, ConfigGetRequest, ConfigSetRequest, DeviceEntry, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileJob, FileJobState, FileProgress,
-    FileStatusRequest, FileSubmitRequest, ModelEntry, PresetApplyData, PresetListData,
-    ProcessState, Response, RestartRequest, Route, Status,
+    FileStatusRequest, FileSubmitRequest, ModelCapabilitiesSummary, ModelEntry,
+    ModelImportCancelData, ModelImportCancelRequest, ModelImportStage, ModelImportState,
+    ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaData,
+    ModelMetaGetRequest, ModelMetaInput, ModelMetaSetRequest, ModelReloadData, ModelRemoveData,
+    ModelRemoveRequest, PresetApplyData, PresetListData, ProcessState, Response, RestartRequest,
+    Route, Status, VoiceHint,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
 use std::fs;
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const EXIT_ERROR: u8 = 1;
+const EXIT_USAGE: u8 = 2;
 const EXIT_UNREACHABLE: u8 = 3;
 const EXIT_REJECTED: u8 = 4;
 const EXIT_TIMEOUT: u8 = 5;
@@ -78,7 +83,7 @@ enum Action {
         #[command(subcommand)]
         action: FileAction,
     },
-    /// 模型清单
+    /// 模型清单、元数据、导入与热重载
     Model {
         #[command(subcommand)]
         action: ModelAction,
@@ -185,9 +190,21 @@ enum FileAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VoiceHintPatch(Option<VoiceHint>);
+
+fn parse_voice_hint_patch(raw: &str) -> Result<VoiceHintPatch, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(VoiceHintPatch(None))
+    } else {
+        VoiceHint::parse(trimmed).map(|hint| VoiceHintPatch(Some(hint)))
+    }
+}
+
 #[derive(Subcommand)]
 enum ModelAction {
-    /// 列出模型（id、是否存在、是否已加载）
+    /// 列出模型（id、展示名、是否存在、是否已加载与能力摘要）
     List {
         /// 只列资产存在的模型（exists=true）；缺省列全部
         #[arg(long)]
@@ -197,6 +214,115 @@ enum ModelAction {
     Use {
         /// 目标模型 id
         id: String,
+    },
+    /// 导入本地 .pth 或 .zip 权重转化为完整 Mozart 模型资产
+    Import {
+        /// 输入 .pth 权重文件或 .zip 压缩包路径
+        #[arg(value_name = "SOURCE")]
+        source: PathBuf,
+        /// 可选独立 .index 文件路径
+        #[arg(long, value_name = "PATH")]
+        index: Option<PathBuf>,
+        /// 可选模型主键（缺省按文件名自动生成）
+        #[arg(long = "id", value_name = "MODEL_ID")]
+        model_id: Option<String>,
+        /// 展示名称（支持中文）
+        #[arg(long, value_name = "DISPLAY_NAME")]
+        name: Option<String>,
+        /// 标签（可重复传入多个 --tag）
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// 简短备注
+        #[arg(long, value_name = "NOTE")]
+        note: Option<String>,
+        /// 音域或声线提示（female/male/child/neutral）
+        #[arg(long, value_name = "HINT", value_parser = VoiceHint::parse)]
+        voice_hint: Option<VoiceHint>,
+        /// 来源或作者标注
+        #[arg(long = "source", value_name = "SOURCE_LABEL")]
+        source_label: Option<String>,
+        /// 独立头像图片路径（PNG/JPEG/WebP，≤ 2 MiB）
+        #[arg(long, value_name = "IMAGE_PATH")]
+        avatar: Option<PathBuf>,
+        /// 跳过停服交互确认（非交互终端必填）
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 查询模型导入可用性与当前/最近任务状态
+    ImportStatus,
+    /// 取消进行中的模型导入任务
+    ImportCancel {
+        /// 可选指定要取消的导入任务 id
+        #[arg(long, value_name = "ID")]
+        job_id: Option<String>,
+    },
+    /// 查询或更新模型展示元数据（meta/info.json）
+    Meta {
+        #[command(subcommand)]
+        action: ModelMetaAction,
+    },
+    /// 设置或清除模型头像
+    Avatar {
+        #[command(subcommand)]
+        action: ModelAvatarAction,
+    },
+    /// 删除空闲模型（摘除 [[models]] 并视受管路径清理目录）
+    Remove {
+        /// 目标模型 id
+        model_id: String,
+        /// 跳过删除确认（非交互终端必填）
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 重读 mozart.toml 的 [[models]] 并热重载 rvc 注册表
+    Reload,
+}
+
+#[derive(Subcommand)]
+enum ModelMetaAction {
+    /// 读取单个模型的完整元数据
+    Get {
+        /// 目标模型 id
+        model_id: String,
+    },
+    /// 更新模型展示元数据（至少指定一项修改；空串可清除对应文本字段）
+    Set {
+        /// 目标模型 id
+        model_id: String,
+        /// 展示名称（传空串 "" 清除）
+        #[arg(long, value_name = "DISPLAY_NAME")]
+        name: Option<String>,
+        /// 标签（可重复传入多个 --tag）
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// 清空全部标签
+        #[arg(long, conflicts_with = "tags")]
+        clear_tags: bool,
+        /// 简短备注（传空串 "" 清除）
+        #[arg(long, value_name = "NOTE")]
+        note: Option<String>,
+        /// 音域或声线提示（female/male/child/neutral，传空串 "" 清除）
+        #[arg(long, value_name = "VAL", value_parser = parse_voice_hint_patch)]
+        voice_hint: Option<VoiceHintPatch>,
+        /// 来源或作者标注（传空串 "" 清除）
+        #[arg(long = "source", value_name = "SOURCE_LABEL")]
+        source_label: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelAvatarAction {
+    /// 为模型设置头像图片（PNG/JPEG/WebP，≤ 2 MiB）
+    Set {
+        /// 目标模型 id
+        model_id: String,
+        /// 本地图片路径
+        image_path: PathBuf,
+    },
+    /// 清除模型头像
+    Clear {
+        /// 目标模型 id
+        model_id: String,
     },
 }
 
@@ -274,6 +400,7 @@ enum PresetAction {
     List,
 }
 
+#[derive(Debug)]
 struct CliError {
     code: u8,
     message: String,
@@ -328,10 +455,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Action::Translate { state } => translate(&config, matches!(state, OnOff::On), cli.json),
         Action::Speech { action } => speech(&config, action, cli.json),
         Action::File { action } => file_command(&config, action, cli.json),
-        Action::Model { action } => match action {
-            ModelAction::List { available } => model_list(&config, cli.json, available),
-            ModelAction::Use { id } => model_use(&config, cli.json, &id),
-        },
+        Action::Model { action } => model_command(&config, action, cli.json),
         Action::Restart { service } => restart(&config, service, cli.json),
         Action::Services { action } => services_control(&config, action, cli.json),
         Action::Device { action } => match action {
@@ -679,6 +803,88 @@ fn file_fetch(
     Ok(())
 }
 
+fn model_command(config: &Config, action: ModelAction, json_output: bool) -> Result<(), CliError> {
+    match action {
+        ModelAction::List { available } => model_list(config, json_output, available),
+        ModelAction::Use { id } => model_use(config, json_output, &id),
+        ModelAction::Import {
+            source,
+            index,
+            model_id,
+            name,
+            tags,
+            note,
+            voice_hint,
+            source_label,
+            avatar,
+            yes,
+        } => model_import(
+            config,
+            ModelImportCliArgs {
+                source,
+                index,
+                model_id,
+                name,
+                tags,
+                note,
+                voice_hint,
+                source_label,
+                avatar,
+                yes,
+            },
+            json_output,
+        ),
+        ModelAction::ImportStatus => model_import_status(config, json_output),
+        ModelAction::ImportCancel { job_id } => model_import_cancel(config, job_id, json_output),
+        ModelAction::Meta { action } => match action {
+            ModelMetaAction::Get { model_id } => model_meta_get(config, &model_id, json_output),
+            ModelMetaAction::Set {
+                model_id,
+                name,
+                tags,
+                clear_tags,
+                note,
+                voice_hint,
+                source_label,
+            } => model_meta_set(
+                config,
+                model_id,
+                name,
+                tags,
+                clear_tags,
+                note,
+                voice_hint,
+                source_label,
+                json_output,
+            ),
+        },
+        ModelAction::Avatar { action } => match action {
+            ModelAvatarAction::Set {
+                model_id,
+                image_path,
+            } => model_avatar_set(config, model_id, image_path, json_output),
+            ModelAvatarAction::Clear { model_id } => {
+                model_avatar_clear(config, model_id, json_output)
+            }
+        },
+        ModelAction::Remove { model_id, yes } => model_remove(config, model_id, yes, json_output),
+        ModelAction::Reload => model_reload(config, json_output),
+    }
+}
+
+struct ModelImportCliArgs {
+    source: PathBuf,
+    index: Option<PathBuf>,
+    model_id: Option<String>,
+    name: Option<String>,
+    tags: Vec<String>,
+    note: Option<String>,
+    voice_hint: Option<VoiceHint>,
+    source_label: Option<String>,
+    avatar: Option<PathBuf>,
+    yes: bool,
+}
+
 fn model_list(config: &Config, json_output: bool, available: bool) -> Result<(), CliError> {
     let data = call(config, ctl::DAEMON_MODEL_LIST, b"{}")?;
     let models = data
@@ -698,16 +904,65 @@ fn model_list(config: &Config, json_output: bool, available: bool) -> Result<(),
         println!("no models");
         return Ok(());
     }
-    println!("{:<24} {:<7} LOADED", "MODEL", "EXISTS");
-    for model in &models {
-        println!(
-            "{:<24} {:<7} {}",
+    print!("{}", format_model_list_table(&models));
+    Ok(())
+}
+
+fn format_model_list_table(models: &[ModelEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "{:<24} {:<18} {:<7} {:<7} CAPS",
+        "MODEL", "NAME", "EXISTS", "LOADED"
+    );
+    for model in models {
+        let name = model
+            .meta
+            .as_ref()
+            .map(|m| m.display_name.as_str())
+            .unwrap_or("-");
+        let caps = model
+            .capabilities
+            .as_ref()
+            .map(format_model_capabilities)
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(
+            &mut out,
+            "{:<24} {:<18} {:<7} {:<7} {}",
             model.id,
+            name,
             yes_no(model.exists),
-            yes_no(model.loaded)
+            yes_no(model.loaded),
+            caps
         );
     }
-    Ok(())
+    out
+}
+
+fn format_model_capabilities(caps: &ModelCapabilitiesSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(sr) = caps.sample_rate {
+        if sr % 1000 == 0 {
+            parts.push(format!("{}k", sr / 1000));
+        } else {
+            parts.push(format!("{sr}Hz"));
+        }
+    }
+    if caps.has_realtime {
+        parts.push("rt".to_string());
+    }
+    if caps.has_file {
+        parts.push("file".to_string());
+    }
+    if caps.has_sculptor {
+        parts.push("sculptor".to_string());
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(",")
+    }
 }
 
 fn model_use(config: &Config, json_output: bool, id: &str) -> Result<(), CliError> {
@@ -729,6 +984,483 @@ fn model_use(config: &Config, json_output: bool, id: &str) -> Result<(), CliErro
         .unwrap_or("-");
     println!("model switched: {previous} -> {id}");
     Ok(())
+}
+
+fn resolve_local_path(path: &Path) -> Result<String, CliError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| CliError::new(EXIT_ERROR, format!("current directory: {err}")))?
+            .join(path)
+    };
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+fn confirm_action(
+    yes: bool,
+    is_tty: bool,
+    prompt: &str,
+    non_tty_reason: &str,
+    reader: &mut impl io::BufRead,
+    writer: &mut impl io::Write,
+) -> Result<(), CliError> {
+    if yes {
+        return Ok(());
+    }
+    if !is_tty {
+        return Err(CliError::new(EXIT_USAGE, non_tty_reason));
+    }
+    write!(writer, "{prompt} [y/N]: ")
+        .and_then(|()| writer.flush())
+        .map_err(|err| CliError::new(EXIT_ERROR, format!("prompt failed: {err}")))?;
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|err| CliError::new(EXIT_ERROR, format!("read confirmation: {err}")))?;
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(CliError::new(EXIT_ERROR, "operation cancelled"))
+    }
+}
+
+fn confirm_interactive(yes: bool, prompt: &str, non_tty_reason: &str) -> Result<(), CliError> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    confirm_action(yes, is_tty, prompt, non_tty_reason, &mut reader, &mut stderr)
+}
+
+fn build_import_request(args: ModelImportCliArgs) -> Result<ModelImportSubmitRequest, CliError> {
+    let source_path = resolve_local_path(&args.source)?;
+    let index_path = args
+        .index
+        .as_deref()
+        .map(resolve_local_path)
+        .transpose()?;
+    let avatar_path = args
+        .avatar
+        .as_deref()
+        .map(resolve_local_path)
+        .transpose()?;
+    let meta = ModelMetaInput {
+        display_name: args.name,
+        tags: if args.tags.is_empty() {
+            None
+        } else {
+            Some(args.tags)
+        },
+        note: args.note,
+        voice_hint: args.voice_hint.map(Some),
+        source: args.source_label,
+    };
+    let meta = (!meta.is_empty()).then_some(meta);
+    Ok(ModelImportSubmitRequest {
+        source_path,
+        index_path,
+        model_id: args.model_id,
+        meta,
+        avatar_path,
+        confirm_stop_services: true,
+    })
+}
+
+fn model_import(
+    config: &Config,
+    args: ModelImportCliArgs,
+    json_output: bool,
+) -> Result<(), CliError> {
+    confirm_interactive(
+        args.yes,
+        "导入模型将暂停实时音频与语音服务数分钟，完成后自动恢复，是否继续？",
+        "model import requires interactive confirmation or --yes",
+    )?;
+    let request = build_import_request(args)?;
+    let body = body_json(&request)?;
+    let timeout = ctl::request_timeout_ms(
+        config.daemon.rpc_timeout_ms,
+        ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+    );
+    let data = call_with_timeout(config, ctl::DAEMON_MODEL_IMPORT_SUBMIT, &body, timeout)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let submitted: ModelImportSubmitData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(
+            EXIT_ERROR,
+            format!("invalid model import submit payload: {err}"),
+        )
+    })?;
+    println!(
+        "import started: job={} model={} state={}",
+        submitted.job_id,
+        submitted.model_id,
+        import_state_name(submitted.state)
+    );
+    Ok(())
+}
+
+fn model_import_status(config: &Config, json_output: bool) -> Result<(), CliError> {
+    let data = call(config, ctl::DAEMON_MODEL_IMPORT_STATUS, b"{}")?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let status: ModelImportStatus = serde_json::from_value(data).map_err(|err| {
+        CliError::new(
+            EXIT_ERROR,
+            format!("invalid model import status payload: {err}"),
+        )
+    })?;
+    print!("{}", format_model_import_status(&status));
+    Ok(())
+}
+
+fn format_model_import_status(status: &ModelImportStatus) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    match (status.available, status.unavailable_reason.as_deref()) {
+        (true, _) => {
+            let _ = writeln!(&mut out, "available yes");
+        }
+        (false, Some(reason)) => {
+            let _ = writeln!(&mut out, "available no ({reason})");
+        }
+        (false, None) => {
+            let _ = writeln!(&mut out, "available no");
+        }
+    }
+    let _ = writeln!(&mut out, "state     {}", import_state_name(status.state));
+    if let Some(job_id) = &status.job_id {
+        let _ = writeln!(&mut out, "job       {job_id}");
+    }
+    if let Some(model_id) = &status.model_id {
+        match status.display_name.as_deref() {
+            Some(name) if name != model_id => {
+                let _ = writeln!(&mut out, "model     {model_id} ({name})");
+            }
+            _ => {
+                let _ = writeln!(&mut out, "model     {model_id}");
+            }
+        }
+    }
+    if let Some(stage) = status.stage {
+        let _ = writeln!(
+            &mut out,
+            "progress  {} {}%",
+            import_stage_name(stage),
+            status.percent
+        );
+    } else if status.state == ModelImportState::Completed {
+        let _ = writeln!(&mut out, "progress  {}%", status.percent);
+    }
+    if let Some(error) = &status.error {
+        let _ = writeln!(&mut out, "error     {error}");
+    }
+    if status.max_upload_bytes > 0 {
+        let _ = writeln!(
+            &mut out,
+            "max_upload {} MiB",
+            status.max_upload_bytes / (1024 * 1024)
+        );
+    }
+    out
+}
+
+fn model_import_cancel(
+    config: &Config,
+    job_id: Option<String>,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let body = body_json(&ModelImportCancelRequest { job_id })?;
+    let timeout = ctl::request_timeout_ms(
+        config.daemon.rpc_timeout_ms,
+        ctl::DAEMON_MODEL_IMPORT_CANCEL,
+    );
+    let data = call_with_timeout(config, ctl::DAEMON_MODEL_IMPORT_CANCEL, &body, timeout)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let cancelled: ModelImportCancelData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(
+            EXIT_ERROR,
+            format!("invalid model import cancel payload: {err}"),
+        )
+    })?;
+    println!(
+        "import: {} ({})",
+        cancelled.job_id,
+        import_state_name(cancelled.state)
+    );
+    Ok(())
+}
+
+fn model_meta_get(config: &Config, model_id: &str, json_output: bool) -> Result<(), CliError> {
+    let body = body_json(&ModelMetaGetRequest {
+        model_id: model_id.to_string(),
+    })?;
+    let data = call(config, ctl::DAEMON_MODEL_META_GET, &body)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let meta: ModelMetaData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(EXIT_ERROR, format!("invalid model meta payload: {err}"))
+    })?;
+    print!("{}", format_model_meta(&meta));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_meta_set_request(
+    model_id: String,
+    name: Option<String>,
+    tags: Vec<String>,
+    clear_tags: bool,
+    note: Option<String>,
+    voice_hint: Option<VoiceHintPatch>,
+    source_label: Option<String>,
+) -> Result<ModelMetaSetRequest, CliError> {
+    let tags_patch = if clear_tags {
+        Some(Vec::new())
+    } else if !tags.is_empty() {
+        Some(tags)
+    } else {
+        None
+    };
+    let req = ModelMetaSetRequest {
+        model_id,
+        display_name: name,
+        tags: tags_patch,
+        note,
+        voice_hint: voice_hint.map(|patch| patch.0),
+        source: source_label,
+        avatar_path: None,
+        clear_avatar: false,
+    };
+    if req.meta_input().is_empty() {
+        return Err(CliError::new(
+            EXIT_USAGE,
+            "at least one field must be specified (--name, --tag, --clear-tags, --note, --voice-hint, or --source)",
+        ));
+    }
+    Ok(req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_meta_set(
+    config: &Config,
+    model_id: String,
+    name: Option<String>,
+    tags: Vec<String>,
+    clear_tags: bool,
+    note: Option<String>,
+    voice_hint: Option<VoiceHintPatch>,
+    source_label: Option<String>,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let req = build_meta_set_request(
+        model_id,
+        name,
+        tags,
+        clear_tags,
+        note,
+        voice_hint,
+        source_label,
+    )?;
+    let body = body_json(&req)?;
+    let data = call(config, ctl::DAEMON_MODEL_META_SET, &body)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let meta: ModelMetaData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(EXIT_ERROR, format!("invalid model meta payload: {err}"))
+    })?;
+    print!("{}", format_model_meta(&meta));
+    Ok(())
+}
+
+fn format_model_meta(data: &ModelMetaData) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "model        {}", data.model_id);
+    let _ = writeln!(
+        &mut out,
+        "display_name {}",
+        data.meta.display_name.as_deref().unwrap_or("-")
+    );
+    let tags = if data.meta.tags.is_empty() {
+        "-".to_string()
+    } else {
+        data.meta.tags.join(", ")
+    };
+    let _ = writeln!(&mut out, "tags         {tags}");
+    let _ = writeln!(
+        &mut out,
+        "note         {}",
+        data.meta.note.as_deref().unwrap_or("-")
+    );
+    let _ = writeln!(
+        &mut out,
+        "voice_hint   {}",
+        data.meta
+            .voice_hint
+            .map(VoiceHint::as_str)
+            .unwrap_or("-")
+    );
+    let _ = writeln!(
+        &mut out,
+        "source       {}",
+        data.meta.source.as_deref().unwrap_or("-")
+    );
+    let avatar = data
+        .meta
+        .avatar
+        .as_ref()
+        .map(|a| format!("{} ({})", a.file, a.mime))
+        .unwrap_or_else(|| "-".to_string());
+    let _ = writeln!(&mut out, "avatar       {avatar}");
+    let _ = writeln!(
+        &mut out,
+        "updated_at   {}",
+        data.meta.updated_at.as_deref().unwrap_or("-")
+    );
+    out
+}
+
+fn model_avatar_set(
+    config: &Config,
+    model_id: String,
+    image_path: PathBuf,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let abs_path = resolve_local_path(&image_path)?;
+    let req = ModelMetaSetRequest {
+        model_id: model_id.clone(),
+        display_name: None,
+        tags: None,
+        note: None,
+        voice_hint: None,
+        source: None,
+        avatar_path: Some(abs_path),
+        clear_avatar: false,
+    };
+    let body = body_json(&req)?;
+    let data = call(config, ctl::DAEMON_MODEL_META_SET, &body)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let updated: ModelMetaData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(EXIT_ERROR, format!("invalid model meta payload: {err}"))
+    })?;
+    if let Some(avatar) = &updated.meta.avatar {
+        println!(
+            "avatar updated: {} ({}, {})",
+            updated.model_id, avatar.file, avatar.mime
+        );
+    } else {
+        println!("avatar updated: {}", updated.model_id);
+    }
+    Ok(())
+}
+
+fn model_avatar_clear(
+    config: &Config,
+    model_id: String,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let req = ModelMetaSetRequest {
+        model_id: model_id.clone(),
+        display_name: None,
+        tags: None,
+        note: None,
+        voice_hint: None,
+        source: None,
+        avatar_path: None,
+        clear_avatar: true,
+    };
+    let body = body_json(&req)?;
+    let data = call(config, ctl::DAEMON_MODEL_META_SET, &body)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    println!("avatar cleared: {model_id}");
+    Ok(())
+}
+
+fn model_remove(
+    config: &Config,
+    model_id: String,
+    yes: bool,
+    json_output: bool,
+) -> Result<(), CliError> {
+    confirm_interactive(
+        yes,
+        &format!("将从注册表移除模型 '{model_id}'（受管目录文件也将删除），是否继续？"),
+        "model remove requires interactive confirmation or --yes",
+    )?;
+    let body = body_json(&ModelRemoveRequest {
+        model_id: model_id.clone(),
+    })?;
+    let timeout = ctl::request_timeout_ms(config.daemon.rpc_timeout_ms, ctl::DAEMON_MODEL_REMOVE);
+    let data = call_with_timeout(config, ctl::DAEMON_MODEL_REMOVE, &body, timeout)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let removed: ModelRemoveData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(EXIT_ERROR, format!("invalid model remove payload: {err}"))
+    })?;
+    println!(
+        "model removed: {} (files deleted: {})",
+        removed.model_id,
+        yes_no(removed.deleted_files)
+    );
+    Ok(())
+}
+
+fn model_reload(config: &Config, json_output: bool) -> Result<(), CliError> {
+    let timeout = ctl::request_timeout_ms(config.daemon.rpc_timeout_ms, ctl::DAEMON_MODEL_RELOAD);
+    let data = call_with_timeout(config, ctl::DAEMON_MODEL_RELOAD, b"{}", timeout)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let reloaded: ModelReloadData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(EXIT_ERROR, format!("invalid model reload payload: {err}"))
+    })?;
+    println!("models reloaded: {}", reloaded.count);
+    Ok(())
+}
+
+fn import_state_name(state: ModelImportState) -> &'static str {
+    match state {
+        ModelImportState::Idle => "idle",
+        ModelImportState::Running => "running",
+        ModelImportState::Cancelling => "cancelling",
+        ModelImportState::Completed => "completed",
+        ModelImportState::Failed => "failed",
+        ModelImportState::Cancelled => "cancelled",
+    }
+}
+
+fn import_stage_name(stage: ModelImportStage) -> &'static str {
+    match stage {
+        ModelImportStage::Preflight => "preflight",
+        ModelImportStage::StoppingServices => "stopping_services",
+        ModelImportStage::Exporting => "exporting",
+        ModelImportStage::CompilingRealtime => "compiling_realtime",
+        ModelImportStage::CompilingFile => "compiling_file",
+        ModelImportStage::Publishing => "publishing",
+        ModelImportStage::RestoringServices => "restoring_services",
+    }
 }
 
 /// 文件/模型命令共用：连接 → 发命令 → 收应答 → ok 取 data。
@@ -1403,6 +2135,24 @@ fn print_status(status: &Status) {
             on_off(bridge.tts_connected)
         );
     }
+    if let Some(import) = &status.model_import {
+        if import.state != ModelImportState::Idle || !import.available {
+            let stage = import
+                .stage
+                .map(|s| format!(" stage={} {}%", import_stage_name(s), import.percent))
+                .unwrap_or_default();
+            let model = import
+                .model_id
+                .as_deref()
+                .map(|m| format!(" model={m}"))
+                .unwrap_or_default();
+            println!(
+                "import   available={} state={}{model}{stage}",
+                yes_no(import.available),
+                import_state_name(import.state)
+            );
+        }
+    }
     if let Some(hw) = &status.hw {
         let cpu = hw
             .cpu_percent
@@ -1863,5 +2613,343 @@ mod tests {
         assert!(parse(&["device", "use"]).is_err());
         assert!(parse(&["device", "use", "duplex", "default"]).is_err());
         assert!(parse(&["device", "use", "capture"]).is_err());
+    }
+
+    #[test]
+    fn model_import_parses_all_options_and_positional_vs_source_flag() {
+        let cli = parse(&[
+            "model",
+            "import",
+            "/tmp/voice.zip",
+            "--index",
+            "/tmp/voice.index",
+            "--id",
+            "frieren-40k",
+            "--name",
+            "芙莉莲",
+            "--tag",
+            "动漫",
+            "--tag",
+            "40k",
+            "--note",
+            "轻柔女声",
+            "--voice-hint",
+            "female",
+            "--source",
+            "自备素材",
+            "--avatar",
+            "/tmp/avatar.png",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Action::Model {
+                action:
+                    ModelAction::Import {
+                        source,
+                        index,
+                        model_id,
+                        name,
+                        tags,
+                        note,
+                        voice_hint,
+                        source_label,
+                        avatar,
+                        yes,
+                    },
+            } => {
+                assert_eq!(source, PathBuf::from("/tmp/voice.zip"));
+                assert_eq!(index, Some(PathBuf::from("/tmp/voice.index")));
+                assert_eq!(model_id.as_deref(), Some("frieren-40k"));
+                assert_eq!(name.as_deref(), Some("芙莉莲"));
+                assert_eq!(tags, vec!["动漫", "40k"]);
+                assert_eq!(note.as_deref(), Some("轻柔女声"));
+                assert_eq!(voice_hint, Some(VoiceHint::Female));
+                assert_eq!(source_label.as_deref(), Some("自备素材"));
+                assert_eq!(avatar, Some(PathBuf::from("/tmp/avatar.png")));
+                assert!(yes);
+            }
+            _ => panic!("expected model import"),
+        }
+        assert!(parse(&["model", "import"]).is_err());
+        assert!(parse(&["model", "import", "/tmp/a.pth", "--voice-hint", "robot"]).is_err());
+    }
+
+    #[test]
+    fn model_management_subcommands_parse_cleanly() {
+        assert!(matches!(
+            parse(&["model", "import-status"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::ImportStatus
+            }
+        ));
+        assert!(matches!(
+            parse(&["model", "import-cancel"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::ImportCancel { job_id: None }
+            }
+        ));
+        assert!(matches!(
+            parse(&["model", "import-cancel", "--job-id", "import_1"])
+                .unwrap()
+                .command,
+            Action::Model {
+                action: ModelAction::ImportCancel { job_id: Some(ref id) }
+            } if id == "import_1"
+        ));
+        assert!(matches!(
+            parse(&["model", "meta", "get", "demo"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::Meta {
+                    action: ModelMetaAction::Get { ref model_id }
+                }
+            } if model_id == "demo"
+        ));
+        match parse(&[
+            "model",
+            "meta",
+            "set",
+            "demo",
+            "--name",
+            "新名",
+            "--tag",
+            "a",
+            "--tag",
+            "b",
+            "--note",
+            "备注",
+            "--voice-hint",
+            "neutral",
+            "--source",
+            "自制",
+        ])
+        .unwrap()
+        .command
+        {
+            Action::Model {
+                action:
+                    ModelAction::Meta {
+                        action:
+                            ModelMetaAction::Set {
+                                model_id,
+                                name,
+                                tags,
+                                clear_tags,
+                                note,
+                                voice_hint,
+                                source_label,
+                            },
+                    },
+            } => {
+                assert_eq!(model_id, "demo");
+                assert_eq!(name.as_deref(), Some("新名"));
+                assert_eq!(tags, vec!["a", "b"]);
+                assert!(!clear_tags);
+                assert_eq!(note.as_deref(), Some("备注"));
+                assert_eq!(voice_hint, Some(VoiceHintPatch(Some(VoiceHint::Neutral))));
+                assert_eq!(source_label.as_deref(), Some("自制"));
+            }
+            _ => panic!("expected model meta set"),
+        }
+        // --clear-tags 与 --tag 互斥；--voice-hint "" 解析为显式清除。
+        assert!(parse(&["model", "meta", "set", "demo", "--clear-tags", "--tag", "x"]).is_err());
+        match parse(&["model", "meta", "set", "demo", "--clear-tags", "--voice-hint", ""])
+            .unwrap()
+            .command
+        {
+            Action::Model {
+                action:
+                    ModelAction::Meta {
+                        action:
+                            ModelMetaAction::Set {
+                                clear_tags,
+                                voice_hint,
+                                ..
+                            },
+                    },
+            } => {
+                assert!(clear_tags);
+                assert_eq!(voice_hint, Some(VoiceHintPatch(None)));
+            }
+            _ => panic!("expected model meta set clear"),
+        }
+        assert!(matches!(
+            parse(&["model", "avatar", "set", "demo", "/tmp/a.png"])
+                .unwrap()
+                .command,
+            Action::Model {
+                action: ModelAction::Avatar {
+                    action: ModelAvatarAction::Set {
+                        ref model_id,
+                        ref image_path,
+                    }
+                }
+            } if model_id == "demo" && image_path == Path::new("/tmp/a.png")
+        ));
+        assert!(matches!(
+            parse(&["model", "avatar", "clear", "demo"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::Avatar {
+                    action: ModelAvatarAction::Clear { ref model_id }
+                }
+            } if model_id == "demo"
+        ));
+        assert!(matches!(
+            parse(&["model", "remove", "demo", "--yes"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::Remove {
+                    ref model_id,
+                    yes: true,
+                }
+            } if model_id == "demo"
+        ));
+        assert!(matches!(
+            parse(&["model", "reload"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::Reload
+            }
+        ));
+    }
+
+    #[test]
+    fn confirm_action_enforces_yes_and_tty_semantics() {
+        let mut out = Vec::new();
+        // --yes 直接通过。
+        assert!(confirm_action(true, false, "提示", "need yes", &mut io::empty(), &mut out).is_ok());
+        assert!(out.is_empty());
+
+        // 非交互无 --yes 退出码 2。
+        let err =
+            confirm_action(false, false, "提示", "need yes", &mut io::empty(), &mut out).unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+        assert!(err.message.contains("need yes"));
+
+        // 交互确认 y / yes 通过，n / 空输入取消退出码 1。
+        for accepted in [b"y\n".as_slice(), b"YES\n".as_slice()] {
+            out.clear();
+            let mut reader = io::Cursor::new(accepted);
+            assert!(confirm_action(false, true, "将暂停服务", "need yes", &mut reader, &mut out).is_ok());
+            assert!(String::from_utf8_lossy(&out).contains("将暂停服务"));
+        }
+        for rejected in [b"n\n".as_slice(), b"\n".as_slice()] {
+            out.clear();
+            let mut reader = io::Cursor::new(rejected);
+            let err =
+                confirm_action(false, true, "将暂停服务", "need yes", &mut reader, &mut out)
+                    .unwrap_err();
+            assert_eq!(err.code, EXIT_ERROR);
+        }
+    }
+
+    #[test]
+    fn build_meta_set_and_import_requests_serialize_expected_envelopes() {
+        // 无任何字段时退出码 2。
+        let err = build_meta_set_request(
+            "demo".to_string(),
+            None,
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+
+        // 清除标签与 voice_hint 时序列化为 [] 和 null。
+        let clear_req = build_meta_set_request(
+            "demo".to_string(),
+            None,
+            Vec::new(),
+            true,
+            None,
+            Some(VoiceHintPatch(None)),
+            None,
+        )
+        .unwrap();
+        let val = serde_json::to_value(&clear_req).unwrap();
+        assert_eq!(val["model_id"], "demo");
+        assert_eq!(val["tags"], json!([]));
+        assert!(val.get("voice_hint").is_some() && val["voice_hint"].is_null());
+        assert!(val.get("display_name").is_none());
+
+        // 相对路径会展开为绝对路径。
+        let import_req = build_import_request(ModelImportCliArgs {
+            source: PathBuf::from("voice.zip"),
+            index: Some(PathBuf::from("voice.index")),
+            model_id: Some("voice-a".to_string()),
+            name: Some("星野".to_string()),
+            tags: vec!["48k".to_string()],
+            note: None,
+            voice_hint: Some(VoiceHint::Female),
+            source_label: None,
+            avatar: Some(PathBuf::from("face.png")),
+            yes: true,
+        })
+        .unwrap();
+        assert!(Path::new(&import_req.source_path).is_absolute());
+        assert!(Path::new(import_req.index_path.as_deref().unwrap()).is_absolute());
+        assert!(Path::new(import_req.avatar_path.as_deref().unwrap()).is_absolute());
+        assert!(import_req.confirm_stop_services);
+        let meta = import_req.meta.unwrap();
+        assert_eq!(meta.display_name.as_deref(), Some("星野"));
+        assert_eq!(meta.voice_hint, Some(Some(VoiceHint::Female)));
+    }
+
+    #[test]
+    fn format_model_tables_and_status_include_meta_and_capabilities() {
+        let models = vec![
+            ModelEntry {
+                id: "frieren-40k".to_string(),
+                exists: true,
+                loaded: true,
+                meta: Some(mozart_core::ctl::schema::ModelMetaSummary {
+                    display_name: "芙莉莲".to_string(),
+                    tags: vec!["动漫".to_string()],
+                    note: None,
+                    voice_hint: Some(VoiceHint::Female),
+                    source: None,
+                    avatar_version: None,
+                }),
+                capabilities: Some(ModelCapabilitiesSummary {
+                    sample_rate: Some(40_000),
+                    has_realtime: true,
+                    has_file: true,
+                    has_sculptor: true,
+                }),
+            },
+            ModelEntry {
+                id: "legacy".to_string(),
+                exists: false,
+                loaded: false,
+                meta: None,
+                capabilities: None,
+            },
+        ];
+        let table = format_model_list_table(&models);
+        assert!(table.contains("frieren-40k") && table.contains("芙莉莲"));
+        assert!(table.contains("40k,rt,file,sculptor"));
+        assert!(table.contains("legacy"));
+
+        let import_status = ModelImportStatus {
+            available: true,
+            unavailable_reason: None,
+            state: ModelImportState::Running,
+            job_id: Some("import_1".to_string()),
+            model_id: Some("frieren-40k".to_string()),
+            display_name: Some("芙莉莲".to_string()),
+            stage: Some(ModelImportStage::CompilingRealtime),
+            percent: 60,
+            error: None,
+            max_upload_bytes: 512 * 1024 * 1024,
+        };
+        let rendered = format_model_import_status(&import_status);
+        assert!(rendered.contains("available yes"));
+        assert!(rendered.contains("running"));
+        assert!(rendered.contains("frieren-40k (芙莉莲)"));
+        assert!(rendered.contains("compiling_realtime 60%"));
+        assert!(rendered.contains("512 MiB"));
     }
 }

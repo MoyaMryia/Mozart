@@ -64,6 +64,7 @@ stage_native() {
     fi
     python3 tools/model/test_export_sculptor_onnx.py
     python3 tools/model/test_realtime_chain_params.py
+    python3 tools/model/test_import_model.py
     cmake --preset host-debug
     cmake --build --preset host-debug --parallel 2
     if ctest_list=$(ctest --preset host-debug -N 2>/dev/null) && grep -q 'Test #' <<<"$ctest_list"; then

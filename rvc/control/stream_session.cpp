@@ -1,10 +1,11 @@
-// stream_session.cpp — SPEC-03 八命令服务端实现（见头文件说明）
+// stream_session.cpp — SPEC-03/13 九命令服务端实现（见头文件说明）
 #include "control/stream_session.h"
 
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 #include <poll.h>
@@ -116,6 +117,25 @@ bool parse_optional_skip_silence(const nlohmann::json& body,
     return true;
 }
 
+bool has_ascii_control_char(const std::string& value) {
+    for (const unsigned char ch : value) {
+        if (ch < 0x20 || ch == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 注册表 model_id 安全校验：非空、非 "."、不含路径分隔符 / ".." / ASCII 控制字符；
+// 兼容历史手写 [[models]] 条目，同时拦截路径穿越与控制字符注入。
+bool is_valid_registry_model_id(const std::string& id) {
+    if (id.empty() || id == "." || id.find("..") != std::string::npos
+        || has_ascii_control_char(id)) {
+        return false;
+    }
+    return id.find('/') == std::string::npos && id.find('\\') == std::string::npos;
+}
+
 } // namespace
 
 StreamSession::StreamSession(std::unique_ptr<SessionBackend> backend)
@@ -157,6 +177,8 @@ std::vector<uint8_t> StreamSession::handle(const CtlMessage& message) {
             return handle_start_stream(body);
         case MOZART_CTL_RVC_SET_PARAMS:
             return handle_set_params(body);
+        case MOZART_CTL_RVC_RELOAD_REGISTRY:
+            return handle_reload_registry(body);
         case MOZART_CTL_RVC_STOP_STREAM: {
             shutdown();
             return ok_body(nlohmann::json::object());
@@ -430,6 +452,68 @@ std::vector<uint8_t> StreamSession::handle_set_params(
     return ok_body(nlohmann::json::object());
 }
 
+std::vector<uint8_t> StreamSession::handle_reload_registry(
+    const nlohmann::json& body) {
+    // ---- 入口严格校验一次；校验失败绝不修改既有注册表 ----
+    for (auto it = body.begin(); it != body.end(); ++it) {
+        if (it.key() != "models") {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "unknown field: " + it.key());
+        }
+    }
+    const auto models_it = body.find("models");
+    if (models_it == body.end() || !models_it->is_array()) {
+        return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                          "models must be a JSON array");
+    }
+
+    std::vector<ModelEntry> entries;
+    entries.reserve(models_it->size());
+    std::unordered_set<std::string> seen_ids;
+    seen_ids.reserve(models_it->size());
+
+    for (const auto& item : *models_it) {
+        if (!item.is_object()) {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "each model entry must be a JSON object");
+        }
+        for (auto it = item.begin(); it != item.end(); ++it) {
+            if (it.key() != "id" && it.key() != "path") {
+                return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                                  "unknown model entry field: " + it.key());
+            }
+        }
+        const auto id_it = item.find("id");
+        const auto path_it = item.find("path");
+        if (id_it == item.end() || !id_it->is_string()
+            || path_it == item.end() || !path_it->is_string()) {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "model entry requires string id and path");
+        }
+        std::string id = id_it->get<std::string>();
+        std::string path = path_it->get<std::string>();
+        if (!is_valid_registry_model_id(id)) {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "invalid model id: " + id);
+        }
+        if (path.empty() || has_ascii_control_char(path)) {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "model path must be a non-empty string without control characters");
+        }
+        if (!seen_ids.insert(id).second) {
+            return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                              "duplicate model id: " + id);
+        }
+        entries.push_back(ModelEntry{std::move(id), "rvc",
+                                     std::filesystem::path(std::move(path))});
+    }
+
+    // 不持会话快照锁、不调 shutdown()，绝不中断当前活动流。
+    const size_t count = backend_->reload_registry(std::move(entries));
+    spdlog::info("ReloadRegistry ok (count={})", count);
+    return ok_body({{"count", static_cast<uint32_t>(count)}});
+}
+
 WorkerStats StreamSession::current_stats_locked() const {
     // 调用方持 mutex_。活动流读实时快照；停流后返回最终计数缓存。
     if (worker_) return worker_->stats();
@@ -659,6 +743,10 @@ std::vector<ModelListing> InferenceBackend::list_models() const {
         result.push_back({entry.at("id"), entry.at("exists") == "true"});
     }
     return result;
+}
+
+size_t InferenceBackend::reload_registry(std::vector<ModelEntry> entries) {
+    return models_->reload_registry(std::move(entries));
 }
 
 bool InferenceBackend::supports_realtime() const {

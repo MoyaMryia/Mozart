@@ -47,7 +47,7 @@
 - 文件模式收齐帧后批处理。输入峰值归一化至 0.95，再做 48 Hz 高通并提取整段基频（F0）。生成器按引擎形状选择整段或分窗重叠淡化。拼接后裁掉填充区，按当前模式处理增益，再重采样与限幅。文件分窗几何见 [SPEC-12](SPEC-12-file-chain-params.md)。分块流式见 [FUTURE.md](../FUTURE.md)。
 - 错误用返回码或状态原因表达；不跨进程抛异常，不传 C++ 容器和指针。
 - 内存所有权明确：消息自带长度，谁分配谁释放，进程间不共享裸指针。
-- 线程模型：Rust 调度独占模式和队列；C++ 进程内单推理线程；控制命令不阻塞音频路径。（模型加载不占控制锁：`rvc/control/stream_session.cpp:152,159@f5889a0`）
+- 线程模型：Rust 调度独占模式和队列；C++ 进程内单推理线程；控制命令不阻塞音频路径。（模型加载不占控制锁：`rvc/control/stream_session.cpp`）
 - 协议和配置带版本号；不兼容时拒绝并给出原因。
 - 状态可查询：队列深度、丢弃计数、推理耗时、模型版本；不向 Rust 实时线程回调。
 - [ ] 若以后并入同一进程，改为粗粒度 C ABI：不透明句柄、调用方提供缓冲、无 STL 类型跨边界。条件项，未触发。
@@ -89,13 +89,13 @@
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`Calibrate`（`RVC_CALIBRATE`，`0x0309`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:88-97@d2e9667`、`rvc/control/stream_session.cpp:115-150@f5889a0`、`rvc/main.cpp:100-101@02eaeb7`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:112-120@f5889a0`、`rvc/control/stream_session.cpp`、`rvc/main.cpp:100-101@02eaeb7`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体（错误响应遵循 `core/src/ctl/schema.rs`，`data` 恒为 `null`，数值诊断写入 `reason`）。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
-- `StartStream` 携带参数边界表中的会话参数；已有活动流时返回 `Busy`，daemon 须先 `StopStream`。`SetParams` 在实时流活动期间于下一推理块边界无中断生效：未加载模型返回 `NotLoaded`，无活动流返回 `NotReady`，文件流活动返回 `Busy`，参数越界或类型不符返回 `InvalidArgument`（`rvc/control/stream_session.cpp`、`rvc/src/rvc/inferencer.cpp`、`rvc/src/rvc/streaming_pipeline.cpp`）。`StopStream` 停止收新帧，等当前推理块结束后返回：实时约 240 ms，文件停在下一个检查点（整段 F0 前后、Generator 窗/引擎调用前后）；`GetStatus` 只读原子快照，不阻塞推理线程。（`rvc/control/stream_session.cpp:295-303@a34e0a6`、`rvc/src/rvc/audio_worker.cpp:63@938e788`、`rvc/src/rvc/file_worker.cpp:38-46@857ba46`、`rvc/src/rvc/inferencer.cpp`）
-- `Calibrate`（`RVC_CALIBRATE`，`0x0309`）接收空对象 `{}`，要求已加载模型（否则 `NotLoaded`）且无活动流或文件任务（否则 `Busy`），先强校验 `sculptor.json` 再绑定 `rvc-in.sock` 采集 250 个 `InputFrame`（5.0 s 干声，6,000 ms 截止），在 `15,000 ms` 预算内单次特征提取并完成四步闭环评估，返回推荐四参数与 8 项 `diagnostics`；全程不写配置文件、不改流或路由状态（详情见「闭环一键试音校准（RVC_CALIBRATE）」）。
-- `ListModels` 返回模型目录清单，每项含 `id`、`exists`（资产齐全可加载）、`loaded`（当前已加载）。只读，不加载模型、不阻塞推理线程；供 CLI `model list`（入队不预检，见 SPEC-10）。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
+- `StartStream` 携带参数边界表中的会话参数；已有活动流时返回 `Busy`，daemon 须先 `StopStream`。`SetParams` 在实时流活动期间于下一推理块边界无中断生效：未加载模型返回 `NotLoaded`，无活动流返回 `NotReady`，文件流活动返回 `Busy`，参数越界或类型不符返回 `InvalidArgument`（`rvc/control/stream_session.cpp`、`rvc/src/rvc/inferencer.cpp`、`rvc/src/rvc/streaming_pipeline.cpp`）。`StopStream` 停止收新帧，等当前推理块结束后返回：实时约 240 ms，文件停在下一个检查点（整段 F0 前后、Generator 窗/引擎调用前后）；`GetStatus` 只读原子快照，不阻塞推理线程。（`rvc/control/stream_session.cpp`、`rvc/src/rvc/audio_worker.cpp:63@938e788`、`rvc/src/rvc/file_worker.cpp:38-46@857ba46`、`rvc/src/rvc/inferencer.cpp`）
+- `Calibrate`（`RVC_CALIBRATE`，`0x030A`）接收空对象 `{}`，要求已加载模型（否则 `NotLoaded`）且无活动流或文件任务（否则 `Busy`），先强校验 `sculptor.json` 再绑定 `rvc-in.sock` 采集 250 个 `InputFrame`（5.0 s 干声，6,000 ms 截止），在 `15,000 ms` 预算内单次特征提取并完成四步闭环评估，返回推荐四参数与 8 项 `diagnostics`；全程不写配置文件、不改流或路由状态（详情见「闭环一键试音校准（RVC_CALIBRATE）」）。
+- `ListModels` 返回模型目录清单，每项含 `id`、`exists`（资产齐全可加载）、`loaded`（当前已加载）。只读，不加载模型、不阻塞推理线程；供 CLI `model list`（入队不预检，见 SPEC-10）。（`rvc/src/rvc/model_loader.cpp`）
 - 状态字段：`state`、`model_id`、`model_version`、`capabilities`、`stream_kind`、`manual_params`、`frames_in`、`frames_out`、`frames_dropped`、`blocks`、`inference_ms_last` / `avg` / `p95`、`queue_depth`、`last_error`。`manual_params` 是活动流最后接受的开关值，供 daemon 观察；没有活动流时为 `null`。（`rvc/control/stream_session.cpp`）
 - 文件模式下 `blocks` 按 Generator 窗计数，供 daemon 推导文件转换推理进度（见 SPEC-04）。（`rvc/src/rvc/file_worker.cpp:59,150@c56bb88`）
 - Rust 每秒轮询一次状态；C++ 不向 Rust 实时线程回调。
@@ -105,9 +105,10 @@
 
 TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rvc/asr/tts/llm）、`path`。
 
-- `LoadModel(model_id)` 在注册表中按 id + type=rvc 查找 path，不再拼 `models_dir/model_id`；注册表为空时回退 `models_dir/model_id`。入口不预检目录，路径解析与报错归 ModelManager。（`rvc/control/stream_session.cpp:465-484@0d67491`、`rvc/src/rvc/model_loader.cpp:262-292@5c302cf`）
-- `ListModels` 返回注册表中 type=rvc 的全部条目；注册表为空时回退扫描 `models_dir` 子目录。（`rvc/src/rvc/model_loader.cpp:267-300@5c302cf`）
+- `LoadModel(model_id)` 在注册表中按 id + type=rvc 查找 path，不再拼 `models_dir/model_id`；注册表为空时回退 `models_dir/model_id`。入口不预检目录，路径解析与报错归 ModelManager。（`rvc/control/stream_session.cpp`、`rvc/src/rvc/model_loader.cpp`）
+- `ListModels` 返回注册表中 type=rvc 的全部条目；注册表为空时回退扫描 `models_dir` 子目录。（`rvc/src/rvc/model_loader.cpp`）
 - 注册表为空时保持旧行为，向后兼容。
+- [x] 注册表热重载（`RVC_RELOAD_REGISTRY` `0x0309`）：接收 daemon 下发的最新 `type = "rvc"` 模型列表，在控制锁内原子替换 `ModelManager::registry_` 并锁外清理已移除或路径变更的空闲缓存条目，不中断活动流、不重载共享特征引擎；元数据不进入推理进程，详见 [SPEC-13](SPEC-13-model-management.md)。（`rvc/src/rvc/model_loader.cpp`、`rvc/control/stream_session.cpp`、`tests/test_rvc_control.cpp`）
 - 特征引擎路径（hubert_path / rmvpe_path / realtime_hubert_path / realtime_rmvpe_path）可选；缺省时从 `models_dir` 按约定文件名自动发现（`hubert_base_dynamic.onnx`、`rmvpe_dynamic.onnx`、`hubert-realtime.onnx`、`rmvpe-realtime.onnx`），找到即用，找不到报错。显式配置优先。见 `rvc/config/rvc_config.cpp` 的 `load_rvc_config`。
 
 ## 实时几何与资产参数
@@ -160,7 +161,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 ### A. 前置准入与 `sculptor.json` 强校验（顺序不可颠倒）
 
-1. **请求体校验**：`RVC_CALIBRATE`（`0x0309`）请求体必须为空 JSON 对象 `{}`（拒绝非对象或未知字段，回 `InvalidArgument`）。
+1. **请求体校验**：`RVC_CALIBRATE`（`0x030A`）请求体必须为空 JSON 对象 `{}`（拒绝非对象或未知字段，回 `InvalidArgument`）。
 2. **模型与引擎就绪校验**：已加载模型 `model_id` 非空且处于就绪态（否则 `NotLoaded`）；至少一套可用合成引擎已加载（实时 `front` + `decoder` 或离线生成器，否则 `NotReady`）。
 3. **单推理线程互斥校验**：`worker_ == nullptr`（当前无实时流或文件任务在运行；否则回 `Busy`）。
 4. **`sculptor.json` 快速失败校验（必须在绑定 `rvc-in.sock` 等待 5 s 之前执行）**：从已加载模型目录无条件读取并解析 `sculptor.json`（不依赖 `sculptor.onnx` 或 `sculptor.engine` 是否存在，**严禁回退 `228.0f` 默认值**）：
@@ -256,11 +257,11 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 **Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），5.0 s 干声单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），加上 5.0 s 采音总耗时仍远低于 `daemon` `15,000 ms` 内部调用超时预算。
 
-- [ ] `RVC_CALIBRATE`（`0x0309`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。
+- [ ] `RVC_CALIBRATE`（`0x030A`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。
 
 ## 改进点
 
-- [ ] 闭环一键试音校准（`RVC_CALIBRATE`，`0x0309`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 21 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
+- [ ] 闭环一键试音校准（`RVC_CALIBRATE`，`0x030A`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 21 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
 
 - [x] 校验融合导出后原子发布；约束续窗感受野；实时意图每帧只推进一次；拒绝异常短输出并补边界回归。用例见 `tools/model/test_export_sculptor_onnx.py`、`tests/test_rvc_sculptor.cpp`。
 

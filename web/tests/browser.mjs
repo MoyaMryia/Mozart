@@ -6,13 +6,40 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { preview } from 'vite';
-import { statusFixture, healthFixture, jobFixture, subtitleFixture, envelope } from './fixtures.ts';
+import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, envelope } from './fixtures.ts';
 
 // 仅测试进程提供契约夹具；生产入口没有模拟数据或模拟模式开关。
 const root = fileURLToPath(new URL('..', import.meta.url));
 const evidence = process.env.MOZART_WEB_EVIDENCE_DIR ?? await mkdtemp(join(tmpdir(), 'mozart-web-browser-'));
 const snapshot = statusFixture();
 const presetValues = { ...snapshot.rvc_params };
+const modelAvatarSha = 'a'.repeat(64);
+const modelAvatarPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const modelList = [
+  modelFixture({
+    id: 'model-a',
+    loaded: true,
+    meta: { display_name: '星野示例', tags: ['动漫', '48k'], note: '清亮女声示例角色', voice_hint: 'female', source: '测试素材', avatar_version: modelAvatarSha },
+  }),
+  modelFixture({
+    id: 'model-b',
+    loaded: false,
+    meta: { display_name: '晴空男声', tags: ['旁白', '40k'], note: '沉稳自然男声', voice_hint: 'male', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 40000, has_realtime: true, has_file: true, has_sculptor: false },
+  }),
+  modelFixture({
+    id: 'model-c',
+    loaded: false,
+    meta: { display_name: '晨露童声', tags: ['活泼'], note: '清脆明朗声线', voice_hint: 'child', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 48000, has_realtime: true, has_file: true, has_sculptor: true },
+  }),
+  modelFixture({
+    id: 'model-d',
+    loaded: false,
+    meta: { display_name: '播音中性', tags: ['新闻'], note: '仅离线文件示范', voice_hint: 'neutral', source: '测试素材', avatar_version: null },
+    capabilities: { sample_rate: 32000, has_realtime: false, has_file: true, has_sculptor: false },
+  }),
+];
 const writes = [];
 let running = true;
 let jobs = [];
@@ -41,7 +68,37 @@ async function handleApi(req, res) {
   if (method === 'GET') {
     if (path === '/health') return response(res, healthFixture);
     if (path === '/status') return running ? response(res, snapshot) : failure(res, 'UpstreamUnavailable', 'daemon 未运行', 503);
-    if (path === '/models') return response(res, { models: [{ id: 'model-a', exists: true, loaded: true }] });
+    if (path === '/models') return response(res, { models: modelList });
+    if (path === '/models/import') return response(res, snapshot.model_import ?? modelImportFixture());
+    const avatarMatch = /^\/models\/([^/]+)\/avatar$/.exec(path);
+    if (avatarMatch) {
+      const id = decodeURIComponent(avatarMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target?.meta?.avatar_version) return failure(res, 'NotFound', '头像不存在', 404);
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': modelAvatarPng.length, 'Cache-Control': 'public, max-age=3600' });
+      res.end(modelAvatarPng);
+      return;
+    }
+    const metaMatch = /^\/models\/([^/]+)\/meta$/.exec(path);
+    if (metaMatch) {
+      const id = decodeURIComponent(metaMatch[1]);
+      const target = modelList.find(item => item.id === id);
+      if (!target) return failure(res, 'NotFound', '模型不存在', 404);
+      const m = target.meta;
+      return response(res, {
+        model_id: id,
+        meta: {
+          version: 1,
+          display_name: m && m.display_name !== id ? m.display_name : null,
+          tags: m?.tags ?? [],
+          note: m?.note ?? null,
+          voice_hint: m?.voice_hint ?? null,
+          source: m?.source ?? null,
+          avatar: m?.avatar_version ? { file: 'avatar.png', mime: 'image/png', sha256: m.avatar_version } : null,
+          updated_at: '2026-12-04T12:00:00Z',
+        },
+      });
+    }
     if (path === '/preset') return response(res, { model_id: 'model-a', preset: 'default', preset_values: presetValues, live_values: snapshot.rvc_params, dirty: JSON.stringify(presetValues) !== JSON.stringify(snapshot.rvc_params) });
     if (path === '/devices') return response(res, { devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
     if (path === '/config') return response(res, { value: url.searchParams.get('key') === 'pre.capture_device' ? baselineCapture : 'speaker-a' });
@@ -89,6 +146,37 @@ async function handleApi(req, res) {
     return response(res, snapshot.output_mode);
   }
   if (path === '/mute') { snapshot.mute = body.mute; broadcastStatus(); return response(res, { mute: body.mute }); }
+  if (path === '/model') {
+    const prev = snapshot.rvc.model_id;
+    snapshot.rvc.model_id = body.model_id;
+    for (const item of modelList) item.loaded = item.id === body.model_id;
+    broadcastStatus();
+    return response(res, { model_id: body.model_id, previous_model_id: prev });
+  }
+  if (path === '/models/reload') { return response(res, { count: modelList.length }); }
+  const putMeta = /^\/models\/([^/]+)\/meta$/.exec(path);
+  if (putMeta && method === 'PUT') {
+    const id = decodeURIComponent(putMeta[1]);
+    const target = modelList.find(item => item.id === id);
+    if (!target) return failure(res, 'NotFound', '模型不存在', 404);
+    const prev = target.meta ?? { display_name: id, tags: [], note: null, voice_hint: null, source: null, avatar_version: null };
+    target.meta = {
+      ...prev,
+      display_name: 'display_name' in body ? (body.display_name || id) : prev.display_name,
+      tags: 'tags' in body ? (body.tags ?? []) : prev.tags,
+      note: 'note' in body ? body.note : prev.note,
+      voice_hint: 'voice_hint' in body ? body.voice_hint : prev.voice_hint,
+      source: 'source' in body ? body.source : prev.source,
+    };
+    return response(res, { model_id: id, meta: { version: 1, display_name: target.meta.display_name === id ? null : target.meta.display_name, tags: target.meta.tags, note: target.meta.note, voice_hint: target.meta.voice_hint, source: target.meta.source, avatar: null, updated_at: '2026-12-04T12:01:00Z' } });
+  }
+  const delModel = /^\/models\/([^/]+)$/.exec(path);
+  if (delModel && method === 'DELETE') {
+    const id = decodeURIComponent(delModel[1]);
+    const idx = modelList.findIndex(item => item.id === id);
+    if (idx >= 0) modelList.splice(idx, 1);
+    return response(res, { model_id: id, deleted_files: true });
+  }
   if (path === '/preset/save') { Object.assign(presetValues, snapshot.rvc_params); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
   if (path === '/preset/use') { Object.assign(snapshot.rvc_params, presetValues); broadcastStatus(); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
   if (path === '/translate') { snapshot.bridge.translate_enabled = body.enabled; broadcastStatus(); return response(res, body); }
@@ -188,6 +276,162 @@ try {
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
 
+  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型（大头像、无标签徽章）且实时字幕完整落在首屏视口内。
+  assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
+  assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
+  const homeVoiceCard = card('变声音色');
+  await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+  const homeAvatarBox = await homeVoiceCard.locator('.model-avatar.model-avatar-lg').boundingBox();
+  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 76 && Math.round(homeAvatarBox.height) === 76, `主页头像尺寸应为 76px：${JSON.stringify(homeAvatarBox)}`);
+  const homeChips = await homeVoiceCard.locator('.chip').allTextContents();
+  assert.deepEqual(homeChips.map(text => text.trim()), ['当前']);
+  const homeCardText = await homeVoiceCard.innerText();
+  assert.doesNotMatch(homeCardText, /48k|自动塑形|动漫/);
+  assert.equal(await page.locator('[data-model-id]').count(), 0);
+  assert.equal(await homeVoiceCard.getByText('晴空男声', { exact: true }).count(), 0);
+  const subtitleAboveFold = await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    if (!sub) return { ok: false };
+    const rect = sub.getBoundingClientRect();
+    return { ok: rect.top >= 0 && rect.bottom <= window.innerHeight, top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+  });
+  assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 72px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
+  await homeVoiceCard.getByRole('button', { name: '切换 / 管理', exact: true }).click();
+  const modelsPage = card('变声音色与模型管理');
+  await modelsPage.waitFor({ state: 'visible' });
+  assert.equal(await page.locator('aside.right-sidebar').count(), 0);
+  assert.equal(await page.locator('section[aria-label="实时字幕"]').count(), 0);
+  assert.equal(await page.locator('nav.mobile-nav').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  const gridAvatarBox = await modelsPage.locator('[data-model-id="model-a"] .model-avatar.model-avatar-md').boundingBox();
+  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 72 && Math.round(gridAvatarBox.height) === 72, `卡片头像尺寸应为 72px：${JSON.stringify(gridAvatarBox)}`);
+  assert.equal(await modelsPage.locator('[data-model-id="model-b"] .model-avatar').count(), 0);
+  assert.deepEqual((await modelsPage.locator('[data-model-id="model-a"] .chip').allTextContents()).map(t => t.trim()), ['当前']);
+  assert.equal(await modelsPage.locator('[data-model-id="model-d"] .chip').count(), 0);
+  const gridText = await modelsPage.locator('.model-card-grid').innerText();
+  assert.doesNotMatch(gridText, /40k|48k|32k|自动塑形|仅文件|动漫|旁白|活泼|新闻/);
+  // 按标签搜索仍生效（如搜「旁白」筛出 model-b）。
+  await modelsPage.locator('#model-search').fill('旁白');
+  assert.equal(await modelsPage.locator('[data-model-id]').count(), 1);
+  assert.equal(await modelsPage.locator('[data-model-id="model-b"]').count(), 1);
+  await modelsPage.getByLabel('清空搜索', { exact: true }).click();
+  assert.equal(await modelsPage.locator('[data-model-id]').count(), 4);
+  await page.screenshot({ path: join(evidence, 'models-desktop.png'), fullPage: true });
+
+  await modelsPage.getByLabel('切换模型 model-b', { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('[data-model-id="model-b"]')?.textContent?.includes('当前使用中'));
+  await modelsPage.getByLabel('切换模型 model-a', { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('[data-model-id="model-a"]')?.textContent?.includes('当前使用中'));
+
+  // 返回控制台后再分别从主页「定制训练」「导入」按钮直达对应独立分页。
+  await modelsPage.getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('aside.right-sidebar').waitFor({ state: 'visible' });
+
+  const writesBeforeDemo = writes.length;
+  await homeVoiceCard.getByRole('button', { name: '定制训练', exact: true }).click();
+  await modelsPage.getByText('演示预览', { exact: true }).waitFor();
+  assert.equal(await page.locator('aside.right-sidebar').count(), 0);
+  await modelsPage.getByRole('button', { name: '载入示例干声', exact: true }).click();
+  await modelsPage.locator('input[type="checkbox"]').check();
+  await modelsPage.getByRole('button', { name: '开始演示定制', exact: true }).click();
+  await modelsPage.getByRole('button', { name: '一键快进', exact: true }).click();
+  await modelsPage.getByRole('button', { name: '前往导入与管理', exact: true }).click();
+  assert.equal(writes.length, writesBeforeDemo);
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).waitFor();
+  const listAvatarBox = await modelsPage.locator('.model-import-manage .model-avatar.model-avatar-sm').first().boundingBox();
+  assert.ok(listAvatarBox && Math.round(listAvatarBox.width) === 40 && Math.round(listAvatarBox.height) === 40, `导入管理列表头像尺寸应为 40px：${JSON.stringify(listAvatarBox)}`);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const importText = await modelsPage.innerText();
+  assert.doesNotMatch(importText, /python|venv|onnx|trtexec|tensorrt|rvc_source|import_model\.py/i);
+
+  // 回归断言：三处模态弹窗通过 Teleport 挂在 body 顶层，在 1366x900 与 960x846 桌面视口均水平居中且主按钮中心/右缘不被遮挡。
+  async function assertModalUnobstructed(dialogLabel, primaryButtonText) {
+    const dialog = page.locator(`[role="dialog"][aria-label="${dialogLabel}"]`);
+    await dialog.waitFor({ state: 'visible' });
+    const metrics = await page.evaluate(({ label, btnText }) => {
+      const el = document.querySelector(`[role="dialog"][aria-label="${label}"]`);
+      const backdrop = el?.closest('.modal-backdrop');
+      const btn = [...(el?.querySelectorAll('button') ?? [])].find(item => item.textContent?.trim() === btnText);
+      if (!el || !backdrop || !btn) return { found: false };
+      const dRect = el.getBoundingClientRect();
+      const bRect = btn.getBoundingClientRect();
+      const centerHit = document.elementFromPoint(bRect.left + bRect.width / 2, bRect.top + bRect.height / 2);
+      const rightEdgeHit = document.elementFromPoint(bRect.right - 2, bRect.top + bRect.height / 2);
+      const sidebar = document.querySelector('aside.right-sidebar');
+      return {
+        found: true,
+        mountedToBody: backdrop.parentElement === document.body,
+        inViewport: dRect.left >= 0 && dRect.right <= window.innerWidth && dRect.top >= 0 && dRect.bottom <= window.innerHeight,
+        centerDelta: Math.abs((dRect.left + dRect.right) / 2 - window.innerWidth / 2),
+        centerHitsBtn: centerHit === btn || btn.contains(centerHit),
+        rightEdgeHitsBtn: rightEdgeHit === btn || btn.contains(rightEdgeHit),
+        centerHitsSidebar: Boolean(sidebar && centerHit && sidebar.contains(centerHit)),
+        rightEdgeHitsSidebar: Boolean(sidebar && rightEdgeHit && sidebar.contains(rightEdgeHit)),
+      };
+    }, { label: dialogLabel, btnText: primaryButtonText });
+    assert.equal(metrics.found, true, `未找到弹窗 ${dialogLabel} 或按钮 ${primaryButtonText}`);
+    assert.equal(metrics.mountedToBody, true, `${dialogLabel} 必须挂载在 document.body 顶层`);
+    assert.equal(metrics.inViewport, true, `${dialogLabel} 超出视口边界`);
+    assert.ok(metrics.centerDelta <= 2, `${dialogLabel} 未水平居中（偏差 ${metrics.centerDelta}px）`);
+    assert.equal(metrics.centerHitsBtn, true, `${dialogLabel} 主按钮中心未命中自身`);
+    assert.equal(metrics.rightEdgeHitsBtn, true, `${dialogLabel} 主按钮右缘被遮挡`);
+    assert.equal(metrics.centerHitsSidebar, false, `${dialogLabel} 主按钮中心被 right-sidebar 遮挡`);
+    assert.equal(metrics.rightEdgeHitsSidebar, false, `${dialogLabel} 主按钮右缘被 right-sidebar 遮挡`);
+  }
+
+  // 1366x900 视口校验停服确认弹窗、编辑资料弹窗与删除确认弹窗。
+  await modelsPage.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).click();
+  await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
+  await page.locator('[role="dialog"][aria-label="确认暂停服务并开始导入"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await modelsPage.getByRole('tab', { name: '角色切换', exact: true }).click();
+  await modelsPage.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  await assertModalUnobstructed('编辑角色资料', '保存资料');
+  await page.locator('[role="dialog"][aria-label="编辑角色资料"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await modelsPage.getByLabel('删除 model-b', { exact: true }).click();
+  await assertModalUnobstructed('确认删除空闲模型', '确认删除');
+  await page.locator('[role="dialog"][aria-label="确认删除空闲模型"]').getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  // 960x846 窄桌面视口复验：整页无横向溢出、3 列排布正常，三处弹窗均居中且主按钮右缘不被遮挡。
+  await page.setViewportSize({ width: 960, height: 846 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
+  await modelsPage.getByLabel('编辑 model-a 资料', { exact: true }).click();
+  await assertModalUnobstructed('编辑角色资料', '保存资料');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await modelsPage.getByLabel('删除 model-b', { exact: true }).click();
+  await assertModalUnobstructed('确认删除空闲模型', '确认删除');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  await modelsPage.getByRole('tab', { name: '导入与管理', exact: true }).click();
+  await modelsPage.locator('input[aria-label="主模型文件"]').setInputFiles({ name: 'demo-voice.pth', mimeType: 'application/octet-stream', buffer: Buffer.from('weights') });
+  await modelsPage.getByRole('button', { name: '开始导入', exact: true }).click();
+  await assertModalUnobstructed('确认暂停服务并开始导入', '确认停服并开始导入');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.modal-backdrop').count(), 0);
+
+  // 返回控制台在 960x846 下同样确认主页首屏字幕可见、无横向溢出，再切回 1366x900。
+  await modelsPage.getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('aside.right-sidebar').waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    return Boolean(sub && sub.getBoundingClientRect().top < window.innerHeight);
+  }), true);
+  await page.setViewportSize({ width: 1366, height: 900 });
+
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
   await page.getByText('已受理 job-new · queued，转换尚未完成。', { exact: true }).waitFor();
   await card('文件转换').getByText('排队中', { exact: true }).waitFor();
@@ -223,6 +467,18 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: join(evidence, 'mobile.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.locator('nav.mobile-nav').count(), 1);
+  assert.equal(await page.evaluate(() => {
+    const sub = document.querySelector('section[aria-label="实时字幕"]');
+    return Boolean(sub && sub.getBoundingClientRect().top < window.innerHeight);
+  }), true);
+  await card('变声音色').getByRole('button', { name: '切换 / 管理', exact: true }).click();
+  await card('变声音色与模型管理').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('nav.mobile-nav').count(), 0);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await card('变声音色与模型管理').getByRole('button', { name: '返回控制台', exact: true }).click();
+  await page.locator('nav.mobile-nav').waitFor({ state: 'visible' });
   await page.getByRole('button', { name: '切换亮暗主题' }).click(); assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.screenshot({ path: join(evidence, 'mobile-dark.png'), fullPage: true });
 

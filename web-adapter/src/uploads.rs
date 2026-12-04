@@ -1,15 +1,22 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, os::fd::AsRawFd, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, os::fd::AsRawFd, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
-use axum::{extract::{FromRequest, Multipart, Request}, http::{header, HeaderValue, StatusCode}, response::{IntoResponse, Response}, Json};
-use mozart_core::{config::WebAdapterConfig, ctl::{self, MAX_BODY_BYTES}};
+use axum::{extract::{multipart::Field, FromRequest, Multipart, Request}, http::{header, HeaderValue, StatusCode}, response::{IntoResponse, Response}, Json};
+use mozart_core::{config::WebAdapterConfig, ctl::{self, schema, MAX_BODY_BYTES}, model_meta::{VoiceHint, MODEL_AVATAR_MAX_BYTES}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::{error::ApiError, rpc::RpcClient};
+use crate::{error::{control, ApiError}, rpc::RpcClient};
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Peer { boot_id: String, pid: i32, starttime: String, source: String }
+struct Peer {
+    boot_id: String,
+    pid: i32,
+    starttime: String,
+    source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_sources: Vec<String>,
+}
 struct Retained { peer: Option<Peer>, reason: String, initializing: Option<((u64, u64), bool)>, identity_missing: bool }
 #[derive(Default)]
 struct State { active: usize, retained: HashMap<PathBuf, Retained> }
@@ -27,6 +34,10 @@ fn internal(e: impl std::fmt::Display) -> ApiError { ApiError::code("Internal", 
 fn bad(e: impl std::fmt::Display) -> ApiError { ApiError::code("BadRequest", format!("multipart 无效：{e}")) }
 const OWNER_FILE: &str = ".mozart-upload-owner";
 const OWNER_MARKER: &[u8] = b"mozart-web-adapter-upload-v1\n";
+const SLOT_SOURCE: &str = "source";
+const SLOT_INDEX: &str = "index";
+const SLOT_AVATAR: &str = "avatar";
+const UPLOAD_SLOTS: [&str; 3] = [SLOT_SOURCE, SLOT_INDEX, SLOT_AVATAR];
 
 // A directory name alone is not evidence that it belongs to the adapter.
 fn owned(path: &std::path::Path) -> std::io::Result<bool> {
@@ -51,7 +62,7 @@ fn cleanup(path: &std::path::Path) -> std::io::Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let kind = entry.file_type()?;
-        if name == "source" && kind.is_dir() {
+        if kind.is_dir() && name.to_str().is_some_and(|slot| UPLOAD_SLOTS.contains(&slot)) {
             let mut count = 0;
             for source in fs::read_dir(entry.path())? {
                 let source = source?;
@@ -162,7 +173,7 @@ fn peer_for(fd: i32) -> std::io::Result<Peer> {
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: cred and len are writable buffers of the declared size.
     if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) } != 0 { return Err(std::io::Error::last_os_error()); }
-    Ok(Peer { boot_id: read_boot()?, pid: cred.pid, starttime: starttime(cred.pid)?, source: String::new() })
+    Ok(Peer { boot_id: read_boot()?, pid: cred.pid, starttime: starttime(cred.pid)?, source: String::new(), extra_sources: Vec::new() })
 }
 fn exited(peer: &Peer) -> std::io::Result<bool> {
     if read_boot()? != peer.boot_id { return Ok(true); }
@@ -296,7 +307,7 @@ impl UploadStore {
         json!({"active":state.active,"retained":state.retained.len(),"reasons":state.retained.values().map(|r| r.reason.clone()).collect::<Vec<_>>()})
     }
 
-    pub async fn handle(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
+    fn acquire_slot(self: &Arc<Self>) -> Result<UploadGuard, ApiError> {
         self.reap();
         {
             let mut state = self.state.lock().unwrap();
@@ -305,55 +316,87 @@ impl UploadStore {
             if state.active + reserved >= self.max { return Err(ApiError::code("UploadBusy", "上传并发额度已满")); }
             state.active += 1;
         }
-        let mut guard = UploadGuard { store: self.clone(), path: None, retain: None };
+        Ok(UploadGuard { store: self.clone(), path: None, retain: None })
+    }
+
+    fn ensure_dir(&self, guard: &mut UploadGuard) -> Result<PathBuf, ApiError> {
+        if let Some(path) = &guard.path {
+            return Ok(path.clone());
+        }
+        let dir = tempfile::Builder::new().prefix("upload-").tempdir_in(&self.dir).map_err(internal)?;
+        let path = initialize(self, dir)?;
+        guard.path = Some(path.clone());
+        Ok(path)
+    }
+
+    async fn write_slot_file(
+        &self,
+        guard: &mut UploadGuard,
+        slot: &str,
+        field: &mut Field<'_>,
+        total_bytes: &mut u64,
+        total_limit: u64,
+        total_limit_msg: &'static str,
+        file_limit: Option<(u64, &'static str)>,
+    ) -> Result<PathBuf, ApiError> {
+        let name = validate_upload_filename(field)?;
+        let dir = self.ensure_dir(guard)?;
+        let slot_dir = dir.join(slot);
+        fs::create_dir(&slot_dir).map_err(internal)?;
+        fs::set_permissions(&slot_dir, fs::Permissions::from_mode(0o700)).map_err(internal)?;
+        let target = slot_dir.join(name);
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)
+            .await
+            .map_err(internal)?;
+        let mut file_bytes = 0u64;
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            let chunk_len = chunk.len() as u64;
+            if let Some((max_file, msg)) = file_limit {
+                file_bytes = file_bytes
+                    .checked_add(chunk_len)
+                    .ok_or_else(|| ApiError::code("PayloadTooLarge", msg))?;
+                if file_bytes > max_file {
+                    return Err(ApiError::code("PayloadTooLarge", msg));
+                }
+            }
+            *total_bytes = total_bytes
+                .checked_add(chunk_len)
+                .ok_or_else(|| ApiError::code("PayloadTooLarge", total_limit_msg))?;
+            if *total_bytes > total_limit {
+                return Err(ApiError::code("PayloadTooLarge", total_limit_msg));
+            }
+            out.write_all(&chunk).await.map_err(internal)?;
+        }
+        out.flush().await.map_err(internal)?;
+        drop(out);
+        Ok(target)
+    }
+
+    pub async fn handle(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
+        ensure_multipart_header(&request)?;
+        let mut guard = self.acquire_slot()?;
         let receive = async {
             let status = self.rpc.data(ctl::DAEMON_GET_STATUS, json!({})).await?;
             let limit = status.get("file_limits").and_then(|v| v.get("max_upload_bytes")).and_then(Value::as_u64)
                 .ok_or_else(|| ApiError::code("Unsupported", "daemon 未提供生效的上传大小上限"))?;
-            let content_type = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-            if !content_type.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("multipart/form-data")) {
-                return Err(ApiError::code("UnsupportedMediaType", "需要 multipart/form-data"));
-            }
-            let mut multipart = Multipart::from_request(request, &()).await.map_err(|e| {
-                let status = e.status();
-                if status == StatusCode::UNSUPPORTED_MEDIA_TYPE { ApiError::code("UnsupportedMediaType", e.to_string()) } else { bad(e) }
-            })?;
+            let mut multipart = extract_multipart(request).await?;
             let mut file_path = None;
             let mut model_id: Option<String> = None;
+            let mut size = 0u64;
             let mut text_bytes = 0usize;
             while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
                 match field.name() {
                     Some("file") => {
                         if file_path.is_some() { return Err(bad("重复 file 字段")); }
-                        let name = field.file_name().filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\', '\0', '\r', '\n']))
-                            .ok_or_else(|| bad("非法文件名"))?.to_owned();
-                        let dir = tempfile::Builder::new().prefix("upload-").tempdir_in(&self.dir).map_err(internal)?;
-                        let path = initialize(&self, dir)?;
-                        guard.path = Some(path.clone());
-                        let source_dir = path.join("source");
-                        fs::create_dir(&source_dir).map_err(internal)?;
-                        fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o700)).map_err(internal)?;
-                        let target = source_dir.join(name);
-                        let mut out = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target).await.map_err(internal)?;
-                        let mut size = 0u64;
-                        while let Some(chunk) = field.chunk().await.map_err(bad)? {
-                            size = size.checked_add(chunk.len() as u64).ok_or_else(|| ApiError::code("PayloadTooLarge", "文件超过上传上限"))?;
-                            if size > limit { return Err(ApiError::code("PayloadTooLarge", "文件超过上传上限")); }
-                            out.write_all(&chunk).await.map_err(internal)?;
-                        }
-                        out.flush().await.map_err(internal)?;
-                        drop(out);
-                        file_path = Some(target);
+                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut size, limit, "文件超过上传上限", None).await?);
                     }
                     Some("model_id") => {
                         if model_id.is_some() { return Err(bad("重复 model_id 字段")); }
-                        let mut bytes = Vec::new();
-                        while let Some(chunk) = field.chunk().await.map_err(bad)? {
-                            text_bytes = text_bytes.saturating_add(chunk.len());
-                            if text_bytes > MAX_BODY_BYTES { return Err(ApiError::code("PayloadTooLarge", "文本字段超过上限")); }
-                            bytes.extend_from_slice(&chunk);
-                        }
-                        model_id = Some(String::from_utf8(bytes).map_err(bad)?);
+                        model_id = Some(read_text_field(&mut field, &mut text_bytes).await?);
                     }
                     _ => return Err(bad("未知字段")),
                 }
@@ -361,42 +404,276 @@ impl UploadStore {
             Ok((file_path.ok_or_else(|| bad("缺少 file 字段"))?, model_id))
         };
         let (file, model) = tokio::time::timeout(self.timeout, receive).await.map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
+        let mut body = json!({"path": file});
+        if let Some(model) = model { body["model_id"] = json!(model); }
         // Move the entire guard into the blocking task, independent of HTTP cancellation.
-        tokio::task::spawn_blocking(move || guard.submit(file, model))
-            .await.map_err(|e| ApiError::code("Internal", format!("上传提交任务失败：{e}")))?
+        tokio::task::spawn_blocking(move || {
+            guard.commit(ctl::DAEMON_FILE_SUBMIT, body, file, Vec::new(), |response| {
+                let invalid = || ApiError::code("BadGateway", "受理响应结构无效；提交结果未知，请查询状态");
+                let job = response.data.get("job_id").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                response.data.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                response.data.get("queue_position").and_then(Value::as_u64).ok_or_else(invalid)?;
+                let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+                let location = HeaderValue::from_str(&format!("/api/v1/files/{encoded}")).map_err(internal)?;
+                Ok((StatusCode::ACCEPTED, [(header::LOCATION, location)], Json(response)).into_response())
+            })
+        })
+        .await.map_err(|e| ApiError::code("Internal", format!("上传提交任务失败：{e}")))?
     }
+
+    pub async fn handle_model_import(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
+        ensure_multipart_header(&request)?;
+        let mut guard = self.acquire_slot()?;
+        let receive = async {
+            let status = self.rpc.data(ctl::DAEMON_GET_STATUS, json!({})).await?;
+            let limit = status
+                .get("model_import")
+                .and_then(|v| v.get("max_upload_bytes"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .ok_or_else(|| ApiError::code("Unsupported", "daemon 未提供生效的模型导入上传大小上限"))?;
+            let mut multipart = extract_multipart(request).await?;
+            let mut file_path: Option<PathBuf> = None;
+            let mut index_path: Option<PathBuf> = None;
+            let mut avatar_path: Option<PathBuf> = None;
+            let mut model_id: Option<String> = None;
+            let mut display_name: Option<String> = None;
+            let mut tags: Option<Vec<String>> = None;
+            let mut note: Option<String> = None;
+            let mut voice_hint: Option<Option<VoiceHint>> = None;
+            let mut source: Option<String> = None;
+            let mut confirm_stop_services: Option<bool> = None;
+            let mut total_bytes = 0u64;
+            let mut text_bytes = 0usize;
+            while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
+                match field.name() {
+                    Some("file") => {
+                        if file_path.is_some() { return Err(bad("重复 file 字段")); }
+                        file_path = Some(self.write_slot_file(&mut guard, SLOT_SOURCE, &mut field, &mut total_bytes, limit, "模型导入文件合计超过上传上限", None).await?);
+                    }
+                    Some("index") => {
+                        if index_path.is_some() { return Err(bad("重复 index 字段")); }
+                        index_path = Some(self.write_slot_file(&mut guard, SLOT_INDEX, &mut field, &mut total_bytes, limit, "模型导入文件合计超过上传上限", None).await?);
+                    }
+                    Some("avatar") => {
+                        if avatar_path.is_some() { return Err(bad("重复 avatar 字段")); }
+                        avatar_path = Some(self.write_slot_file(
+                            &mut guard,
+                            SLOT_AVATAR,
+                            &mut field,
+                            &mut total_bytes,
+                            limit,
+                            "模型导入文件合计超过上传上限",
+                            Some((MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限")),
+                        ).await?);
+                    }
+                    Some("model_id") => {
+                        if model_id.is_some() { return Err(bad("重复 model_id 字段")); }
+                        model_id = Some(read_text_field(&mut field, &mut text_bytes).await?);
+                    }
+                    Some("display_name") => {
+                        if display_name.is_some() { return Err(bad("重复 display_name 字段")); }
+                        display_name = Some(read_text_field(&mut field, &mut text_bytes).await?);
+                    }
+                    Some("tags") => {
+                        if tags.is_some() { return Err(bad("重复 tags 字段")); }
+                        let raw = read_text_field(&mut field, &mut text_bytes).await?;
+                        let parsed: Vec<String> = serde_json::from_str(&raw)
+                            .map_err(|e| bad(format!("tags 必须为 JSON 字符串数组：{e}")))?;
+                        tags = Some(parsed);
+                    }
+                    Some("note") => {
+                        if note.is_some() { return Err(bad("重复 note 字段")); }
+                        note = Some(read_text_field(&mut field, &mut text_bytes).await?);
+                    }
+                    Some("voice_hint") => {
+                        if voice_hint.is_some() { return Err(bad("重复 voice_hint 字段")); }
+                        let raw = read_text_field(&mut field, &mut text_bytes).await?;
+                        let trimmed = raw.trim();
+                        voice_hint = Some(if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(VoiceHint::parse(trimmed).map_err(bad)?)
+                        });
+                    }
+                    Some("source") => {
+                        if source.is_some() { return Err(bad("重复 source 字段")); }
+                        source = Some(read_text_field(&mut field, &mut text_bytes).await?);
+                    }
+                    Some("confirm_stop_services") => {
+                        if confirm_stop_services.is_some() { return Err(bad("重复 confirm_stop_services 字段")); }
+                        let raw = read_text_field(&mut field, &mut text_bytes).await?;
+                        let parsed = match raw.as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(bad("confirm_stop_services 必须为 true 或 false")),
+                        };
+                        confirm_stop_services = Some(parsed);
+                    }
+                    _ => return Err(bad("未知字段")),
+                }
+            }
+            let file_path = file_path.ok_or_else(|| bad("缺少 file 字段"))?;
+            let confirm_stop_services = confirm_stop_services.ok_or_else(|| bad("缺少 confirm_stop_services 字段"))?;
+            let meta = schema::ModelMetaInput { display_name, tags, note, voice_hint, source };
+            let payload = schema::ModelImportSubmitRequest {
+                source_path: path_to_utf8_string(&file_path)?,
+                index_path: index_path.as_deref().map(path_to_utf8_string).transpose()?,
+                model_id,
+                meta: (!meta.is_empty()).then_some(meta),
+                avatar_path: avatar_path.as_deref().map(path_to_utf8_string).transpose()?,
+                confirm_stop_services,
+            };
+            let body = serde_json::to_value(payload).map_err(internal)?;
+            let mut extras = Vec::new();
+            if let Some(path) = index_path { extras.push(path); }
+            if let Some(path) = avatar_path { extras.push(path); }
+            Ok((file_path, extras, body))
+        };
+        let (primary, extras, body) = tokio::time::timeout(self.timeout, receive)
+            .await
+            .map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
+        tokio::task::spawn_blocking(move || {
+            guard.commit(ctl::DAEMON_MODEL_IMPORT_SUBMIT, body, primary, extras, |response| {
+                let invalid = || ApiError::code("BadGateway", "受理响应结构无效；提交结果未知，请查询状态");
+                let data: schema::ModelImportSubmitData = serde_json::from_value(response.data.clone()).map_err(|_| invalid())?;
+                if data.job_id.is_empty() || data.model_id.is_empty() {
+                    return Err(invalid());
+                }
+                Ok((StatusCode::ACCEPTED, Json(response)).into_response())
+            })
+        })
+        .await.map_err(|e| ApiError::code("Internal", format!("上传提交任务失败：{e}")))?
+    }
+
+    pub async fn handle_avatar_upload(self: Arc<Self>, model_id: String, request: Request) -> Result<Response, ApiError> {
+        ensure_multipart_header(&request)?;
+        let mut guard = self.acquire_slot()?;
+        let receive = async {
+            let mut multipart = extract_multipart(request).await?;
+            let mut avatar_path: Option<PathBuf> = None;
+            let mut avatar_bytes = 0u64;
+            while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
+                match field.name() {
+                    Some("avatar") => {
+                        if avatar_path.is_some() { return Err(bad("重复 avatar 字段")); }
+                        avatar_path = Some(self.write_slot_file(&mut guard, SLOT_AVATAR, &mut field, &mut avatar_bytes, MODEL_AVATAR_MAX_BYTES as u64, "头像文件超过上传上限", None).await?);
+                    }
+                    _ => return Err(bad("未知字段")),
+                }
+            }
+            let avatar_path = avatar_path.ok_or_else(|| bad("缺少 avatar 字段"))?;
+            let payload = schema::ModelMetaSetRequest {
+                model_id,
+                display_name: None,
+                tags: None,
+                note: None,
+                voice_hint: None,
+                source: None,
+                avatar_path: Some(path_to_utf8_string(&avatar_path)?),
+                clear_avatar: false,
+            };
+            let body = serde_json::to_value(payload).map_err(internal)?;
+            Ok((avatar_path, body))
+        };
+        let (avatar_path, body) = tokio::time::timeout(self.timeout, receive)
+            .await
+            .map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
+        tokio::task::spawn_blocking(move || {
+            guard.commit(ctl::DAEMON_MODEL_META_SET, body, avatar_path, Vec::new(), |response| {
+                let invalid = || ApiError::code("BadGateway", "头像更新响应结构无效；执行结果未知，请查询状态");
+                let data: schema::ModelMetaData = serde_json::from_value(response.data.clone()).map_err(|_| invalid())?;
+                if data.model_id.is_empty() {
+                    return Err(invalid());
+                }
+                Ok(control(response))
+            })
+        })
+        .await.map_err(|e| ApiError::code("Internal", format!("上传提交任务失败：{e}")))?
+    }
+}
+
+fn ensure_multipart_header(request: &Request) -> Result<(), ApiError> {
+    let content_type = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !content_type.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("multipart/form-data")) {
+        return Err(ApiError::code("UnsupportedMediaType", "需要 multipart/form-data"));
+    }
+    Ok(())
+}
+
+async fn extract_multipart(request: Request) -> Result<Multipart, ApiError> {
+    Multipart::from_request(request, &()).await.map_err(|e| {
+        if e.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            ApiError::code("UnsupportedMediaType", e.to_string())
+        } else {
+            bad(e)
+        }
+    })
+}
+
+fn validate_upload_filename(field: &Field<'_>) -> Result<String, ApiError> {
+    field
+        .file_name()
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\', '\0', '\r', '\n']))
+        .ok_or_else(|| bad("非法文件名"))
+        .map(str::to_owned)
+}
+
+async fn read_text_field(field: &mut Field<'_>, text_bytes: &mut usize) -> Result<String, ApiError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(bad)? {
+        *text_bytes = text_bytes.saturating_add(chunk.len());
+        if *text_bytes > MAX_BODY_BYTES {
+            return Err(ApiError::code("PayloadTooLarge", "文本字段超过上限"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(bad)
+}
+
+fn path_to_utf8_string(path: &Path) -> Result<String, ApiError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| internal("上传路径不是有效 UTF-8"))
 }
 
 struct UploadGuard { store: Arc<UploadStore>, path: Option<PathBuf>, retain: Option<Retained> }
 impl UploadGuard {
-    fn submit(mut self, file: PathBuf, model: Option<String>) -> Result<Response, ApiError> {
-            let mut session = self.store.rpc.connect(ctl::DAEMON_FILE_SUBMIT)?;
-            let mut peer = peer_for(session.conn.as_raw_fd()).map_err(internal)?;
-            peer.source = file.strip_prefix(self.path.as_ref().unwrap()).map_err(internal)?.to_string_lossy().into_owned();
-            let dir = self.path.as_ref().unwrap();
-            let temporary = dir.join("manifest.tmp");
-            let mut manifest = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary).map_err(internal)?;
-            serde_json::to_writer(&mut manifest, &peer).map_err(internal)?;
-            manifest.flush().map_err(internal)?;
-            manifest.sync_all().map_err(internal)?;
-            fs::rename(temporary, dir.join("manifest.json")).map_err(internal)?;
-            File::open(dir).and_then(|f| f.sync_all()).map_err(internal)?;
-            let mut body = json!({"path":file});
-            if let Some(model) = model { body["model_id"] = json!(model); }
-            self.retain = Some(Retained { peer: Some(peer), reason: "提交结果未知，等待原 daemon 实例退出".into(), initializing: None, identity_missing: false });
-            let response = match session.call(ctl::DAEMON_FILE_SUBMIT, body) {
-                Ok(response) => response,
-                Err((error, unknown)) => { if !unknown { self.retain = None; } return Err(error); }
-            };
-            if response.status == "error" { self.retain = None; return Err(ApiError::remote(response)); }
-            let invalid = || ApiError::code("BadGateway", "受理响应结构无效；提交结果未知，请查询状态");
-            let job = response.data.get("job_id").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
-            response.data.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
-            response.data.get("queue_position").and_then(Value::as_u64).ok_or_else(invalid)?;
-            let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
-            let location = HeaderValue::from_str(&format!("/api/v1/files/{encoded}")).map_err(internal)?;
-            self.retain = None;
-            Ok((StatusCode::ACCEPTED, [(header::LOCATION, location)], Json(response)).into_response())
+    fn commit<F>(
+        mut self,
+        command: u16,
+        body: Value,
+        primary: PathBuf,
+        extras: Vec<PathBuf>,
+        on_ok: F,
+    ) -> Result<Response, ApiError>
+    where
+        F: FnOnce(ctl::schema::Response) -> Result<Response, ApiError>,
+    {
+        let mut session = self.store.rpc.connect(command)?;
+        let dir = self.path.as_ref().unwrap();
+        let mut peer = peer_for(session.conn.as_raw_fd()).map_err(internal)?;
+        peer.source = primary.strip_prefix(dir).map_err(internal)?.to_string_lossy().into_owned();
+        peer.extra_sources = extras
+            .iter()
+            .map(|p| p.strip_prefix(dir).map(|rel| rel.to_string_lossy().into_owned()).map_err(internal))
+            .collect::<Result<Vec<_>, _>>()?;
+        let temporary = dir.join("manifest.tmp");
+        let mut manifest = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary).map_err(internal)?;
+        serde_json::to_writer(&mut manifest, &peer).map_err(internal)?;
+        manifest.flush().map_err(internal)?;
+        manifest.sync_all().map_err(internal)?;
+        fs::rename(temporary, dir.join("manifest.json")).map_err(internal)?;
+        File::open(dir).and_then(|f| f.sync_all()).map_err(internal)?;
+        self.retain = Some(Retained { peer: Some(peer), reason: "提交结果未知，等待原 daemon 实例退出".into(), initializing: None, identity_missing: false });
+        let response = match session.call(command, body) {
+            Ok(response) => response,
+            Err((error, unknown)) => { if !unknown { self.retain = None; } return Err(error); }
+        };
+        if response.status == "error" { self.retain = None; return Err(ApiError::remote(response)); }
+        let http = on_ok(response)?;
+        self.retain = None;
+        Ok(http)
     }
 }
 impl Drop for UploadGuard {
@@ -476,7 +753,10 @@ mod tests {
             std::thread::spawn(move || {
                 let request = conn.recv(Some(Duration::from_secs(5))).unwrap();
                 let data = match request.header.type_ {
-                    ctl::DAEMON_GET_STATUS => json!({"file_limits":{"max_upload_bytes":LIMIT}}),
+                    ctl::DAEMON_GET_STATUS => json!({
+                        "file_limits": {"max_upload_bytes": LIMIT},
+                        "model_import": {"available": true, "max_upload_bytes": LIMIT}
+                    }),
                     ctl::DAEMON_FILE_SUBMIT => {
                         let body: Value = serde_json::from_slice(&request.body).unwrap();
                         let temp = tempfile::NamedTempFile::new_in(notice.parent().unwrap()).unwrap();
@@ -485,6 +765,24 @@ mod tests {
                         if mode == "hold" { std::thread::sleep(Duration::from_secs(60)); return; }
                         if mode == "invalid" { json!({"job_id":"job"}) }
                         else { json!({"job_id":"job", "state":"queued", "queue_position":1}) }
+                    }
+                    ctl::DAEMON_MODEL_IMPORT_SUBMIT => {
+                        let body: Value = serde_json::from_slice(&request.body).unwrap();
+                        let temp = tempfile::NamedTempFile::new_in(notice.parent().unwrap()).unwrap();
+                        fs::write(temp.path(), serde_json::to_vec(&body).unwrap()).unwrap();
+                        temp.persist(&notice).unwrap();
+                        if mode == "drop" { return; }
+                        if mode == "invalid" { json!({"job_id":"imp-1"}) }
+                        else { json!({"job_id":"imp-1", "model_id":"frieren", "state":"running"}) }
+                    }
+                    ctl::DAEMON_MODEL_META_SET => {
+                        let body: Value = serde_json::from_slice(&request.body).unwrap();
+                        let temp = tempfile::NamedTempFile::new_in(notice.parent().unwrap()).unwrap();
+                        fs::write(temp.path(), serde_json::to_vec(&body).unwrap()).unwrap();
+                        temp.persist(&notice).unwrap();
+                        if mode == "hold" { std::thread::sleep(Duration::from_secs(60)); return; }
+                        if mode == "invalid" { json!({}) }
+                        else { json!({"model_id":"frieren", "meta":{"version":1,"tags":[]}}) }
                     }
                     _ => panic!("unexpected command"),
                 };
@@ -710,5 +1008,91 @@ mod tests {
         assert!(result.is_err());
         assert!(manifest.exists());
         assert!(source.exists());
+    }
+
+    #[tokio::test]
+    async fn model_import_disconnect_retains_all_slots_without_retry_and_recovers_on_peer_exit() {
+        let mut fixture = Fixture::new("drop");
+        fixture.config.web.max_concurrent_uploads = 1;
+        let store = fixture.store();
+        let req = request(vec![
+            ("avatar", Some("face.png"), b"\x89PNG\r\n\x1a\n1234".to_vec()),
+            ("index", Some("voice.index"), b"idxdata".to_vec()),
+            ("file", Some("voice.pth"), b"pthdata".to_vec()),
+            ("confirm_stop_services", None, b"true".to_vec()),
+        ]);
+        let err = store.clone().handle_model_import(req).await.unwrap_err();
+        assert_eq!(err.code, "BadGateway");
+        assert!(err.reason.contains("执行结果未知"), "{}", err.reason);
+        let submitted = fixture.submitted().await;
+        let source = PathBuf::from(submitted["source_path"].as_str().unwrap());
+        let index = PathBuf::from(submitted["index_path"].as_str().unwrap());
+        let avatar = PathBuf::from(submitted["avatar_path"].as_str().unwrap());
+        assert!(source.exists() && index.exists() && avatar.exists());
+        assert_eq!(store.health()["active"], 0);
+        assert_eq!(store.health()["retained"], 1);
+        // Retained upload still occupies the single concurrency slot (no retry/overcommit).
+        let busy_req = request(vec![
+            ("file", Some("voice.pth"), b"pthdata".to_vec()),
+            ("confirm_stop_services", None, b"true".to_vec()),
+        ]);
+        assert_eq!(store.clone().handle_model_import(busy_req).await.unwrap_err().code, "UploadBusy");
+        // Restarting UploadStore preserves the retained directory while original peer lives.
+        drop(store);
+        let store = fixture.store();
+        assert_eq!(store.health()["retained"], 1);
+        assert!(source.exists() && index.exists() && avatar.exists());
+        // Once original peer exits, reap cleans all slots and frees the concurrency slot.
+        fixture.stop();
+        assert_eq!(store.health()["retained"], 0);
+        assert!(!source.exists() && !index.exists() && !avatar.exists());
+        assert_eq!(fs::read_dir(&fixture.config.web.upload_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn avatar_upload_timeout_retains_and_recovers_on_peer_exit() {
+        let mut fixture = Fixture::new("hold");
+        fixture.config.web.max_concurrent_uploads = 1;
+        let store = fixture.store();
+        let req = request(vec![("avatar", Some("face.png"), b"\x89PNG\r\n\x1a\n1234".to_vec())]);
+        let err = store.clone().handle_avatar_upload("frieren".into(), req).await.unwrap_err();
+        assert_eq!(err.code, "GatewayTimeout");
+        assert!(err.reason.contains("执行结果未知"), "{}", err.reason);
+        let submitted = fixture.submitted().await;
+        let avatar = PathBuf::from(submitted["avatar_path"].as_str().unwrap());
+        assert!(avatar.exists());
+        assert_eq!(store.health()["retained"], 1);
+        drop(store);
+        let store = fixture.store();
+        assert_eq!(store.health()["retained"], 1);
+        assert!(avatar.exists());
+        fixture.stop();
+        assert_eq!(store.health()["retained"], 0);
+        assert!(!avatar.exists());
+    }
+
+    #[tokio::test]
+    async fn model_import_receive_timeout_cleans_up_partial_dir() {
+        use futures_util::StreamExt;
+        let mut fixture = Fixture::new("ack");
+        fixture.config.web.upload_timeout_ms = 120;
+        let store = fixture.store();
+        let stream = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.pth\"\r\n\r\npartial",
+            ))
+        })
+        .chain(futures_util::stream::pending());
+        let mut req = Request::builder()
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test-boundary")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        DefaultBodyLimit::disable().apply(&mut req);
+        let err = store.clone().handle_model_import(req).await.unwrap_err();
+        assert_eq!(err.code, "UploadTimeout");
+        assert_eq!(store.health()["active"], 0);
+        assert_eq!(store.health()["retained"], 0);
+        assert!(!fixture.notice.exists());
+        assert_eq!(fs::read_dir(&fixture.config.web.upload_dir).unwrap().count(), 1);
     }
 }

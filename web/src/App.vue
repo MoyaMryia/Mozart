@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { client } from './api';
 import { useConsole } from './useConsole';
 import { requestSelect } from './inputs';
+import { findCurrentModel, modelDisplayName, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
 import { systemActivity } from './system';
 import RefreshIcon from './components/RefreshIcon.vue';
 import ResourceStats from './components/ResourceStats.vue';
@@ -10,6 +11,8 @@ import ConnectionLog from './components/ConnectionLog.vue';
 import SystemPanel from './components/SystemPanel.vue';
 import FilesPanel from './components/FilesPanel.vue';
 import DevicesPanel from './components/DevicesPanel.vue';
+import ActiveModelCard from './components/ActiveModelCard.vue';
+import ModelsWorkspace from './components/ModelsWorkspace.vue';
 import ParamsPanel from './components/ParamsPanel.vue';
 import BroadcastPanel from './components/BroadcastPanel.vue';
 import SubtitlesPanel from './components/SubtitlesPanel.vue';
@@ -35,26 +38,28 @@ const PHASE_LABELS: Record<Exclude<OutputPhase, 'applied'>, string> = {
 const ERROR_GROUPS = {
   files: ['files', 'fileList'],
   devices: ['mute', 'devices', 'deviceList', 'captureBaseline', 'playbackBaseline'],
-  voice: ['model', 'models', 'preset'],
+  voiceSwitch: ['model', 'models', 'modelManage'],
+  voiceImport: ['modelImport', 'modelManage'],
+  activeCard: ['model', 'models', 'modelManage', 'modelImport'],
 } as const;
 
 const ui = useConsole();
 const { status, health, ready, adapterOnline, busy, writing, reloading, notice, errors, models, preset, devices, jobs, paused,
   records, subtitleState, subtitleError, subtitleStorageError, statusStreamState, statusStreamError, downloadSupported,
-  uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending } = ui;
-const selectedModel = ref('');
+  uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
+  modelImport, modelImportActive } = ui;
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
-watch([activeModelId, models], ([next, list], old) => {
-  const prev = old?.[0];
-  if (!next) return;
-  const existsInList = list.some(item => item.id === next && item.exists);
-  if (!existsInList) return;
-  if (!selectedModel.value || selectedModel.value === prev || !list.some(item => item.id === selectedModel.value)) {
-    selectedModel.value = next;
-  }
-}, { immediate: true });
+const activeModelBadge = computed(() => {
+  if (!ready.value) return '未知';
+  const entry = findCurrentModel(models.value, activeModelId.value);
+  if (entry) return modelDisplayName(entry);
+  return status.value?.rvc?.model_id ?? '未加载';
+});
 const theme = ref<'light' | 'dark'>('light');
 const activeSection = ref<MobileSection>('live');
+const initialHashTab = typeof window !== 'undefined' ? parseModelsHash(window.location.hash) : null;
+const view = ref<'console' | 'models'>(initialHashTab ? 'models' : 'console');
+const modelTab = ref<ModelWorkspaceTab>(initialHashTab ?? 'switch');
 const activity = computed(() => systemActivity(status.value, ready.value));
 const modeValue = computed<OutputMode | ''>(() => {
   if (!ready.value || !status.value) return '';
@@ -82,7 +87,9 @@ const systemBlocked = computed(() => !ready.value || !!unknowns.value.system.len
 const joinErrors = (keys: readonly (keyof typeof errors.value)[]) => keys.map(key => errors.value[key]).filter(Boolean).join('\n');
 const filesError = computed(() => joinErrors(ERROR_GROUPS.files));
 const devicesError = computed(() => joinErrors(ERROR_GROUPS.devices));
-const voiceError = computed(() => joinErrors(ERROR_GROUPS.voice));
+const voiceSwitchError = computed(() => joinErrors(ERROR_GROUPS.voiceSwitch));
+const voiceImportError = computed(() => joinErrors(ERROR_GROUPS.voiceImport));
+const activeCardError = computed(() => joinErrors(ERROR_GROUPS.activeCard));
 const subtitleProblem = computed(() => [subtitleError.value, subtitleStorageError.value].filter(Boolean).join('；'));
 // 与默认预设的差异同时看服务端标记和当前生效参数，页面外的改动也能及时反映。
 const presetDirty = computed(() => !!preset.value && presetFresh.value &&
@@ -102,7 +109,7 @@ const toasts = computed<ToastItem[]>(() => {
 
 const sectionAlerts = computed<Record<MobileSection, boolean>>(() => ({
   live: Boolean(errors.value.route || errors.value.translate || errors.value.speech || unknowns.value.speech.length || unknowns.value.system.length || (ready.value && status.value?.output_mode?.last_error)),
-  voice: Boolean(voiceError.value || errors.value.params || devicesError.value || unknowns.value.params.length || unknowns.value.devices.length),
+  voice: Boolean(voiceSwitchError.value || voiceImportError.value || errors.value.modelMeta || errors.value.preset || errors.value.params || devicesError.value || unknowns.value.params.length || unknowns.value.devices.length || unknowns.value.modelOps.length || unknowns.value.modelImport.length),
   files: Boolean(filesError.value || unknowns.value.files.length),
   system: Boolean(errors.value.system || (ready.value && status.value?.degraded.length)),
 }));
@@ -115,6 +122,49 @@ function dismissToast(id: string) {
 }
 function dismissErrorGroup(group: keyof typeof ERROR_GROUPS) {
   for (const key of ERROR_GROUPS[group]) ui.dismissError(key);
+}
+
+function skipToContent(event: MouseEvent) {
+  event.preventDefault();
+  const main = document.getElementById('content');
+  main?.focus();
+  main?.scrollIntoView?.({ block: 'start' });
+}
+
+function openModels(tab: ModelWorkspaceTab) {
+  modelTab.value = tab;
+  view.value = 'models';
+  const targetHash = modelsHashFor(tab);
+  if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
+    window.history.pushState(null, '', targetHash);
+  }
+}
+
+function setModelTab(tab: ModelWorkspaceTab) {
+  modelTab.value = tab;
+  const targetHash = modelsHashFor(tab);
+  if (typeof window !== 'undefined' && view.value === 'models' && window.location.hash !== targetHash) {
+    window.history.replaceState(null, '', targetHash);
+  }
+}
+
+function closeModels() {
+  view.value = 'console';
+  if (typeof window !== 'undefined' && parseModelsHash(window.location.hash) !== null) {
+    window.history.pushState(null, '', `${window.location.pathname}${window.location.search}`);
+  }
+}
+
+function syncFromHash() {
+  if (typeof window === 'undefined') return;
+  if (window.location.hash === '#content') return;
+  const tab = parseModelsHash(window.location.hash);
+  if (tab) {
+    modelTab.value = tab;
+    view.value = 'models';
+  } else {
+    view.value = 'console';
+  }
 }
 
 function jumpSection(section: MobileSection) {
@@ -146,6 +196,28 @@ function toggleTheme() {
 }
 
 let sectionObserver: IntersectionObserver | undefined;
+function connectSectionObserver() {
+  sectionObserver?.disconnect();
+  sectionObserver = undefined;
+  if (view.value !== 'console' || typeof IntersectionObserver === 'undefined') return;
+  const visibleSections = new Set<MobileSection>();
+  sectionObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const id = entry.target.id.slice('sec-'.length) as MobileSection;
+      if (entry.isIntersecting) visibleSections.add(id);
+      else visibleSections.delete(id);
+    }
+    const next = MOBILE_SECTIONS.find(id => visibleSections.has(id));
+    if (next) activeSection.value = next;
+  }, { rootMargin: '-12% 0px -65% 0px', threshold: 0 });
+  for (const id of MOBILE_SECTIONS) {
+    const el = document.getElementById(`sec-${id}`);
+    if (el) sectionObserver.observe(el);
+  }
+}
+watch(view, () => {
+  connectSectionObserver();
+}, { flush: 'post' });
 onMounted(() => {
   try {
     const saved = localStorage.getItem('mozart-theme');
@@ -162,35 +234,35 @@ onMounted(() => {
     errors.value.theme = '浏览器拒绝读取主题设置。';
   }
   applyTheme();
-
-  if (typeof IntersectionObserver !== 'undefined') {
-    const visibleSections = new Set<MobileSection>();
-    sectionObserver = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        const id = entry.target.id.slice('sec-'.length) as MobileSection;
-        if (entry.isIntersecting) visibleSections.add(id);
-        else visibleSections.delete(id);
-      }
-      const next = MOBILE_SECTIONS.find(id => visibleSections.has(id));
-      if (next) activeSection.value = next;
-    }, { rootMargin: '-12% 0px -65% 0px', threshold: 0 });
-    for (const id of MOBILE_SECTIONS) {
-      const el = document.getElementById(`sec-${id}`);
-      if (el) sectionObserver.observe(el);
-    }
-  }
+  window.addEventListener('hashchange', syncFromHash);
+  window.addEventListener('popstate', syncFromHash);
+  connectSectionObserver();
 });
-onUnmounted(() => { sectionObserver?.disconnect(); });
+onUnmounted(() => {
+  window.removeEventListener('hashchange', syncFromHash);
+  window.removeEventListener('popstate', syncFromHash);
+  sectionObserver?.disconnect();
+});
 </script>
 
 <template>
-  <a href="#content" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 skip-link focus:px-4 focus:py-2 focus:z-50 rounded-sm text-xs font-mono shadow-md">跳到控制台</a>
+  <a href="#content" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 skip-link focus:px-4 focus:py-2 focus:z-50 rounded-sm text-xs font-mono shadow-md" @click="skipToContent">跳到控制台</a>
 
   <div class="app-frame md:flex-1 md:min-h-0">
   <!-- 顶部状态导航条：移动端 3 行清晰分组，桌面端单行居中。 -->
   <header class="app-header grid grid-cols-[1fr_auto_auto] md:flex md:flex-nowrap items-center md:justify-center gap-x-2 gap-y-3.5 md:gap-3 px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-3.5 md:px-8 md:py-3.5 bg-app shrink-0">
     <div class="flex items-center gap-2.5 md:gap-2 min-w-0 pl-2.5 md:pl-0 md:order-1">
-      <h1 class="text-2xl md:text-lg font-extrabold tracking-tight text-ink shrink-0" translate="no">MOZART</h1>
+      <h1 class="text-2xl md:text-lg font-extrabold tracking-tight text-ink shrink-0" translate="no">
+        <button
+          v-if="view === 'models'"
+          type="button"
+          class="bg-transparent border-0 p-0 text-inherit font-inherit tracking-inherit cursor-pointer rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color:var(--ink)] focus-visible:outline-offset-2"
+          aria-label="MOZART，返回控制台"
+          title="返回控制台"
+          @click="closeModels"
+        >MOZART</button>
+        <template v-else>MOZART</template>
+      </h1>
       <div class="flex items-center gap-1.5 min-w-0" :title="activity.stateText" :aria-label="activity.stateText" role="img">
         <span class="relative inline-flex items-center justify-center shrink-0">
           <svg v-if="activity.running || activity.starting" :class="['system-state-icon', activity.stateTone, { 'state-pulse': activity.starting }]" aria-hidden="true" fill="currentColor" viewBox="0 0 48 48"><path d="M24 2a22 22 0 1 0 0 44 22 22 0 0 0 0-44Z"/><path fill="#fff" d="m20 15 14 9-14 9V15Z"/></svg>
@@ -201,11 +273,11 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
     </div>
 
     <div class="col-span-3 md:col-span-1 md:order-2 transport-control transport-control-2 transport-compact shrink-0" role="group" aria-label="系统运行控制">
-      <button type="button" data-state="running" class="transport-button" aria-label="启动系统" title="启动业务服务组" :aria-pressed="activity.running" :class="{ 'is-active': activity.running }" :disabled="busy.lifecycle || !!unknowns.system.length" @click="ui.perform('lifecycle', client.up)">
+      <button type="button" data-state="running" class="transport-button" aria-label="启动系统" title="启动业务服务组" :aria-pressed="activity.running" :class="{ 'is-active': activity.running }" :disabled="busy.lifecycle || !!unknowns.system.length || modelImportActive" @click="ui.perform('lifecycle', client.up)">
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7L8 5Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">启动系统</span>
       </button>
-      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" title="停止业务服务组；daemon 与页面保持在线" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status" @click="ui.perform('lifecycle', client.down)">
+      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" title="停止业务服务组；daemon 与页面保持在线" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status || modelImportActive" @click="ui.perform('lifecycle', client.down)">
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M6 6h12v12H6V6Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">停止系统</span>
       </button>
@@ -223,13 +295,79 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
     </button>
   </header>
 
-  <!-- 主布局：移动端按实时操作优先级单列排布；桌面端左会话文件 / 右控制设备 -->
-  <main id="content" class="flex-1 min-h-0 flex flex-col gap-5 px-4 pt-1.5 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-0 md:gap-0 md:grid md:grid-cols-[1fr_340px] bg-app overflow-visible md:overflow-hidden">
+  <!-- 独立模型整页视图：保留顶栏，隐藏主页字幕/文件/右侧栏与底部导航 -->
+  <main v-if="view === 'models'" id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col px-4 pt-1.5 pb-6 md:px-5 md:py-4 bg-app overflow-visible md:overflow-y-auto outline-none">
+    <ModelsWorkspace
+      :active-tab="modelTab"
+      :models="models"
+      :active-model-id="activeModelId"
+      :model-import="modelImport"
+      :model-import-active="modelImportActive"
+      :ready="ready"
+      :models-fresh="modelsFresh"
+      :system-blocked="systemBlocked"
+      :busy-switch="busy.model"
+      :busy-meta="busy.modelMeta"
+      :busy-import="busy.modelImport"
+      :busy-manage="busy.modelManage"
+      :switch-error="voiceSwitchError"
+      :meta-error="errors.modelMeta"
+      :import-error="voiceImportError"
+      :manage-error="errors.modelManage"
+      :unknowns="unknowns.modelOps"
+      :ack-ready="ui.canAcknowledge('modelOps')"
+      :import-unknowns="unknowns.modelImport"
+      :ack-import-ready="ui.canAcknowledge('modelImport')"
+      :system-unknowns="unknowns.system"
+      :ack-system-ready="ui.canAcknowledge('system')"
+      :busy-system="busy.system || busy.model || busy.lifecycle"
+      @update:active-tab="setModelTab"
+      @back="closeModels"
+      @use-model="id => ui.perform('model', () => client.useModel(id), { context: '切换模型' })"
+      @save-meta="(id, patch, done) => void ui.saveModelMeta(id, patch).then(done)"
+      @upload-avatar="(id, file, done) => void ui.uploadModelAvatar(id, file).then(done)"
+      @clear-avatar="(id, done) => void ui.clearModelAvatar(id).then(done)"
+      @submit-import="(payload, done) => void ui.submitModelImport(payload).then(done)"
+      @cancel-import="jobId => void ui.cancelModelImport(jobId)"
+      @remove-model="(id, done) => void ui.removeModel(id).then(done)"
+      @reload-models="() => void ui.reloadModels()"
+      @acknowledge="ui.acknowledge('modelOps')"
+      @acknowledge-import="ui.acknowledge('modelImport')"
+      @acknowledge-system="ui.acknowledge('system')"
+      @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
+      @dismiss-meta-error="ui.dismissError('modelMeta')"
+      @dismiss-import-error="dismissErrorGroup('voiceImport')"
+      @dismiss-manage-error="ui.dismissError('modelManage')"
+    />
+  </main>
+
+  <!-- 主页控制台：移动端按实时操作优先级单列排布；桌面端左会话文件 / 右控制设备 -->
+  <main v-else id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col gap-5 px-4 pt-1.5 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-0 md:gap-0 md:grid md:grid-cols-[1fr_340px] bg-app overflow-visible md:overflow-hidden outline-none">
 
     <div class="workspace contents md:flex md:flex-col md:flex-1 md:min-h-0 md:gap-3 md:px-5 md:py-4 md:w-full md:overflow-y-auto md:h-full">
+      <ActiveModelCard
+        class="order-3 md:order-none"
+        :models="models"
+        :active-model-id="activeModelId"
+        :model-import="modelImport"
+        :model-import-active="modelImportActive"
+        :ready="ready"
+        :models-fresh="modelsFresh"
+        :error="activeCardError"
+        :unknowns="unknowns.modelOps"
+        :ack-ready="ui.canAcknowledge('modelOps')"
+        :busy-ops="busy.modelMeta || busy.modelManage"
+        :import-unknowns="unknowns.modelImport"
+        :ack-import-ready="ui.canAcknowledge('modelImport')"
+        :busy-import="busy.modelImport"
+        @open-models="openModels"
+        @acknowledge="ui.acknowledge('modelOps')"
+        @acknowledge-import="ui.acknowledge('modelImport')"
+        @dismiss-error="dismissErrorGroup('activeCard')"
+      />
       <SubtitlesPanel class="order-2 md:order-none" :records="records" :state="subtitleState" />
       <div id="sec-files" class="order-5 md:order-none scroll-mt-4">
-        <FilesPanel :key="uploadGeneration" :jobs="jobs" :paused="paused" :ready="ready && filesFresh" :busy="busy.files" :reloading="reloading" :refresh-blocked="writing"
+        <FilesPanel :key="uploadGeneration" :jobs="jobs" :paused="paused" :ready="ready && filesFresh && !modelImportActive" :busy="busy.files" :reloading="reloading" :refresh-blocked="writing"
           :ack-ready="ui.canAcknowledge('files')" :download-supported="downloadSupported" :error="filesError" :unknowns="unknowns.files" @acknowledge="ui.acknowledge('files')"
           @submit="ui.submit" @cancel="jobId => ui.perform('files', () => client.cancel(jobId))"
           @pause="value => ui.perform('files', () => client.pause(value))" @refresh="ui.reload()" @download="ui.download"
@@ -251,7 +389,7 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
           <AlertBanner :message="errors.translate" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('translate')" />
           <AlertBanner v-if="ready && status?.output_mode?.last_error" :message="status.output_mode.last_error" tone="warn" class="mb-3 md:mb-2.5" />
           <label for="system-route" class="sr-only">路由</label>
-          <select id="system-route" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="modeValue" :disabled="busy.route || systemBlocked || !status" @change="selectMode">
+          <select id="system-route" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="modeValue" :disabled="busy.route || systemBlocked || !status || modelImportActive" @change="selectMode">
             <option value="" disabled>未知</option><option value="direct">直出</option><option value="rvc">变声</option><option value="broadcast">翻译播报</option>
           </select>
           <button
@@ -286,32 +424,26 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
 
       <div class="order-4 md:order-none space-y-3">
         <PendingResult :messages="unknowns.devices" :enabled="ui.canAcknowledge('devices')" :busy="busy.devices" @acknowledge="ui.acknowledge('devices')" />
-        <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length"
+        <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length || modelImportActive"
           :error="devicesError"
-          :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length"
+          :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length || modelImportActive"
           @set="(key, value) => ui.setConfig(key, value, 'devices')"
           @mixer="ui.setMicMixer"
           @mute="value => ui.perform('mute', () => client.mute(value))"
           @dismiss-error="dismissErrorGroup('devices')" />
       </div>
 
-      <!-- 变声音色：模型、default 预设与参数在同一卡片 -->
-      <section id="sec-voice" class="card p-5 md:p-3 order-3 md:order-none scroll-mt-4" aria-label="变声音色">
-        <div class="flex items-center gap-2 mb-3 md:mb-2 min-w-0">
-          <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声音色</h2>
-          <span class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[55%] truncate ml-auto shrink-0" translate="no">{{ ready ? (status?.rvc?.model_id ?? '未加载') : '未知' }}</span>
+      <!-- 变声参数：当前角色展示名 + default 预设与手动参数 -->
+      <section class="card p-5 md:p-3 order-3 md:order-none" aria-label="变声参数">
+        <div class="flex items-center gap-2 min-w-0">
+          <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声参数</h2>
+          <span class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[55%] truncate ml-auto shrink-0" :title="activeModelBadge">{{ activeModelBadge }}</span>
         </div>
-        <AlertBanner :message="voiceError" dismissible class="mb-3 md:mb-2.5" @dismiss="dismissErrorGroup('voice')" />
-        <label for="model-select" class="sr-only">切换模型</label>
-        <select id="model-select" v-model="selectedModel" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" autocomplete="off" :disabled="busy.model || systemBlocked || !modelsFresh">
-          <option value="">选择模型</option>
-          <option v-for="item in models" :key="item.id" :value="item.id" :disabled="!item.exists">{{ item.id }}{{ item.loaded ? '（当前）' : '' }}{{ item.exists ? '' : '（缺失）' }}</option>
-        </select>
-        <button class="btn btn-accent btn-sm w-full mt-3 md:mt-2.5 min-h-[46px] md:min-h-0 text-sm md:text-[11px]" :disabled="busy.model || systemBlocked || !selectedModel || !modelsFresh || !models.some(item => item.id === selectedModel && item.exists)" @click="ui.perform('model', () => client.useModel(selectedModel), { context: '切换模型' })">使用模型</button>
+        <AlertBanner :message="errors.preset" dismissible class="mt-3 md:mt-2.5" @dismiss="ui.dismissError('preset')" />
         <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :enabled="ui.canAcknowledge('params')" :busy="busy.params" @acknowledge="ui.acknowledge('params')" />
-        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length" :error="errors.params"
+        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive" :error="errors.params"
           :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
-          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || !!unknowns.system.length || !!unknowns.params.length"
+          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || !!unknowns.system.length || !!unknowns.params.length"
           @toggle-manual="ui.setManualParams"
           @set="ui.setParam"
           @save="ui.perform('model', client.savePreset, { context: '保存预设' })"
@@ -319,12 +451,12 @@ onUnmounted(() => { sectionObserver?.disconnect(); });
           @dismiss-error="ui.dismissError('params')" />
       </section>
 
-      <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length" :error="errors.system"
+      <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length || modelImportActive" :error="errors.system"
         @restart="ui.restart" @dismiss-error="ui.dismissError('system')" />
     </aside>
   </main>
 
   <ToastStack :items="toasts" @dismiss="dismissToast" />
-  <MobileNav :active="activeSection" :alerts="sectionAlerts" :has-subtitles="records.length > 0 && subtitleState === 'online'" @select="jumpSection" />
+  <MobileNav v-if="view === 'console'" :active="activeSection" :alerts="sectionAlerts" :has-subtitles="records.length > 0 && subtitleState === 'online'" @select="jumpSection" />
   </div>
 </template>
