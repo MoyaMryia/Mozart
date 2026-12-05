@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { requestCheckbox } from '../inputs';
 import type { DeviceEntry, Status } from '../contracts';
 import { buildDenoiseOptions, isEnhanceIpcStage } from '../denoise';
@@ -43,6 +43,34 @@ const aecDetail = computed(() => {
 
 const micMixer = computed(() => props.status?.pre?.mic_mixer ?? null);
 const captureClips = computed(() => props.status?.pre?.aec?.capture_clips ?? 0);
+// 后端 capture_clips 为进程期累计值；前端按近期增量提醒，10 秒无新削波自动收起，支持手动关闭。
+const CLIP_DECAY_MS = 10000;
+const ackedClips = ref(0);
+const recentClips = computed(() => Math.max(0, captureClips.value - ackedClips.value));
+let clipTimer: ReturnType<typeof setTimeout> | undefined;
+function clearClipTimer() {
+  if (clipTimer !== undefined) {
+    clearTimeout(clipTimer);
+    clipTimer = undefined;
+  }
+}
+function dismissClipWarning() {
+  clearClipTimer();
+  ackedClips.value = captureClips.value;
+}
+watch(captureClips, next => {
+  clearClipTimer();
+  if (next < ackedClips.value) {
+    ackedClips.value = 0;
+  }
+  if (next > ackedClips.value) {
+    clipTimer = setTimeout(() => {
+      clipTimer = undefined;
+      ackedClips.value = captureClips.value;
+    }, CLIP_DECAY_MS);
+  }
+}, { immediate: true });
+onUnmounted(clearClipTimer);
 const dsp = computed(() => props.status?.pre?.dsp ?? null);
 const enhancement = computed(() => props.status?.pre?.enhancement ?? null);
 const denoiseOptions = computed(() =>
@@ -236,11 +264,11 @@ function nudgeSwGain(delta: number) {
       <summary class="mic-tuning-summary flex items-center gap-2 cursor-pointer select-none text-xs font-bold text-ink-2">
         <svg class="console-chevron w-3.5 h-3.5 shrink-0 text-ink-3" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
         <span class="shrink-0">麦克风调校</span>
-        <span v-if="captureClips > 0" class="chip chip-warn shrink-0">削波 {{ captureClips }}</span>
+        <span v-if="recentClips > 0" class="chip chip-warn shrink-0">削波 {{ recentClips }}</span>
         <span class="ml-auto text-micro font-mono font-normal text-ink-3 truncate">{{ micSummary }}</span>
       </summary>
       <div class="pt-3 md:pt-2.5 space-y-3.5 md:space-y-3">
-        <AlertBanner v-if="captureClips > 0" :message="`检测到 ${captureClips} 帧采集削波，建议调低硬件增益。`" tone="warn" />
+        <AlertBanner v-if="recentClips > 0" :message="`近期检测到 ${recentClips} 帧采集削波，建议调低增益。`" tone="warn" dismissible @dismiss="dismissClipWarning" />
         <div>
           <div class="flex items-center justify-between gap-2 mb-1.5">
             <label for="mic-hw-gain" class="text-xs md:text-micro font-bold text-ink-2 truncate">

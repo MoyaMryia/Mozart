@@ -87,6 +87,10 @@ pub(crate) const SERVICES_STOP_TIMEOUT_REASON: &str = "timed out waiting for bus
 pub(crate) const SERVICES_STOPPED_REASON: &str = "business services are stopped";
 /// RVC 会话参数编排的持久降级前缀。
 pub(crate) const RVC_SESSION_REASON: &str = "rvc session params";
+/// RVC 校准静音恢复失败的持久降级前缀。
+pub(crate) const RVC_CALIBRATE_MUTE_RESTORE_REASON: &str = "rvc calibrate mute restore:";
+/// RVC 校准实时流恢复失败的持久降级前缀。
+pub(crate) const RVC_CALIBRATE_STREAM_RESTORE_REASON: &str = "rvc calibrate stream restore:";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RvcParamsUnconfirmed {
     Hot,
@@ -104,12 +108,14 @@ impl RvcParamsUnconfirmed {
 
 /// 停服收尾要清的持久降级前缀：都属已停的业务生命周期。租约与播报屏障复位后
 /// 不再有事件来清它们，留着会让 status 长期挂着已不存在的失败。
-const BUSINESS_LIFECYCLE_REASONS: [&str; 8] = [
+const BUSINESS_LIFECYCLE_REASONS: [&str; 10] = [
     SERVICES_STOP_TIMEOUT_REASON,
     REALTIME_RETURN_REASON,
     FILE_RETURN_REASON,
     crate::services::SPEECH_STOP_REASON,
     RVC_SESSION_REASON,
+    RVC_CALIBRATE_MUTE_RESTORE_REASON,
+    RVC_CALIBRATE_STREAM_RESTORE_REASON,
     RvcParamsUnconfirmed::Hot.prefix(),
     RvcParamsUnconfirmed::Restart.prefix(),
     crate::model_import::RESTORE_DEGRADED_PREFIX,
@@ -284,6 +290,15 @@ impl State {
                 RvcLease::ReturningRealtime
             }
         };
+    }
+
+    /// Confirms the realtime RVC lease once `Route::Rvc` streaming is verified,
+    /// without altering `route_desired` or `route_since_unix_ms`.
+    pub fn confirm_realtime_lease(&mut self) {
+        self.clear_degraded_prefix(REALTIME_RETURN_REASON);
+        if self.route_active == Route::Rvc && self.gpu_owner() != Some(Activity::File) {
+            self.rvc_lease = RvcLease::Realtime;
+        }
     }
 
     /// 最近一次轮询是否拿到 rvc 状态（可接受 LoadModel/StartStream）。
@@ -674,6 +689,12 @@ mod tests {
             "{} timed out waiting for business services to recover",
             crate::model_import::RESTORE_DEGRADED_PREFIX
         ));
+        state.push_degraded(format!(
+            "{RVC_CALIBRATE_MUTE_RESTORE_REASON} NotReady: timed out"
+        ));
+        state.push_degraded(format!(
+            "{RVC_CALIBRATE_STREAM_RESTORE_REASON} NotReady: timed out"
+        ));
         state.push_degraded("file stop stream: Busy".to_string());
         state.set_pre_status(Some(pre_status(false)));
         state.set_route_desired(Route::Rvc);
@@ -697,6 +718,8 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("rvc realtime return")
                     || reason.contains("speech stop fence")
+                    || reason.contains(RVC_CALIBRATE_MUTE_RESTORE_REASON)
+                    || reason.contains(RVC_CALIBRATE_STREAM_RESTORE_REASON)
                     || reason.contains(crate::model_import::RESTORE_DEGRADED_PREFIX)),
             "{:?}",
             status.degraded
@@ -816,5 +839,29 @@ mod tests {
         assert_eq!(state.pre_file_mode(), Some(false));
         state.set_pre_status(None);
         assert_eq!(state.pre_file_mode(), None);
+    }
+
+    #[test]
+    fn confirm_realtime_lease_preserves_route_since_and_desired() {
+        let mut state = State::new();
+        state.commit_route(Route::Rvc);
+        state.route_since_unix_ms = 123_456;
+        state.set_route_desired(Route::Direct);
+        let desired_since = state.status().route.since_unix_ms;
+        state.record_realtime_return(Some("timeout".into()));
+        assert!(state.realtime_return_pending());
+        assert_eq!(state.gpu_owner(), Some(Activity::Realtime));
+
+        state.confirm_realtime_lease();
+        assert!(!state.realtime_return_pending());
+        assert_eq!(state.gpu_owner(), Some(Activity::Realtime));
+        assert_eq!(state.route_desired(), Route::Direct);
+        assert_eq!(state.route_active(), Route::Rvc);
+        assert_eq!(state.status().route.since_unix_ms, desired_since);
+        assert!(!state
+            .status()
+            .degraded
+            .iter()
+            .any(|d| d.starts_with(REALTIME_RETURN_REASON)));
     }
 }

@@ -1,13 +1,34 @@
 <script setup lang="ts">
-withDefaults(defineProps<{
+import { onUnmounted, watch } from 'vue';
+
+const props = withDefaults(defineProps<{
   message?: string;
   tone?: 'error' | 'warn';
   dismissible?: boolean;
+  autoDismissMs?: number;
 }>(), {
   tone: 'error',
   dismissible: false,
+  autoDismissMs: 0,
 });
 const emit = defineEmits<{ dismiss: [] }>();
+let timer: ReturnType<typeof setTimeout> | undefined;
+function clearTimer() {
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+}
+watch(() => [props.message, props.dismissible, props.autoDismissMs] as const, ([message, dismissible, ms]) => {
+  clearTimer();
+  if (message && dismissible && ms > 0) {
+    timer = setTimeout(() => {
+      timer = undefined;
+      emit('dismiss');
+    }, ms);
+  }
+}, { immediate: true });
+onUnmounted(clearTimer);
 </script>
 
 <template>

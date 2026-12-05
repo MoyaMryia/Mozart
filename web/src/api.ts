@@ -3,7 +3,7 @@ import {
   configEffectSchema, configSchema, deviceListSchema, envelopeSchema, fileListSchema,
   healthSchema, lifecycleSchema, modelImportCancelDataSchema, modelImportStatusSchema,
   modelImportSubmitDataSchema, modelListSchema, modelMetaDataSchema, modelReloadDataSchema,
-  modelRemoveDataSchema, outputModeStatusSchema, statusSchema, submitSchema, paramsSchema,
+  modelRemoveDataSchema, outputModeStatusSchema, rvcCalibrateDataSchema, statusSchema, submitSchema, paramsSchema,
   type OutputMode, type Route, type Service, type VoiceHint,
 } from './contracts';
 
@@ -145,6 +145,7 @@ export const client = {
   useModel: (model_id: string) => request('/model', z.object({ model_id: z.string(), previous_model_id: z.string().nullable() }), json('PUT', { model_id })),
   savePreset: () => request('/preset/save', z.object({ model_id: z.string(), preset: z.literal('default'), values: paramsSchema }), json('POST', {})),
   usePreset: () => request('/preset/use', z.object({ model_id: z.string(), preset: z.literal('default'), values: paramsSchema }), json('POST', {})),
+  rvcCalibrate: () => request('/rvc/calibrate', rvcCalibrateDataSchema, json('POST', {})),
   devices: (signal?: AbortSignal) => request('/devices', deviceListSchema, { signal }),
   files: (signal?: AbortSignal) => request('/files', fileListSchema, { signal }),
   config: (key?: string) => request(`/config${key ? `?key=${encodeURIComponent(key)}` : ''}`, configSchema),

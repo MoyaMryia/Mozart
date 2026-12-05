@@ -88,7 +88,8 @@ RealRVCPipeline::RealRVCPipeline(
     RvcMockConfig mock,
     RvcParameters parameters,
     const std::optional<std::filesystem::path>& realtime_hubert_path,
-    const std::optional<std::filesystem::path>& realtime_rmvpe_path
+    const std::optional<std::filesystem::path>& realtime_rmvpe_path,
+    std::shared_ptr<FeatureExtractor> feature_extractor
 )
     : model_manager_(model_manager)
     , input_sample_rate_(input_sample_rate)
@@ -98,11 +99,13 @@ RealRVCPipeline::RealRVCPipeline(
     , mock_(mock)
     , parameters_(std::move(parameters))
 {
-    feature_extractor_ = std::make_shared<FeatureExtractor>(
-        hubert_path, rmvpe_path, device, half, mock_.hubert, mock_.rmvpe,
-        realtime_hubert_path, realtime_rmvpe_path,
-        realtime_hubert_path.has_value() && realtime_rmvpe_path.has_value()
-    );
+    feature_extractor_ = feature_extractor
+        ? std::move(feature_extractor)
+        : std::make_shared<FeatureExtractor>(
+            hubert_path, rmvpe_path, device, half, mock_.hubert, mock_.rmvpe,
+            realtime_hubert_path, realtime_rmvpe_path,
+            realtime_hubert_path.has_value() && realtime_rmvpe_path.has_value()
+        );
     rebuild_inferencer_locked();
 }
 

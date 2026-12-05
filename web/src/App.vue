@@ -47,6 +47,7 @@ const ui = useConsole();
 const { status, health, ready, adapterOnline, busy, writing, reloading, notice, errors, models, preset, devices, jobs, paused,
   records, subtitleState, subtitleError, subtitleStorageError, statusStreamState, statusStreamError, downloadSupported,
   uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
+  calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
   modelImport, modelImportActive } = ui;
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
 const activeModelBadge = computed(() => {
@@ -191,7 +192,7 @@ function toggleTheme() {
   try { localStorage.setItem('mozart-theme', theme.value); ui.dismissError('theme'); }
   catch (error) {
     if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
-    errors.value.theme = '浏览器拒绝保存主题；本次选择仅在当前页面有效。';
+    ui.setError('theme', '浏览器拒绝保存主题；本次选择仅在当前页面有效。');
   }
 }
 
@@ -224,14 +225,14 @@ onMounted(() => {
     if (saved === 'dark' || saved === 'light') theme.value = saved;
     else if (saved !== null) {
       theme.value = resolveInitialTheme();
-      errors.value.theme = '已保存的主题值无效，已回退为默认主题。';
+      ui.setError('theme', '已保存的主题值无效，已回退为默认主题。');
     } else {
       theme.value = resolveInitialTheme();
     }
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
     theme.value = resolveInitialTheme();
-    errors.value.theme = '浏览器拒绝读取主题设置。';
+    ui.setError('theme', '浏览器拒绝读取主题设置。');
   }
   applyTheme();
   window.addEventListener('hashchange', syncFromHash);
@@ -306,7 +307,7 @@ onUnmounted(() => {
       :ready="ready"
       :models-fresh="modelsFresh"
       :system-blocked="systemBlocked"
-      :busy-switch="busy.model"
+      :busy-switch="busy.model || calibrationBusy"
       :busy-meta="busy.modelMeta"
       :busy-import="busy.modelImport"
       :busy-manage="busy.modelManage"
@@ -389,7 +390,7 @@ onUnmounted(() => {
           <AlertBanner :message="errors.translate" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('translate')" />
           <AlertBanner v-if="ready && status?.output_mode?.last_error" :message="status.output_mode.last_error" tone="warn" class="mb-3 md:mb-2.5" />
           <label for="system-route" class="sr-only">路由</label>
-          <select id="system-route" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="modeValue" :disabled="busy.route || systemBlocked || !status || modelImportActive" @change="selectMode">
+          <select id="system-route" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="modeValue" :disabled="busy.route || systemBlocked || !status || modelImportActive || calibrationBusy" @change="selectMode">
             <option value="" disabled>未知</option><option value="direct">直出</option><option value="rvc">变声</option><option value="broadcast">翻译播报</option>
           </select>
           <button
@@ -441,11 +442,15 @@ onUnmounted(() => {
         </div>
         <AlertBanner :message="errors.preset" dismissible class="mt-3 md:mt-2.5" @dismiss="ui.dismissError('preset')" />
         <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :enabled="ui.canAcknowledge('params')" :busy="busy.params" @acknowledge="ui.acknowledge('params')" />
-        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive" :error="errors.params"
+        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy" :error="errors.params"
           :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
-          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || !!unknowns.system.length || !!unknowns.params.length"
+          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || calibrationBusy || !!unknowns.system.length || !!unknowns.params.length"
+          :calibration-phase="calibrationPhase" :calibration-countdown="calibrationCountdown" :calibration-result="calibrationResult"
           @toggle-manual="ui.setManualParams"
           @set="ui.setParam"
+          @calibrate="ui.calibrate"
+          @apply-calibration="ui.applyCalibration"
+          @dismiss-calibration="ui.dismissCalibration"
           @save="ui.perform('model', client.savePreset, { context: '保存预设' })"
           @restore="ui.perform('model', client.usePreset, { context: '使用预设' })"
           @dismiss-error="ui.dismissError('params')" />

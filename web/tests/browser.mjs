@@ -46,6 +46,7 @@ let jobs = [];
 let queuePaused = false;
 let baselineCapture = 'mic-a';
 let subtitleReconnectGate;
+let calibrateGate;
 const statusStreams = new Set();
 const subtitleStreams = new Set();
 const events = new EventEmitter();
@@ -179,6 +180,25 @@ async function handleApi(req, res) {
   }
   if (path === '/preset/save') { Object.assign(presetValues, snapshot.rvc_params); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
   if (path === '/preset/use') { Object.assign(snapshot.rvc_params, presetValues); broadcastStatus(); return response(res, { model_id: 'model-a', preset: 'default', values: presetValues }); }
+  if (path === '/rvc/calibrate') {
+    if (calibrateGate) await calibrateGate;
+    return response(res, {
+      pitch_shift: 4,
+      index_rate: 0.0,
+      protect: 0.33,
+      rms_mix_rate: 0.25,
+      diagnostics: {
+        user_median_f0_hz: 185.07,
+        target_f0_hz: 228.0,
+        voiced_frames: 158,
+        voiced_duration_s: 1.58,
+        input_peak_dbfs: -2.39,
+        noise_floor_dbfs: -49.59,
+        snr_db: 26.33,
+        has_index: false,
+      },
+    });
+  }
   if (path === '/translate') { snapshot.bridge.translate_enabled = body.enabled; broadcastStatus(); return response(res, body); }
   if (path === '/speech') { snapshot.bridge.speech_enabled = body.enabled; broadcastStatus(); return response(res, body); }
   if (path === '/speech/stop') { snapshot.bridge.speech_enabled = false; broadcastStatus(); return response(res, {}); }
@@ -190,10 +210,10 @@ async function handleApi(req, res) {
     jobs = [jobFixture({ job_id: 'job-new' })]; return response(res, { job_id: 'job-new', state: 'queued', queue_position: 1 }, 202);
   }
   if (path === '/config') {
-    if (body.key === 'rvc.pitch_shift' && body.value === '13') return failure(res, 'InvalidArgument', '音高超出范围', 400);
+    if (body.key === 'rvc.pitch_shift' && body.value === '-12') return failure(res, 'InvalidArgument', '音高超出范围', 400);
     const restart = body.key.startsWith('pre.');
     if (body.key === 'pre.capture_device') { baselineCapture = body.value; snapshot.pending_restart = ['pre']; }
-    if (body.key === 'rvc.pitch_shift') snapshot.rvc_params.pitch_shift = Number(body.value);
+    if (body.key.startsWith('rvc.') && body.key !== 'rvc.manual_params') snapshot.rvc_params[body.key.slice(4)] = Number(body.value);
     if (body.key === 'rvc.manual_params') snapshot.rvc_manual_params = body.value === 'true';
     broadcastStatus(); return response(res, { ...body, restart_required: restart, affected: restart ? ['pre'] : [] });
   }
@@ -248,30 +268,81 @@ try {
   const manual = page.getByRole('switch', { name: '手动调参（备用）', exact: true });
   await page.getByText('自动塑形 · L2 已就绪', { exact: true }).waitFor();
   assert.equal(await manual.getAttribute('aria-checked'), 'false');
-  assert.equal(await page.getByLabel('音高增益', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('音高偏移', { exact: true }).count(), 0);
   assert.equal(await page.locator('.preset-actions').count(), 0);
   await manual.click();
   await page.getByText('手动调参已开启', { exact: true }).waitFor();
   assert.equal(snapshot.rvc_manual_params, true);
-  // 调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
-  await page.getByLabel('音高增益', { exact: true }).fill('13');
+  // 滑块与快捷按钮调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
+  await card('变声参数').getByRole('button', { name: '-12', exact: true }).click();
   await page.getByText('InvalidArgument：音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
-  assert.equal(await page.getByLabel('音高增益', { exact: true }).inputValue(), '0');
-  await page.getByLabel('音高增益', { exact: true }).fill('3');
+  assert.equal(await page.getByLabel('音高偏移', { exact: true }).inputValue(), '0');
+  await page.getByLabel('音高偏移', { exact: true }).fill('3');
   await page.locator('.preset-actions.is-visible').waitFor();
-  assert.equal(await page.getByLabel('音高增益', { exact: true }).inputValue(), '3');
+  assert.equal(await page.getByLabel('音高偏移', { exact: true }).inputValue(), '3');
+  assert.equal(await page.locator('[data-param-readout="pitch_shift"]').innerText(), '+3 半音');
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
+  const protectWrite = page.waitForResponse(res => res.url().endsWith('/api/v1/config') && res.request().method() === 'PUT');
+  await page.getByLabel('清辅音保护', { exact: true }).fill('99');
+  await page.waitForFunction(() => document.querySelector('[data-param-readout="protect"]')?.textContent?.trim() === '99%');
+  await protectWrite;
+  assert.equal(snapshot.rvc_params.protect, 0.005);
   await page.getByRole('button', { name: '保存为 default 预设', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.preset-actions.is-visible'));
-  await page.getByLabel('音高增益', { exact: true }).fill('4');
+  await page.getByLabel('音高偏移', { exact: true }).fill('4');
   await page.locator('.preset-actions.is-visible').waitFor();
   await page.getByRole('button', { name: '恢复 default 预设', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#param-pitch_shift')?.value === '3');
   await manual.click();
-  await page.getByLabel('音高增益', { exact: true }).waitFor({ state: 'detached' });
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(snapshot.rvc_manual_params, false);
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
   assert.equal(await page.locator('.preset-actions').count(), 0);
+
+  // 一键试音校准（manual_params=false 下可见）-> 采音倒计时 + 锁控件 -> 预览卡（含无 .index 提示与 8 项诊断）-> 应用推荐参数（5 步串行 PUT，不调 preset/save）。
+  const paramsCard = card('变声参数');
+  let releaseCalibrate;
+  calibrateGate = new Promise(resolve => { releaseCalibrate = resolve; });
+  const writesBeforeCalibrate = writes.length;
+  await paramsCard.getByRole('button', { name: '一键试音校准', exact: true }).click();
+  await paramsCard.getByText('采音倒计时 5 s', { exact: true }).waitFor();
+  await paramsCard.getByText('采音期间扬声器输出已临时静音', { exact: false }).waitFor();
+  assert.equal(await page.locator('#system-route').isDisabled(), true);
+  assert.equal(await manual.isDisabled(), true);
+  releaseCalibrate();
+  calibrateGate = undefined;
+
+  const previewCard = paramsCard.locator('[aria-label="试音校准推荐结果"]');
+  await previewCard.waitFor({ state: 'visible' });
+  await previewCard.getByText('+4 半音', { exact: true }).waitFor();
+  await previewCard.getByText('34%', { exact: true }).waitFor();
+  await previewCard.getByText('75%', { exact: true }).waitFor();
+  await previewCard.getByText('你的音高 185.1 Hz → 目标 228.0 Hz', { exact: false }).waitFor();
+  await previewCard.getByText('查看详细检测数据', { exact: true }).click();
+  await previewCard.getByText('185.1 Hz', { exact: true }).waitFor();
+  await previewCard.getByText('缺失', { exact: true }).waitFor();
+  await previewCard.getByText('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。', { exact: true }).waitFor();
+  assert.equal(snapshot.rvc_manual_params, false);
+  assert.equal(snapshot.rvc_params.pitch_shift, 3);
+
+  await previewCard.getByRole('button', { name: '应用推荐参数', exact: true }).click();
+  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  await page.locator('.preset-actions.is-visible').waitFor();
+  const calibrateApplyWrites = writes.slice(writesBeforeCalibrate);
+  assert.deepEqual(
+    calibrateApplyWrites.filter(item => item.path === '/config').map(item => item.body),
+    [
+      { key: 'rvc.pitch_shift', value: '4' },
+      { key: 'rvc.index_rate', value: '0' },
+      { key: 'rvc.protect', value: '0.33' },
+      { key: 'rvc.rms_mix_rate', value: '0.25' },
+      { key: 'rvc.manual_params', value: 'true' },
+    ],
+  );
+  assert.equal(calibrateApplyWrites.some(item => item.path === '/preset/save'), false);
+  assert.equal(snapshot.rvc_manual_params, true);
+  await manual.click();
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
   await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);

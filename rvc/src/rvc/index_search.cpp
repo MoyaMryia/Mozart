@@ -449,26 +449,32 @@ void IndexSearch::find_nearest_centroids(const float* vec, std::vector<uint32_t>
     for (const auto& e : best) ids.push_back(e.id);
 }
 
-std::vector<float> IndexSearch::search(
+std::vector<float> IndexSearch::search_impl(
     const std::vector<float>& features,
-    uint32_t feat_dim, float index_rate
-) {
-    if (!loaded() || index_rate <= 0.0f) {
+    uint32_t feat_dim,
+    float index_rate,
+    uint32_t nprobe_override,
+    std::vector<float>* nearest_centroids_out,
+    size_t* matched_frames_out,
+    size_t* skipped_frames_out
+) const {
+    const size_t n_frames = feat_dim > 0 ? features.size() / feat_dim : 0;
+    if (!loaded() || index_rate <= 0.0f || feat_dim != feature_dim_ || n_frames == 0) {
+        if (!loaded() || feat_dim != feature_dim_) {
+            if (feat_dim != feature_dim_ && loaded()) {
+                spdlog::warn("Feature dim {} != index dim {}, skip index", feat_dim, feature_dim_);
+            }
+        }
+        if (nearest_centroids_out) *nearest_centroids_out = features;
+        if (matched_frames_out) *matched_frames_out = 0;
+        if (skipped_frames_out) *skipped_frames_out = n_frames;
         return features;
     }
 
-    if (feat_dim != feature_dim_) {
-        spdlog::warn("Feature dim {} != index dim {}, skip index", feat_dim, feature_dim_);
-        return features;
-    }
-
-    const size_t n_frames = features.size() / feat_dim;
-    if (n_frames == 0) {
-        return features;
-    }
     std::vector<float> result = features;
     const size_t dim = feature_dim_;
-    const uint32_t nprobe = std::min(nprobe_, nlist_);
+    const uint32_t effective_nprobe = nprobe_override == 0 ? 1 : nprobe_override;
+    const uint32_t nprobe = std::min(effective_nprobe, nlist_);
 
     const unsigned hw = std::thread::hardware_concurrency();
     const size_t max_workers = hw > 0 ? std::min<size_t>(4, hw) : 1;
@@ -549,6 +555,15 @@ std::vector<float> IndexSearch::search(
         }
     }
 
+    if (nearest_centroids_out) {
+        nearest_centroids_out->resize(n_frames * dim);
+        for (size_t t = 0; t < n_frames; ++t) {
+            const uint32_t cid = frame_centroids[t * nprobe];
+            std::copy_n(centroids_.data() + static_cast<size_t>(cid) * dim,
+                        dim, nearest_centroids_out->data() + t * dim);
+        }
+    }
+
     // 2. 倒排表精确 k=8 检索与加权混合：帧间完全独立，按帧切片并行。
     struct Candidate { float dist; const float* vec; };
     const size_t blend_workers = std::min(workers, n_frames);
@@ -608,9 +623,37 @@ std::vector<float> IndexSearch::search(
         local_skipped[w] = skipped;
     };
     run_parallel(blend_workers, search_frames);
-    for (uint64_t s : local_skipped) skipped_frames_ += s;
+    size_t total_skipped = 0;
+    for (uint64_t s : local_skipped) total_skipped += static_cast<size_t>(s);
+    if (skipped_frames_out) *skipped_frames_out = total_skipped;
+    if (matched_frames_out) *matched_frames_out = n_frames - total_skipped;
 
     return result;
+}
+
+std::vector<float> IndexSearch::search(
+    const std::vector<float>& features,
+    uint32_t feat_dim, float index_rate
+) {
+    if (!loaded() || index_rate <= 0.0f) {
+        return features;
+    }
+    size_t skipped = 0;
+    auto result = search_impl(features, feat_dim, index_rate, nprobe_,
+                              nullptr, nullptr, &skipped);
+    skipped_frames_ += skipped;
+    return result;
+}
+
+IndexSearch::SearchWithCentroidsResult IndexSearch::search_with_centroids(
+    const std::vector<float>& features, uint32_t feat_dim
+) const {
+    SearchWithCentroidsResult out;
+    out.blended = search_impl(features, feat_dim, 1.0f, 1,
+                              &out.nearest_centroids,
+                              &out.matched_frames,
+                              &out.skipped_frames);
+    return out;
 }
 
 } // namespace rvc

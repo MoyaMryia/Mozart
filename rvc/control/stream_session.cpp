@@ -16,7 +16,9 @@
 #include "mozart/ctl.h"
 #include "rvc/audio_worker.hpp"
 #include "rvc/file_worker.hpp"
+#include "rvc/inferencer.hpp"
 #include "rvc/realtime_geometry.hpp"
+#include "rvc/sculptor.hpp"
 #include "transport/unix_dgram_stream.h"
 
 namespace rvc {
@@ -179,6 +181,12 @@ std::vector<uint8_t> StreamSession::handle(const CtlMessage& message) {
             return handle_set_params(body);
         case MOZART_CTL_RVC_RELOAD_REGISTRY:
             return handle_reload_registry(body);
+        case MOZART_CTL_RVC_CALIBRATE:
+            if (message.body.empty()) {
+                return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                                  "calibrate request body must be {}");
+            }
+            return handle_calibrate(body);
         case MOZART_CTL_RVC_STOP_STREAM: {
             shutdown();
             return ok_body(nlohmann::json::object());
@@ -236,6 +244,9 @@ std::vector<uint8_t> StreamSession::handle_load_model(
     bool idle = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (calibrating_) {
+            return error_body(MOZART_CTL_CODE_BUSY, "calibration is active");
+        }
         idle = !worker_;
     }
     std::string reason;
@@ -327,8 +338,9 @@ std::vector<uint8_t> StreamSession::handle_start_stream(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (worker_) {
-        return error_body(MOZART_CTL_CODE_BUSY, "stream already active");
+    if (worker_ || calibrating_) {
+        return error_body(MOZART_CTL_CODE_BUSY,
+                          calibrating_ ? "calibration is active" : "stream already active");
     }
     if (model_id_.empty() || model_handle_ == 0) {
         return error_body(MOZART_CTL_CODE_NOT_LOADED, "load a model first");
@@ -514,6 +526,82 @@ std::vector<uint8_t> StreamSession::handle_reload_registry(
     return ok_body({{"count", static_cast<uint32_t>(count)}});
 }
 
+std::vector<uint8_t> StreamSession::handle_calibrate(const nlohmann::json& body) {
+    if (!body.is_object() || !body.empty()) {
+        return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                          "calibrate request body must be {}");
+    }
+
+    struct CalibratingGuard {
+        std::mutex& mu;
+        bool& flag;
+        bool active = false;
+        ~CalibratingGuard() {
+            if (active) {
+                std::lock_guard<std::mutex> lk(mu);
+                flag = false;
+            }
+        }
+    } guard{mutex_, calibrating_};
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (model_id_.empty() || model_handle_ == 0) {
+            return error_body(MOZART_CTL_CODE_NOT_LOADED, "no model loaded");
+        }
+        if (!backend_->has_synthesis_engine()) {
+            return error_body(MOZART_CTL_CODE_NOT_READY,
+                              "model has no synthesis engine");
+        }
+        if (worker_ != nullptr || calibrating_) {
+            return error_body(MOZART_CTL_CODE_BUSY,
+                              calibrating_ ? "calibration is already active"
+                                           : "realtime or file worker is active");
+        }
+        calibrating_ = true;
+        guard.active = true;
+    }
+
+    RvcCalibrateOutput result;
+    std::string reason;
+    const CalibrateStatus status = backend_->calibrate(result, reason);
+    if (status == CalibrateStatus::Ok) {
+        if (!calibrate_output_is_finite(result)) {
+            return error_body(MOZART_CTL_CODE_INTERNAL,
+                              "calibration produced non-finite output");
+        }
+        return ok_body(calibrate_output_to_json(result));
+    }
+
+    const char* code = MOZART_CTL_CODE_INTERNAL;
+    switch (status) {
+        case CalibrateStatus::Ok:
+            break;
+        case CalibrateStatus::InvalidArgument:
+            code = MOZART_CTL_CODE_INVALID_ARGUMENT;
+            break;
+        case CalibrateStatus::NotLoaded:
+            code = MOZART_CTL_CODE_NOT_LOADED;
+            break;
+        case CalibrateStatus::NotReady:
+            code = MOZART_CTL_CODE_NOT_READY;
+            break;
+        case CalibrateStatus::Busy:
+            code = MOZART_CTL_CODE_BUSY;
+            break;
+        case CalibrateStatus::InferenceFailed:
+            code = MOZART_CTL_CODE_INFERENCE_FAILED;
+            break;
+        case CalibrateStatus::Unsupported:
+            code = MOZART_CTL_CODE_UNSUPPORTED;
+            break;
+        case CalibrateStatus::Internal:
+            code = MOZART_CTL_CODE_INTERNAL;
+            break;
+    }
+    return error_body(code, reason.empty() ? "calibration failed" : reason);
+}
+
 WorkerStats StreamSession::current_stats_locked() const {
     // 调用方持 mutex_。活动流读实时快照；停流后返回最终计数缓存。
     if (worker_) return worker_->stats();
@@ -680,12 +768,14 @@ InferenceBackend::InferenceBackend(const InferenceBackendConfig& config)
 
     models_ = std::make_shared<ModelManager>(
         config_.models_dir, config_.device, config_.half, config_.cache_limit,
-        config_.models);
+        config_.models,
+        config_.engine_factory ? config_.engine_factory
+                               : RVCModel::EngineFactory(make_engine));
     pipeline_ = std::make_unique<RealRVCPipeline>(
         models_, config_.hubert_path, rmvpe,
         MOZART_INPUT_SAMPLE_RATE, MOZART_OUTPUT_SAMPLE_RATE,
         config_.device, config_.half, RvcMockConfig{}, RvcParameters{},
-        realtime_hubert, realtime_rmvpe);
+        realtime_hubert, realtime_rmvpe, config_.feature_extractor);
     spdlog::info("rvc inference backend ready (models_dir={})",
                  config_.models_dir.string());
 }
@@ -758,6 +848,73 @@ bool InferenceBackend::supports_file() const {
     // 推理路径（整段一次过或 2 s 滑窗由 inferencer 按引擎形状决定）。
     const auto model = models_->current_model();
     return model && model->loaded() && model->has_generator();
+}
+
+bool InferenceBackend::has_synthesis_engine() const {
+    const auto model = models_->current_model();
+    return model && model->loaded()
+        && (model->has_realtime_generator() || model->has_generator());
+}
+
+CalibrateStatus InferenceBackend::calibrate(
+    RvcCalibrateOutput& out, std::string& reason
+) {
+    const auto model = models_->current_model();
+    if (!model || !model->loaded()) {
+        reason = "no model loaded";
+        return CalibrateStatus::NotLoaded;
+    }
+    if (!model->has_realtime_generator() && !model->has_generator()) {
+        reason = "model has no synthesis engine";
+        return CalibrateStatus::NotReady;
+    }
+
+    const auto sculptor = SculptorParams::from_json_strict(
+        model->sculptor_params_path(), reason);
+    if (!sculptor) {
+        return CalibrateStatus::NotReady;
+    }
+
+    if (config_.input_socket.empty()) {
+        reason = "rvc input_socket is not configured";
+        return CalibrateStatus::NotReady;
+    }
+
+    std::vector<float> pcm_16k;
+    if (!capture_dry_frames(config_.input_socket,
+                            kCalibrateTargetFrames,
+                            kCalibrateCaptureTimeoutMs,
+                            config_.queue_frames,
+                            pcm_16k,
+                            reason)) {
+        return CalibrateStatus::NotReady;
+    }
+
+    const auto extractor = pipeline_->feature_extractor();
+    if (!extractor) {
+        reason = "feature extractor is unavailable";
+        return CalibrateStatus::Internal;
+    }
+
+    CalibrationEngineOps ops;
+    ops.extract_f0_100hz = [extractor](const std::vector<float>& audio_hpf) {
+        return extractor->extract_f0(audio_hpf, kRealtimeInputSampleRate, "rmvpe");
+    };
+    ops.extract_features_50hz = [extractor](const std::vector<float>& audio_hpf) {
+        return extractor->extract_features(audio_hpf, kRealtimeInputSampleRate);
+    };
+    ops.synthesize = [model](const std::vector<float>& feats_100hz,
+                             const std::vector<float>& pitchf_100hz,
+                             const std::vector<int64_t>& pitch_100hz) {
+        return RVCInferencer::synthesize_calibration_audio(
+            *model, feats_100hz, pitchf_100hz, pitch_100hz);
+    };
+
+    return run_calibration(
+        pcm_16k.data(), pcm_16k.size(),
+        *sculptor, &model->index(),
+        model->config().sample_rate, model->config().emb_channels,
+        ops, out, reason);
 }
 
 std::unique_ptr<StreamWorker> InferenceBackend::start_worker(

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -113,6 +114,17 @@ private:
     bool try_reconnect();
     bool send_blocking(const uint8_t* packet);
 };
+
+// RVC_CALIBRATE 专用干声直采（SPEC-03 方案 A）：
+// 仅对 input_path 执行 unlink + bind（AF_UNIX SOCK_DGRAM | SOCK_CLOEXEC），
+// 增大 SO_RCVBUF，不连接也不触碰 output_path；在 timeout_ms 内收满
+// target_frames 个有效 mozart_input_frame_t 即立即关闭 fd 并返回 true。
+bool capture_dry_frames(const std::filesystem::path& input_path,
+                        size_t target_frames,
+                        int timeout_ms,
+                        size_t queue_frames,
+                        std::vector<float>& out_pcm_16k,
+                        std::string& reason);
 
 } // namespace rvc
 

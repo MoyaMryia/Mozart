@@ -1,6 +1,6 @@
 # daemon：入口与控制面
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-05。
 
 ## 职责
 
@@ -51,16 +51,16 @@
 - 写重启键后 `status` 的待重启显示：daemon 维护 `pending_restart` 集合（写重启键加入、`restart` 该服务受理后清除），`GetStatus` 应答带 `pending_restart` 字段，CLI 人读输出显示待重启提示（`daemon/src/state.rs`、`core/src/ctl/schema.rs` Status）。同一分歧另记键级 `pending_restart_keys`（键 → 尚未重启的受影响服务集合），`GetStatus` 与 `config get` 应答都带该键名数组（无则空数组）；`restart` 某服务只从键的服务集合里去掉它，全部受影响服务都重启后才删键。`config get` 人读输出在值后列出待重启键，单键查询在该键待重启时提示，按段查询（如 `config get pre`）在该段下有待重启键时提示。受影响服务取 `core::config::set_key` 的 `affected`，daemon 不重新推导。
 - 重启两粒度：`restart <service>` 重启单个服务（小模块）；整栈重启（大模块）用 `down`/`up`。`restart <service>` 重读 TOML 后重起该服务（应用 spawn 期键），但不更新 daemon 生效配置；手改的 RVC 会话参数仍需 daemon `down`/`up` 或下一次 `config set` 同键才生效。
 - 控制连接由独立线程处理，空闲 30 s 断开，慢客户端不阻塞其他命令；daemon 退出时先向子进程发 SIGTERM，2 s 后 SIGKILL。
-- `mozart-ctl` v1 命令：`up`、`down`、`status`、`route set <direct|rvc>`、`mute on|off`、`config get|set|save`、`preset save|use|list`、`restart <service>`、`translate on|off`、`speech on|off|stop|clear`、`file submit <path> [--model <id>]`、`file pause`、`file resume`、`file cancel <job_id>`、`file fetch <job_id> [-o path]`、`file status <job_id>`、`file list`、`model list`、`model use <id>`、`device list`；`--json` 输出稳定数据；退出码：0 成功、1 其他错误、2 参数错、3 daemon 不可达、4 请求被拒、5 超时。（`ctl/src/main.rs`）
+- `mozart-ctl` v1 命令：`up`、`down`、`status`、`route set <direct|rvc>`、`mute on|off`、`config get|set|save`、`preset save|use|list`、`restart <service>`、`translate on|off`、`speech on|off|stop|clear`、`file submit <path> [--model <id>]`、`file pause`、`file resume`、`file cancel <job_id>`、`file fetch <job_id> [-o path]`、`file status <job_id>`、`file list`、`model list`、`model use <id>`、`device list`；`--json` 输出稳定数据；退出码：0 成功、1 其他错误、2 参数错、3 daemon 不可达、4 请求被拒、5 超时。`DAEMON_RVC_CALIBRATE`（`0x012E`）主要供网页适配器（`POST /api/v1/rvc/calibrate`）经 `daemon.sock` 调用，若后续暴露于 `mozart-ctl`（如 `rvc calibrate`），共用同一 `core::ctl::request_timeout_ms` 超时预算。（`ctl/src/main.rs`）
 - 控制面命令覆盖字幕链路：字幕开关命令经 daemon 转发到桥执行，命令契约见 SPEC-05。daemon 不持有桥的活状态，只转发命令并轮询汇总。（`daemon/tests/language.rs`）
-- 模式建模用资源仲裁，不用大模式枚举：资源为 GPU 与扬声器；活动（实时变声、文件转换、翻译播报、直出）声明占用，daemon 仲裁，冲突按裁决判据处理；mode 是派生状态。继承旧原则：控制面不碰音频、GPU 互斥、文件队列串行加取消检查点、上限 50。（`daemon/src/file/arbitrate.rs`、`daemon/src/services.rs:327-333@ad5f876`）
+- 模式建模用资源仲裁，不用大模式枚举：资源为 GPU 与扬声器；活动（实时变声、文件转换、翻译播报、直出）声明占用，daemon 仲裁，冲突按裁决判据处理；mode 是派生状态。继承旧原则：控制面不碰音频、GPU 互斥、文件队列串行加取消检查点、上限 50。（`daemon/src/file/arbitrate.rs`、`daemon/src/services.rs`）
 - v1 资源仲裁范围：GPU 仲裁（实时 / 文件互斥）+ 扬声器分时（播报时静音实时、播完恢复，沿用旧实现）；播报经变声占 GPU 的仲裁与混音见 [FUTURE.md](../FUTURE.md)。
 - 文件任务队列 v1 落盘持久化（上限 50 沿用）；daemon/rvc 重启后续转待转任务（推理状态不保留，从头重跑），源副本已在受管存储目录持久。模式是资源仲裁的派生活状态，归 daemon 内存，不入配置状态文件，重启不恢复；RVC 会话参数实时与文件共用一份配置覆盖。（`daemon/src/file/queue.rs:76-109@3ee74f3`、`daemon/tests/file_queue.rs:193@b0d9669`）
 - 冲突裁决判据：等待能解决的接受意图并排队/挂起，不让用户重试；等待不能解决的拒绝带原因。文件提交遇 GPU 被实时占用 → 入文件队列等待；GPU 空闲且有排队任务 → daemon 自动启动转换，无需显式启动命令。文件任务执行中收到 `route set rvc` → 挂路由等待槽（单槽，后请求覆盖前请求），当前任务结束后切换，剩余文件任务继续排队。参数非法、daemon 关停中 → 拒绝（模型缺失不拒收，执行时报错，见 SPEC-10）。队列满 50 拒收是容量准入规则，独立于本判据。
 - 文件队列暂停/恢复保留：`file pause` 置暂停标志，不再启动新任务，正在执行的任务跑完；`file resume` 清除标志继续。暂停是队列级布尔标志，独立于 GPU 仲裁。
 - 文件任务按任务选模型保留：`file submit <path> [--model <id>]`，不带 `--model` 用当前已加载模型。rvc 增 `ListModels` 查询，供 CLI `model list`（`--available` 滤空）。入队不预检模型存在性，报错统一归推理层（SPEC-10）：执行时 `LoadModel` 缺失回 InvalidArgument、损坏回 InferenceFailed，失败标 failed 带原因、队列继续。
 - 文件转换数据面中间层归 daemon（Rust）：解码文件为 16 kHz 帧喂给 rvc、收 48 kHz 输出帧编码为结果文件；文件期间 daemon 绑定输出 socket 作数据面对端。此路径离线，不在实时音频路径上，不影响实时延迟。（`daemon/src/file/`）
-- 数据面所有权归 daemon 单一权威（根治共享 socket 约定式所有权竞态）：pre 的 rvc AI 支路（发 `input_socket` + 绑 `output_socket`）仅在 daemon 断言实时态时活跃，pre 启动/重启后静默待断言、不单边 reclaim。daemon 每轮对账 pre 模式到权威态（`gpu_owner==File` → 文件接管），并按 pre 上报的 `startup_id` 识别重启重新断言；文件交接窗口内对账让位给交接守卫。文件任务期间 pre 重启不再丢失交接：pre 静默不污染攒帧、不孤儿化输出绑定，daemon 重断言恢复交接、任务继续；仅 pre 持续不可达才带原因中止。（`daemon/src/services.rs:627-653@070c2c1`）
+- 数据面所有权归 daemon 单一权威（根治共享 socket 约定式所有权竞态）：pre 的 rvc AI 支路（发 `input_socket` + 绑 `output_socket`）仅在 daemon 断言实时态时活跃，pre 启动/重启后静默待断言、不单边 reclaim。daemon 每轮对账 pre 模式到权威态（`gpu_owner==File` → 文件接管），并按 pre 上报的 `startup_id` 识别重启重新断言；文件交接窗口内对账让位给交接守卫。文件任务期间 pre 重启不再丢失交接：pre 静默不污染攒帧、不孤儿化输出绑定，daemon 重断言恢复交接、任务继续；仅 pre 持续不可达才带原因中止。（`daemon/src/services.rs:1176-1200@e599bd8`）
 - 文件降噪保留（旧 `file_denoise`，默认关）：daemon 离线调用与 pre 同一套共享 DSP（SPEC-02）对文件先降噪再喂 rvc；实时链路降噪不受影响。（`daemon/Cargo.toml:11@78143e0` 共用 `mozart-dsp`）
 - 文件任务取消由 daemon 编排：排队中→移出队列、标 cancelled、删源副本；执行中→发 `StopStream` 给 rvc、停后标 cancelled。临时文件（解码裸音频、半成品输出）归 daemon 清理：取消/失败删除，成功改名发布；C++ 不碰文件。CLI `file cancel <job_id>`。
 - 文件存储与结果生命周期：源副本与结果同放一个受管存储目录，默认 `~/.local/state/mozart/files/`（持久存储，不放 /run tmpfs），TOML 可配。结果原子发布：先写 `.part`、成功再 rename。驱逐沿用旧策略：每任务后目录总大小超上限（默认 1000 MiB，TOML 键）按时间戳从旧到新删至 80%，未完成任务的源/结果受保护，已完成结果可被删——结果是有限缓存，需及时取走。（`daemon/src/file/storage.rs:12,86-91@3ee74f3`）
@@ -109,6 +109,26 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 
 ## 改进点
 
+- [x] 一键试音校准编排（`DAEMON_RVC_CALIBRATE`，`0x012E`）：
+  - **命令与响应契约**：请求体必须为空 JSON 对象 `{}`（拒非对象或未知字段 → `InvalidArgument`）。成功时 `data` 原样透传 `RVC_CALIBRATE`（`0x030A`）返回的推荐四参数与 8 项 `diagnostics`（字段契约见 [SPEC-03](SPEC-03-rvc.md#闭环一键试音校准rvc_calibrate)）；任何失败回 `status = "error"`、具体 `code`、非空 `reason`（保留上游数值诊断）且 `data = null`（遵循 `core/src/ctl/schema.rs`）。
+  - **超时层级**：`core::ctl::request_timeout_ms` 为 `DAEMON_RVC_CALIBRATE` 分配 **至少 `20_000 ms`** 外层总预算（例如 `rpc_timeout_ms.saturating_mul(10).max(20_000).min(29_000)`，钳位上限以保证严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`）；`daemon` 内部通过 `ServiceLink` 按 **`15_000 ms`** 有界单次超时调用 `RVC_CALIBRATE`（`0x030A`），确保至少保留 `5_000 ms` 清理窗口完成实时流重启与静音恢复后再向客户端应答（若 `RVC_CALIBRATE` 超时或连接失败，清理恢复完成后回 `Internal` 或映射原因）。
+  - **准入检查与锁边界（全程持有 `services.transition()` 互斥锁）**：
+    1. 关停标志置位 → `Busy`（`"daemon is shutting down"`）。
+    2. `!state.services_active()` → `NotReady`（`"business services are stopped"`）。
+    3. 资源与过渡仲裁：`state.gpu_owner() == Some(Activity::File)`、`state.file_return_pending()`、`state.realtime_return_pending()` 或 `state.output_mode` 非空且 `phase != Applied` → `Busy`；并发校准请求由 `transition` 锁串行化或返回 `Busy`。
+    4. 查询 `services.rvc_status()`：不可达 → `NotReady`；`model_id.is_none()` 或 `state == "idle"` → `NotLoaded`（`"no model loaded"`）；`stream_kind == "file"` → `Busy`。
+    5. `DAEMON_GET_STATUS` 不获取 `transition` 锁，校准期间保持非阻塞状态查询；`poller` 先轮询 `rvc` 并释放句柄后再调用 `try_transition()`，与「`transition` → `services.rvc()`」锁序不相交、无死锁，且校准持锁期间 `poller` 自动跳过 `reconcile` 与 `reconcile_pre_mode`。
+  - **三路由适配与“停输出、不停进程”静音恢复**：
+    - 全程**严禁修改 `State::mute`**（仅在局部读取 `saved_mute = state.mute()`），保持 `State::mute` 作为静音权威不变。
+    - **Step 1（断言 `pre` AI 发送并静音扬声器）**：在 `PRE_SET_MUTE` 前先查询 `pre` 状态确认 `pre.mode_asserted && !pre.file_mode`（`pre` 不可达则立即中止回 `NotReady`）；若 `!pre.mode_asserted || pre.file_mode`，先向 `pre` 发送 `PRE_SET_FILE_MODE { active: false }`（`0x0206`，失败回 `NotReady`），避免刚完成 `services start` 或 `pre` 刚重启、尚未等到 1 s `poller` `reconcile_pre_mode` 对账时因 `rvc_ai_active == false` 在 `rvc-in.sock` 空等 `6 s`。随后发送 `PRE_SET_MUTE { mute: true }`（`0x0203`，`pre` 不可达则立即中止回 `NotReady`），覆盖 `Direct`、`Rvc` 与 `Broadcast` 三路由（`Broadcast` 下仅静音外放、不改变 `output_mode` 或 `speech_enabled`），等待 **`40 ms`** 使 `pre` 10 ms 淡出与采播帧稳定；期间 `pre` 保持 `rvc_ai_active = true` 并继续向 `rvc-in.sock` 发送 16 kHz 干声。
+    - **Step 2（按需暂挂实时流）**：若 `rvc_status` 为实时流运行中（`state == "streaming" && stream_kind == "realtime"`，即 `Rvc` 路由），调用 `RVC_STOP_STREAM`（`0x0304`）释放 `rvc-in.sock` 与 C++ 单推理线程；若停流失败或超时，调用 `record_realtime_return` 标记租约待对账，并**无条件执行 `PRE_SET_MUTE(saved_mute)` 恢复**后返回错误。`Direct` 与 `Broadcast` 空闲态跳过停流。
+    - **Step 3（有界校准执行）**：通过 `ServiceLink` 以 `15_000 ms` 有界超时调用 `RVC_CALIBRATE`（`0x030A`，`{}`）。
+    - **Step 4（无条件恢复清理 — 覆盖 `Ok`、`Err` 与超时）**：
+      1. 若 Step 2 曾停实时流：以原 `saved_model_id` 与**未修改的生效 `config.rvc`** 调用 `StartStream` 恢复实时流（不写回 TOML/预设）；恢复失败则调用 `record_realtime_return` 与 `push_degraded`，交由下一轮 1 s `poller` 自动重连恢复。
+      2. **无条件**向 `pre` 发送 `PRE_SET_MUTE { mute: saved_mute }`；若恢复 RPC 失败，写入持久降级原因（`"rvc calibrate mute restore: ..."`），利用未改动的 `State::mute` 由 `poller` 在下一秒 `reconcile` 自动将 `pre` 追平回 `saved_mute`。
+  - **零写回不变量**：本命令**绝不**写入 `mozart.toml`、`state.json` 或模型 `presets/default.toml`，也不更改 `rvc.manual_params` 与当前生效的 `rvc_params`；参数应用仅在用户于前端显式点击「应用推荐参数」后由后续写请求触发（见 [SPEC-06](SPEC-06-web.md)）。
+  - **验收标准**：`daemon` 单测与协议桩覆盖 `Direct` / `Rvc`（含 `StopStream` → `StartStream`） / `Broadcast` 三路由校准、`services start` / `pre` 重启后 `!pre.mode_asserted` 首轮窗口先补发 `PRE_SET_FILE_MODE { active: false }`、`NotLoaded` / `NotReady` / `Busy` 准入拒绝、`RVC_CALIBRATE` 报错或 `15_000 ms` 超时下 `PRE_SET_MUTE(saved_mute)` 与实时流恢复、`pre` 静音恢复失败时 `degraded` 上报与 `poller` 1 s 追平、`DAEMON_GET_STATUS` 校准期间非阻塞响应，以及 `mozart.toml` / `state.json` / `presets/default.toml` 零改动。
+
 - [x] 参数下发结果未知时标记未确认，同值重写可对账恢复（热更重发、结构参数重建）；验证切模型不改变手动开关。用例见 `daemon/tests/rvc_params.rs`、`daemon/tests/preset.rs`。
 
 - [x] 下发 `rvc.manual_params` 并支持无中断热更，单独报告生效状态，不改变五键预设。热更、失败重试与文件快照用例见 `daemon/tests/rvc_params.rs`。
@@ -135,7 +155,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - 降噪后端与启停运行时热切换：`config set pre.dsp.backend <id>` 与运行时复合键 `config set pre.dsp.denoise_mode <off|wola|ulunas|...>` 均由 daemon 校验 `[enhance]` 依赖并原子写入 `[pre.dsp].denoise`/`backend` 后经 `PRE_SET_DENOISE`（`0x020D`）下发 pre 无重启热切、同步修补快照的 `denoise_backend` / `enhancement.enabled`；崩溃自愈重启 pre 时通过 `--effective-denoise-backend` 与 `--effective-dsp` 沿用已生效后端与开关。（`core/src/denoise.rs`、`daemon/src/{server,services,supervisor}.rs`、`daemon/tests/enhance.rs`）
 - [x] 设备清单默认可见性过滤：默认清单在 `default` 与 `plughw:` 之上再隐藏 `tegra-ape` 上 mixer 路由未接通的 ADMAIF 通道（采集看 `ADMAIFn Mux` 是否为 `None`，播放看是否有 I2S/DSPK Mux 选中它；已接通的 ADMAIF1/2 保留）与 jack 控件为 `off` 的设备；Loopback 与 USB 等外部声卡保留。标签取 ALSA 描述首行，去掉别名类型后缀。`--all` 仍返回完整清单；探测失败 fail-open，daemon 日志按原因各记一次。单测覆盖别名解析、`/proc/asound/cards` 解析、路由表、可见性与应答接线。（`daemon/src/device.rs`）
 - [ ] 设备清单过滤的板端验收：部署后 `mozart-ctl device list` 应只剩 `default`、Loopback、USB 与已接通的 APE 通道（当前 ADMAIF1/2），`--all` 仍含全部 APE 与 HDMI。接 HDMI 显示器时 jack 是否实时刷新未验证（阻塞：当前未接显示器；解除：接显示器后对比 `amixer -c 1 contents` 的 `HDMI/DP,pcm=<n> Jack` 与设备清单）。
-- [ ] 控制面超时表与连接队列加固：将 `DAEMON_MODEL_USE`、`DAEMON_FILE_SUBMIT` 纳入 `core::ctl::request_timeout_ms` 共用长超时预算，避免切模型与大文件入队误超时；将 `daemon.sock` 的 `listen` 队列上限由 `8` 调大至 `64`，保留 `transition` 互斥锁串行语义。
+- [x] 控制面超时表与连接队列加固：将 `DAEMON_MODEL_USE`、`DAEMON_FILE_SUBMIT` 与 `DAEMON_RVC_CALIBRATE`（`0x012E`，分配 `>= 20_000 ms` 预算，严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`，对应内部 `ServiceLink` 调 `RVC_CALIBRATE` 固定 `15_000 ms` 有界超时）纳入 `core::ctl::request_timeout_ms` 共用长超时预算，避免切模型、大文件入队与 5 s 闭环试音误超时；将 `daemon.sock` 的 `listen` 队列上限由 `8` 调大至 `64`，保留 `transition` 互斥锁串行语义。
 - [ ] 优雅关停与停机超时加固：关停标志置位后 `poller` 立即提前退出、不再继续对已停子服务做轮询等待；`mozart-ctl down` 停机等待时限与 `start_timeout_ms` 解耦并给足缓冲（至少 `10–15 s`），避免满载停栈误超时。
 - [x] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`daemon/src/model_meta.rs`、`daemon/src/model_import.rs`、`ctl/src/main.rs`、`daemon/tests/model_import.rs`）
 

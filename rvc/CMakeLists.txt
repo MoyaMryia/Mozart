@@ -94,6 +94,7 @@ add_library(mozart_rvc_runtime STATIC
     src/rvc/onnx_engine.cpp
     src/rvc/sculptor.cpp
     src/rvc/index_search.cpp
+    src/rvc/calibrate.cpp
     transport/unix_dgram_stream.cpp
     control/ctl_link.cpp
     control/stream_session.cpp
@@ -104,6 +105,7 @@ add_library(mozart_rvc_runtime STATIC
 target_include_directories(mozart_rvc_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}")
+mozart_deterministic_floats(mozart_rvc_runtime src/rvc/calibrate.cpp)
 target_link_libraries(mozart_rvc_runtime
     PUBLIC mozart_core nlohmann_json::nlohmann_json spdlog::spdlog
            tomlplusplus::tomlplusplus Threads::Threads

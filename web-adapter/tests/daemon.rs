@@ -736,3 +736,139 @@ async fn real_daemon_model_meta_avatar_reload_remove_and_import_status() {
     assert_eq!(health["data"]["uploads"]["active"], 0);
     assert_eq!(health["data"]["uploads"]["retained"], 0);
 }
+
+#[tokio::test]
+async fn real_daemon_rvc_calibrate_roundtrip_and_zero_writeback() {
+    let h = Harness::new(true);
+    let up_out = h.ctl(&["up", "--json"]);
+    assert!(
+        up_out.status.success(),
+        "ctl up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let p = h.port;
+    wait_adapter_up(p).await;
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (code, status) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{status}");
+        if status["data"]["services_active"] == true
+            && !status["data"]["pre"].is_null()
+            && !status["data"]["rvc"].is_null()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "children not ready: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Before RVC route is activated, rvc_stub has no model loaded -> 409 NotLoaded, plus 400 invalid body.
+    let (code, not_loaded) = json_call(p, "POST", "/api/v1/rvc/calibrate", "{}").await;
+    assert_eq!(code, StatusCode::CONFLICT, "{not_loaded}");
+    assert_eq!(not_loaded["code"], "NotLoaded");
+    assert!(not_loaded["data"].is_null());
+
+    let (code, bad_body) = json_call(p, "POST", "/api/v1/rvc/calibrate", r#"{"extra":1}"#).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(bad_body["code"], "BadRequest");
+    assert!(bad_body["data"].is_null());
+
+    // 2. Switch to RVC route (loads demo + starts realtime stream) and enable mute to verify restoration.
+    let (code, route_rvc) = json_call(p, "PUT", "/api/v1/route", r#"{"route":"rvc"}"#).await;
+    assert_eq!(code, StatusCode::OK, "{route_rvc}");
+    let (code, mute_on) = json_call(p, "PUT", "/api/v1/mute", r#"{"mute":true}"#).await;
+    assert_eq!(code, StatusCode::OK, "{mute_on}");
+
+    let before_cfg = std::fs::read(&h.config_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let before_status = loop {
+        let (code, st) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{st}");
+        if st["data"]["route"]["active"] == "rvc"
+            && st["data"]["rvc"]["state"] == "streaming"
+            && st["data"]["rvc"]["stream_kind"] == "realtime"
+        {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "rvc did not reach streaming: {st}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let (code, calibrated) = json_call(p, "POST", "/api/v1/rvc/calibrate", "{}").await;
+    assert_eq!(code, StatusCode::OK, "{calibrated}");
+    assert_eq!(calibrated["status"], "ok");
+    assert_eq!(calibrated["code"], "Ok");
+    let data: mozart_core::ctl::schema::RvcCalibrateData =
+        serde_json::from_value(calibrated["data"].clone()).unwrap();
+    assert_eq!(data.pitch_shift, -3);
+    assert_eq!(data.index_rate, 0.5);
+    assert_eq!(data.protect, 0.15);
+    assert_eq!(data.rms_mix_rate, 0.25);
+    assert_eq!(data.diagnostics.voiced_frames, 158);
+    assert!(data.diagnostics.has_index);
+    assert!(data.diagnostics.user_median_f0_hz.is_finite());
+    assert!(data.diagnostics.target_f0_hz.is_finite());
+    assert!(data.diagnostics.voiced_duration_s.is_finite());
+    assert!(data.diagnostics.input_peak_dbfs.is_finite());
+    assert!(data.diagnostics.noise_floor_dbfs.is_finite());
+    assert!(data.diagnostics.snr_db.is_finite());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let after_status = loop {
+        let (code, st) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{st}");
+        if st["data"]["rvc"]["state"] == "streaming"
+            && st["data"]["rvc"]["stream_kind"] == "realtime"
+        {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "rvc did not restore streaming: {st}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(after_status["data"]["route"]["active"], "rvc");
+    assert_eq!(after_status["data"]["mute"], true);
+    assert_eq!(after_status["data"]["pre"]["mute"], true);
+    assert_eq!(after_status["data"]["rvc_manual_params"], false);
+    assert_eq!(
+        after_status["data"]["rvc_params"],
+        before_status["data"]["rvc_params"]
+    );
+    assert_eq!(
+        after_status["data"]["degraded"],
+        before_status["data"]["degraded"],
+        "calibration must not introduce any degraded items: {after_status}"
+    );
+    assert_eq!(std::fs::read(&h.config_path).unwrap(), before_cfg);
+
+    let (code, mute_off) = json_call(p, "PUT", "/api/v1/mute", r#"{"mute":false}"#).await;
+    assert_eq!(code, StatusCode::OK, "{mute_off}");
+
+    // 3. Switch to direct route (model remains loaded) -> 200 OK; then system/down -> 409 NotReady.
+    let (code, route_direct) = json_call(p, "PUT", "/api/v1/route", r#"{"route":"direct"}"#).await;
+    assert_eq!(code, StatusCode::OK, "{route_direct}");
+    let (code, direct_cal) = json_call(p, "POST", "/api/v1/rvc/calibrate", "{}").await;
+    assert_eq!(code, StatusCode::OK, "{direct_cal}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let direct_status = loop {
+        let (code, st) = json_call(p, "GET", "/api/v1/status", "").await;
+        assert_eq!(code, StatusCode::OK, "{st}");
+        if st["data"]["route"]["active"] == "direct"
+            && st["data"]["rvc"]["state"] == "loaded"
+            && st["data"]["pre"]["mute"] == false
+        {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "direct status did not settle: {st}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(direct_status["data"]["mute"], false);
+    assert_eq!(direct_status["data"]["pre"]["mute"], false);
+
+    let (code, down) = json_call(p, "POST", "/api/v1/system/down", "{}").await;
+    assert_eq!(code, StatusCode::OK, "{down}");
+    let (code, not_ready) = json_call(p, "POST", "/api/v1/rvc/calibrate", "{}").await;
+    assert_eq!(code, StatusCode::CONFLICT, "{not_ready}");
+    assert_eq!(not_ready["code"], "NotReady");
+    assert!(not_ready["data"].is_null());
+}

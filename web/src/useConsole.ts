@@ -1,13 +1,17 @@
-import { computed, onMounted, onUnmounted, ref, type Ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue';
 import { ApiError, client, deviceNow, downloadResult, type ModelImportSubmitPayload, type ModelMetaPatch } from './api';
-import { statusSchema, subtitleSchema, type ConnectionState, type DeviceEntry, type FileJob, type Health, type ModelEntry, type ModelImportState, type Service, type Status } from './contracts';
+import { statusSchema, subtitleSchema, type ConnectionState, type DeviceEntry, type FileJob, type Health, type ModelEntry, type ModelImportState, type RvcCalibrateData, type Service, type Status } from './contracts';
 import { denoiseModeLabel } from './denoise';
 import { sanitizeImportError } from './models';
+import { clamp, formatCalibrateError } from './rvcParams';
 import { SubtitleStore, subscribeStream } from './streams';
 import type { SubtitleRecord } from './contracts';
 
 const REFRESH_MS = 3000;
 const NOTICE_MS = 5000;
+export const ERROR_AUTO_DISMISS_MS = 8000;
+export const CALIBRATE_COUNTDOWN_S = 5;
+export type CalibrationPhase = 'idle' | 'capturing' | 'analyzing' | 'preview' | 'applying';
 /** 打开页面前这段时间内收到的字幕仍算当前内容，保留正在说的那句。 */
 const LIVE_CONTEXT_S = 10;
 /** 修订在句子说出后不久到达（桥的复核期限为 30 s）；更早的句子不会再有修订，不必记住。 */
@@ -22,6 +26,12 @@ const AREA_OF_LOCK: Record<Lock, ActionArea> = {
   modelOps: 'modelOps', modelMeta: 'modelOps', modelManage: 'modelOps', modelImport: 'modelImport',
 };
 export type ErrorKey = Lock | 'connection' | 'status' | 'models' | 'preset' | 'deviceList' | 'fileList' | 'captureBaseline' | 'playbackBaseline' | 'theme';
+/** 一次性操作类错误到期自动消隐；连接与列表读取类错误保持显示直至恢复读取或手动关闭。 */
+const AUTO_DISMISS_ERRORS: ReadonlySet<ErrorKey> = new Set<ErrorKey>([
+  'system', 'files', 'devices', 'params', 'speech',
+  'mute', 'route', 'translate', 'model', 'lifecycle',
+  'modelOps', 'modelMeta', 'modelManage', 'modelImport', 'theme',
+]);
 /** 状态与健康之外，按需重读的数据。 */
 type Resource = 'files' | 'models' | 'preset' | 'devices' | 'baselines';
 /**
@@ -118,6 +128,16 @@ export function useConsole() {
   let handledTerminalJobId: string | null = null;
   const baselineFresh = ref({ capture: false, playback: false });
   const requiredBaselines = ref<Array<'capture' | 'playback'>>([]);
+  const calibrationPhase = ref<CalibrationPhase>('idle');
+  const calibrationCountdown = ref(CALIBRATE_COUNTDOWN_S);
+  const calibrationResult = ref<RvcCalibrateData | null>(null);
+  const calibratedModelId = ref<string | null>(null);
+  const calibrationBusy = computed(() =>
+    calibrationPhase.value === 'capturing'
+    || calibrationPhase.value === 'analyzing'
+    || calibrationPhase.value === 'applying',
+  );
+  let calibrateTimer: ReturnType<typeof setInterval> | undefined;
   let lastStatusAt = 0;
   let inFlight: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -126,6 +146,12 @@ export function useConsole() {
   let stopSubtitles: (() => void) | undefined;
   const reads = new AbortController();
 
+  function stopCalibrateTimer() {
+    if (calibrateTimer !== undefined) {
+      clearInterval(calibrateTimer);
+      calibrateTimer = undefined;
+    }
+  }
   function setNotice(message: string) {
     clearTimeout(noticeTimer);
     noticeTimer = undefined;
@@ -134,8 +160,26 @@ export function useConsole() {
       noticeTimer = setTimeout(() => { notice.value = ''; noticeTimer = undefined; }, NOTICE_MS);
     }
   }
+  const errorTimers = new Map<ErrorKey, ReturnType<typeof setTimeout>>();
+  function clearErrorTimer(key: ErrorKey) {
+    const existing = errorTimers.get(key);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      errorTimers.delete(key);
+    }
+  }
+  function setError(key: ErrorKey, message: string) {
+    clearErrorTimer(key);
+    errors.value[key] = message;
+    if (message && !disposed && AUTO_DISMISS_ERRORS.has(key)) {
+      errorTimers.set(key, setTimeout(() => {
+        errorTimers.delete(key);
+        if (!disposed && errors.value[key] === message) errors.value[key] = '';
+      }, ERROR_AUTO_DISMISS_MS));
+    }
+  }
   function dismissNotice() { setNotice(''); }
-  function dismissError(key: ErrorKey) { errors.value[key] = ''; }
+  function dismissError(key: ErrorKey) { setError(key, ''); }
 
   async function refreshModels() {
     const revision = ++modelsRevision;
@@ -337,7 +381,7 @@ export function useConsole() {
     if (busy.value[lock] || (!allowWhenUnknown && unknowns.value[area].length)) return false;
     busy.value[lock] = true;
     setNotice('');
-    errors.value[lock] = '';
+    setError(lock, '');
     try {
       await operation();
       if (disposed) return false;
@@ -368,7 +412,7 @@ export function useConsole() {
               requiredBaselines.value = options.baseline ? [options.baseline] : ['capture', 'playback'];
             }
           }
-        } else errors.value[lock] = describe(error, sanitize);
+        } else setError(lock, describe(error, sanitize));
       }
       return false;
     } finally { busy.value[lock] = false; }
@@ -459,8 +503,15 @@ export function useConsole() {
   const pendingParams = new Map<string, string>();
   const manualPending = ref<boolean | null>(null);
   let paramWrites = Promise.resolve();
+  watch(() => status.value?.rvc?.model_id ?? null, (nextModelId) => {
+    if (calibrationPhase.value === 'preview' && (!nextModelId || nextModelId !== calibratedModelId.value)) {
+      calibrationResult.value = null;
+      calibratedModelId.value = null;
+      calibrationPhase.value = 'idle';
+    }
+  });
   function setParam(key: string, value: string) {
-    if (manualPending.value !== null || unknowns.value.params.length) return;
+    if (calibrationBusy.value || manualPending.value !== null || unknowns.value.params.length) return;
     pendingParams.set(key, value);
     // 上一条写入意外失败不能阻塞后续参数写入。
     paramWrites = paramWrites.catch(() => undefined).then(async () => {
@@ -472,7 +523,7 @@ export function useConsole() {
   }
 
   function setManualParams(enabled: boolean) {
-    if (manualPending.value !== null || unknowns.value.params.length) return;
+    if (calibrationBusy.value || manualPending.value !== null || unknowns.value.params.length) return;
     manualPending.value = enabled;
     if (!enabled) pendingParams.clear();
     // 已经发出的请求先收尾；尚未发送的旋钮请求不应越过关闭操作。
@@ -480,6 +531,174 @@ export function useConsole() {
       .then(() => setConfig('rvc.manual_params', String(enabled), 'params'))
       .finally(() => { manualPending.value = null; });
     return paramWrites;
+  }
+
+  async function calibrate(): Promise<boolean> {
+    if (calibrationBusy.value || busy.value.params || manualPending.value !== null || unknowns.value.params.length) return false;
+    const startModelId = status.value?.rvc?.model_id ?? null;
+    busy.value.params = true;
+    calibrationPhase.value = 'capturing';
+    calibrationCountdown.value = CALIBRATE_COUNTDOWN_S;
+    calibrationResult.value = null;
+    calibratedModelId.value = null;
+    setNotice('');
+    setError('params', '');
+    stopCalibrateTimer();
+    calibrateTimer = setInterval(() => {
+      if (disposed || calibrationPhase.value !== 'capturing') {
+        stopCalibrateTimer();
+        return;
+      }
+      if (calibrationCountdown.value > 1) {
+        calibrationCountdown.value -= 1;
+      } else {
+        calibrationCountdown.value = 0;
+        calibrationPhase.value = 'analyzing';
+        stopCalibrateTimer();
+      }
+    }, 1000);
+    try {
+      const data = await client.rvcCalibrate();
+      stopCalibrateTimer();
+      if (disposed) return false;
+      const currentModelId = status.value?.rvc?.model_id ?? null;
+      if (!startModelId || currentModelId !== startModelId) {
+        calibrationResult.value = null;
+        calibratedModelId.value = null;
+        calibrationPhase.value = 'idle';
+        setError('params', '当前模型已变更，请重新试音校准。');
+        await settle({ mode: 'write', resources: ['preset'] });
+        return false;
+      }
+      calibratedModelId.value = startModelId;
+      calibrationResult.value = data;
+      calibrationPhase.value = 'preview';
+      await settle({ mode: 'write', resources: ['preset'] });
+      if (disposed) return false;
+      const settledModelId = status.value?.rvc?.model_id ?? null;
+      if (settledModelId !== startModelId) {
+        calibrationResult.value = null;
+        calibratedModelId.value = null;
+        calibrationPhase.value = 'idle';
+        setError('params', '当前模型已变更，请重新试音校准。');
+        return false;
+      }
+      return true;
+    } catch (error) {
+      stopCalibrateTimer();
+      if (!(error instanceof ApiError)) throw error;
+      if (!disposed) {
+        calibrationPhase.value = 'idle';
+        if (error.resultUnknown) {
+          unknowns.value.params.push(`一键试音校准：${formatCalibrateError(error.code, error.message, true)}`);
+          statusRevision++;
+          invalidated++;
+          statusFresh.value = false;
+          statusReadFresh.value = false;
+        } else {
+          setError('params', formatCalibrateError(error.code, error.message, false));
+          await settle({ mode: 'write', resources: [] });
+        }
+      }
+      return false;
+    } finally {
+      stopCalibrateTimer();
+      busy.value.params = false;
+      const phase = calibrationPhase.value as CalibrationPhase;
+      if (!disposed && (phase === 'capturing' || phase === 'analyzing')) {
+        calibrationPhase.value = 'idle';
+      }
+    }
+  }
+
+  function applyCalibration() {
+    if (calibrationBusy.value || manualPending.value !== null || unknowns.value.params.length || !calibrationResult.value) {
+      return Promise.resolve(false);
+    }
+    const currentModelId = status.value?.rvc?.model_id ?? null;
+    if (!currentModelId || currentModelId !== calibratedModelId.value) {
+      calibrationResult.value = null;
+      calibratedModelId.value = null;
+      calibrationPhase.value = 'idle';
+      setError('params', '当前模型已变更，请重新试音校准。');
+      return Promise.resolve(false);
+    }
+    pendingParams.clear();
+    calibrationPhase.value = 'applying';
+    setNotice('');
+    setError('params', '');
+    const normalizeZero = (value: number) => (value === 0 ? 0 : value);
+    const task = paramWrites.catch(() => undefined).then(async () => {
+      const data = calibrationResult.value;
+      if (disposed || busy.value.params || unknowns.value.params.length || !data) {
+        if (!disposed && calibrationPhase.value === 'applying') {
+          calibrationPhase.value = calibrationResult.value ? 'preview' : 'idle';
+        }
+        return false;
+      }
+      const latestModelId = status.value?.rvc?.model_id ?? null;
+      if (!latestModelId || latestModelId !== calibratedModelId.value) {
+        calibrationResult.value = null;
+        calibratedModelId.value = null;
+        calibrationPhase.value = 'idle';
+        setError('params', '当前模型已变更，请重新试音校准。');
+        return false;
+      }
+      setError('params', '');
+      busy.value.params = true;
+      const steps: ReadonlyArray<readonly [string, string]> = [
+        ['rvc.pitch_shift', String(normalizeZero(Math.round(clamp(data.pitch_shift, -12, 12))))],
+        ['rvc.index_rate', String(normalizeZero(Number(clamp(data.index_rate, 0, 1).toFixed(2))))],
+        ['rvc.protect', String(normalizeZero(Number(clamp(data.protect, 0, 0.5).toFixed(3))))],
+        ['rvc.rms_mix_rate', String(normalizeZero(Number(clamp(data.rms_mix_rate, 0, 1).toFixed(2))))],
+        ['rvc.manual_params', 'true'],
+      ];
+      try {
+        for (const [key, value] of steps) {
+          await client.setConfig(key, value);
+          if (disposed) return false;
+        }
+        setNotice('已应用推荐参数；如需持久化请手动保存为 default 预设。');
+        await settle({ mode: 'write', resources: ['preset'] });
+        if (!disposed) {
+          calibrationResult.value = null;
+          calibratedModelId.value = null;
+          calibrationPhase.value = 'idle';
+        }
+        return true;
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        if (!disposed) {
+          if (error.resultUnknown) {
+            unknowns.value.params.push(`应用推荐参数：${describe(error)}`);
+            statusRevision++;
+            invalidated++;
+            statusFresh.value = false;
+            statusReadFresh.value = false;
+            calibrationPhase.value = 'preview';
+          } else {
+            setError('params', describe(error));
+            calibrationPhase.value = 'preview';
+            await settle({ mode: 'write', resources: ['preset'] });
+          }
+        }
+        return false;
+      } finally {
+        busy.value.params = false;
+        if (!disposed && calibrationPhase.value === 'applying') {
+          calibrationPhase.value = calibrationResult.value ? 'preview' : 'idle';
+        }
+      }
+    });
+    paramWrites = task.then(() => undefined);
+    return task;
+  }
+
+  function dismissCalibration() {
+    if (calibrationBusy.value) return;
+    calibrationResult.value = null;
+    calibratedModelId.value = null;
+    calibrationPhase.value = 'idle';
   }
 
   async function submit(file: File, modelId?: string) {
@@ -501,7 +720,7 @@ export function useConsole() {
       setNotice('下载已交给浏览器。');
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
-      errors.value.files = describe(error);
+      setError('files', describe(error));
     }
   }
 
@@ -545,6 +764,9 @@ export function useConsole() {
     disposed = true;
     clearTimeout(timer);
     clearTimeout(noticeTimer);
+    for (const handle of errorTimers.values()) clearTimeout(handle);
+    errorTimers.clear();
+    stopCalibrateTimer();
     reads.abort();
     stopStatus?.(); stopSubtitles?.();
   });
@@ -570,8 +792,9 @@ export function useConsole() {
     modelImport, modelImportActive,
     canAcknowledge,
     acknowledge: (area: ActionArea) => { if (canAcknowledge(area)) unknowns.value[area] = []; },
-    dismissNotice, dismissError,
+    dismissNotice, dismissError, setError,
     reload, refreshModels, perform, restart, setConfig, setMicMixer, setParam, manualPending, setManualParams, submit, download,
+    calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy, calibrate, applyCalibration, dismissCalibration,
     saveModelMeta, uploadModelAvatar, clearModelAvatar, submitModelImport, cancelModelImport, removeModel, reloadModels,
   };
 }

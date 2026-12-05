@@ -35,11 +35,17 @@ target_link_libraries(t_rvc_file PRIVATE mozart_rvc_runtime mozart_warnings)
 add_test(NAME rvc_file COMMAND t_rvc_file)
 set_tests_properties(rvc_file PROPERTIES LABELS "unit" TIMEOUT 60)
 
-# StreamSession 八命令控制面语义（桩后端，无 GPU 依赖）。
+# StreamSession 九命令控制面语义（桩后端，无 GPU 依赖）。
 add_executable(t_rvc_control test_rvc_control.cpp)
 target_link_libraries(t_rvc_control PRIVATE mozart_rvc_runtime mozart_warnings)
 add_test(NAME rvc_control COMMAND t_rvc_control)
 set_tests_properties(rvc_control PROPERTIES LABELS "unit" TIMEOUT 30)
+
+# RVC 5 s 闭环试音校准单测：门控、四步评分、21 场景对拍、rvc-in.sock 采帧与引擎集成。
+add_executable(t_rvc_calibrate test_rvc_calibrate.cpp)
+target_link_libraries(t_rvc_calibrate PRIVATE mozart_rvc_runtime mozart_warnings)
+add_test(NAME rvc_calibrate COMMAND t_rvc_calibrate)
+set_tests_properties(rvc_calibrate PROPERTIES LABELS "unit" TIMEOUT 180)
 
 # StreamingRvc 块调度/连续性/静音/断续单测（搬运自旧 tests/test_streaming.cpp）。
 add_executable(t_rvc_streaming test_rvc_streaming.cpp)

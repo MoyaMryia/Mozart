@@ -22,10 +22,21 @@ public:
     // 提高 nprobe 会扩大候选表范围，减少候选不足 8 个而跳过的帧。
     void set_nprobe(uint32_t nprobe) { nprobe_ = nprobe == 0 ? 1 : nprobe; }
     uint32_t nprobe() const { return nprobe_; }
+    uint32_t feature_dim() const { return feature_dim_; }
+    uint64_t ntotal() const { return ntotal_; }
     uint64_t skipped_frames() const { return skipped_frames_; }
+
+    struct SearchWithCentroidsResult {
+        std::vector<float> blended;
+        std::vector<float> nearest_centroids;
+        size_t matched_frames = 0;
+        size_t skipped_frames = 0;
+    };
 
     std::vector<float> search(const std::vector<float>& features,
                               uint32_t feat_dim, float index_rate);
+    SearchWithCentroidsResult search_with_centroids(
+        const std::vector<float>& features, uint32_t feat_dim) const;
 
 private:
     uint32_t feature_dim_ = 768;
@@ -40,6 +51,15 @@ private:
 
     bool parse_ivf_index(const std::filesystem::path& path);
     void find_nearest_centroids(const float* vec, std::vector<uint32_t>& ids) const;
+    std::vector<float> search_impl(
+        const std::vector<float>& features,
+        uint32_t feat_dim,
+        float index_rate,
+        uint32_t nprobe_override,
+        std::vector<float>* nearest_centroids_out,
+        size_t* matched_frames_out,
+        size_t* skipped_frames_out
+    ) const;
 };
 
 } // namespace rvc

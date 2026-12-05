@@ -71,6 +71,14 @@ struct FakeBackend : SessionBackend {
     std::atomic<int> set_params_calls{0};
     std::atomic<int> skip_silence_calls{0};
     std::atomic<int> reload_calls{0};
+    std::atomic<int> calibrate_calls{0};
+    std::atomic<int> calibrate_delay_ms{0};
+    CalibrateStatus calibrate_status = CalibrateStatus::Ok;
+    RvcCalibrateOutput calibrate_output{
+        4, 0.5, 0.15, 0.25,
+        {185.07, 228.0, 158, 1.58, -2.39, -49.59, 26.33, true}
+    };
+    std::string calibrate_reason;
     bool last_skip_silence = true;
     std::vector<ModelListing> listing{{"alpha", true}, {"beta", false}};
     std::vector<ModelEntry> last_reloaded;
@@ -125,6 +133,20 @@ struct FakeBackend : SessionBackend {
     void set_params(const RvcParameters& params) override {
         last_params = params;
         set_params_calls.fetch_add(1);
+    }
+    CalibrateStatus calibrate(RvcCalibrateOutput& out, std::string& reason) override {
+        calibrate_calls.fetch_add(1);
+        const int delay = calibrate_delay_ms.load();
+        if (delay > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+        if (calibrate_status == CalibrateStatus::Ok) {
+            out = calibrate_output;
+            reason.clear();
+        } else {
+            reason = calibrate_reason.empty() ? "simulated calibrate failure" : calibrate_reason;
+        }
+        return calibrate_status;
     }
     RvcParameters last_params{};
     bool last_realtime = false;
@@ -1319,6 +1341,169 @@ int main() {
         std::filesystem::remove_all(dir);
     }
 
+    std::printf("test_calibrate_control_plane_and_prechecks\n");
+    {
+        auto [session, backend] = make_session();
+
+        // 1. 0-byte empty body MUST be rejected as InvalidArgument with data: null
+        {
+            CtlMessage empty_msg;
+            empty_msg.type = MOZART_CTL_RVC_CALIBRATE;
+            empty_msg.request_id = 101;
+            const Reply r = parse_reply(session->handle(empty_msg));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_INVALID_ARGUMENT
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  "calibrate rejects 0-byte empty body with InvalidArgument and data=null");
+        }
+
+        // 2. Non-object and unknown-key bodies MUST be rejected with data: null
+        for (const char* bad_json : {"null", "[]", "123", "\"{}\"", "not json", R"({"extra":1})"}) {
+            CtlMessage bad_msg;
+            bad_msg.type = MOZART_CTL_RVC_CALIBRATE;
+            bad_msg.request_id = 102;
+            const std::string s(bad_json);
+            bad_msg.body.assign(s.begin(), s.end());
+            const Reply r = parse_reply(session->handle(bad_msg));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_INVALID_ARGUMENT
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  (std::string("calibrate rejects ") + bad_json).c_str());
+        }
+
+        // 3. Before LoadModel -> NotLoaded with data: null
+        {
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_NOT_LOADED
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  "calibrate before LoadModel returns NotLoaded");
+        }
+
+        // 4. Loaded model with no synthesis engine -> NotReady
+        parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "qiqi"}})));
+        backend->allow_realtime = false;
+        backend->allow_file = false;
+        {
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_NOT_READY
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  "calibrate without synthesis engine returns NotReady");
+        }
+        backend->allow_realtime = true;
+        backend->allow_file = true;
+
+        // 5. Active realtime worker -> Busy
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(1)))).status == "ok",
+              "start realtime stream before calibrate Busy check");
+        {
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_BUSY
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  "calibrate during active realtime stream returns Busy");
+        }
+        parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
+
+        // 6. Active file worker -> Busy
+        {
+            nlohmann::json fb = start_body(1);
+            fb["kind"] = "file";
+            fb["total_frames"] = 10;
+            CHECK(parse_reply(session->handle(make_message(
+                      MOZART_CTL_RVC_START_STREAM, fb))).status == "ok",
+                  "start file stream before calibrate Busy check");
+            const Reply r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(r.status == "error" && r.code == MOZART_CTL_CODE_BUSY
+                  && r.data.is_null() && backend->calibrate_calls.load() == 0,
+                  "calibrate during active file stream returns Busy");
+            parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
+        }
+
+        // 7. Concurrent calibration: GetStatus does not block; second calibrate / start / load returns Busy
+        {
+            backend->calibrate_delay_ms.store(150);
+            std::atomic<bool> done{false};
+            Reply async_reply;
+            std::thread t([&] {
+                async_reply = parse_reply(session->handle(make_message(
+                    MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+                done.store(true);
+            });
+            while (backend->calibrate_calls.load() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const Reply status_r = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())));
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(status_r.status == "ok" && elapsed_ms < 80,
+                  "GetStatus does not block while calibration is running");
+            CHECK(parse_reply(session->handle(make_message(
+                      MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())))
+                      .code == MOZART_CTL_CODE_BUSY,
+                  "concurrent second calibrate returns Busy");
+            CHECK(parse_reply(session->handle(make_message(
+                      MOZART_CTL_RVC_START_STREAM, start_body(1))))
+                      .code == MOZART_CTL_CODE_BUSY,
+                  "StartStream during active calibration returns Busy");
+            CHECK(parse_reply(session->handle(make_message(
+                      MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "qiqi"}})))
+                      .code == MOZART_CTL_CODE_BUSY,
+                  "LoadModel during active calibration returns Busy");
+            t.join();
+            backend->calibrate_delay_ms.store(0);
+            CHECK(async_reply.status == "ok", "async calibration completed ok");
+        }
+
+        // 8. Ok schema check: exact 5 top-level keys + 8 diagnostics keys
+        {
+            const Reply ok = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(ok.status == "ok" && ok.code == MOZART_CTL_CODE_OK && ok.reason.empty(),
+                  "calibrate Ok envelope matches contract");
+            CHECK(ok.data.is_object() && ok.data.size() == 5
+                  && ok.data.at("pitch_shift") == 4
+                  && std::fabs(ok.data.at("index_rate").get<double>() - 0.5) < 1e-9
+                  && std::fabs(ok.data.at("protect").get<double>() - 0.15) < 1e-9
+                  && std::fabs(ok.data.at("rms_mix_rate").get<double>() - 0.25) < 1e-9,
+                  "calibrate data carries exact 4 recommended parameters");
+            const auto& diag = ok.data.at("diagnostics");
+            CHECK(diag.is_object() && diag.size() == 8
+                  && diag.at("voiced_frames") == 158
+                  && diag.at("has_index") == true
+                  && std::fabs(diag.at("user_median_f0_hz").get<double>() - 185.07) < 1e-6
+                  && std::fabs(diag.at("target_f0_hz").get<double>() - 228.0) < 1e-6
+                  && std::fabs(diag.at("voiced_duration_s").get<double>() - 1.58) < 1e-6
+                  && std::fabs(diag.at("input_peak_dbfs").get<double>() - (-2.39)) < 1e-6
+                  && std::fabs(diag.at("noise_floor_dbfs").get<double>() - (-49.59)) < 1e-6
+                  && std::fabs(diag.at("snr_db").get<double>() - 26.33) < 1e-6,
+                  "calibrate diagnostics carries exact 8 schema fields");
+        }
+
+        // 9. Error codes return data: null
+        for (const auto& [st, expected_code] : std::vector<std::pair<CalibrateStatus, const char*>>{
+                 {CalibrateStatus::NotReady, MOZART_CTL_CODE_NOT_READY},
+                 {CalibrateStatus::InvalidArgument, MOZART_CTL_CODE_INVALID_ARGUMENT},
+                 {CalibrateStatus::InferenceFailed, MOZART_CTL_CODE_INFERENCE_FAILED},
+                 {CalibrateStatus::Internal, MOZART_CTL_CODE_INTERNAL},
+             }) {
+            backend->calibrate_status = st;
+            backend->calibrate_reason = "numeric detail 12.34";
+            const Reply err = parse_reply(session->handle(make_message(
+                MOZART_CTL_RVC_CALIBRATE, nlohmann::json::object())));
+            CHECK(err.status == "error" && err.code == expected_code
+                  && !err.reason.empty() && err.data.is_null(),
+                  (std::string("calibrate error ") + expected_code + " returns data=null").c_str());
+        }
+        backend->calibrate_status = CalibrateStatus::Ok;
+    }
+
     std::printf("test_wire_roundtrip_and_version_gate\n");
     {
         // 真实 socket 往返：serve 线程 + 裸 socket 客户端。
@@ -1367,6 +1552,45 @@ int main() {
               && parse_reply(header.body).status == "ok"
               && parse_reply(header.body).data.at("count") == 1,
               "wire reload registry echoes type, request_id and count");
+
+        // RVC_CALIBRATE 线上往返：0 字节体被拒、LoadModel 后 {} 成功并回显 0x030A 与 request_id。
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                         MOZART_CTL_RVC_CALIBRATE, 16, nullptr, 0) > 0,
+              "calibrate 0-byte frame sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0, "calibrate 0-byte reply arrives");
+        header = parse_frame(buffer, n);
+        CHECK(header.type == MOZART_CTL_RVC_CALIBRATE && header.request_id == 16
+              && parse_reply(header.body).code == MOZART_CTL_CODE_INVALID_ARGUMENT
+              && parse_reply(header.body).data.is_null(),
+              "wire calibrate rejects 0-byte body with InvalidArgument and data=null");
+
+        const std::string load_body = R"({"model_id":"wire-model"})";
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                         MOZART_CTL_RVC_LOAD_MODEL, 17,
+                         reinterpret_cast<const uint8_t*>(load_body.data()),
+                         load_body.size()) > 0,
+              "wire load model before calibrate sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0 && parse_reply(parse_frame(buffer, n).body).status == "ok",
+              "wire load model ok");
+
+        const std::string cal_body = "{}";
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                         MOZART_CTL_RVC_CALIBRATE, 18,
+                         reinterpret_cast<const uint8_t*>(cal_body.data()),
+                         cal_body.size()) > 0,
+              "wire calibrate {} frame sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0, "wire calibrate reply arrives");
+        header = parse_frame(buffer, n);
+        const Reply cal_reply = parse_reply(header.body);
+        CHECK(header.version == MOZART_CTL_VERSION
+              && header.type == MOZART_CTL_RVC_CALIBRATE
+              && header.request_id == 18
+              && cal_reply.status == "ok"
+              && cal_reply.data.at("diagnostics").size() == 8,
+              "wire calibrate echoes type, request_id and 8-field diagnostics");
 
         // 版本不兼容：拒绝应答后断链。
         CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION + 1,

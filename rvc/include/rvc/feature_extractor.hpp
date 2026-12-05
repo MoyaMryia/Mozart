@@ -63,6 +63,12 @@ public:
     bool supports_realtime_hubert_samples(size_t samples) const;
     bool supports_realtime_rmvpe_frames(size_t frames) const;
 
+    static void fft_radix2(std::vector<float>& re, std::vector<float>& im);
+    static std::vector<float> compute_mel(const std::vector<float>& audio,
+                                          uint32_t sample_rate,
+                                          int n_mels = 128, int n_fft = 1024,
+                                          int hop_length = 160);
+
 private:
     void record_active_runtime(const char* role, const IEngine& engine, const std::string& reason = "");
     std::vector<float> run_feature_engine(IEngine& engine, const char* role, const char* input,
@@ -102,11 +108,6 @@ private:
         uint32_t sample_rate,
         bool realtime
     );
-
-    std::vector<float> compute_mel(const std::vector<float>& audio,
-                                    uint32_t sample_rate,
-                                    int n_mels = 128, int n_fft = 1024,
-                                    int hop_length = 160);
 };
 
 } // namespace rvc

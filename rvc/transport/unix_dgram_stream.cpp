@@ -355,4 +355,98 @@ bool UnixDgramStream::try_reconnect() {
                      peer_len_) == 0;
 }
 
+bool capture_dry_frames(const std::filesystem::path& input_path,
+                        size_t target_frames,
+                        int timeout_ms,
+                        size_t queue_frames,
+                        std::vector<float>& out_pcm_16k,
+                        std::string& reason) {
+    out_pcm_16k.clear();
+    if (target_frames == 0) {
+        return true;
+    }
+    if (input_path.empty()) {
+        reason = "rvc input_socket is not configured";
+        return false;
+    }
+
+    try {
+        socklen_t in_len = 0;
+        const sockaddr_un in_addr = make_addr(input_path, in_len);
+        ScopedSocket in_fd(new_dgram_socket());
+
+        const size_t buf_frames = std::max<size_t>(300, std::max<size_t>(256, queue_frames));
+        const int rcvbuf = static_cast<int>(buf_frames * kInputPacketBytes);
+        if (::setsockopt(in_fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) != 0) {
+            reason = std::string("SO_RCVBUF: ") + std::strerror(errno);
+            return false;
+        }
+
+        std::error_code ignored;
+        std::filesystem::remove(input_path, ignored);
+        if (::bind(in_fd.get(), reinterpret_cast<const sockaddr*>(&in_addr), in_len) != 0) {
+            reason = "bind " + input_path.string() + ": " + std::strerror(errno);
+            return false;
+        }
+
+        out_pcm_16k.reserve(target_frames * MOZART_INPUT_SAMPLES);
+        size_t captured = 0;
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(std::max(0, timeout_ms));
+        uint8_t packet[kInputPacketBytes + 1];
+
+        while (captured < target_frames) {
+            ssize_t n = ::recv(in_fd.get(), packet, sizeof(packet), MSG_DONTWAIT);
+            while (n >= 0) {
+                mozart_input_frame_t frame{};
+                if (decode_input_packet(packet, static_cast<size_t>(n), frame)) {
+                    out_pcm_16k.insert(out_pcm_16k.end(),
+                                       frame.pcm, frame.pcm + MOZART_INPUT_SAMPLES);
+                    ++captured;
+                    if (captured >= target_frames) {
+                        return true;
+                    }
+                }
+                n = ::recv(in_fd.get(), packet, sizeof(packet), MSG_DONTWAIT);
+            }
+
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                reason = std::string("recv ") + input_path.string() + ": " + std::strerror(errno);
+                return false;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            if (remaining <= 0) {
+                break;
+            }
+            const int poll_ms = static_cast<int>(
+                std::min<int64_t>(remaining, kWaitPollMs));
+            pollfd pfd{in_fd.get(), POLLIN, 0};
+            const int rc = ::poll(&pfd, 1, poll_ms);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                reason = std::string("poll ") + input_path.string() + ": " + std::strerror(errno);
+                return false;
+            }
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                reason = "input socket poll error on " + input_path.string();
+                return false;
+            }
+        }
+
+        reason = "insufficient dry audio frames captured ("
+            + std::to_string(captured) + "/" + std::to_string(target_frames)
+            + " frames within " + std::to_string(timeout_ms) + " ms)";
+        return false;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        return false;
+    }
+}
+
 } // namespace rvc

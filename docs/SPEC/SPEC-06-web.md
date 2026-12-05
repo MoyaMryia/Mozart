@@ -1,6 +1,6 @@
 # web：控制台与 HTTP API
 
-状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-04。
+状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-05。
 
 适配器作为独立进程连接 daemon 控制 socket；本机入口仍包括
 `mozart-ctl`，见 [SPEC-04](SPEC-04-daemon.md#本机程序集成)。
@@ -115,6 +115,7 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `GET /config` | 可选查询参数 `key` | `DAEMON_CONFIG_GET`，`{"value":...}`；读取 TOML 基线 |
 | `PUT /config` | `{"key":"rvc.pitch_shift","value":"3"}` | `DAEMON_CONFIG_SET`；value 必须是字符串 |
 | `POST /config/save` | `{}` | `DAEMON_CONFIG_SAVE` |
+| `POST /rvc/calibrate` | `{}` | `DAEMON_RVC_CALIBRATE`（`0x012E`）；停输出不停进程采 5 s 干声闭环校准四参数，返回推荐值与诊断摘要 |
 | `POST /services/{service}/restart` | `{}` | `DAEMON_RESTART`，由路径构造 `{"service":...}` |
 | `POST /files` | multipart，见下节 | `DAEMON_FILE_SUBMIT`；成功返回 202 与 `job_id/state/queue_position` |
 | `GET /files` | 无 | `DAEMON_FILE_LIST`，`{"jobs":[...],"paused":...}` |
@@ -136,6 +137,62 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 设备面板提供「回声消除 (AEC)」开关，写 `pre.aec.enabled`（R 类，即时生效），并展示 `status.pre.aec` 的后端、延时估计、ERLE 与参考丢帧；后端为 `unavailable` 时开关置灰并显示「未链接」，`last_error` 以告警条展示。
 设备面板内嵌可折叠的「麦克风调校」抽屉（默认折叠，出现 `capture_clips > 0` 时在折叠头部与抽屉内提示削波告警）：（1）硬件增益与硬件 AGC 走 `PUT /api/v1/devices/capture-mixer`（映射 `DAEMON_MIC_MIXER_SET` → `PRE_SET_MIC_MIXER`），无硬件混音器控件的设备显式提示不支持；（2）软件前级增益写 `pre.capture_gain_db`（`-24..=24 dB`，R 类即时生效并带一键归零）；（3）嵌套可折叠「降噪模式」横向单选框（以 `关闭` + `status.pre.denoise_backends` 动态渲染 `WOLA`、`UL-UNAS` 及后续扩展模型，不可用模型置灰并显示原因；单次点击写 `pre.dsp.denoise_mode` 实现三选一或 N 选一运行时热切换）；（4）独立前置处理三开关（`音量门` / `软件 AGC` / `防爆限幅`）直接读写既有 `pre.dsp.{gate,agc,limiter}`（R 类）与 `status.pre.dsp` 快照。
 设置路由走 `PUT /api/v1/mode`（`direct`/`rvc`/`broadcast`），前端按 `output_mode.requested`、`output_mode.applied`、`output_mode.phase` 与 `output_mode.last_error` 分开展示请求意图、实际模式、过渡阶段及故障原因，不把等待切换显示为已经切换。
+
+### 变声参数滑块与一键试音校准
+
+1. **`POST /api/v1/rvc/calibrate` 适配器契约**：
+   - 请求方法仅允许 `POST`（其余返回 `405` + `Allow: POST`）；请求头须为 `Content-Type: application/json`（否则 `415`）；请求体必须为空对象 `{}`（`#[serde(deny_unknown_fields)]` 拒绝未知字段，非对象或非法 JSON 返回 `400 BadRequest`，体积受 `MOZART_CTL_MAX_BODY_BYTES` 限制，超限返回 `413`）。
+   - 适配器转发 `DAEMON_RVC_CALIBRATE`（`0x012E`），经 `core::ctl::request_timeout_ms` 分配 **至少 `20_000 ms`** 外层超时预算（严格小于 `MOZART_CTL_IDLE_TIMEOUT_MS = 30_000`，覆盖 `daemon` 内部 `15_000 ms` `RVC_CALIBRATE` 超时及停/复流与静音恢复余量，不沿用 2 s 默认预算）。
+   - HTTP 状态映射沿用 `web-adapter/src/error.rs`：
+     - `200 Ok`：返回四字段成功信封，`data` 字段与 [SPEC-03](SPEC-03-rvc.md#闭环一键试音校准rvc_calibrate) / [SPEC-04](SPEC-04-daemon.md) 严格 1:1 一致：
+       ```json
+       {
+         "pitch_shift": 4,
+         "index_rate": 0.5,
+         "protect": 0.0,
+         "rms_mix_rate": 0.0,
+         "diagnostics": {
+           "user_median_f0_hz": 185.07,
+           "target_f0_hz": 228.0,
+           "voiced_frames": 158,
+           "voiced_duration_s": 1.58,
+           "input_peak_dbfs": -2.39,
+           "noise_floor_dbfs": -49.59,
+           "snr_db": 26.33,
+           "has_index": true
+         }
+       }
+       ```
+     - `400 InvalidArgument` / `BadRequest`：请求体非法，或干声门控拒绝（采样非有限值、长度非 320 整数倍、时长越界、削波、静音过低、有效有声帧不足 `< 50` 帧 / `0.50 s`、低信噪比 `< 10.0 dB`）；数值诊断摘要写在 `reason`，错误信封保持 **`data: null`**（`core/src/ctl/schema.rs` 与 `web/src/contracts.ts` 均强制 `status == "error"` 时 `data` 为 `null`）。
+     - `409 NotLoaded` / `NotReady` / `Busy`：未加载模型（`NotLoaded`）、业务服务未激活 / `pre` 或 `rvc` 不可用 / `rvc-in.sock` 采帧不足 / `sculptor.json` 缺失或损坏（`NotReady`，严禁回退默认 `target_f0`）、文件任务占 GPU / GPU 归还中 / 托管模式过渡中 / 并发校准或关停中（`Busy`）。
+     - `500 InferenceFailed` / `Internal`：推理执行失败或内部错误（含恢复/超时期安全失败）。
+     - `503 UpstreamUnavailable`：无法连接 `daemon.sock`。
+     - `504 GatewayTimeout`（及发送后断连或损坏应答 `502 BadGateway`）：`reason` 须声明结果未知，前端按未知结果锁处理。
+   - **零自动写盘**：本接口绝不写入 `mozart.toml`、`state.json` 或 `presets/default.toml`，不改动 `rvc.manual_params` 与当前生效的 `rvc_params`。[SPEC-11](SPEC-11-preset.md) 多预设继续作为不阻塞主线的后续项。
+
+2. **前端四参数正向百分比滑块规范**（`web/src/components/ParamsPanel.vue`、`web/src/useConsole.ts`）：
+   - **后端与 TOML 数值契约不变**：`pitch_shift`（`-12..=12` 整数）、`index_rate`（`0..=1`）、`protect`（`0..=0.5`，实时极性 `0.0` = 100% 保护 / `0.5` = 0%）、`rms_mix_rate`（`0..=1`，实时极性 `0.0` = 100% 原声跟随 / `1.0` = 0%）。
+   - **双向映射、展示标签、步进与快捷控制**：
+     - `pitch_shift`（音高偏移）：滑块范围 `-12..+12`，步进 `1` 半音，配 `-12`、`0`、`+12` 快捷按钮；`UI <-> 后端` 恒等整数（`Math.round(clamp(v, -12, 12))`），展示带符号半音数。
+     - `index_rate`（音色索引混合 `0%–100%`）：滑块范围 `0..100`，步进 `1%`（对应后端 `0.01`）；后端 → UI：`Math.round(clamp(x, 0, 1) * 100)`；UI → 后端：`Number((clamp(p, 0, 100) / 100).toFixed(2))`。
+     - `protect`（清辅音保护 `0%–100%`）：滑块范围 `0..100`，步进 `1%`（对应后端 `0.005`）；后端 → UI：`Math.round((1 - clamp(x, 0, 0.5) / 0.5) * 100)`；UI → 后端：**必须使用 `toFixed(3)`**，即 `Number((0.5 * (1 - clamp(p, 0, 100) / 100)).toFixed(3))`（精确往返：`0.33 ↔ 34%`、`0.15 ↔ 70%`、`0.0 ↔ 100%`、`0.5 ↔ 0%`、`0.005 ↔ 99%`）。
+     - `rms_mix_rate`（原声响度跟随 `0%–100%`）：滑块范围 `0..100`，步进 `1%`（对应后端 `0.01`）；后端 → UI：`Math.round((1 - clamp(x, 0, 1)) * 100)`；UI → 后端：`Number((1 - clamp(p, 0, 100) / 100).toFixed(2))`（`1.0 ↔ 0%`、`0.0 ↔ 100%`）。
+   - **防抖、回滚、锁定与无障碍布局**：
+     - 保留 `APPLY_MS = 200` ms 防抖（`@input` 更新草稿与读数，200 ms 后经 `PUT /api/v1/config` 提交）；SSE 状态推送不覆盖仍处于 `dirty` 的滑块；单键报错仅回滚已提交且匹配的字段。
+     - `inputsBlocked` 覆盖 `unknowns.params` 未知结果锁、`manualPending !== null`、校准进行中与「应用推荐参数」写入中；锁定期间停止防抖定时器，解锁后重新调度仍为 `dirty` 的有效草稿；关闭手动模式时立即丢弃草稿并取消待发队列。
+     - 每个滑块绑定独立 `<label :for>`、`tabular-nums` 百分比/半音读数与 `aria-valuetext`，移动端保证足够触控热区与焦点轮廓。
+
+3. **前端一键试音校准与「应用推荐参数」交互流程**：
+   - **入口可见性**：`"一键试音校准"` 按钮置于 `v-if="manual"` 条件块之外，在 `manual_params === false`（自动塑形 / 默认基线）与 `true` 时均保持可见与可操作；仅在 `!ready || !status.rvc?.model_id || inputsBlocked || presetBusy` 或校准/应用中时禁用（**不以 `capabilities` 是否包含 `sculptor` 隐藏或禁用**，以便模型缺失/损坏 `sculptor.json` 时明确触发并展示 `409 NotReady`）。
+   - **引导与进度展示**：旁注自然发声提示（引导用户点击后自然说几句话或唱几句，约 5 s，不强制固定念词）。点击触发 `POST /api/v1/rvc/calibrate` 期间，界面展示确定性 **5 s 采音倒计时**（并提示扬声器输出已临时静音）与随后的 **闭环分析评分阶段**，同时锁定参数滑块、模型切换与路由切换等冲突控件。
+   - **推荐结果预览卡**：`200 Ok` 后展示以 UI 正向百分比/半音为单位的四项推荐值，并列展示 8 项 `diagnostics` 字段；`has_index === false` 时明确提示已跳过索引与保护搜索并保持默认回退（`0%` / `34%`）。此阶段尚未修改后端参数或 `manual_params`。
+   - **「应用推荐参数」串行写回顺序**：仅在用户显式点击 `"应用推荐参数"` 后执行（**绝不自动调用 `POST /api/v1/preset/save`**），取消未发防抖后按序串行调用 `PUT /api/v1/config`：
+     1. `rvc.pitch_shift`
+     2. `rvc.index_rate`
+     3. `rvc.protect`
+     4. `rvc.rms_mix_rate`
+     5. 最后写 `rvc.manual_params = "true"`
+     完成后刷新 `/status` 与 `/preset` 更新 `default.toml` dirty 指示（保存预设仍由用户手动点击）。若第 1–5 步任一步返回明确错误（非未知 4xx/5xx），立即中止后续写入、在错误横幅展示原因并保留预览卡供重试，且刷新状态对齐实际已写字段；若任一步出现 `GatewayTimeout` / `BadGateway` / 网络中断（`resultUnknown = true`），立即中止并锁定 `unknowns.params`，禁止自动重试，须等待后续 HTTP `/status` 查询并经用户确认后解锁。
 
 ### 业务子服务启停
 
@@ -271,6 +328,10 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - 验收通过：适配器存活期间 down → 页面可达 → up → 状态恢复（真实浏览器联调）；未声明下载安全能力的旧 daemon 下载明确拒绝且不透出本机路径；未知路由、方法、正文类型、同源限制、目录穿越与下载文件名编码的 HTTP 边界测试通过。
 
 ## 七、实现与验收待办
+
+- [x] 变声参数正向百分比滑块交互：后端与 `default.toml` 数值契约不变；`pitch_shift`（`-12..+12` 步进 `1` + `-12 / 0 / +12` 快捷按钮）、`index_rate`（`0%–100%` 步进 `1%`）、`protect`（`清辅音保护 0%–100%`，`1 - x/0.5` 步进 `1%` / `0.005`，`toFixed(3)` 精确往返 `0.33 ↔ 34%`、`0.15 ↔ 70%`、`0.0 ↔ 100%`、`0.5 ↔ 0%`、`0.005 ↔ 99%`）、`rms_mix_rate`（`原声响度跟随 0%–100%`，`1 - x` 步进 `1%` / `0.01`）双向转换正确，保留 `200 ms` 防抖、单键回滚及 `unknowns.params` / `manualPending` 锁定语义（在 `web/src/components/ParamsPanel.vue`、`web/tests/console.test.ts` 与 `web/tests/browser.mjs` 覆盖）。
+- [x] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x012E`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、5 s 自然说/唱提示（不强制固定念词）、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
+- [x] 试音边界、静音恢复与「应用推荐参数」验收：覆盖 `sculptor.json` 缺失或损坏返回 `409 NotReady`、有效人声不足 / 低信噪比 / 静音 / 削波返回 `400 InvalidArgument`、无 `.index` 回退（`0%` / `34%`）并提示、校准成功/报错/超时后原静音状态与实时流均无条件恢复；仅用户点击「应用推荐参数」后按「四参数先行、`rvc.manual_params = "true"` 最后」顺序串行写 `PUT /api/v1/config`（绝不自动调 `POST /api/v1/preset/save`），更新 `default.toml` dirty 标记并覆盖部分失败保留重试与 `resultUnknown` 锁定；[SPEC-11](SPEC-11-preset.md) 多预设继续作为不阻塞主线的后续项。
 
 - [x] 开关请求在途或结果未知时锁定手动输入；发起关闭时取消待提交的旋钮修改。用例见 `web/tests/console.test.ts`。
 - [x] 变声参数面板默认隐藏备用手动调参区；从状态显示塑形能力，经配置入口切换模式。手动模式保留原有预设操作。用例见 `web/tests/console.test.ts` 与 `web/tests/browser.mjs`。

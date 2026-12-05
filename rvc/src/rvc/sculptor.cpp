@@ -121,32 +121,128 @@ std::array<float, 4> SculptorParams::cond_vector() const {
     };
 }
 
-std::optional<SculptorParams> SculptorParams::from_json(const std::filesystem::path& path) {
-    std::ifstream f(path);
-    if (!f) {
-        spdlog::error("Cannot open sculptor params: {}", path.string());
-        return std::nullopt;
-    }
+std::optional<SculptorParams> SculptorParams::from_json_text_strict(
+    const std::string& text, std::string& reason
+) {
+    nlohmann::json j;
     try {
-        nlohmann::json j;
-        f >> j;
-        SculptorParams params;
-        params.gender = j.at("gender").get<int>();
-        params.target_f0 = j.at("target_f0").get<float>();
-        params.target_f0_std = j.at("target_f0_std").get<float>();
-        params.softness = j.at("softness").get<float>();
-        if (params.gender != 1 && params.gender != -1) {
-            throw std::invalid_argument("sculptor gender must be +1 or -1");
-        }
-        if (!(params.target_f0 > 0.0f) || params.target_f0_std < 0.0f
-            || params.softness < 0.0f || params.softness > 1.0f) {
-            throw std::invalid_argument("sculptor target_f0/std/softness out of range");
-        }
-        return params;
+        j = nlohmann::json::parse(text);
     } catch (const std::exception& e) {
-        spdlog::error("Failed to parse sculptor params {}: {}", path.string(), e.what());
+        reason = std::string("sculptor.json malformed: invalid JSON (") + e.what() + ")";
         return std::nullopt;
     }
+    if (!j.is_object()) {
+        reason = "sculptor.json malformed: root must be JSON object";
+        return std::nullopt;
+    }
+
+    if (!j.contains("gender")) {
+        reason = "sculptor.json malformed: missing gender";
+        return std::nullopt;
+    }
+    const auto& g = j.at("gender");
+    if (g.is_boolean() || !g.is_number_integer()) {
+        reason = "sculptor.json malformed: gender must be int +1 or -1";
+        return std::nullopt;
+    }
+    int gender = 0;
+    if (g.is_number_unsigned()) {
+        const uint64_t uv = g.get<uint64_t>();
+        if (uv != 1) {
+            reason = "sculptor.json malformed: gender must be +1 or -1";
+            return std::nullopt;
+        }
+        gender = 1;
+    } else {
+        const int64_t sv = g.get<int64_t>();
+        if (sv != 1 && sv != -1) {
+            reason = "sculptor.json malformed: gender must be +1 or -1";
+            return std::nullopt;
+        }
+        gender = static_cast<int>(sv);
+    }
+
+    const auto parse_number = [&](const char* key, float& out_f, double& out_d) -> bool {
+        if (!j.contains(key)) {
+            reason = std::string("sculptor.json malformed: missing ") + key;
+            return false;
+        }
+        const auto& v = j.at(key);
+        if (v.is_boolean() || !v.is_number()) {
+            reason = std::string("sculptor.json malformed: ") + key + " must be a JSON number";
+            return false;
+        }
+        const double d = v.get<double>();
+        if (!std::isfinite(d)) {
+            reason = std::string("sculptor.json malformed: ") + key + " is non-finite";
+            return false;
+        }
+        const float f = static_cast<float>(d);
+        if (!std::isfinite(f)) {
+            reason = std::string("sculptor.json malformed: ") + key + " overflows float";
+            return false;
+        }
+        out_f = f;
+        out_d = d;
+        return true;
+    };
+
+    SculptorParams params;
+    params.gender = gender;
+    double target_f0_d = 0.0;
+    double target_f0_std_d = 0.0;
+    double softness_d = 0.0;
+    if (!parse_number("target_f0", params.target_f0, target_f0_d)
+        || !parse_number("target_f0_std", params.target_f0_std, target_f0_std_d)
+        || !parse_number("softness", params.softness, softness_d)) {
+        return std::nullopt;
+    }
+
+    if (!(target_f0_d > 0.0) || !(params.target_f0 > 0.0f)
+        || target_f0_std_d < 0.0 || params.target_f0_std < 0.0f
+        || softness_d < 0.0 || softness_d > 1.0
+        || params.softness < 0.0f || params.softness > 1.0f) {
+        reason = "sculptor.json malformed: target_f0/std/softness out of range";
+        return std::nullopt;
+    }
+
+    reason.clear();
+    return params;
+}
+
+std::optional<SculptorParams> SculptorParams::from_json_strict(
+    const std::filesystem::path& path, std::string& reason
+) {
+    std::error_code ec;
+    const auto st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        reason = "sculptor.json missing";
+        return std::nullopt;
+    }
+    if (std::filesystem::is_directory(st)) {
+        reason = "sculptor.json missing: path is a directory";
+        return std::nullopt;
+    }
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    if (!f) {
+        reason = "sculptor.json missing: cannot open " + path.string();
+        return std::nullopt;
+    }
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (f.bad()) {
+        reason = "sculptor.json missing: read error for " + path.string();
+        return std::nullopt;
+    }
+    return from_json_text_strict(text, reason);
+}
+
+std::optional<SculptorParams> SculptorParams::from_json(const std::filesystem::path& path) {
+    std::string reason;
+    auto params = from_json_strict(path, reason);
+    if (!params) {
+        spdlog::error("Failed to load sculptor params {}: {}", path.string(), reason);
+    }
+    return params;
 }
 
 } // namespace rvc

@@ -33,6 +33,7 @@
 mod stub_common;
 
 use mozart_core::config::Config;
+use mozart_core::ctl::schema::{RvcCalibrateData, RvcCalibrateDiagnostics, RvcCalibrateRequest};
 use mozart_core::ctl::{self, Message};
 use mozart_core::dgram::FrameSocket;
 use mozart_core::{FrameMeta, InputFrame, OutputFrame, FRAME_MS, INPUT_SAMPLES, OUTPUT_SAMPLE_RATE, OUTPUT_SAMPLES};
@@ -93,6 +94,14 @@ struct State {
     stop_keep_stream: bool,
     /// 文件存在时 GetStatus 回错，模拟 rvc 不可达。
     status_fail_file: Option<PathBuf>,
+    /// 文件存在时 StartStream 回 InferenceFailed，删除后恢复。
+    start_fail_file: Option<PathBuf>,
+    calibrate_delay: Duration,
+    calibrate_fail: Option<(String, String)>,
+    calibrate_fail_file: Option<PathBuf>,
+    calibrate_require_frames: usize,
+    calibrate_capture_timeout: Duration,
+    calibrate_data_json: Option<Value>,
     starts: u32,
 }
 
@@ -130,6 +139,27 @@ fn main() {
     let stop_keep_stream =
         std::env::var("MOZART_RVC_STUB_STOP_KEEP_STREAM").is_ok_and(|value| value == "1");
     let status_fail_file = std::env::var_os("MOZART_RVC_STUB_STATUS_FAIL_FILE").map(PathBuf::from);
+    let start_fail_file = std::env::var_os("MOZART_RVC_STUB_START_FAIL_FILE").map(PathBuf::from);
+    let calibrate_delay = std::env::var("MOZART_RVC_STUB_CALIBRATE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO);
+    let calibrate_fail = parse_calibrate_fail();
+    let calibrate_fail_file =
+        std::env::var_os("MOZART_RVC_STUB_CALIBRATE_FAIL_FILE").map(PathBuf::from);
+    let calibrate_require_frames = std::env::var("MOZART_RVC_STUB_CALIBRATE_REQUIRE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let calibrate_capture_timeout = std::env::var("MOZART_RVC_STUB_CALIBRATE_CAPTURE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(6_000));
+    let calibrate_data_json = std::env::var("MOZART_RVC_STUB_CALIBRATE_DATA_JSON")
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let models = std::env::var("MOZART_RVC_STUB_MODELS")
         .map(|text| {
             text.split(',')
@@ -174,11 +204,20 @@ fn main() {
         fail_start_after,
         stop_keep_stream,
         status_fail_file,
+        start_fail_file,
+        calibrate_delay,
+        calibrate_fail,
+        calibrate_fail_file,
+        calibrate_require_frames,
+        calibrate_capture_timeout,
+        calibrate_data_json,
         starts: 0,
     };
     let stop_fault = std::env::var_os("MOZART_RVC_STUB_STOP_FAULT_FILE").map(PathBuf::from);
     let lose_set_params = std::env::var_os("MOZART_RVC_STUB_LOSE_SET_PARAMS_FILE").map(PathBuf::from);
     let lose_start_stream = std::env::var_os("MOZART_RVC_STUB_LOSE_START_STREAM_FILE").map(PathBuf::from);
+    let calibrate_fault =
+        std::env::var_os("MOZART_RVC_STUB_CALIBRATE_FAULT_FILE").map(PathBuf::from);
     serve_optional_reply(args, move |msg| {
         if msg.header.type_ == ctl::RVC_SET_PARAMS
             && lose_set_params.as_ref().is_some_and(|path| path.exists())
@@ -205,6 +244,19 @@ fn main() {
                 }
             }
         }
+        if msg.header.type_ == ctl::RVC_CALIBRATE {
+            if let Some(path) = &calibrate_fault {
+                match std::fs::read_to_string(path) {
+                    Ok(mode) if mode.trim() == "after" => {
+                        handle(msg, &mut state);
+                        return None;
+                    }
+                    Ok(_) => return None,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    other => panic!("invalid RvcCalibrate test fault: {other:?}"),
+                }
+            }
+        }
         Some(handle(msg, &mut state))
     });
 }
@@ -220,9 +272,13 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
         ctl::RVC_LIST_MODELS,
         ctl::RVC_SET_PARAMS,
         ctl::RVC_RELOAD_REGISTRY,
+        ctl::RVC_CALIBRATE,
     ];
     if let Err(reply) = expect_known(msg, &known) {
         return reply;
+    }
+    if msg.header.type_ == ctl::RVC_CALIBRATE {
+        return handle_calibrate(msg, state);
     }
     let body = match body(msg) {
         Ok(body) => body,
@@ -271,13 +327,17 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                 .get("startup_delay_ms")
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok());
+            let fail_by_file = state
+                .start_fail_file
+                .as_ref()
+                .is_some_and(|path| path.exists());
             let fail_by_count = state
                 .fail_start_after
                 .is_some_and(|limit| state.starts > limit);
             let fail_by_pitch = state.fail_start_pitch.is_some() && pitch == state.fail_start_pitch;
             let fail_by_delay =
                 state.fail_start_delay_ms.is_some() && startup_delay == state.fail_start_delay_ms;
-            if fail_by_count || fail_by_pitch || fail_by_delay {
+            if fail_by_file || fail_by_count || fail_by_pitch || fail_by_delay {
                 if fail_by_pitch {
                     state.fail_start_pitch = None;
                 }
@@ -616,4 +676,121 @@ fn spawn_batch(
             counters.frames_out.fetch_add(1, Ordering::Relaxed);
         }
     });
+}
+
+fn parse_calibrate_fail() -> Option<(String, String)> {
+    const DEFAULT_REASON: &str = "low SNR (5.20 dB < 10.0 dB, noise_floor=-38.00 dBFS)";
+    if let Ok(spec) = std::env::var("MOZART_RVC_STUB_CALIBRATE_FAIL") {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            return Some(split_fail_spec(trimmed, DEFAULT_REASON));
+        }
+    }
+    if let Ok(code) = std::env::var("MOZART_RVC_STUB_CALIBRATE_FAIL_CODE") {
+        let code = code.trim();
+        if !code.is_empty() {
+            let reason = std::env::var("MOZART_RVC_STUB_CALIBRATE_FAIL_REASON")
+                .ok()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| DEFAULT_REASON.to_string());
+            return Some((code.to_string(), reason));
+        }
+    }
+    None
+}
+
+fn split_fail_spec(spec: &str, default_reason: &str) -> (String, String) {
+    match spec.split_once(':') {
+        Some((code, reason)) => {
+            let code = code.trim();
+            let reason = reason.trim();
+            (
+                if code.is_empty() { ctl::CODE_INVALID_ARGUMENT } else { code }.to_string(),
+                if reason.is_empty() { default_reason } else { reason }.to_string(),
+            )
+        }
+        None => (spec.trim().to_string(), default_reason.to_string()),
+    }
+}
+
+fn default_calibrate_data() -> RvcCalibrateData {
+    RvcCalibrateData {
+        pitch_shift: -3,
+        index_rate: 0.5,
+        protect: 0.15,
+        rms_mix_rate: 0.25,
+        diagnostics: RvcCalibrateDiagnostics {
+            user_median_f0_hz: 185.07,
+            target_f0_hz: 228.0,
+            voiced_frames: 158,
+            voiced_duration_s: 1.58,
+            input_peak_dbfs: -2.39,
+            noise_floor_dbfs: -49.59,
+            snr_db: 26.33,
+            has_index: true,
+        },
+    }
+}
+
+fn handle_calibrate(msg: &Message, state: &State) -> Vec<u8> {
+    if let Err(err) = serde_json::from_slice::<RvcCalibrateRequest>(&msg.body) {
+        return fail(ctl::CODE_INVALID_ARGUMENT, &err.to_string());
+    }
+    if state.model.is_none() {
+        return fail(ctl::CODE_NOT_LOADED, "no model loaded");
+    }
+    if state.streaming {
+        return fail(ctl::CODE_BUSY, "realtime or file worker is active");
+    }
+    if !state.calibrate_delay.is_zero() {
+        std::thread::sleep(state.calibrate_delay);
+    }
+    if state.calibrate_require_frames > 0 {
+        let rx = match FrameSocket::<InputFrame>::bind(&state.input_socket, QUEUE_FRAMES) {
+            Ok(rx) => rx,
+            Err(err) => return fail(ctl::CODE_INTERNAL, &format!("bind input socket: {err}")),
+        };
+        let deadline = Instant::now() + state.calibrate_capture_timeout;
+        let mut received = 0usize;
+        while received < state.calibrate_require_frames && Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv(Some(remaining.min(POLL))) {
+                Ok(_) => received += 1,
+                Err(err) if err.kind() == ErrorKind::TimedOut => continue,
+                Err(err) => {
+                    drop(rx);
+                    return fail(ctl::CODE_NOT_READY, &format!("recv dry audio frame: {err}"));
+                }
+            }
+        }
+        drop(rx);
+        if received < state.calibrate_require_frames {
+            return fail(
+                ctl::CODE_NOT_READY,
+                &format!(
+                    "insufficient dry audio frames captured ({received} < {})",
+                    state.calibrate_require_frames
+                ),
+            );
+        }
+    }
+    if let Some(path) = &state.calibrate_fail_file {
+        if let Ok(spec) = std::fs::read_to_string(path) {
+            let trimmed = spec.trim();
+            if !trimmed.is_empty() {
+                let (code, reason) =
+                    split_fail_spec(trimmed, "calibration failed (test fail file)");
+                return fail(&code, &reason);
+            }
+        }
+    }
+    if let Some((code, reason)) = &state.calibrate_fail {
+        return fail(code, reason);
+    }
+    let data = state
+        .calibrate_data_json
+        .clone()
+        .unwrap_or_else(|| serde_json::to_value(default_calibrate_data()).unwrap());
+    ok(data)
 }

@@ -235,15 +235,28 @@ impl Harness {
         reply.data["job_id"].as_str().unwrap().to_string()
     }
 
+    fn wait_file_return(&self) {
+        assert!(
+            wait_until(POLL_TIMEOUT, || {
+                let status = self.status();
+                status.arbiter.gpu.owner.is_none() && !status.arbiter.file_return_pending
+            }),
+            "文件任务归还 GPU 超时：{:?}",
+            self.status()
+        );
+    }
+
     fn run_file(&self, name: &str, model: &str) {
         let job_id = self.submit(name, model);
         let job = wait_job_state(&self.conn, &job_id, FileJobState::Completed, JOB_TIMEOUT);
         assert!(job.result_ready, "文件任务应完成：{job:?}");
+        self.wait_file_return();
     }
 
     fn run_file_failed(&self, name: &str, model: &str) -> String {
         let job_id = self.submit(name, model);
         let job = wait_job_state(&self.conn, &job_id, FileJobState::Failed, JOB_TIMEOUT);
+        self.wait_file_return();
         job.error.unwrap_or_default()
     }
 
