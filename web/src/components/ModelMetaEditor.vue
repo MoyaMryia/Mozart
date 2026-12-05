@@ -268,8 +268,8 @@ function onSubmit() {
 
       <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" @acknowledge="emit('acknowledge')" />
       <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-      <AlertBanner :message="loadError" tone="warn" dismissible @dismiss="loadError = ''" />
-      <AlertBanner :message="localError" dismissible @dismiss="localError = ''" />
+      <AlertBanner :message="loadError" tone="warn" dismissible :auto-dismiss-ms="8000" @dismiss="loadError = ''" />
+      <AlertBanner :message="localError" dismissible :auto-dismiss-ms="8000" @dismiss="localError = ''" />
 
       <form class="space-y-3.5" @submit.prevent="onSubmit">
         <div class="flex items-center gap-3.5 p-3 rounded-xl bg-subtle/60 border border-edge">

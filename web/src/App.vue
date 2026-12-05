@@ -192,7 +192,7 @@ function toggleTheme() {
   try { localStorage.setItem('mozart-theme', theme.value); ui.dismissError('theme'); }
   catch (error) {
     if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
-    errors.value.theme = '浏览器拒绝保存主题；本次选择仅在当前页面有效。';
+    ui.setError('theme', '浏览器拒绝保存主题；本次选择仅在当前页面有效。');
   }
 }
 
@@ -225,14 +225,14 @@ onMounted(() => {
     if (saved === 'dark' || saved === 'light') theme.value = saved;
     else if (saved !== null) {
       theme.value = resolveInitialTheme();
-      errors.value.theme = '已保存的主题值无效，已回退为默认主题。';
+      ui.setError('theme', '已保存的主题值无效，已回退为默认主题。');
     } else {
       theme.value = resolveInitialTheme();
     }
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
     theme.value = resolveInitialTheme();
-    errors.value.theme = '浏览器拒绝读取主题设置。';
+    ui.setError('theme', '浏览器拒绝读取主题设置。');
   }
   applyTheme();
   window.addEventListener('hashchange', syncFromHash);

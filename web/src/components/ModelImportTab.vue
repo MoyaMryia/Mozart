@@ -296,7 +296,7 @@ function isModelActive(item: ModelEntry) {
     <div class="space-y-4 min-w-0">
     <AlertBanner v-if="modelImport && !modelImport.available" tone="warn" :message="MODEL_IMPORT_UNAVAILABLE_MESSAGE" />
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <AlertBanner :message="formError" dismissible @dismiss="formError = ''" />
+    <AlertBanner :message="formError" dismissible :auto-dismiss-ms="8000" @dismiss="formError = ''" />
 
     <!-- 导入任务进度与结果卡 -->
     <div v-if="showProgressCard && modelImport" class="model-import-status p-3.5 rounded-xl border border-edge bg-surface space-y-2.5">

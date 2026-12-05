@@ -9,7 +9,7 @@ import ParamsPanel from '../src/components/ParamsPanel.vue';
 import SystemPanel from '../src/components/SystemPanel.vue';
 import { statusSchema } from '../src/contracts';
 import { generateModelId, MODEL_IMPORT_STAGE_LABELS, sanitizeImportError } from '../src/models';
-import { clamp, RVC_PARAM_FIELDS, RVC_PARAM_MAP } from '../src/rvcParams';
+import { clamp, formatCalibrateError, RVC_PARAM_FIELDS, RVC_PARAM_MAP } from '../src/rvcParams';
 import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, jsonResponse, errorResponse, envelope } from './fixtures';
 import type { FileJob, ModelEntry, SubtitleRecord } from '../src/contracts';
 
@@ -2438,7 +2438,8 @@ describe('模型管理、导入与定制训练演示', () => {
     const rootA = mount(); await flush();
     const panelA = section(rootA, '参数');
     button(panelA, '一键试音校准').click(); await flush();
-    expect(panelA.textContent).toContain('NotReady：sculptor.json 缺失');
+    expect(panelA.textContent).toContain('当前模型缺少目标音高配置（sculptor.json）');
+    expect(panelA.textContent).not.toContain('NotReady：');
     expect(button(panelA, '一键试音校准').disabled).toBe(false);
     expect(button(panelA, '手动调参（备用）').disabled).toBe(false);
 
@@ -2680,5 +2681,67 @@ describe('模型管理、导入与定制训练演示', () => {
     state.modelId = 'model-a';
     await nextTick();
     expect(applyBtn.disabled).toBe(false);
+  });
+
+  it('试音采集不过关时明确展示中文原因与建议，不暴露英文错误码与调试参数', async () => {
+    const voicedErr = formatCalibrateError('InvalidArgument', 'insufficient voiced speech (24 frames / 0.24s < 0.50 s)');
+    expect(voicedErr).toContain('有效人声不足');
+    expect(voicedErr).toContain('0.2 秒');
+    expect(voicedErr).not.toMatch(/InvalidArgument|frames/i);
+
+    const quietErr = formatCalibrateError('InvalidArgument', 'input audio is silent or too quiet (input_peak=-54.71 dBFS, max_frame=-66.71 dBFS)');
+    expect(quietErr).toContain('几乎没有收到声音');
+    expect(quietErr).not.toMatch(/dBFS|input_peak/i);
+
+    const clipErr = formatCalibrateError('InvalidArgument', 'input audio is clipping (peak=1.0000, peak_dbfs=0.00, clip_ratio=0.1550)');
+    expect(clipErr).toContain('爆音失真');
+    expect(clipErr).not.toMatch(/clip_ratio|peak_dbfs/i);
+
+    const snrErr = formatCalibrateError('InvalidArgument', 'low SNR (6.75 dB < 10.0 dB, noise_floor=-25.41 dBFS)');
+    expect(snrErr).toContain('环境噪声偏大');
+    expect(snrErr).not.toMatch(/noise_floor|dBFS/i);
+
+    const backend = mockBackend(false);
+    const orig = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate') {
+        return Promise.resolve(errorResponse('InvalidArgument', 'insufficient voiced speech (18 frames / 0.18s < 0.50 s)', 400));
+      }
+      return orig(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    button(panel, '一键试音校准').click(); await flush();
+    expect(panel.textContent).toContain('有效人声不足');
+    expect(panel.textContent).not.toContain('InvalidArgument');
+    expect(panel.textContent).not.toContain('frames');
+  });
+
+  it('一次性操作报错 8 秒后自动消隐，持久连接或列表读取错误不自动清除', async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = mockBackend(false);
+      const orig = backend.fetcher.getMockImplementation()!;
+      backend.fetcher.mockImplementation((path, init) => {
+        if (path === '/api/v1/rvc/calibrate') {
+          return Promise.resolve(errorResponse('InvalidArgument', 'insufficient voiced speech (10 frames / 0.10s < 0.50 s)', 400));
+        }
+        return orig(path, init);
+      });
+      const root = mount();
+      await vi.advanceTimersByTimeAsync(0);
+      const panel = section(root, '参数');
+      button(panel, '一键试音校准').click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(panel.textContent).toContain('有效人声不足');
+
+      await vi.advanceTimersByTimeAsync(7900);
+      expect(panel.textContent).toContain('有效人声不足');
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(panel.textContent).not.toContain('有效人声不足');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

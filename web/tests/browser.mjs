@@ -317,6 +317,8 @@ try {
   await previewCard.getByText('+4 半音', { exact: true }).waitFor();
   await previewCard.getByText('34%', { exact: true }).waitFor();
   await previewCard.getByText('75%', { exact: true }).waitFor();
+  await previewCard.getByText('你的音高 185.1 Hz → 目标 228.0 Hz', { exact: false }).waitFor();
+  await previewCard.getByText('查看详细检测数据', { exact: true }).click();
   await previewCard.getByText('185.1 Hz', { exact: true }).waitFor();
   await previewCard.getByText('缺失', { exact: true }).waitFor();
   await previewCard.getByText('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。', { exact: true }).waitFor();

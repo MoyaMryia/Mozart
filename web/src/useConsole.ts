@@ -3,12 +3,13 @@ import { ApiError, client, deviceNow, downloadResult, type ModelImportSubmitPayl
 import { statusSchema, subtitleSchema, type ConnectionState, type DeviceEntry, type FileJob, type Health, type ModelEntry, type ModelImportState, type RvcCalibrateData, type Service, type Status } from './contracts';
 import { denoiseModeLabel } from './denoise';
 import { sanitizeImportError } from './models';
-import { clamp } from './rvcParams';
+import { clamp, formatCalibrateError } from './rvcParams';
 import { SubtitleStore, subscribeStream } from './streams';
 import type { SubtitleRecord } from './contracts';
 
 const REFRESH_MS = 3000;
 const NOTICE_MS = 5000;
+export const ERROR_AUTO_DISMISS_MS = 8000;
 export const CALIBRATE_COUNTDOWN_S = 5;
 export type CalibrationPhase = 'idle' | 'capturing' | 'analyzing' | 'preview' | 'applying';
 /** 打开页面前这段时间内收到的字幕仍算当前内容，保留正在说的那句。 */
@@ -25,6 +26,12 @@ const AREA_OF_LOCK: Record<Lock, ActionArea> = {
   modelOps: 'modelOps', modelMeta: 'modelOps', modelManage: 'modelOps', modelImport: 'modelImport',
 };
 export type ErrorKey = Lock | 'connection' | 'status' | 'models' | 'preset' | 'deviceList' | 'fileList' | 'captureBaseline' | 'playbackBaseline' | 'theme';
+/** 一次性操作类错误到期自动消隐；连接与列表读取类错误保持显示直至恢复读取或手动关闭。 */
+const AUTO_DISMISS_ERRORS: ReadonlySet<ErrorKey> = new Set<ErrorKey>([
+  'system', 'files', 'devices', 'params', 'speech',
+  'mute', 'route', 'translate', 'model', 'lifecycle',
+  'modelOps', 'modelMeta', 'modelManage', 'modelImport', 'theme',
+]);
 /** 状态与健康之外，按需重读的数据。 */
 type Resource = 'files' | 'models' | 'preset' | 'devices' | 'baselines';
 /**
@@ -153,8 +160,26 @@ export function useConsole() {
       noticeTimer = setTimeout(() => { notice.value = ''; noticeTimer = undefined; }, NOTICE_MS);
     }
   }
+  const errorTimers = new Map<ErrorKey, ReturnType<typeof setTimeout>>();
+  function clearErrorTimer(key: ErrorKey) {
+    const existing = errorTimers.get(key);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      errorTimers.delete(key);
+    }
+  }
+  function setError(key: ErrorKey, message: string) {
+    clearErrorTimer(key);
+    errors.value[key] = message;
+    if (message && !disposed && AUTO_DISMISS_ERRORS.has(key)) {
+      errorTimers.set(key, setTimeout(() => {
+        errorTimers.delete(key);
+        if (!disposed && errors.value[key] === message) errors.value[key] = '';
+      }, ERROR_AUTO_DISMISS_MS));
+    }
+  }
   function dismissNotice() { setNotice(''); }
-  function dismissError(key: ErrorKey) { errors.value[key] = ''; }
+  function dismissError(key: ErrorKey) { setError(key, ''); }
 
   async function refreshModels() {
     const revision = ++modelsRevision;
@@ -356,7 +381,7 @@ export function useConsole() {
     if (busy.value[lock] || (!allowWhenUnknown && unknowns.value[area].length)) return false;
     busy.value[lock] = true;
     setNotice('');
-    errors.value[lock] = '';
+    setError(lock, '');
     try {
       await operation();
       if (disposed) return false;
@@ -387,7 +412,7 @@ export function useConsole() {
               requiredBaselines.value = options.baseline ? [options.baseline] : ['capture', 'playback'];
             }
           }
-        } else errors.value[lock] = describe(error, sanitize);
+        } else setError(lock, describe(error, sanitize));
       }
       return false;
     } finally { busy.value[lock] = false; }
@@ -517,7 +542,7 @@ export function useConsole() {
     calibrationResult.value = null;
     calibratedModelId.value = null;
     setNotice('');
-    errors.value.params = '';
+    setError('params', '');
     stopCalibrateTimer();
     calibrateTimer = setInterval(() => {
       if (disposed || calibrationPhase.value !== 'capturing') {
@@ -541,7 +566,7 @@ export function useConsole() {
         calibrationResult.value = null;
         calibratedModelId.value = null;
         calibrationPhase.value = 'idle';
-        errors.value.params = '当前模型已变更，请重新试音校准。';
+        setError('params', '当前模型已变更，请重新试音校准。');
         await settle({ mode: 'write', resources: ['preset'] });
         return false;
       }
@@ -555,7 +580,7 @@ export function useConsole() {
         calibrationResult.value = null;
         calibratedModelId.value = null;
         calibrationPhase.value = 'idle';
-        errors.value.params = '当前模型已变更，请重新试音校准。';
+        setError('params', '当前模型已变更，请重新试音校准。');
         return false;
       }
       return true;
@@ -565,13 +590,13 @@ export function useConsole() {
       if (!disposed) {
         calibrationPhase.value = 'idle';
         if (error.resultUnknown) {
-          unknowns.value.params.push(`一键试音校准：${describe(error)}`);
+          unknowns.value.params.push(`一键试音校准：${formatCalibrateError(error.code, error.message, true)}`);
           statusRevision++;
           invalidated++;
           statusFresh.value = false;
           statusReadFresh.value = false;
         } else {
-          errors.value.params = describe(error);
+          setError('params', formatCalibrateError(error.code, error.message, false));
           await settle({ mode: 'write', resources: [] });
         }
       }
@@ -595,13 +620,13 @@ export function useConsole() {
       calibrationResult.value = null;
       calibratedModelId.value = null;
       calibrationPhase.value = 'idle';
-      errors.value.params = '当前模型已变更，请重新试音校准。';
+      setError('params', '当前模型已变更，请重新试音校准。');
       return Promise.resolve(false);
     }
     pendingParams.clear();
     calibrationPhase.value = 'applying';
     setNotice('');
-    errors.value.params = '';
+    setError('params', '');
     const normalizeZero = (value: number) => (value === 0 ? 0 : value);
     const task = paramWrites.catch(() => undefined).then(async () => {
       const data = calibrationResult.value;
@@ -616,10 +641,10 @@ export function useConsole() {
         calibrationResult.value = null;
         calibratedModelId.value = null;
         calibrationPhase.value = 'idle';
-        errors.value.params = '当前模型已变更，请重新试音校准。';
+        setError('params', '当前模型已变更，请重新试音校准。');
         return false;
       }
-      errors.value.params = '';
+      setError('params', '');
       busy.value.params = true;
       const steps: ReadonlyArray<readonly [string, string]> = [
         ['rvc.pitch_shift', String(normalizeZero(Math.round(clamp(data.pitch_shift, -12, 12))))],
@@ -652,7 +677,7 @@ export function useConsole() {
             statusReadFresh.value = false;
             calibrationPhase.value = 'preview';
           } else {
-            errors.value.params = describe(error);
+            setError('params', describe(error));
             calibrationPhase.value = 'preview';
             await settle({ mode: 'write', resources: ['preset'] });
           }
@@ -695,7 +720,7 @@ export function useConsole() {
       setNotice('下载已交给浏览器。');
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
-      errors.value.files = describe(error);
+      setError('files', describe(error));
     }
   }
 
@@ -739,6 +764,8 @@ export function useConsole() {
     disposed = true;
     clearTimeout(timer);
     clearTimeout(noticeTimer);
+    for (const handle of errorTimers.values()) clearTimeout(handle);
+    errorTimers.clear();
     stopCalibrateTimer();
     reads.abort();
     stopStatus?.(); stopSubtitles?.();
@@ -765,7 +792,7 @@ export function useConsole() {
     modelImport, modelImportActive,
     canAcknowledge,
     acknowledge: (area: ActionArea) => { if (canAcknowledge(area)) unknowns.value[area] = []; },
-    dismissNotice, dismissError,
+    dismissNotice, dismissError, setError,
     reload, refreshModels, perform, restart, setConfig, setMicMixer, setParam, manualPending, setManualParams, submit, download,
     calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy, calibrate, applyCalibration, dismissCalibration,
     saveModelMeta, uploadModelAvatar, clearModelAvatar, submitModelImport, cancelModelImport, removeModel, reloadModels,
