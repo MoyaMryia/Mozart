@@ -100,6 +100,8 @@ pub const DAEMON_MODEL_RELOAD: u16 = 0x012C;
 /// 体：schema::ModelAvatarFetchRequest {"model_id"}；
 /// data {"model_id","avatar_path","mime","sha256"}（仅同机适配器打开，不向 HTTP JSON 透出绝对路径）。
 pub const DAEMON_MODEL_AVATAR_FETCH: u16 = 0x012D;
+/// 体：schema::RvcCalibrateRequest {}（空）；data schema::RvcCalibrateData（5 s 闭环试音校准，SPEC-04）。
+pub const DAEMON_RVC_CALIBRATE: u16 = 0x012E;
 
 /// Budget for operations involving up to six serial RPCs.
 pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
@@ -110,13 +112,20 @@ pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
 pub const MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS: u64 = 60_000;
 /// `DAEMON_MODEL_IMPORT_SUBMIT` 客户端 RPC 最小超时预算（覆盖受管副本复制、冷启预检与门控）。
 pub const MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS: u64 = 90_000;
+/// `DAEMON_RVC_CALIBRATE` 客户端 RPC 最小超时预算（覆盖 5–6 s 采音 + 推理 + 流恢复/静音恢复窗口）。
+pub const RVC_CALIBRATE_TIMEOUT_MIN_MS: u64 = 20_000;
 
 pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
     match command {
         DAEMON_MODEL_IMPORT_SUBMIT => {
             config_set_timeout_ms(rpc_timeout_ms).max(MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS)
         }
+        DAEMON_RVC_CALIBRATE => rpc_timeout_ms
+            .saturating_mul(10)
+            .max(RVC_CALIBRATE_TIMEOUT_MIN_MS)
+            .min(IDLE_TIMEOUT_MS - 1_000),
         DAEMON_CONFIG_SET
+        | DAEMON_FILE_SUBMIT
         | DAEMON_PRESET_SAVE
         | DAEMON_PRESET_USE
         | DAEMON_PRESET_LIST
@@ -175,6 +184,9 @@ pub const RVC_SET_PARAMS: u16 = 0x0308;
 /// 体：schema::RvcReloadRegistryRequest {"models":[{"id","path"}]}；
 /// 控制锁内原子替换注册表并清理未在用的已移除缓存（SPEC-13）。
 pub const RVC_RELOAD_REGISTRY: u16 = 0x0309;
+/// 体：schema::RvcCalibrateRequest {}（空）；直采 rvc-in.sock 250 帧干声并闭环评分，
+/// 返回 schema::RvcCalibrateData（SPEC-03）。
+pub const RVC_CALIBRATE: u16 = 0x030A;
 
 pub const ASR_HELLO: u16 = 0x0401;
 pub const ASR_GET_STATUS: u16 = 0x0402;
@@ -668,6 +680,7 @@ mod tests {
         );
         for command in [
             DAEMON_CONFIG_SET,
+            DAEMON_FILE_SUBMIT,
             DAEMON_PRESET_SAVE,
             DAEMON_PRESET_USE,
             DAEMON_PRESET_LIST,
@@ -676,9 +689,25 @@ mod tests {
             DAEMON_MODEL_REMOVE,
             DAEMON_MODEL_RELOAD,
         ] {
+            assert_eq!(request_timeout_ms(0, command), 15_000);
             assert_eq!(request_timeout_ms(1000, command), 15_000);
             assert_eq!(request_timeout_ms(3000, command), 18_000);
             assert_eq!(request_timeout_ms(u64::MAX, command), u64::MAX);
+        }
+        assert_eq!(request_timeout_ms(0, DAEMON_RVC_CALIBRATE), 20_000);
+        assert_eq!(request_timeout_ms(1000, DAEMON_RVC_CALIBRATE), 20_000);
+        assert_eq!(request_timeout_ms(2000, DAEMON_RVC_CALIBRATE), 20_000);
+        assert_eq!(request_timeout_ms(2500, DAEMON_RVC_CALIBRATE), 25_000);
+        assert_eq!(request_timeout_ms(3000, DAEMON_RVC_CALIBRATE), 29_000);
+        assert_eq!(request_timeout_ms(5000, DAEMON_RVC_CALIBRATE), 29_000);
+        assert_eq!(request_timeout_ms(u64::MAX, DAEMON_RVC_CALIBRATE), 29_000);
+        for rpc in [0, 1000, 2500, 3000, 5000, u64::MAX] {
+            let budget = request_timeout_ms(rpc, DAEMON_RVC_CALIBRATE);
+            assert!(budget >= 20_000, "budget {budget} < 20_000 for rpc={rpc}");
+            assert!(
+                budget < IDLE_TIMEOUT_MS,
+                "budget {budget} >= IDLE_TIMEOUT_MS for rpc={rpc}"
+            );
         }
         for command in [
             DAEMON_GET_STATUS,
@@ -775,9 +804,11 @@ mod tests {
         assert_eq!(DAEMON_MODEL_REMOVE, 0x012B);
         assert_eq!(DAEMON_MODEL_RELOAD, 0x012C);
         assert_eq!(DAEMON_MODEL_AVATAR_FETCH, 0x012D);
+        assert_eq!(DAEMON_RVC_CALIBRATE, 0x012E);
         assert_eq!(RVC_LIST_MODELS, 0x0307);
         assert_eq!(RVC_SET_PARAMS, 0x0308);
         assert_eq!(RVC_RELOAD_REGISTRY, 0x0309);
+        assert_eq!(RVC_CALIBRATE, 0x030A);
         assert_eq!(PRE_SET_FILE_MODE, 0x0206);
         assert_eq!(PRE_SET_DSP, 0x0207);
         assert_eq!(PRE_SET_DEVICE, 0x0208);
@@ -831,6 +862,7 @@ mod tests {
         ("DAEMON_MODEL_REMOVE", DAEMON_MODEL_REMOVE),
         ("DAEMON_MODEL_RELOAD", DAEMON_MODEL_RELOAD),
         ("DAEMON_MODEL_AVATAR_FETCH", DAEMON_MODEL_AVATAR_FETCH),
+        ("DAEMON_RVC_CALIBRATE", DAEMON_RVC_CALIBRATE),
         ("PRE_HELLO", PRE_HELLO),
         ("PRE_SET_ROUTE", PRE_SET_ROUTE),
         ("PRE_SET_MUTE", PRE_SET_MUTE),
@@ -853,6 +885,7 @@ mod tests {
         ("RVC_LIST_MODELS", RVC_LIST_MODELS),
         ("RVC_SET_PARAMS", RVC_SET_PARAMS),
         ("RVC_RELOAD_REGISTRY", RVC_RELOAD_REGISTRY),
+        ("RVC_CALIBRATE", RVC_CALIBRATE),
         ("ASR_HELLO", ASR_HELLO),
         ("ASR_GET_STATUS", ASR_GET_STATUS),
         ("BRIDGE_HELLO", BRIDGE_HELLO),

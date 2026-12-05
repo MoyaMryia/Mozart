@@ -225,36 +225,6 @@ bool FeatureExtractor::supports_realtime_rmvpe_frames(size_t frames) const {
 // ---- 真 mel 谱支持（匹配 RVC infer/rmvpe.py MelSpectrogram 前端）----
 namespace {
 
-// 迭代式 radix-2 复数 FFT（n_fft=1024，2 的幂）
-void fft_radix2(std::vector<float>& re, std::vector<float>& im) {
-    const size_t n = re.size();
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
-    }
-    for (size_t len = 2; len <= n; len <<= 1) {
-        const float ang = -2.0f * static_cast<float>(M_PI) / static_cast<float>(len);
-        const float w_re = std::cos(ang), w_im = std::sin(ang);
-        for (size_t i = 0; i < n; i += len) {
-            float cur_re = 1.0f, cur_im = 0.0f;
-            for (size_t k = 0; k < len / 2; ++k) {
-                const float u_re = re[i + k], u_im = im[i + k];
-                const float v_re = re[i + k + len / 2] * cur_re - im[i + k + len / 2] * cur_im;
-                const float v_im = re[i + k + len / 2] * cur_im + im[i + k + len / 2] * cur_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + len / 2] = u_re - v_re;
-                im[i + k + len / 2] = u_im - v_im;
-                const float n_re = cur_re * w_re - cur_im * w_im;
-                cur_im = cur_re * w_im + cur_im * w_re;
-                cur_re = n_re;
-            }
-        }
-    }
-}
-
 float htk_hz_from_mel(float mel) {
     return 700.0f * (std::pow(10.0f, mel / 2595.0f) - 1.0f);
 }
@@ -342,6 +312,36 @@ bool validate_realtime_engine(IEngine& engine, const char* input,
 }
 
 } // namespace
+
+// 迭代式 radix-2 复数 FFT（n_fft 为 2 的幂）
+void FeatureExtractor::fft_radix2(std::vector<float>& re, std::vector<float>& im) {
+    const size_t n = re.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const float ang = -2.0f * static_cast<float>(M_PI) / static_cast<float>(len);
+        const float w_re = std::cos(ang), w_im = std::sin(ang);
+        for (size_t i = 0; i < n; i += len) {
+            float cur_re = 1.0f, cur_im = 0.0f;
+            for (size_t k = 0; k < len / 2; ++k) {
+                const float u_re = re[i + k], u_im = im[i + k];
+                const float v_re = re[i + k + len / 2] * cur_re - im[i + k + len / 2] * cur_im;
+                const float v_im = re[i + k + len / 2] * cur_im + im[i + k + len / 2] * cur_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + len / 2] = u_re - v_re;
+                im[i + k + len / 2] = u_im - v_im;
+                const float n_re = cur_re * w_re - cur_im * w_im;
+                cur_im = cur_re * w_im + cur_im * w_re;
+                cur_re = n_re;
+            }
+        }
+    }
+}
 
 std::vector<float> FeatureExtractor::compute_mel(
     const std::vector<float>& audio,

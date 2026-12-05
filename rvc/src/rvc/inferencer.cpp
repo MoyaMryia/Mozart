@@ -187,70 +187,11 @@ void iir_filter(const std::array<double, 6>& b,
     }
 }
 
-// scipy.signal.butter(5, 48, btype='high', fs=16000) + filtfilt
-std::vector<float> highpass_48hz(const std::vector<float>& audio) {
-    if (audio.size() < 16) return audio;
-    // scipy.signal.butter(5, 48, btype="high", fs=16000).
-    // Keep the reference's direct-form coefficients, but use double state;
-    // the same recurrence in float32 diverges on ordinary multi-second audio.
-    constexpr std::array<double, 6> b = {
-        0.96996064518384473, -4.8498032259192234,
-        9.6996064518384468, -9.6996064518384468,
-        4.8498032259192234, -0.96996064518384473
-    };
-    constexpr std::array<double, 6> a = {
-        1.0, -4.9390018191683636, 9.7578635267395413,
-        -9.6395448494134595, 4.7615067973562102,
-        -0.94082365320546057
-    };
-    constexpr size_t pad = 18;
-    if (audio.size() <= pad) return audio;
-    std::vector<double> ext(audio.size() + 2 * pad);
-    for (size_t i = 0; i < pad; ++i) {
-        const size_t src = std::min(i + 1, audio.size() - 1);
-        ext[pad - 1 - i] = 2.0 * audio[0] - audio[src];
-        const size_t rsrc = audio.size() > i + 1 ? audio.size() - 2 - i : 0;
-        ext[pad + audio.size() + i] = 2.0 * audio.back() - audio[rsrc];
-    }
-    for (size_t i = 0; i < audio.size(); ++i) ext[pad + i] = audio[i];
-
-    iir_filter(b, a, ext, ext.front());
-    std::reverse(ext.begin(), ext.end());
-    iir_filter(b, a, ext, ext.front());
-    std::reverse(ext.begin(), ext.end());
-
-    std::vector<float> result(audio.size());
-    for (size_t i = 0; i < result.size(); ++i) result[i] = static_cast<float>(ext[pad + i]);
-    return result;
-}
-
 std::vector<float> slice_or_pad(const std::vector<float>& src, size_t start, size_t count) {
     std::vector<float> out(count, 0.0f);
     if (start >= src.size()) return out;
     const size_t take = std::min(count, src.size() - start);
     std::copy_n(src.begin() + static_cast<std::ptrdiff_t>(start), take, out.begin());
-    return out;
-}
-
-void limit_peak(std::vector<float>& audio, float ceiling) {
-    float peak = 0.0f;
-    for (float sample : audio) peak = std::max(peak, std::fabs(sample));
-    if (peak > ceiling) {
-        const float scale = ceiling / peak;
-        for (float& sample : audio) sample *= scale;
-    }
-}
-
-// 50 Hz HuBERT 帧 t 对应生成器帧 2t 和 2t+1；右缘不足时重复末帧。
-std::vector<float> upsample_features(
-    const std::vector<float>& source, size_t frames, size_t emb_dim, size_t start = 0
-) {
-    const size_t last = source.size() / emb_dim - 1;
-    std::vector<float> out(frames * emb_dim);
-    for (size_t t = 0; t < frames; ++t) {
-        const size_t src = std::min((start + t) / kHubertFeatureDuplication, last);
-        std::copy_n(source.data() + src * emb_dim, emb_dim, out.data() + t * emb_dim);
-    }
     return out;
 }
 
@@ -552,6 +493,121 @@ void RVCInferencer::apply_realtime_protect(
     }
 }
 
+// scipy.signal.butter(5, 48, btype='high', fs=16000) + filtfilt
+std::vector<float> RVCInferencer::highpass_48hz(const std::vector<float>& audio) {
+    if (audio.size() < 16) return audio;
+    // scipy.signal.butter(5, 48, btype="high", fs=16000).
+    // Keep the reference's direct-form coefficients, but use double state;
+    // the same recurrence in float32 diverges on ordinary multi-second audio.
+    constexpr std::array<double, 6> b = {
+        0.96996064518384473, -4.8498032259192234,
+        9.6996064518384468, -9.6996064518384468,
+        4.8498032259192234, -0.96996064518384473
+    };
+    constexpr std::array<double, 6> a = {
+        1.0, -4.9390018191683636, 9.7578635267395413,
+        -9.6395448494134595, 4.7615067973562102,
+        -0.94082365320546057
+    };
+    constexpr size_t pad = 18;
+    if (audio.size() <= pad) return audio;
+    std::vector<double> ext(audio.size() + 2 * pad);
+    for (size_t i = 0; i < pad; ++i) {
+        const size_t src = std::min(i + 1, audio.size() - 1);
+        ext[pad - 1 - i] = 2.0 * audio[0] - audio[src];
+        const size_t rsrc = audio.size() > i + 1 ? audio.size() - 2 - i : 0;
+        ext[pad + audio.size() + i] = 2.0 * audio.back() - audio[rsrc];
+    }
+    for (size_t i = 0; i < audio.size(); ++i) ext[pad + i] = audio[i];
+
+    iir_filter(b, a, ext, ext.front());
+    std::reverse(ext.begin(), ext.end());
+    iir_filter(b, a, ext, ext.front());
+    std::reverse(ext.begin(), ext.end());
+
+    std::vector<float> result(audio.size());
+    for (size_t i = 0; i < result.size(); ++i) result[i] = static_cast<float>(ext[pad + i]);
+    return result;
+}
+
+void RVCInferencer::limit_peak(std::vector<float>& audio, float ceiling) {
+    float peak = 0.0f;
+    for (float sample : audio) peak = std::max(peak, std::fabs(sample));
+    if (peak > ceiling) {
+        const float scale = ceiling / peak;
+        for (float& sample : audio) sample *= scale;
+    }
+}
+
+// 50 Hz HuBERT 帧 t 对应生成器帧 2t 和 2t+1；右缘不足时重复末帧。
+std::vector<float> RVCInferencer::upsample_features(
+    const std::vector<float>& source, size_t frames, size_t emb_dim, size_t start
+) {
+    if (source.empty() || emb_dim == 0 || frames == 0) return {};
+    const size_t last = source.size() / emb_dim - 1;
+    std::vector<float> out(frames * emb_dim);
+    for (size_t t = 0; t < frames; ++t) {
+        const size_t src = std::min((start + t) / kHubertFeatureDuplication, last);
+        std::copy_n(source.data() + src * emb_dim, emb_dim, out.data() + t * emb_dim);
+    }
+    return out;
+}
+
+std::vector<float> RVCInferencer::compute_rms_curve(
+    const float* samples, size_t count, size_t frame_size, size_t hop_size
+) {
+    const size_t center_pad = frame_size / 2;
+    std::vector<float> result;
+    result.reserve(count / std::max<size_t>(1, hop_size) + 2);
+    for (size_t center = 0; center <= count; center += hop_size) {
+        const size_t start = center > center_pad ? center - center_pad : 0;
+        const size_t end = std::min(count, center + center_pad);
+        const size_t width = std::max<size_t>(1, end - start);
+        float sum = 0.0f;
+        for (size_t i = start; i < end; ++i) sum += samples[i] * samples[i];
+        result.push_back(std::sqrt(sum / static_cast<float>(width)));
+    }
+    return result;
+}
+
+void RVCInferencer::apply_realtime_rms_mix_pre_limit(
+    const float* input_16k,
+    size_t input_samples,
+    std::vector<float>& output,
+    uint32_t output_sr,
+    float rms_mix_rate
+) {
+    if (rms_mix_rate >= 1.0f || output.empty() || input_16k == nullptr || input_samples == 0) {
+        return;
+    }
+    // 120 ms 平滑窗、30 ms 步长匹配 300 ms 实时块，吸收声码器群延迟；
+    // 静音/底噪区间不反向放大，避免抬高停顿底噪。
+    const auto in_rms = compute_rms_curve(input_16k, input_samples, 1920, 480);
+    const auto out_rms = compute_rms_curve(output.data(), output.size(), output_sr * 3 / 25, output_sr * 3 / 100);
+    const size_t n_grid = std::min(in_rms.size(), out_rms.size());
+    if (n_grid == 0) return;
+    const float exponent = 1.0f - rms_mix_rate;
+    std::vector<float> gains(n_grid, 1.0f);
+    for (size_t g = 0; g < n_grid; ++g) {
+        const float in_lvl = std::max(in_rms[g], 1e-6f);
+        const float out_lvl = std::max(out_rms[g], 1e-6f);
+        float gain = std::min(std::pow(in_lvl / out_lvl, exponent), 4.0f);
+        if (in_rms[g] < 0.005f) {
+            gain = std::min(gain, 1.0f);
+        }
+        gains[g] = gain;
+    }
+    for (size_t i = 0; i < output.size(); ++i) {
+        const float pos = (static_cast<float>(i) + 0.5f)
+            * static_cast<float>(n_grid) / static_cast<float>(output.size()) - 0.5f;
+        const float clamped = std::clamp(pos, 0.0f, static_cast<float>(n_grid - 1));
+        const size_t left = static_cast<size_t>(clamped);
+        const size_t right = std::min(left + 1, n_grid - 1);
+        const float frac = clamped - static_cast<float>(left);
+        output[i] *= gains[left] * (1.0f - frac) + gains[right] * frac;
+    }
+}
+
 void RVCInferencer::apply_realtime_rms_mix_and_limit(
     const float* input_16k,
     size_t input_samples,
@@ -559,48 +615,321 @@ void RVCInferencer::apply_realtime_rms_mix_and_limit(
     uint32_t output_sr,
     float rms_mix_rate
 ) {
-    if (rms_mix_rate < 1.0f) {
-        const auto rms_curve = [](const float* samples, size_t count, size_t frame_size, size_t hop_size) {
-            const size_t center_pad = frame_size / 2;
-            std::vector<float> result;
-            result.reserve(count / hop_size + 2);
-            for (size_t center = 0; center <= count; center += hop_size) {
-                const size_t start = center > center_pad ? center - center_pad : 0;
-                const size_t end = std::min(count, center + center_pad);
-                const size_t width = std::max<size_t>(1, end - start);
-                float sum = 0.0f;
-                for (size_t i = start; i < end; ++i) sum += samples[i] * samples[i];
-                result.push_back(std::sqrt(sum / static_cast<float>(width)));
-            }
-            return result;
+    apply_realtime_rms_mix_pre_limit(input_16k, input_samples, output, output_sr, rms_mix_rate);
+    limit_peak(output, kOutputPeak);
+}
+
+std::vector<float> RVCInferencer::synthesize_calibration_audio(
+    RVCModel& model,
+    const std::vector<float>& feats_100hz,
+    const std::vector<float>& pitchf_100hz,
+    const std::vector<int64_t>& pitch_100hz
+) {
+    if (!model.loaded()) {
+        throw std::runtime_error("RVC model not loaded");
+    }
+    const size_t n_frames = pitchf_100hz.size();
+    const uint32_t model_sr = model.config().sample_rate;
+    const size_t emb_dim = model.config().emb_channels;
+    const size_t model_frame_out = model_sr / kRealtimeFeatureFrameRate;
+    if (n_frames == 0 || pitch_100hz.size() != n_frames || emb_dim == 0
+        || feats_100hz.size() != n_frames * emb_dim || model_frame_out == 0) {
+        throw std::invalid_argument("Invalid calibration synthesis inputs");
+    }
+
+    const auto typed_input = [](
+        IEngine& engine, const char* name, std::vector<int64_t> shape,
+        std::vector<float> floats, std::vector<int64_t> int64s
+    ) {
+        const auto type = engine.input_type(name).value_or(OnnxInput::Type::Float);
+        return OnnxInput{
+            name, std::move(shape), type, std::move(floats), std::move(int64s)
         };
-        // 120 ms 平滑窗、30 ms 步长匹配 300 ms 实时块，吸收声码器群延迟；
-        // 静音/底噪区间不反向放大，避免抬高停顿底噪。
-        const auto in_rms = rms_curve(input_16k, input_samples, 1920, 480);
-        const auto out_rms = rms_curve(output.data(), output.size(), output_sr * 3 / 25, output_sr * 3 / 100);
-        const size_t n_grid = std::min(in_rms.size(), out_rms.size());
-        const float exponent = 1.0f - rms_mix_rate;
-        std::vector<float> gains(n_grid, 1.0f);
-        for (size_t g = 0; g < n_grid; ++g) {
-            const float in_lvl = std::max(in_rms[g], 1e-6f);
-            const float out_lvl = std::max(out_rms[g], 1e-6f);
-            float gain = std::min(std::pow(in_lvl / out_lvl, exponent), 4.0f);
-            if (in_rms[g] < 0.005f) {
-                gain = std::min(gain, 1.0f);
-            }
-            gains[g] = gain;
+    };
+
+    std::mt19937 rng(114514);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
+    if (model.has_realtime_generator()) {
+        const auto geom = derive_realtime_geometry(model_sr);
+        auto& front = model.realtime_front_engine();
+        auto& decoder = model.realtime_decoder_engine();
+
+        const size_t front_frames = geom.front_frames;
+        const size_t skip_head = geom.skip_head;
+        const size_t return_frames = geom.return_frames;
+        const size_t window_frames = geom.window_samples / kHop16k;
+        const size_t overlap_frames = return_frames - window_frames;
+
+        const auto front_feats_shape = front.input_shape("feats");
+        if (front_feats_shape.size() != 3 || front_feats_shape[0] != 1
+            || front_feats_shape[1] != static_cast<int64_t>(front_frames)
+            || front_feats_shape[2] != static_cast<int64_t>(emb_dim)) {
+            throw std::runtime_error("Realtime front feats shape mismatch during calibration");
         }
-        for (size_t i = 0; i < output.size(); ++i) {
-            const float pos = (static_cast<float>(i) + 0.5f)
-                * static_cast<float>(n_grid) / static_cast<float>(output.size()) - 0.5f;
-            const float clamped = std::clamp(pos, 0.0f, static_cast<float>(n_grid - 1));
-            const size_t left = static_cast<size_t>(clamped);
-            const size_t right = std::min(left + 1, n_grid - 1);
-            const float frac = clamped - static_cast<float>(left);
-            output[i] *= gains[left] * (1.0f - frac) + gains[right] * frac;
+        const auto latent_shape = front.input_shape("latent_noise");
+        if (latent_shape.size() != 3 || latent_shape[0] != 1
+            || latent_shape[1] <= 0 || latent_shape[2] <= 0) {
+            throw std::runtime_error("Realtime front latent_noise shape is invalid");
+        }
+        const size_t latent_channels = static_cast<size_t>(latent_shape[1]);
+        const size_t latent_frames = static_cast<size_t>(latent_shape[2]);
+
+        const auto decoder_z_shape = decoder.input_shape("z");
+        if (decoder_z_shape.size() != 3 || decoder_z_shape[0] != 1
+            || decoder_z_shape[1] != static_cast<int64_t>(latent_channels)
+            || decoder_z_shape[2] != static_cast<int64_t>(return_frames)) {
+            throw std::runtime_error("Realtime decoder z shape mismatch during calibration");
+        }
+        const auto source_shape = decoder.input_shape("source_noise");
+        const size_t source_dim = source_shape.size() == 3 && source_shape[2] > 0
+            ? static_cast<size_t>(source_shape[2]) : 1;
+
+        const size_t return_samples = return_frames * model_frame_out;
+        const size_t overlap_samples = overlap_frames * model_frame_out;
+        const size_t target_samples = n_frames * model_frame_out;
+
+        std::vector<float> assembled;
+        assembled.reserve(target_samples + return_samples);
+
+        for (size_t out_frame = 0; out_frame < n_frames; out_frame += window_frames) {
+            std::vector<float> feats_win(front_frames * emb_dim);
+            std::vector<int64_t> pitch_win(front_frames, 1);
+            for (size_t i = 0; i < front_frames; ++i) {
+                const int64_t g = static_cast<int64_t>(out_frame)
+                    - static_cast<int64_t>(skip_head) + static_cast<int64_t>(i);
+                const size_t clamped = static_cast<size_t>(
+                    std::clamp<int64_t>(g, 0, static_cast<int64_t>(n_frames - 1)));
+                std::copy_n(feats_100hz.data() + clamped * emb_dim,
+                            emb_dim, feats_win.data() + i * emb_dim);
+                if (g >= 0 && g < static_cast<int64_t>(n_frames)) {
+                    pitch_win[i] = pitch_100hz[static_cast<size_t>(g)];
+                }
+            }
+            std::vector<float> decoder_pitchf(return_frames, 0.0f);
+            for (size_t i = 0; i < return_frames; ++i) {
+                const size_t g = out_frame + i;
+                if (g < n_frames) {
+                    decoder_pitchf[i] = pitchf_100hz[g];
+                }
+            }
+
+            std::vector<float> latent_noise(latent_channels * latent_frames);
+            for (float& v : latent_noise) v = normal(rng);
+            std::vector<float> source_phase(source_dim);
+            for (float& v : source_phase) v = uniform(rng);
+            if (!source_phase.empty()) source_phase.front() = 0.0f;
+            std::vector<float> source_noise(return_samples * source_dim);
+            for (float& v : source_noise) v = normal(rng);
+
+            std::vector<int64_t> sid_int64 = {model.config().spk_id};
+            std::vector<int64_t> p_len_int64 = {static_cast<int64_t>(front_frames)};
+            std::vector<float> sid_float = {static_cast<float>(model.config().spk_id)};
+            std::vector<float> p_len_float = {static_cast<float>(front_frames)};
+            std::vector<float> pitch_float(pitch_win.begin(), pitch_win.end());
+
+            std::vector<OnnxInput> front_inputs;
+            front_inputs.reserve(5);
+            front_inputs.push_back(typed_input(
+                front, "feats",
+                {1, static_cast<int64_t>(front_frames), static_cast<int64_t>(emb_dim)},
+                std::move(feats_win), {}));
+            front_inputs.push_back(typed_input(
+                front, "p_len", {1}, std::move(p_len_float), std::move(p_len_int64)));
+            front_inputs.push_back(typed_input(
+                front, "pitch", {1, static_cast<int64_t>(front_frames)},
+                std::move(pitch_float), std::move(pitch_win)));
+            front_inputs.push_back(typed_input(
+                front, "sid", {1}, sid_float, sid_int64));
+            front_inputs.push_back(typed_input(
+                front, "latent_noise",
+                {1, static_cast<int64_t>(latent_channels), static_cast<int64_t>(latent_frames)},
+                std::move(latent_noise), {}));
+
+            std::vector<OnnxInput> decoder_inputs;
+            decoder_inputs.reserve(5);
+            decoder_inputs.push_back(typed_input(
+                decoder, "z",
+                {1, static_cast<int64_t>(latent_channels), static_cast<int64_t>(return_frames)},
+                {}, {}));
+            decoder_inputs.push_back(typed_input(
+                decoder, "pitchf", {1, static_cast<int64_t>(return_frames)},
+                std::move(decoder_pitchf), {}));
+            decoder_inputs.push_back(typed_input(
+                decoder, "sid", {1}, std::move(sid_float), std::move(sid_int64)));
+            decoder_inputs.push_back(typed_input(
+                decoder, "source_phase", {1, 1, static_cast<int64_t>(source_dim)},
+                std::move(source_phase), {}));
+            decoder_inputs.push_back(typed_input(
+                decoder, "source_noise",
+                {1, static_cast<int64_t>(return_samples), static_cast<int64_t>(source_dim)},
+                std::move(source_noise), {}));
+
+            auto block_out = front.run_chained(
+                front_inputs, "z", decoder, decoder_inputs, "z", "audio");
+            if (block_out.size() != return_samples) {
+                throw std::runtime_error("Realtime decoder output shape is invalid");
+            }
+            if (out_frame == 0) {
+                assembled.insert(assembled.end(), block_out.begin(), block_out.end());
+            } else {
+                const size_t overlap = std::min(overlap_samples, assembled.size());
+                const size_t assembled_at = assembled.size() - overlap;
+                for (size_t i = 0; i < overlap; ++i) {
+                    const float t = (static_cast<float>(i) + 0.5f)
+                        / static_cast<float>(std::max<size_t>(1, overlap));
+                    const float w_in = std::sin(0.5f * kPi * t);
+                    const float w_out = std::cos(0.5f * kPi * t);
+                    assembled[assembled_at + i] =
+                        assembled[assembled_at + i] * w_out + block_out[i] * w_in;
+                }
+                assembled.insert(
+                    assembled.end(),
+                    block_out.begin() + static_cast<std::ptrdiff_t>(overlap),
+                    block_out.end());
+            }
+        }
+        assembled.resize(target_samples, 0.0f);
+        return assembled;
+    }
+
+    if (!model.has_generator()) {
+        throw std::runtime_error("No synthesis engine loaded for calibration");
+    }
+
+    auto& gen = model.generator_engine();
+    const auto feats_shape = gen.input_shape("feats");
+    const auto max_shape = gen.max_input_shape("feats");
+    const bool dynamic = feats_shape.size() >= 2 && feats_shape[1] <= 0;
+    const size_t max_t = (max_shape.size() >= 2 && max_shape[1] > 0)
+        ? static_cast<size_t>(max_shape[1]) : std::numeric_limits<size_t>::max();
+    const size_t fixed_t = (!dynamic && feats_shape.size() >= 2 && feats_shape[1] > 0)
+        ? static_cast<size_t>(feats_shape[1]) : 0;
+
+    const auto run_offline_chunk = [&](size_t start_frame, size_t T) {
+        std::vector<float> feats_chunk(T * emb_dim);
+        std::vector<int64_t> pitch_chunk(T, 1);
+        std::vector<float> pitchf_chunk(T, 0.0f);
+        for (size_t i = 0; i < T; ++i) {
+            const size_t g = start_frame + i;
+            const size_t clamped = std::min(g, n_frames - 1);
+            std::copy_n(feats_100hz.data() + clamped * emb_dim,
+                        emb_dim, feats_chunk.data() + i * emb_dim);
+            if (g < n_frames) {
+                pitch_chunk[i] = pitch_100hz[g];
+                pitchf_chunk[i] = pitchf_100hz[g];
+            }
+        }
+
+        std::vector<int64_t> sid_int64 = {model.config().spk_id};
+        std::vector<int64_t> p_len_int64 = {static_cast<int64_t>(T)};
+        std::vector<float> sid_float = {static_cast<float>(model.config().spk_id)};
+        std::vector<float> p_len_float = {static_cast<float>(T)};
+        std::vector<float> pitch_float(pitch_chunk.begin(), pitch_chunk.end());
+
+        std::vector<OnnxInput> inputs;
+        inputs.reserve(8);
+        inputs.push_back(typed_input(
+            gen, "feats", {1, static_cast<int64_t>(T), static_cast<int64_t>(emb_dim)},
+            std::move(feats_chunk), {}));
+        inputs.push_back(typed_input(
+            gen, "p_len", {1}, std::move(p_len_float), std::move(p_len_int64)));
+        inputs.push_back(typed_input(
+            gen, "pitch", {1, static_cast<int64_t>(T)},
+            std::move(pitch_float), std::move(pitch_chunk)));
+        inputs.push_back(typed_input(
+            gen, "pitchf", {1, static_cast<int64_t>(T)},
+            std::move(pitchf_chunk), {}));
+        inputs.push_back(typed_input(
+            gen, "sid", {1}, std::move(sid_float), std::move(sid_int64)));
+
+        if (gen.input_type("latent_noise").has_value()) {
+            const auto latent_model_shape = gen.input_shape("latent_noise");
+            const size_t channels = latent_model_shape.size() >= 2
+                && latent_model_shape[1] > 0
+                ? static_cast<size_t>(latent_model_shape[1]) : 192;
+            const auto source_model_shape = gen.input_shape("source_noise");
+            const size_t source_dim = source_model_shape.size() >= 3
+                && source_model_shape[2] > 0
+                ? static_cast<size_t>(source_model_shape[2]) : 1;
+
+            std::vector<float> latent_noise(channels * T);
+            for (float& v : latent_noise) v = normal(rng);
+            std::vector<float> source_phase(source_dim);
+            for (float& v : source_phase) v = uniform(rng);
+            if (!source_phase.empty()) source_phase.front() = 0.0f;
+            std::vector<float> source_noise(T * model_frame_out * source_dim);
+            for (float& v : source_noise) v = normal(rng);
+
+            inputs.push_back(typed_input(
+                gen, "latent_noise",
+                {1, static_cast<int64_t>(channels), static_cast<int64_t>(T)},
+                std::move(latent_noise), {}));
+            inputs.push_back(typed_input(
+                gen, "source_phase", {1, 1, static_cast<int64_t>(source_dim)},
+                std::move(source_phase), {}));
+            inputs.push_back(typed_input(
+                gen, "source_noise",
+                {1, static_cast<int64_t>(T * model_frame_out),
+                 static_cast<int64_t>(source_dim)},
+                std::move(source_noise), {}));
+        }
+
+        auto out = gen.run(inputs, {"audio"});
+        const size_t expected = T * model_frame_out;
+        if (out.size() < expected) {
+            throw std::runtime_error(
+                "Offline Generator returned too few audio samples: "
+                + std::to_string(out.size()) + " < " + std::to_string(expected));
+        }
+        out.resize(expected);
+        return out;
+    };
+
+    const size_t target_samples = n_frames * model_frame_out;
+    if ((dynamic && n_frames <= max_t) || (!dynamic && fixed_t == 0)) {
+        return run_offline_chunk(0, n_frames);
+    }
+    if (!dynamic && fixed_t >= n_frames) {
+        auto out = run_offline_chunk(0, fixed_t);
+        out.resize(target_samples);
+        return out;
+    }
+
+    const size_t t_win = dynamic ? max_t : fixed_t;
+    if (t_win < 2) {
+        throw std::runtime_error("Offline Generator window size < 2");
+    }
+    const size_t crossfade_frames = std::min<size_t>(20, t_win / 4);
+    const size_t hop_frames = t_win - crossfade_frames;
+    const size_t overlap_samples = crossfade_frames * model_frame_out;
+
+    std::vector<float> assembled;
+    assembled.reserve(target_samples + t_win * model_frame_out);
+    for (size_t start = 0; start < n_frames; start += hop_frames) {
+        auto chunk = run_offline_chunk(start, t_win);
+        if (start == 0) {
+            assembled.insert(assembled.end(), chunk.begin(), chunk.end());
+        } else {
+            const size_t overlap = std::min(overlap_samples, assembled.size());
+            const size_t assembled_at = assembled.size() - overlap;
+            for (size_t i = 0; i < overlap; ++i) {
+                const float t = (static_cast<float>(i) + 0.5f)
+                    / static_cast<float>(std::max<size_t>(1, overlap));
+                const float w_in = std::sin(0.5f * kPi * t);
+                const float w_out = std::cos(0.5f * kPi * t);
+                assembled[assembled_at + i] =
+                    assembled[assembled_at + i] * w_out + chunk[i] * w_in;
+            }
+            assembled.insert(
+                assembled.end(),
+                chunk.begin() + static_cast<std::ptrdiff_t>(overlap),
+                chunk.end());
         }
     }
-    limit_peak(output, kOutputPeak);
+    assembled.resize(target_samples, 0.0f);
+    return assembled;
 }
 
 void RVCInferencer::push_realtime_pitch_cache(

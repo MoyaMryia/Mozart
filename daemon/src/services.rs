@@ -4,12 +4,16 @@
 
 use crate::preset::PresetManager;
 use crate::runtime::SharedConfig;
-use crate::state::{lock_state, RvcParamsUnconfirmed, State, RVC_SESSION_REASON};
+use crate::state::{
+    lock_state, RvcParamsUnconfirmed, State, RVC_CALIBRATE_MUTE_RESTORE_REASON,
+    RVC_CALIBRATE_STREAM_RESTORE_REASON, RVC_SESSION_REASON,
+};
 use crate::state_file::{BridgeRestore, SpeechStop, StateFile};
 use mozart_core::config::{Config, RvcConfig};
 use mozart_core::ctl::schema::{
-    Activity, AsrStatus, BridgeStatus, EnhanceStatus, ModelEntry, ModelReloadData, PreStatus,
-    Response, Route, RvcRegistryEntry, RvcReloadRegistryRequest, RvcStatus, TtsStatus,
+    Activity, AsrStatus, BridgeStatus, EnhanceStatus, ModelEntry, ModelReloadData, OutputPhase,
+    PreStatus, Response, Route, RvcCalibrateData, RvcRegistryEntry, RvcReloadRegistryRequest,
+    RvcStatus, TtsStatus,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
@@ -17,6 +21,11 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
+
+/// 5 s 闭环试音校准内部单次 RPC 有界超时（留 >= 5 s 给清理恢复，总预算 >= 20 s）。
+pub(crate) const RVC_CALIBRATE_TIMEOUT: Duration = Duration::from_millis(15_000);
+/// 静音后等待 pre 10 ms 淡出与采播帧稳定的窗口。
+const RVC_CALIBRATE_SETTLE: Duration = Duration::from_millis(40);
 
 pub struct Services {
     enhance: Mutex<Option<ServiceLink>>,
@@ -309,6 +318,16 @@ impl Services {
         self.stop_stream_inner().map_err(CallError::into_rejection)
     }
 
+    /// pre 状态快照：校准前确认 `mode_asserted && !file_mode` 用。
+    pub fn pre_status(&self) -> Result<PreStatus, (String, String)> {
+        let response = self
+            .pre()
+            .call_ok(ctl::PRE_GET_STATUS, b"{}")
+            .map_err(CallError::into_rejection)?;
+        serde_json::from_value::<PreStatus>(response.data)
+            .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))
+    }
+
     /// rvc 状态快照：文件 infer 段读 blocks、提交缺省模型解析与实时切换共用。
     pub fn rvc_status(&self) -> Result<RvcStatus, (String, String)> {
         let response = self
@@ -316,6 +335,25 @@ impl Services {
             .call_ok(ctl::RVC_GET_STATUS, b"{}")
             .map_err(CallError::into_rejection)?;
         serde_json::from_value::<RvcStatus>(response.data)
+            .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))
+    }
+
+    /// 调用 rvc 执行 5 s 闭环试音校准（`RVC_CALIBRATE` `0x030A`），使用有界接收超时。
+    pub fn rvc_calibrate(&self, timeout: Duration) -> Result<RvcCalibrateData, (String, String)> {
+        let response = match self
+            .rvc()
+            .call_ok_with_timeout(ctl::RVC_CALIBRATE, b"{}", timeout)
+        {
+            Ok(response) => response,
+            Err(CallError::Transport(err)) if err.kind() == io::ErrorKind::TimedOut => {
+                return Err((
+                    ctl::CODE_INTERNAL.to_string(),
+                    format!("rvc calibrate timed out after {}ms: {err}", timeout.as_millis()),
+                ));
+            }
+            Err(err) => return Err(err.into_rejection()),
+        };
+        serde_json::from_value::<RvcCalibrateData>(response.data)
             .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))
     }
 
@@ -409,21 +447,36 @@ impl ServiceLink {
     }
 
     fn call_ok(&mut self, type_: u16, body: &[u8]) -> Result<Response, CallError> {
-        let response = self.call(type_, body)?;
+        let timeout = self.timeout();
+        self.call_ok_with_timeout(type_, body, timeout)
+    }
+
+    fn call_ok_with_timeout(
+        &mut self,
+        type_: u16,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Response, CallError> {
+        let response = self.call_with_timeout(type_, body, timeout)?;
         if response.status != "ok" {
             return Err(CallError::Remote(response));
         }
         Ok(response)
     }
 
-    fn call(&mut self, type_: u16, body: &[u8]) -> Result<Response, CallError> {
+    fn call_with_timeout(
+        &mut self,
+        type_: u16,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Response, CallError> {
         if self.conn.is_none() {
             if let Err(err) = self.connect_and_hello() {
                 self.conn = None;
                 return Err(CallError::Transport(err));
             }
         }
-        match self.roundtrip(type_, body) {
+        match self.roundtrip_with_timeout(type_, body, timeout) {
             Ok(response) => Ok(response),
             Err(err) => {
                 self.conn = None;
@@ -453,6 +506,16 @@ impl ServiceLink {
     }
 
     fn roundtrip(&mut self, type_: u16, body: &[u8]) -> io::Result<Response> {
+        let timeout = self.timeout();
+        self.roundtrip_with_timeout(type_, body, timeout)
+    }
+
+    fn roundtrip_with_timeout(
+        &mut self,
+        type_: u16,
+        body: &[u8],
+        recv_timeout: Duration,
+    ) -> io::Result<Response> {
         let conn = self
             .conn
             .as_ref()
@@ -460,7 +523,7 @@ impl ServiceLink {
         self.next_request = self.next_request.wrapping_add(1);
         let request_id = self.next_request;
         conn.send_timeout(type_, request_id, body, Some(self.timeout()))?;
-        let msg = conn.recv(Some(self.timeout()))?;
+        let msg = conn.recv(Some(recv_timeout))?;
         let reply_type = msg.header.type_;
         let reply_id = msg.header.request_id;
         if reply_type != type_ {
@@ -505,7 +568,10 @@ pub(crate) fn route_set_locked(
         if current.route_desired() == target && current.route_active() == target {
             return Ok(target);
         }
-        if current.gpu_owner() == Some(Activity::File) || current.realtime_return_pending() {
+        if current.gpu_owner() == Some(Activity::File)
+            || (current.realtime_return_pending()
+                && !(target == Route::Direct && current.route_active() == Route::Rvc))
+        {
             // 租约不可用时只记录最新意图；poller 在归还确认后应用。
             current.set_route_desired(target);
             return Ok(target);
@@ -704,6 +770,7 @@ fn return_realtime_lease(state: &Mutex<State>, services: &Services) {
     let mut state = lock_state(state);
     if release.is_ok() {
         state.set_rvc_params_unconfirmed(None);
+        state.clear_degraded_prefix(RVC_CALIBRATE_STREAM_RESTORE_REASON);
     }
     state.record_realtime_return(release.err().map(|err| err.describe()));
 }
@@ -1141,12 +1208,13 @@ fn reconcile(
     rvc_status: Option<&RvcStatus>,
     degraded: &mut Vec<String>,
 ) {
-    let (active, mute, gpu_owner, returning_realtime, playout, reattaching) = {
+    let (desired, mut active, mute, gpu_owner, mut returning_realtime, playout, reattaching) = {
         let mut state = lock_state(state);
         if let Some(pre) = pre_status {
             crate::mode::observe_pre_playout(&mut state, pre);
         }
         (
+            state.route_desired(),
             state.route_active(),
             state.mute(),
             state.gpu_owner(),
@@ -1160,15 +1228,35 @@ fn reconcile(
     // pre 路由/静音仍按 active（direct）对账。
     let file_gpu = gpu_owner == Some(Activity::File);
 
+    // 若主动路由已是 Direct（如校准故障处于 ReturningRealtime 时切回直通），
+    // 直接执行 switch_direct，不先重起实时流再确认实时租约。
+    let mut switched_direct_here = false;
+    if active == Route::Rvc && !file_gpu && desired == Route::Direct && returning_realtime {
+        switched_direct_here = true;
+        match switch_direct(state, services) {
+            Ok(_) => {
+                let current = lock_state(state);
+                active = current.route_active();
+                returning_realtime = current.realtime_return_pending();
+            }
+            Err((code, reason)) => {
+                degraded.push(format!("rvc direct reconcile: {code}: {reason}"));
+            }
+        }
+    }
+
     // rvc 方向与 switch_rvc 同序：先确保实时流在跑，再让 pre 切到 rvc。
     // 双偏（rvc 重启 + pre 路由偏）时先切路由，起流窗口内 pre 发往 rvc
     // 的帧会丢。流未就绪本轮不切 rvc 路由，下一轮重试。
     let rvc_route_ready = if file_gpu || active != Route::Rvc {
         true
+    } else if switched_direct_here {
+        false
     } else {
         ensure_realtime_stream(services, &config.rvc, rvc_status, presets, degraded)
     };
 
+    let mut pre_mute_confirmed = false;
     if let Some(status) = pre_status {
         // Do not open a restarted pre until the intended real-time source is ready.
         // The gate RPC asserts its route and mute together, including on reconnect.
@@ -1184,6 +1272,8 @@ fn reconcile(
             };
             if let Err(reason) = &result {
                 degraded.push(reason.clone());
+            } else {
+                pre_mute_confirmed = true;
             }
             if reattaching {
                 crate::mode::finish_pre_reattach(&mut lock_state(state), result);
@@ -1194,26 +1284,39 @@ fn reconcile(
                     degraded.push(format!("pre route apply: {}", err.describe()));
                 }
             }
-            if status.mute != mute {
-                if let Err(err) = set_pre_mute(services, mute) {
-                    degraded.push(format!("pre mute apply: {}", err.describe()));
-                }
+            if status.mute == mute {
+                pre_mute_confirmed = true;
+            } else if let Err(err) = set_pre_mute(services, mute) {
+                degraded.push(format!("pre mute apply: {}", err.describe()));
+            } else {
+                pre_mute_confirmed = true;
             }
         }
     }
+    if pre_mute_confirmed {
+        lock_state(state).clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+    }
 
-    if returning_realtime {
-        // 用本轮串行 StopStream 应答确认；轮询快照在拿锁前采集，可能早于归还。
-        return_realtime_lease(state, services);
-    } else if !file_gpu
-        && active == Route::Direct
-        && rvc_status.is_some_and(|status| status.state == "streaming")
-    {
-        // 锁外快照可能早于另一转换已确认的停流；不能据此重占租约。
-        match services.rvc_status() {
-            Ok(fresh) if fresh.state == "streaming" => return_realtime_lease(state, services),
-            Ok(_) => {}
-            Err((code, reason)) => degraded.push(format!("rvc direct reconcile: {code}: {reason}")),
+    if active == Route::Rvc {
+        if !switched_direct_here && !file_gpu && rvc_route_ready {
+            let mut current = lock_state(state);
+            current.clear_degraded_prefix(RVC_CALIBRATE_STREAM_RESTORE_REASON);
+            current.confirm_realtime_lease();
+        }
+    } else if !switched_direct_here {
+        if returning_realtime {
+            // 用本轮串行 StopStream 应答确认；轮询快照在拿锁前采集，可能早于归还。
+            return_realtime_lease(state, services);
+        } else if !file_gpu
+            && active == Route::Direct
+            && rvc_status.is_some_and(|status| status.state == "streaming")
+        {
+            // 锁外快照可能早于另一转换已确认的停流；不能据此重占租约。
+            match services.rvc_status() {
+                Ok(fresh) if fresh.state == "streaming" => return_realtime_lease(state, services),
+                Ok(_) => {}
+                Err((code, reason)) => degraded.push(format!("rvc direct reconcile: {code}: {reason}")),
+            }
         }
     }
 }
@@ -1586,6 +1689,152 @@ fn restore_model_stream(
     }
 }
 
+fn restore_calibrate_mute(state: &Mutex<State>, services: &Services, saved_mute: bool) {
+    match set_pre_mute(services, saved_mute) {
+        Ok(()) => {
+            lock_state(state).clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+        }
+        Err(err) => {
+            lock_state(state).push_degraded(format!(
+                "{RVC_CALIBRATE_MUTE_RESTORE_REASON} {}",
+                err.describe()
+            ));
+        }
+    }
+}
+
+/// 一键试音校准编排（`DAEMON_RVC_CALIBRATE` `0x012E`，SPEC-04）。
+/// 调用方须已持 `services.transition()` 互斥锁；全程不修改 `State::mute`，
+/// 也不写回 `mozart.toml`、`state.json`、`presets/default.toml` 或 `config.rvc`。
+pub(crate) fn rvc_calibrate_locked(
+    state: &Mutex<State>,
+    services: &Services,
+    config: &Config,
+) -> Result<RvcCalibrateData, (String, String)> {
+    rvc_calibrate_locked_with_timeout(state, services, config, RVC_CALIBRATE_TIMEOUT)
+}
+
+pub(crate) fn rvc_calibrate_locked_with_timeout(
+    state: &Mutex<State>,
+    services: &Services,
+    config: &Config,
+    calibrate_timeout: Duration,
+) -> Result<RvcCalibrateData, (String, String)> {
+    let saved_mute = {
+        let current = lock_state(state);
+        if current.is_shutting_down() {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "daemon is shutting down".to_string(),
+            ));
+        }
+        if current.model_import_active() {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                crate::model_import::IMPORT_IN_PROGRESS_REASON.to_string(),
+            ));
+        }
+        current.ensure_services_active()?;
+        if current.gpu_owner() == Some(Activity::File) {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "cannot calibrate while file job owns GPU".to_string(),
+            ));
+        }
+        if current.file_return_pending() {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "file RVC lease is awaiting return".to_string(),
+            ));
+        }
+        if current.realtime_return_pending() {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "realtime RVC lease is awaiting return".to_string(),
+            ));
+        }
+        if current
+            .output_mode
+            .as_ref()
+            .is_some_and(|mode| mode.phase != OutputPhase::Applied)
+        {
+            return Err((
+                ctl::CODE_BUSY.to_string(),
+                "output mode transition is in progress".to_string(),
+            ));
+        }
+        current.mute()
+    };
+
+    let rvc_status = services.rvc_status()?;
+    let Some(saved_model_id) = rvc_status.model_id.clone().filter(|id| !id.is_empty()) else {
+        return Err((
+            ctl::CODE_NOT_LOADED.to_string(),
+            "no model loaded".to_string(),
+        ));
+    };
+    if rvc_status.state == "idle" {
+        return Err((
+            ctl::CODE_NOT_LOADED.to_string(),
+            "no model loaded".to_string(),
+        ));
+    }
+    if rvc_status.stream_kind.as_deref() == Some("file") {
+        return Err((
+            ctl::CODE_BUSY.to_string(),
+            "cannot calibrate while file stream is active".to_string(),
+        ));
+    }
+    let was_realtime_streaming =
+        rvc_status.state == "streaming" && rvc_status.stream_kind.as_deref() == Some("realtime");
+
+    // Step 1: 确认 pre 处于非文件接收态并断言实时发送，再静音扬声器、等待淡出与采播稳定。
+    let pre = services
+        .pre_status()
+        .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), reason))?;
+    if !pre.mode_asserted || pre.file_mode {
+        services
+            .pre_set_file_mode(false)
+            .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), format!("pre file mode: {reason}")))?;
+    }
+    set_pre_mute(services, true)
+        .map_err(|err| (ctl::CODE_NOT_READY.to_string(), format!("pre mute: {}", err.describe())))?;
+    std::thread::sleep(RVC_CALIBRATE_SETTLE);
+
+    // Step 2: 实时流运行中先停流以释放 rvc-in.sock 与单推理线程；失败须无条件恢复静音。
+    if was_realtime_streaming {
+        if let Err(err) = stop_rvc_stream(services) {
+            let desc = err.describe();
+            let rejection = err.into_rejection();
+            lock_state(state).record_realtime_return(Some(desc));
+            restore_calibrate_mute(state, services, saved_mute);
+            return Err(rejection);
+        }
+    }
+
+    // Step 3: 有界单次超时调用 RVC_CALIBRATE。
+    let result = services.rvc_calibrate(calibrate_timeout);
+
+    // Step 4: 无论成功、远端拒绝还是超时，无条件恢复实时流（若 Step 2 曾停流）与原静音状态。
+    if was_realtime_streaming {
+        match start_rvc_stream(services, &config.rvc, &saved_model_id, false) {
+            Ok(_) => {
+                let mut current = lock_state(state);
+                current.clear_degraded_prefix(RVC_CALIBRATE_STREAM_RESTORE_REASON);
+                current.confirm_realtime_lease();
+            }
+            Err(err) => {
+                let desc = err.describe();
+                let mut current = lock_state(state);
+                current.record_realtime_return(Some(desc.clone()));
+                current.push_degraded(format!("{RVC_CALIBRATE_STREAM_RESTORE_REASON} {desc}"));
+            }
+        }
+    }
+    restore_calibrate_mute(state, services, saved_mute);
+    result
+}
+
 /// 恢复失败：组合原始错误与恢复错误，并留可查询的持久降级原因。
 /// `context` 标明编排来源（会话参数写入 / 换模型），status 据此区分。
 fn restore_failure(
@@ -1857,5 +2106,1256 @@ mod tests {
 
         pre_aec_degraded(&make(true, Some("backend unavailable")), &mut degraded);
         assert_eq!(degraded, vec!["pre aec: backend unavailable".to_string()]);
+    }
+
+    fn make_calibrate_fixture(
+        tag: &str,
+        rpc_timeout_ms: u64,
+    ) -> (PathBuf, Config, std::sync::Arc<Services>, std::sync::Arc<Mutex<State>>, PresetManager) {
+        use std::sync::Arc;
+        let dir = crate::file::testutil::temp_dir(tag);
+        let mut config = Config::default();
+        config.daemon.run_dir = dir.clone();
+        config.daemon.rpc_timeout_ms = rpc_timeout_ms;
+        config.rvc.model_id = "demo".to_string();
+        config.rvc.pitch_shift = 2;
+        config.rvc.index_rate = 0.7;
+        let shared = SharedConfig::new(config.clone());
+        let services = Arc::new(Services::new(&shared));
+        let state = Arc::new(Mutex::new(State::new()));
+        let presets = PresetManager::new(
+            shared,
+            state.clone(),
+            services.clone(),
+            Arc::new(Mutex::new(
+                crate::state_file::StateFile::load(dir.join("state.json")).unwrap(),
+            )),
+            None,
+            Arc::new(Mutex::new(())),
+        );
+        (dir, config, services, state, presets)
+    }
+
+    fn sample_calibrate_data() -> serde_json::Value {
+        json!({
+            "pitch_shift": -3,
+            "index_rate": 0.5,
+            "protect": 0.15,
+            "rms_mix_rate": 0.25,
+            "diagnostics": {
+                "user_median_f0_hz": 185.0,
+                "target_f0_hz": 228.0,
+                "voiced_frames": 158,
+                "voiced_duration_s": 1.58,
+                "input_peak_dbfs": -2.4,
+                "noise_floor_dbfs": -49.6,
+                "snr_db": 26.3,
+                "has_index": true
+            }
+        })
+    }
+
+    fn sample_pre_status_json(mute: bool, file_mode: bool, mode_asserted: bool) -> serde_json::Value {
+        json!({
+            "state": "ok",
+            "route": "direct",
+            "mute": mute,
+            "capture_device": "cap",
+            "playback_device": "play",
+            "frames_captured": 0,
+            "frames_played": 0,
+            "frames_dropped": 0,
+            "queue_depth": 0,
+            "consumer_drops": {},
+            "speaker_state": "realtime",
+            "tts_frames_played": 0,
+            "file_mode": file_mode,
+            "mode_asserted": mode_asserted,
+            "startup_id": "pre-unit-1",
+            "last_error": null,
+            "version": "0.1.0"
+        })
+    }
+
+    fn sample_rvc_status_json(state: &str, model_id: Option<&str>, stream_kind: Option<&str>) -> serde_json::Value {
+        json!({
+            "state": state,
+            "model_id": model_id,
+            "capabilities": ["realtime", "file"],
+            "stream_kind": stream_kind,
+            "frames_in": 0,
+            "frames_out": 0,
+            "frames_dropped": 0,
+            "blocks": 0,
+            "queue_depth": 0
+        })
+    }
+
+    #[test]
+    fn rvc_calibrate_production_timeout_is_15_seconds() {
+        assert_eq!(RVC_CALIBRATE_TIMEOUT, Duration::from_millis(15_000));
+    }
+
+    #[test]
+    fn call_ok_with_timeout_uses_caller_recv_budget_and_resets_conn_on_timeout() {
+        let (dir, config, services, _state, _presets) =
+            make_calibrate_fixture("link-timeout", 100);
+        let listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        listener.listen(4).unwrap();
+        let peer = std::thread::spawn(move || {
+            let io_timeout = Duration::from_secs(2);
+            // Connection 1: HELLO -> slow RVC_CALIBRATE (250ms, fits 600ms) -> timed-out RVC_CALIBRATE (350ms, exceeds 80ms)
+            let conn1 = listener.accept().unwrap();
+            let hello = conn1.recv(Some(io_timeout)).unwrap();
+            assert_eq!({ hello.header.type_ }, ctl::RVC_HELLO);
+            conn1
+                .send(
+                    ctl::RVC_HELLO,
+                    hello.header.request_id,
+                    &ctl::schema::ok_body(json!({})),
+                )
+                .unwrap();
+
+            let msg1 = conn1.recv(Some(io_timeout)).unwrap();
+            assert_eq!({ msg1.header.type_ }, ctl::RVC_CALIBRATE);
+            std::thread::sleep(Duration::from_millis(250));
+            conn1
+                .send(
+                    ctl::RVC_CALIBRATE,
+                    msg1.header.request_id,
+                    &ctl::schema::ok_body(sample_calibrate_data()),
+                )
+                .unwrap();
+
+            let msg2 = conn1.recv(Some(io_timeout)).unwrap();
+            assert_eq!({ msg2.header.type_ }, ctl::RVC_CALIBRATE);
+            let late_conn = conn1;
+            let late_id = msg2.header.request_id;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = late_conn.send(
+                    ctl::RVC_CALIBRATE,
+                    late_id,
+                    &ctl::schema::ok_body(sample_calibrate_data()),
+                );
+            });
+
+            // Connection 2: after timeout reset conn = None, next call must reconnect cleanly.
+            let conn2 = listener.accept().unwrap();
+            let hello2 = conn2.recv(Some(io_timeout)).unwrap();
+            assert_eq!({ hello2.header.type_ }, ctl::RVC_HELLO);
+            conn2
+                .send(
+                    ctl::RVC_HELLO,
+                    hello2.header.request_id,
+                    &ctl::schema::ok_body(json!({})),
+                )
+                .unwrap();
+            let status_msg = conn2.recv(Some(io_timeout)).unwrap();
+            assert_eq!({ status_msg.header.type_ }, ctl::RVC_GET_STATUS);
+            conn2
+                .send(
+                    ctl::RVC_GET_STATUS,
+                    status_msg.header.request_id,
+                    &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None)),
+                )
+                .unwrap();
+        });
+
+        let data = services
+            .rvc_calibrate(Duration::from_millis(600))
+            .expect("250ms reply must succeed inside 600ms timeout despite 100ms rpc_timeout_ms");
+        assert_eq!(data.pitch_shift, -3);
+
+        let (code, reason) = services
+            .rvc_calibrate(Duration::from_millis(80))
+            .expect_err("300ms reply must time out inside 80ms budget");
+        assert_eq!(code, ctl::CODE_INTERNAL);
+        assert!(reason.contains("timed out"), "{reason}");
+
+        let status = services
+            .rvc_status()
+            .expect("subsequent call after timeout must reconnect cleanly");
+        assert_eq!(status.model_id.as_deref(), Some("demo"));
+
+        peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_admission_checks_reject_invalid_states() {
+        let (dir, config, services, state, _presets) =
+            make_calibrate_fixture("cal-admission", 200);
+        let _transition = services.transition();
+
+        // shutting_down -> Busy
+        {
+            let mut s = lock_state(&state);
+            s.begin_shutdown();
+        }
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+
+        // Fresh state for remaining checks
+        let state = std::sync::Arc::new(Mutex::new(State::new()));
+
+        // model_import_active -> Busy
+        lock_state(&state).set_model_import_active(true);
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        lock_state(&state).set_model_import_active(false);
+
+        // !services_active -> NotReady
+        lock_state(&state).set_services_active(false);
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_NOT_READY);
+        lock_state(&state).set_services_active(true);
+
+        // gpu_owner == File -> Busy
+        lock_state(&state).claim_gpu_file();
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+
+        // file_return_pending -> Busy
+        lock_state(&state).record_file_return_pending("pending".into());
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        lock_state(&state).release_gpu_file();
+
+        // realtime_return_pending -> Busy
+        lock_state(&state).record_realtime_return(Some("pending".into()));
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        lock_state(&state).record_realtime_return(None);
+
+        // transitional output_mode -> Busy
+        lock_state(&state).output_mode = Some(ctl::schema::OutputModeStatus {
+            requested: ctl::schema::OutputMode::Broadcast,
+            applied: None,
+            phase: OutputPhase::ClosingSpeech,
+            last_error: None,
+        });
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        lock_state(&state).output_mode = None;
+
+        // rvc unreachable -> NotReady
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_NOT_READY);
+
+        // rvc idle / file stream -> NotLoaded / Busy
+        let listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        listener.listen(2).unwrap();
+        let peer = std::thread::spawn(move || {
+            let io_timeout = Duration::from_secs(2);
+            let conn = listener.accept().unwrap();
+            let hello = conn.recv(Some(io_timeout)).unwrap();
+            conn.send(ctl::RVC_HELLO, hello.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let m1 = conn.recv(Some(io_timeout)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, m1.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("idle", None, None))).unwrap();
+
+            let m2 = conn.recv(Some(io_timeout)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, m2.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("file")))).unwrap();
+        });
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_NOT_LOADED);
+        let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_pre_mode_assert_guard_and_step1_order() {
+        let (dir, config, services, state, _presets) =
+            make_calibrate_fixture("cal-pre-guard", 300);
+        lock_state(&state).commit_mute(true);
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            for (expected, data) in [
+                (ctl::RVC_HELLO, json!({})),
+                (ctl::RVC_GET_STATUS, sample_rvc_status_json("loaded", Some("demo"), None)),
+                (ctl::RVC_CALIBRATE, sample_calibrate_data()),
+            ] {
+                let msg = conn.recv(Some(t)).unwrap();
+                assert_eq!({ msg.header.type_ }, expected);
+                conn.send(expected, msg.header.request_id, &ctl::schema::ok_body(data)).unwrap();
+            }
+        });
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            assert_eq!({ h.header.type_ }, ctl::PRE_HELLO);
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // 1. PRE_GET_STATUS reports mode_asserted = false
+            let st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::PRE_GET_STATUS);
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(true, false, false))).unwrap();
+
+            // 2. Must send PRE_SET_FILE_MODE(false) BEFORE PRE_SET_MUTE(true)
+            let fm = conn.recv(Some(t)).unwrap();
+            assert_eq!({ fm.header.type_ }, ctl::PRE_SET_FILE_MODE);
+            let fm_body: serde_json::Value = serde_json::from_slice(&fm.body).unwrap();
+            assert_eq!(fm_body["active"], json!(false));
+            conn.send(ctl::PRE_SET_FILE_MODE, fm.header.request_id, &ctl::schema::ok_body(json!({"active": false}))).unwrap();
+
+            // 3. PRE_SET_MUTE(true)
+            let m1 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m1.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m1.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+
+            // 4. PRE_SET_MUTE(saved_mute = true)
+            let m2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m2.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m2.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+        });
+
+        let _transition = services.transition();
+        let data = rvc_calibrate_locked(&state, &services, &config).unwrap();
+        assert_eq!(data.pitch_shift, -3);
+        assert!(lock_state(&state).mute(), "State::mute must remain untouched");
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_stop_stream_failure_marks_realtime_return_and_restores_mute() {
+        let (dir, config, services, state, _presets) =
+            make_calibrate_fixture("cal-stop-fail", 300);
+        // saved_mute = false
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::RVC_GET_STATUS);
+            conn.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+            let stop = conn.recv(Some(t)).unwrap();
+            assert_eq!({ stop.header.type_ }, ctl::RVC_STOP_STREAM);
+            conn.send(ctl::RVC_STOP_STREAM, stop.header.request_id, &ctl::schema::error_body(ctl::CODE_BUSY, "stop rejected")).unwrap();
+            // Must NOT send RVC_CALIBRATE or RVC_START_STREAM after stop failure
+            assert!(conn.recv(Some(Duration::from_millis(120))).is_err());
+        });
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&m1.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            // Must unconditionally restore mute to saved_mute = false even on StopStream failure
+            let m2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m2.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m2.body).unwrap()["mute"], json!(false));
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": false}))).unwrap();
+        });
+
+        let _transition = services.transition();
+        let (code, reason) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+        assert_eq!(code, ctl::CODE_BUSY);
+        assert!(reason.contains("stop rejected"), "{reason}");
+        assert!(lock_state(&state).realtime_return_pending());
+        assert!(!lock_state(&state).mute());
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_restores_mute_and_stream_on_timeout_and_records_degraded_on_mute_restore_fail() {
+        let (dir, config, services, state, presets) =
+            make_calibrate_fixture("cal-timeout-mute-fail", 250);
+        lock_state(&state).commit_mute(true);
+        lock_state(&state).commit_route(Route::Rvc);
+
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(4).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(4).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn1 = rvc_listener.accept().unwrap();
+            let h = conn1.recv(Some(t)).unwrap();
+            conn1.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let st = conn1.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::RVC_GET_STATUS);
+            conn1.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+
+            let stop = conn1.recv(Some(t)).unwrap();
+            assert_eq!({ stop.header.type_ }, ctl::RVC_STOP_STREAM);
+            conn1.send(ctl::RVC_STOP_STREAM, stop.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // Sleep past calibrate_timeout (100ms), then drop conn1
+            let cal = conn1.recv(Some(t)).unwrap();
+            assert_eq!({ cal.header.type_ }, ctl::RVC_CALIBRATE);
+            std::thread::sleep(Duration::from_millis(180));
+            drop(conn1);
+
+            // Step 4 reconnects to restore stream (RVC_LOAD_MODEL + RVC_START_STREAM)
+            let conn2 = rvc_listener.accept().unwrap();
+            let h2 = conn2.recv(Some(t)).unwrap();
+            conn2.send(ctl::RVC_HELLO, h2.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let load = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ load.header.type_ }, ctl::RVC_LOAD_MODEL);
+            assert_eq!(serde_json::from_slice::<Value>(&load.body).unwrap()["model_id"], json!("demo"));
+            conn2.send(ctl::RVC_LOAD_MODEL, load.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 7}))).unwrap();
+            let start = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ start.header.type_ }, ctl::RVC_START_STREAM);
+            let start_body: Value = serde_json::from_slice(&start.body).unwrap();
+            assert_eq!(start_body["kind"], json!("realtime"));
+            assert_eq!(start_body["pitch_shift"], json!(2));
+            conn2.send(ctl::RVC_START_STREAM, start.header.request_id, &ctl::schema::ok_body(json!({"stream_kind": "realtime"}))).unwrap();
+
+            // Poller tick: RVC_GET_STATUS reports streaming
+            let p_st = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ p_st.header.type_ }, ctl::RVC_GET_STATUS);
+            conn2.send(ctl::RVC_GET_STATUS, p_st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(true, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&m1.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            // Step 4 mute restore fails!
+            let m2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m2.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m2.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::error_body(ctl::CODE_NOT_READY, "simulated pre mute failure")).unwrap();
+
+            // Poller tick observes pre.mute == false (stale/restarted), reconciles pre mode + mute back to saved_mute = true
+            let p_st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ p_st.header.type_ }, ctl::PRE_GET_STATUS);
+            let mut pre_json = sample_pre_status_json(false, false, true);
+            pre_json["route"] = json!("rvc");
+            conn.send(ctl::PRE_GET_STATUS, p_st.header.request_id, &ctl::schema::ok_body(pre_json)).unwrap();
+            let p_fm = conn.recv(Some(t)).unwrap();
+            assert_eq!({ p_fm.header.type_ }, ctl::PRE_SET_FILE_MODE);
+            conn.send(ctl::PRE_SET_FILE_MODE, p_fm.header.request_id, &ctl::schema::ok_body(json!({"active": false}))).unwrap();
+            let p_mute = conn.recv(Some(t)).unwrap();
+            assert_eq!({ p_mute.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&p_mute.body).unwrap()["mute"], json!(true));
+            conn.send(ctl::PRE_SET_MUTE, p_mute.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+        });
+
+        let (code, reason) = {
+            let _transition = services.transition();
+            rvc_calibrate_locked_with_timeout(&state, &services, &config, Duration::from_millis(100))
+                .unwrap_err()
+        };
+        assert_eq!(code, ctl::CODE_INTERNAL);
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(lock_state(&state).mute(), "State::mute must stay true");
+        assert!(
+            lock_state(&state)
+                .status()
+                .degraded
+                .iter()
+                .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)),
+            "expected mute restore degraded reason: {:?}",
+            lock_state(&state).status().degraded
+        );
+
+        // Run one poll() tick: must converge pre.mute back to true, clear RVC_CALIBRATE_MUTE_RESTORE_REASON,
+        // and keep Route::Rvc GPU owner as Realtime without calling StopStream.
+        poll(&state, &services, &config, &presets);
+        let status = lock_state(&state).status();
+        assert!(
+            !status
+                .degraded
+                .iter()
+                .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)),
+            "poll() convergence must clear RVC_CALIBRATE_MUTE_RESTORE_REASON: {:?}",
+            status.degraded
+        );
+        assert_eq!(status.arbiter.gpu.owner, Some(Activity::Realtime));
+        assert!(!lock_state(&state).realtime_return_pending());
+
+        // finalize_services_stopped clears BUSINESS_LIFECYCLE_REASONS including RVC_CALIBRATE_MUTE_RESTORE_REASON.
+        lock_state(&state).push_degraded(format!(
+            "{RVC_CALIBRATE_MUTE_RESTORE_REASON} pre unreachable"
+        ));
+        lock_state(&state).finalize_services_stopped();
+        assert!(
+            !lock_state(&state)
+                .status()
+                .degraded
+                .iter()
+                .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)),
+            "finalize_services_stopped must clear mute restore degraded reason"
+        );
+
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_start_stream_restore_failure_marks_realtime_return_and_degraded() {
+        let (dir, config, services, state, _presets) =
+            make_calibrate_fixture("cal-start-restore-fail", 300);
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+
+            let stop = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_STOP_STREAM, stop.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let cal = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_CALIBRATE, cal.header.request_id, &ctl::schema::ok_body(sample_calibrate_data())).unwrap();
+
+            let load = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_LOAD_MODEL, load.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+
+            let start = conn.recv(Some(t)).unwrap();
+            assert_eq!({ start.header.type_ }, ctl::RVC_START_STREAM);
+            conn.send(ctl::RVC_START_STREAM, start.header.request_id, &ctl::schema::error_body(ctl::CODE_INFERENCE_FAILED, "restart failed")).unwrap();
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            let m2 = conn.recv(Some(t)).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&m2.body).unwrap()["mute"], json!(false));
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": false}))).unwrap();
+        });
+
+        let _transition = services.transition();
+        let data = rvc_calibrate_locked(&state, &services, &config)
+            .expect("calibration result succeeds even if Step 4 StartStream restore fails");
+        assert_eq!(data.pitch_shift, -3);
+        let status = lock_state(&state).status();
+        assert!(lock_state(&state).realtime_return_pending());
+        assert!(
+            status
+                .degraded
+                .iter()
+                .any(|d| d.starts_with(RVC_CALIBRATE_STREAM_RESTORE_REASON)),
+            "expected stream restore degraded reason: {:?}",
+            status.degraded
+        );
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rvc_calibrate_locked_clears_stale_pre_file_mode_before_muting() {
+        let (dir, config, services, state, _presets) =
+            make_calibrate_fixture("cal-pre-file-mode", 300);
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            for (expected, data) in [
+                (ctl::RVC_HELLO, json!({})),
+                (ctl::RVC_GET_STATUS, sample_rvc_status_json("loaded", Some("demo"), None)),
+                (ctl::RVC_CALIBRATE, sample_calibrate_data()),
+            ] {
+                let msg = conn.recv(Some(t)).unwrap();
+                assert_eq!({ msg.header.type_ }, expected);
+                conn.send(expected, msg.header.request_id, &ctl::schema::ok_body(data)).unwrap();
+            }
+        });
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // mode_asserted = true, file_mode = true -> must send PRE_SET_FILE_MODE(false) before PRE_SET_MUTE(true)
+            let st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::PRE_GET_STATUS);
+            conn.send(
+                ctl::PRE_GET_STATUS,
+                st.header.request_id,
+                &ctl::schema::ok_body(sample_pre_status_json(false, true, true)),
+            )
+            .unwrap();
+
+            let fm = conn.recv(Some(t)).unwrap();
+            assert_eq!({ fm.header.type_ }, ctl::PRE_SET_FILE_MODE);
+            assert_eq!(serde_json::from_slice::<Value>(&fm.body).unwrap()["active"], json!(false));
+            conn.send(
+                ctl::PRE_SET_FILE_MODE,
+                fm.header.request_id,
+                &ctl::schema::ok_body(json!({"active": false})),
+            )
+            .unwrap();
+
+            let m1 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m1.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m1.body).unwrap()["mute"], json!(true));
+            conn.send(
+                ctl::PRE_SET_MUTE,
+                m1.header.request_id,
+                &ctl::schema::ok_body(json!({"mute": true})),
+            )
+            .unwrap();
+
+            let m2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ m2.header.type_ }, ctl::PRE_SET_MUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&m2.body).unwrap()["mute"], json!(false));
+            conn.send(
+                ctl::PRE_SET_MUTE,
+                m2.header.request_id,
+                &ctl::schema::ok_body(json!({"mute": false})),
+            )
+            .unwrap();
+        });
+
+        let _transition = services.transition();
+        let data = rvc_calibrate_locked(&state, &services, &config).unwrap();
+        assert_eq!(data.pitch_shift, -3);
+        assert!(!lock_state(&state).mute());
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calibrate_mute_restore_failure_retains_reason_when_pre_down_and_clears_on_stop() {
+        let (dir, config, services, state, presets) =
+            make_calibrate_fixture("cal-mute-down-stop", 250);
+        lock_state(&state).commit_mute(true);
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            for (expected, data) in [
+                (ctl::RVC_HELLO, json!({})),
+                (ctl::RVC_GET_STATUS, sample_rvc_status_json("loaded", Some("demo"), None)),
+                (ctl::RVC_CALIBRATE, sample_calibrate_data()),
+                (ctl::RVC_GET_STATUS, sample_rvc_status_json("loaded", Some("demo"), None)),
+            ] {
+                let msg = conn.recv(Some(t)).unwrap();
+                assert_eq!({ msg.header.type_ }, expected);
+                conn.send(expected, msg.header.request_id, &ctl::schema::ok_body(data)).unwrap();
+            }
+        });
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(
+                ctl::PRE_GET_STATUS,
+                st.header.request_id,
+                &ctl::schema::ok_body(sample_pre_status_json(true, false, true)),
+            )
+            .unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            conn.send(
+                ctl::PRE_SET_MUTE,
+                m1.header.request_id,
+                &ctl::schema::ok_body(json!({"mute": true})),
+            )
+            .unwrap();
+            // Step 4 mute restore fails and pre drops before poll()
+            let m2 = conn.recv(Some(t)).unwrap();
+            conn.send(
+                ctl::PRE_SET_MUTE,
+                m2.header.request_id,
+                &ctl::schema::error_body(ctl::CODE_NOT_READY, "pre unavailable"),
+            )
+            .unwrap();
+            drop(conn);
+            drop(pre_listener);
+        });
+
+        {
+            let _transition = services.transition();
+            rvc_calibrate_locked(&state, &services, &config).unwrap();
+        }
+        assert!(lock_state(&state)
+            .status()
+            .degraded
+            .iter()
+            .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)));
+
+        // While pre is down/unconverged, poll() must retain RVC_CALIBRATE_MUTE_RESTORE_REASON.
+        poll(&state, &services, &config, &presets);
+        assert!(lock_state(&state)
+            .status()
+            .degraded
+            .iter()
+            .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)));
+
+        // services stop (finalize_services_stopped) clears it even while pre was unconverged.
+        lock_state(&state).finalize_services_stopped();
+        assert!(!lock_state(&state)
+            .status()
+            .degraded
+            .iter()
+            .any(|d| d.starts_with(RVC_CALIBRATE_MUTE_RESTORE_REASON)));
+
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct RecordingFileWorker {
+        runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        complete: bool,
+    }
+
+    impl crate::file::Worker for RecordingFileWorker {
+        fn run(&self, ctx: crate::file::JobContext) -> crate::file::Outcome {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.complete {
+                let _ = std::fs::write(ctx.storage.result_path(&ctx.job.job_id), b"RIFF0000WAVE");
+                crate::file::Outcome::Completed
+            } else {
+                crate::file::Outcome::Failed("worker should not run while Route::Rvc owns GPU".into())
+            }
+        }
+    }
+
+    fn make_file_coordinator_for_services_test(
+        dir: &std::path::Path,
+        state: &std::sync::Arc<Mutex<State>>,
+        services: &std::sync::Arc<Services>,
+        config: Config,
+    ) -> (
+        Config,
+        std::sync::Arc<crate::file::FileCoordinator>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        String,
+    ) {
+        make_file_coordinator_for_services_test_with_worker(dir, state, services, config, false)
+    }
+
+    fn make_file_coordinator_for_services_test_with_worker(
+        dir: &std::path::Path,
+        state: &std::sync::Arc<Mutex<State>>,
+        services: &std::sync::Arc<Services>,
+        mut config: Config,
+        complete: bool,
+    ) -> (
+        Config,
+        std::sync::Arc<crate::file::FileCoordinator>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        String,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        config.file.storage_dir = dir.join("files");
+        let shared = SharedConfig::new(config.clone());
+        let presets = Arc::new(PresetManager::new(
+            shared.clone(),
+            state.clone(),
+            services.clone(),
+            Arc::new(Mutex::new(
+                crate::state_file::StateFile::load(dir.join("state.json")).unwrap(),
+            )),
+            None,
+            Arc::new(Mutex::new(())),
+        ));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let coordinator = Arc::new(
+            crate::file::FileCoordinator::new(
+                shared,
+                state.clone(),
+                services.clone(),
+                presets,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(RecordingFileWorker {
+                    runs: runs.clone(),
+                    complete,
+                }),
+            )
+            .unwrap(),
+        );
+        let wav = dir.join("sample.wav");
+        std::fs::write(&wav, b"RIFF0000WAVEfmt ").unwrap();
+        let submitted = coordinator
+            .submit(ctl::schema::FileSubmitRequest {
+                path: wav.display().to_string(),
+                model_id: Some("demo".to_string()),
+            })
+            .unwrap();
+        let job_id = submitted["job_id"].as_str().unwrap().to_string();
+        (config, coordinator, runs, job_id)
+    }
+
+    #[test]
+    fn reconcile_recovers_route_rvc_after_calibrate_step2_stop_fault_and_keeps_file_job_queued() {
+        let (dir, base_config, services, state, presets) =
+            make_calibrate_fixture("cal-step2-recover", 200);
+        lock_state(&state).commit_route(Route::Rvc);
+        let initial_since = lock_state(&state).status().route.since_unix_ms;
+        let (config, coordinator, runs, job_id) =
+            make_file_coordinator_for_services_test(&dir, &state, &services, base_config);
+
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(4).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(4).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            // Conn 1: calibration Step 2 StopStream drops reply after stopping stream.
+            let conn1 = rvc_listener.accept().unwrap();
+            let h1 = conn1.recv(Some(t)).unwrap();
+            conn1.send(ctl::RVC_HELLO, h1.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st1 = conn1.recv(Some(t)).unwrap();
+            conn1.send(
+                ctl::RVC_GET_STATUS,
+                st1.header.request_id,
+                &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime"))),
+            )
+            .unwrap();
+            let stop = conn1.recv(Some(t)).unwrap();
+            assert_eq!({ stop.header.type_ }, ctl::RVC_STOP_STREAM);
+            drop(conn1);
+
+            // Conn 2: poll() reconnects -> sees loaded -> StartStream -> must NOT send RVC_STOP_STREAM!
+            let conn2 = rvc_listener.accept().unwrap();
+            let h2 = conn2.recv(Some(t)).unwrap();
+            conn2.send(ctl::RVC_HELLO, h2.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st2 = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ st2.header.type_ }, ctl::RVC_GET_STATUS);
+            conn2.send(
+                ctl::RVC_GET_STATUS,
+                st2.header.request_id,
+                &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None)),
+            )
+            .unwrap();
+            let load = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ load.header.type_ }, ctl::RVC_LOAD_MODEL);
+            conn2.send(ctl::RVC_LOAD_MODEL, load.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+            let start = conn2.recv(Some(t)).unwrap();
+            assert_eq!({ start.header.type_ }, ctl::RVC_START_STREAM);
+            conn2.send(ctl::RVC_START_STREAM, start.header.request_id, &ctl::schema::ok_body(json!({"stream_kind": "realtime"}))).unwrap();
+
+            // Ensure reconcile does NOT follow StartStream with RVC_STOP_STREAM!
+            assert!(
+                conn2.recv(Some(Duration::from_millis(120))).is_err(),
+                "poll() must not send RVC_STOP_STREAM after recovering Route::Rvc"
+            );
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st1.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            let m2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": false}))).unwrap();
+
+            // poll() pre status & route assert
+            let st2 = conn.recv(Some(t)).unwrap();
+            let mut pre_json = sample_pre_status_json(false, false, true);
+            pre_json["route"] = json!("rvc");
+            conn.send(ctl::PRE_GET_STATUS, st2.header.request_id, &ctl::schema::ok_body(pre_json)).unwrap();
+        });
+
+        {
+            let _transition = services.transition();
+            let (code, _) = rvc_calibrate_locked(&state, &services, &config).unwrap_err();
+            assert_eq!(code, ctl::CODE_NOT_READY);
+        }
+        assert!(lock_state(&state).realtime_return_pending());
+        assert_eq!(lock_state(&state).gpu_owner(), Some(Activity::Realtime));
+        assert_eq!(
+            crate::file::arbitrate::next_action(
+                lock_state(&state).gpu_owner(),
+                false,
+                Some(&job_id),
+                Route::Rvc,
+                Route::Rvc,
+                true,
+            ),
+            crate::file::arbitrate::Action::Idle
+        );
+
+        poll(&state, &services, &config, &presets);
+        coordinator.tick();
+
+        let status = lock_state(&state).status();
+        assert_eq!(status.arbiter.gpu.owner, Some(Activity::Realtime));
+        assert!(!lock_state(&state).realtime_return_pending());
+        assert_eq!(status.route.since_unix_ms, initial_since);
+        assert!(
+            !status.degraded.iter().any(|d| d.starts_with(RVC_CALIBRATE_STREAM_RESTORE_REASON) || d.starts_with("rvc realtime return:")),
+            "unexpected stale degraded entries: {:?}",
+            status.degraded
+        );
+        assert_eq!(
+            crate::file::arbitrate::next_action(
+                status.arbiter.gpu.owner,
+                false,
+                Some(&job_id),
+                status.route.desired,
+                status.route.active,
+                true,
+            ),
+            crate::file::arbitrate::Action::Idle
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let job_status = coordinator.status(&job_id).unwrap();
+        assert_eq!(job_status["state"], "queued");
+
+        coordinator.shutdown();
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconcile_recovers_route_rvc_after_calibrate_step4_start_fail_and_keeps_file_job_queued() {
+        let (dir, base_config, services, state, presets) =
+            make_calibrate_fixture("cal-step4-recover", 200);
+        lock_state(&state).commit_route(Route::Rvc);
+        let initial_since = lock_state(&state).status().route.since_unix_ms;
+        let (config, coordinator, runs, job_id) =
+            make_file_coordinator_for_services_test(&dir, &state, &services, base_config);
+
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(4).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(4).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+            let stop = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_STOP_STREAM, stop.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let cal = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_CALIBRATE, cal.header.request_id, &ctl::schema::ok_body(sample_calibrate_data())).unwrap();
+            let load1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_LOAD_MODEL, load1.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+            let start1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_START_STREAM, start1.header.request_id, &ctl::schema::error_body(ctl::CODE_INFERENCE_FAILED, "transient restart fail")).unwrap();
+
+            // Poll tick 1: still failing StartStream -> rvc_route_ready == false
+            let st_p1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, st_p1.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None))).unwrap();
+            let load2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_LOAD_MODEL, load2.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+            let start2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_START_STREAM, start2.header.request_id, &ctl::schema::error_body(ctl::CODE_INFERENCE_FAILED, "still recovering")).unwrap();
+
+            // Poll tick 2: recovers StartStream -> rvc_route_ready == true, must NOT receive StopStream
+            let st_p2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, st_p2.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None))).unwrap();
+            let load3 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_LOAD_MODEL, load3.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+            let start3 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ start3.header.type_ }, ctl::RVC_START_STREAM);
+            conn.send(ctl::RVC_START_STREAM, start3.header.request_id, &ctl::schema::ok_body(json!({"stream_kind": "realtime"}))).unwrap();
+            assert!(
+                conn.recv(Some(Duration::from_millis(120))).is_err(),
+                "poll() must not send RVC_STOP_STREAM after Step 4 recovery"
+            );
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            let m2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": false}))).unwrap();
+            for _ in 0..2 {
+                let pst = conn.recv(Some(t)).unwrap();
+                let mut pre_json = sample_pre_status_json(false, false, true);
+                pre_json["route"] = json!("rvc");
+                conn.send(ctl::PRE_GET_STATUS, pst.header.request_id, &ctl::schema::ok_body(pre_json)).unwrap();
+            }
+        });
+
+        {
+            let _transition = services.transition();
+            let data = rvc_calibrate_locked(&state, &services, &config).unwrap();
+            assert_eq!(data.pitch_shift, -3);
+        }
+        assert!(lock_state(&state).realtime_return_pending());
+        assert_eq!(lock_state(&state).gpu_owner(), Some(Activity::Realtime));
+
+        // Poll tick 1 (rvc_route_ready == false): must keep ReturningRealtime & Realtime gpu_owner so file job stays Queued!
+        poll(&state, &services, &config, &presets);
+        coordinator.tick();
+        assert!(lock_state(&state).realtime_return_pending());
+        assert_eq!(lock_state(&state).gpu_owner(), Some(Activity::Realtime));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(coordinator.status(&job_id).unwrap()["state"], "queued");
+
+        // Poll tick 2 (rvc_route_ready == true): recovers to Realtime, clears degraded, preserves since_unix_ms, file job stays Queued!
+        poll(&state, &services, &config, &presets);
+        coordinator.tick();
+        let status = lock_state(&state).status();
+        assert_eq!(status.arbiter.gpu.owner, Some(Activity::Realtime));
+        assert!(!lock_state(&state).realtime_return_pending());
+        assert_eq!(status.route.since_unix_ms, initial_since);
+        assert!(
+            !status.degraded.iter().any(|d| d.starts_with(RVC_CALIBRATE_STREAM_RESTORE_REASON) || d.starts_with("rvc realtime return:")),
+            "unexpected stale degraded entries: {:?}",
+            status.degraded
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(coordinator.status(&job_id).unwrap()["state"], "queued");
+
+        coordinator.shutdown();
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn route_set_locked_direct_unblocks_during_returning_realtime_on_route_rvc_and_runs_queued_file_job() {
+        let (dir, base_config, services, state, presets) =
+            make_calibrate_fixture("cal-direct-unblock", 200);
+        lock_state(&state).commit_route(Route::Rvc);
+        let (config, coordinator, runs, job_id) =
+            make_file_coordinator_for_services_test_with_worker(&dir, &state, &services, base_config, true);
+
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(4).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(4).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // Step 4 StartStream failure during calibration leaves ReturningRealtime on Route::Rvc
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("streaming", Some("demo"), Some("realtime")))).unwrap();
+            let stop1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_STOP_STREAM, stop1.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let cal = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_CALIBRATE, cal.header.request_id, &ctl::schema::ok_body(sample_calibrate_data())).unwrap();
+            let load1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_LOAD_MODEL, load1.header.request_id, &ctl::schema::ok_body(json!({"model_handle": 1}))).unwrap();
+            let start1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_START_STREAM, start1.header.request_id, &ctl::schema::error_body(ctl::CODE_INFERENCE_FAILED, "transient restart fail")).unwrap();
+
+            // route_set_locked(Route::Direct) calls switch_direct -> return_realtime_lease -> RVC_STOP_STREAM
+            let stop2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ stop2.header.type_ }, ctl::RVC_STOP_STREAM);
+            conn.send(ctl::RVC_STOP_STREAM, stop2.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // poll() tick checks RVC_GET_STATUS (loaded, idle) -> must NOT restart realtime stream!
+            let st_poll = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st_poll.header.type_ }, ctl::RVC_GET_STATUS);
+            conn.send(ctl::RVC_GET_STATUS, st_poll.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None))).unwrap();
+            assert!(
+                conn.recv(Some(Duration::from_millis(120))).is_err(),
+                "must not restart realtime stream after switching to Direct"
+            );
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+            let st = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+            let m1 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m1.header.request_id, &ctl::schema::ok_body(json!({"mute": true}))).unwrap();
+            let m2 = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_SET_MUTE, m2.header.request_id, &ctl::schema::ok_body(json!({"mute": false}))).unwrap();
+
+            // switch_direct switches pre route to direct immediately
+            let rt = conn.recv(Some(t)).unwrap();
+            assert_eq!({ rt.header.type_ }, ctl::PRE_SET_ROUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&rt.body).unwrap()["route"], json!("direct"));
+            conn.send(ctl::PRE_SET_ROUTE, rt.header.request_id, &ctl::schema::ok_body(json!({"route": "direct"}))).unwrap();
+
+            // poll() pre status
+            let pst = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_GET_STATUS, pst.header.request_id, &ctl::schema::ok_body(sample_pre_status_json(false, false, true))).unwrap();
+        });
+
+        {
+            let _transition = services.transition();
+            let data = rvc_calibrate_locked(&state, &services, &config).unwrap();
+            assert_eq!(data.pitch_shift, -3);
+        }
+        assert!(lock_state(&state).realtime_return_pending());
+        assert_eq!(lock_state(&state).route_active(), Route::Rvc);
+        assert_eq!(coordinator.status(&job_id).unwrap()["state"], "queued");
+
+        // Switch to Direct while ReturningRealtime is still active on Route::Rvc
+        let switched = route_set(&state, &services, &config, &presets, Route::Direct).unwrap();
+        assert_eq!(switched, Route::Direct);
+        let mid = lock_state(&state).status();
+        assert_eq!(mid.route.active, Route::Direct);
+        assert_eq!(mid.route.desired, Route::Direct);
+        assert_eq!(mid.arbiter.gpu.owner, None);
+        assert!(!lock_state(&state).realtime_return_pending());
+        assert!(
+            !mid.degraded.iter().any(|d| d.starts_with(RVC_CALIBRATE_STREAM_RESTORE_REASON) || d.starts_with("rvc realtime return:")),
+            "unexpected stale degraded entries: {:?}",
+            mid.degraded
+        );
+
+        // poll() + coordinator.tick() starts the queued file job and completes it
+        poll(&state, &services, &config, &presets);
+        coordinator.tick();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if coordinator.status(&job_id).unwrap()["state"] == "completed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            coordinator.tick();
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(coordinator.status(&job_id).unwrap()["state"], "completed");
+
+        coordinator.shutdown();
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconcile_switches_direct_when_desired_direct_and_returning_realtime_on_route_rvc() {
+        let (dir, config, services, state, presets) =
+            make_calibrate_fixture("cal-reconcile-direct", 200);
+        {
+            let mut s = lock_state(&state);
+            s.commit_route(Route::Rvc);
+            s.set_route_desired(Route::Direct);
+            s.record_realtime_return(Some("timeout".into()));
+            s.push_degraded(format!("{RVC_CALIBRATE_STREAM_RESTORE_REASON} timeout"));
+        }
+
+        let rvc_listener = Seqpacket::bind(&config.rvc_socket()).unwrap();
+        rvc_listener.listen(2).unwrap();
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(2).unwrap();
+
+        let rvc_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = rvc_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::RVC_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // poll_rvc
+            let st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::RVC_GET_STATUS);
+            conn.send(ctl::RVC_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(sample_rvc_status_json("loaded", Some("demo"), None))).unwrap();
+
+            // reconcile sees desired == Direct && returning_realtime on Route::Rvc -> calls switch_direct -> RVC_STOP_STREAM only
+            let stop = conn.recv(Some(t)).unwrap();
+            assert_eq!({ stop.header.type_ }, ctl::RVC_STOP_STREAM);
+            conn.send(ctl::RVC_STOP_STREAM, stop.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            assert!(
+                conn.recv(Some(Duration::from_millis(120))).is_err(),
+                "reconcile must not call LoadModel/StartStream when desired == Direct"
+            );
+        });
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            let st = conn.recv(Some(t)).unwrap();
+            assert_eq!({ st.header.type_ }, ctl::PRE_GET_STATUS);
+            let mut pre_json = sample_pre_status_json(false, false, true);
+            pre_json["route"] = json!("rvc");
+            conn.send(ctl::PRE_GET_STATUS, st.header.request_id, &ctl::schema::ok_body(pre_json)).unwrap();
+
+            let fm = conn.recv(Some(t)).unwrap();
+            assert_eq!({ fm.header.type_ }, ctl::PRE_SET_FILE_MODE);
+            conn.send(ctl::PRE_SET_FILE_MODE, fm.header.request_id, &ctl::schema::ok_body(json!({"active": false}))).unwrap();
+
+            let rt = conn.recv(Some(t)).unwrap();
+            assert_eq!({ rt.header.type_ }, ctl::PRE_SET_ROUTE);
+            assert_eq!(serde_json::from_slice::<Value>(&rt.body).unwrap()["route"], json!("direct"));
+            conn.send(ctl::PRE_SET_ROUTE, rt.header.request_id, &ctl::schema::ok_body(json!({"route": "direct"}))).unwrap();
+        });
+
+        poll(&state, &services, &config, &presets);
+
+        let status = lock_state(&state).status();
+        assert_eq!(status.route.active, Route::Direct);
+        assert_eq!(status.route.desired, Route::Direct);
+        assert_eq!(status.arbiter.gpu.owner, None);
+        assert!(!lock_state(&state).realtime_return_pending());
+        assert!(
+            !status.degraded.iter().any(|d| d.starts_with(RVC_CALIBRATE_STREAM_RESTORE_REASON) || d.starts_with("rvc realtime return:")),
+            "unexpected stale degraded entries: {:?}",
+            status.degraded
+        );
+
+        rvc_peer.join().unwrap();
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

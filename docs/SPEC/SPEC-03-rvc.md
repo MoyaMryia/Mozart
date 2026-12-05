@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-05。
 
 ## 边界
 
@@ -130,7 +130,7 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 
 16 kHz 侧帧数与 `sr` 无关，输出侧样本数按 `sr` 缩放。48 kHz 当前值：overlap 2880、margin 960、front 280、skip 250、return/decoder 30、hubert 44800、decoder_out 14400、hop 11520、flow_head 226、latent 54、decoder_head 24、每帧 960。40 kHz：overlap 2400、decoder_out 12000、hop 9600、每帧 800。32 kHz：overlap 1920、decoder_out 9600、hop 7680、每帧 640。（代码确认：`rvc/include/rvc/realtime_geometry.hpp`、`rvc/src/rvc/audio_worker.cpp:64-73@72f2655`、`tools/model/realtime_chain_params.py:50-137@d8ef383`）
 
-RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（代码确认：`rvc/src/rvc/feature_extractor.cpp:342-343@4daf2c3`）。实时块帧数 32 是 `rvc/include/rvc/realtime_geometry.hpp` 的契约常量。逐块帧数由几何推导：`f0_samples = W + 800`，向上补到 `32 × 160` 的倍数再减 160，mel 帧数再向上补 32 倍数。引擎门控和补整见 `rvc/src/rvc/feature_extractor.cpp`。`emb_channels`/`inter_channels`/`source_dim` 由模型定，门控校验 front emb 一致（`rvc/src/rvc/pipeline.cpp:236-240@72f2655`），不入 JSON 常量。
+RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（代码确认：`rvc/src/rvc/feature_extractor.cpp:351-352@4daf2c3`）。实时块帧数 32 是 `rvc/include/rvc/realtime_geometry.hpp` 的契约常量。逐块帧数由几何推导：`f0_samples = W + 800`，向上补到 `32 × 160` 的倍数再减 160，mel 帧数再向上补 32 倍数。引擎门控和补整见 `rvc/src/rvc/feature_extractor.cpp`。`emb_channels`/`inter_channels`/`source_dim` 由模型定，门控校验 front emb 一致（`rvc/src/rvc/pipeline.cpp:236-240@72f2655`），不入 JSON 常量。
 
 边界：运行时 `crossfade + sola` 恒等于 `overlap_out`（两键锁为定值，见下方旋钮表）；`P`、`W`、`(P + W + margin_16k)` 整除 160；`return ≤ latent`；`decoder == return`；RMVPE 帧数 32 倍数；模型原生采样率须属 {32000, 40000, 48000}（`is_supported_realtime_sample_rate`）。ms 旋钮整除约束：`startup_delay_ms % 20 == 0`（契约帧网格 20 ms）。overlap 锁为定值 60 ms 后天然落在模型帧网格（10 ms）上，入口不再重复校验该整除（不写不会被触发的守卫）；解耦放开范围时须恢复。违反在入口回 InvalidArgument，不到推理层抛异常。
 
@@ -261,7 +261,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 ## 改进点
 
-- [ ] 闭环一键试音校准（`RVC_CALIBRATE`，`0x030A`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 21 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
+- [x] 闭环一键试音校准（`RVC_CALIBRATE`，`0x030A`）：完整契约、干声直采、门控阈值与四步闭环评分细则见「闭环一键试音校准（RVC_CALIBRATE）」；离线 21 场景仿真与真实资产量化验证见 `tools/simulate_rvc_calibrate.py` 与 `reports/rvc-calibrate-20261204/RESULTS.md`。
 
 - [x] 校验融合导出后原子发布；约束续窗感受野；实时意图每帧只推进一次；拒绝异常短输出并补边界回归。用例见 `tools/model/test_export_sculptor_onnx.py`、`tests/test_rvc_sculptor.cpp`。
 

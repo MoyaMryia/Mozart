@@ -122,8 +122,13 @@ public:
         RvcMockConfig mock = {},
         RvcParameters parameters = {},
         const std::optional<std::filesystem::path>& realtime_hubert_path = std::nullopt,
-        const std::optional<std::filesystem::path>& realtime_rmvpe_path = std::nullopt
+        const std::optional<std::filesystem::path>& realtime_rmvpe_path = std::nullopt,
+        std::shared_ptr<FeatureExtractor> feature_extractor = nullptr
     );
+
+    const std::shared_ptr<FeatureExtractor>& feature_extractor() const {
+        return feature_extractor_;
+    }
 
     std::vector<float> process(const std::vector<float>& audio) override;
     std::vector<float> process_cancellable(

@@ -110,6 +110,25 @@ export const paramsSchema = z.object({
   protect: z.number(), f0_method: z.string(),
 }).passthrough();
 export type RvcParams = z.infer<typeof paramsSchema>;
+export const rvcCalibrateDiagnosticsSchema = z.object({
+  user_median_f0_hz: z.number(),
+  target_f0_hz: z.number(),
+  voiced_frames: z.number().int().nonnegative(),
+  voiced_duration_s: z.number(),
+  input_peak_dbfs: z.number(),
+  noise_floor_dbfs: z.number(),
+  snr_db: z.number(),
+  has_index: z.boolean(),
+}).passthrough();
+export type RvcCalibrateDiagnostics = z.infer<typeof rvcCalibrateDiagnosticsSchema>;
+export const rvcCalibrateDataSchema = z.object({
+  pitch_shift: z.number().int(),
+  index_rate: z.number(),
+  protect: z.number(),
+  rms_mix_rate: z.number(),
+  diagnostics: rvcCalibrateDiagnosticsSchema,
+}).passthrough();
+export type RvcCalibrateData = z.infer<typeof rvcCalibrateDataSchema>;
 export const statusSchema = z.object({
   daemon: z.object({ pid: z.number(), version: z.string(), uptime_s: z.number(), poll_interval_ms: z.number().optional() }).passthrough(),
   route: z.object({ desired: routeSchema, active: routeSchema }).passthrough(),

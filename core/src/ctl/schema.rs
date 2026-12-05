@@ -1091,6 +1091,62 @@ pub struct PresetListData {
     pub dirty: bool,
 }
 
+/// DAEMON_RVC_CALIBRATE / RVC_CALIBRATE 请求体：严格空对象 `{}`（SPEC-03 / SPEC-04）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RvcCalibrateRequest {}
+
+impl<'de> serde::Deserialize<'de> for RvcCalibrateRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EmptyObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EmptyObjectVisitor {
+            type Value = RvcCalibrateRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an empty JSON object {}")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                if let Some(key) = map.next_key::<String>()? {
+                    return Err(serde::de::Error::unknown_field(&key, &[]));
+                }
+                Ok(RvcCalibrateRequest {})
+            }
+        }
+
+        deserializer.deserialize_map(EmptyObjectVisitor)
+    }
+}
+
+/// RVC 5 s 闭环试音校准诊断指标（8 项固定字段，SPEC-03 / SPEC-04 / SPEC-06）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RvcCalibrateDiagnostics {
+    pub user_median_f0_hz: f64,
+    pub target_f0_hz: f64,
+    pub voiced_frames: u32,
+    pub voiced_duration_s: f64,
+    pub input_peak_dbfs: f64,
+    pub noise_floor_dbfs: f64,
+    pub snr_db: f64,
+    pub has_index: bool,
+}
+
+/// DAEMON_RVC_CALIBRATE / RVC_CALIBRATE 成功 `data`：推荐四参数与 8 项诊断指标。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RvcCalibrateData {
+    pub pitch_shift: i32,
+    pub index_rate: f64,
+    pub protect: f64,
+    pub rms_mix_rate: f64,
+    pub diagnostics: RvcCalibrateDiagnostics,
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1888,5 +1944,87 @@ mod tests {
             .is_err()
         );
         round_trip(&ModelReloadData { count: 1 });
+    }
+
+    #[test]
+    fn rvc_calibrate_schemas_round_trip_and_enforce_empty_object() {
+        let req: RvcCalibrateRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_string(&req).unwrap(), "{}");
+        assert_eq!(round_trip(&req), json!({}));
+        for bad in [
+            "",
+            "null",
+            "true",
+            "false",
+            "[]",
+            "123",
+            "\"{}\"",
+            r#"{"extra":1}"#,
+            r#"{"pitch_shift":0}"#,
+            "not json",
+        ] {
+            assert!(
+                serde_json::from_str::<RvcCalibrateRequest>(bad).is_err(),
+                "RvcCalibrateRequest 应拒绝：{bad}"
+            );
+        }
+
+        let diag = RvcCalibrateDiagnostics {
+            user_median_f0_hz: 185.07,
+            target_f0_hz: 228.0,
+            voiced_frames: 158,
+            voiced_duration_s: 1.58,
+            input_peak_dbfs: -2.39,
+            noise_floor_dbfs: -49.59,
+            snr_db: 26.33,
+            has_index: true,
+        };
+        let diag_json = round_trip(&diag);
+        let diag_obj = diag_json.as_object().unwrap();
+        assert_eq!(diag_obj.len(), 8);
+        for key in [
+            "user_median_f0_hz",
+            "target_f0_hz",
+            "voiced_frames",
+            "voiced_duration_s",
+            "input_peak_dbfs",
+            "noise_floor_dbfs",
+            "snr_db",
+            "has_index",
+        ] {
+            assert!(
+                diag_obj.contains_key(key),
+                "RvcCalibrateDiagnostics 缺字段 {key}"
+            );
+        }
+
+        let data = RvcCalibrateData {
+            pitch_shift: -4,
+            index_rate: 0.5,
+            protect: 0.33,
+            rms_mix_rate: 0.25,
+            diagnostics: RvcCalibrateDiagnostics {
+                has_index: false,
+                ..diag
+            },
+        };
+        let data_json = round_trip(&data);
+        let data_obj = data_json.as_object().unwrap();
+        assert_eq!(data_obj.len(), 5);
+        for key in [
+            "pitch_shift",
+            "index_rate",
+            "protect",
+            "rms_mix_rate",
+            "diagnostics",
+        ] {
+            assert!(data_obj.contains_key(key), "RvcCalibrateData 缺字段 {key}");
+        }
+        assert_eq!(data_json["pitch_shift"], -4);
+        assert_eq!(data_json["index_rate"], 0.5);
+        assert_eq!(data_json["protect"], 0.33);
+        assert_eq!(data_json["rms_mix_rate"], 0.25);
+        assert_eq!(data_json["diagnostics"]["has_index"], false);
+        assert_eq!(data_json["diagnostics"]["voiced_frames"], 158);
     }
 }

@@ -1,94 +1,169 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, watch } from 'vue';
-import type { RvcParams } from '../contracts';
+import type { RvcCalibrateData, RvcParams } from '../contracts';
+import { RVC_PARAM_FIELDS, RVC_PARAM_MAP, type RvcParamKey } from '../rvcParams';
+import type { CalibrationPhase } from '../useConsole';
 import AlertBanner from './AlertBanner.vue';
 
-const props = defineProps<{ params: RvcParams | null; modelId: string | null; manual: boolean; manualPending: boolean | null; sculptor: boolean; ready: boolean; blocked: boolean; error?: string; embedded?: boolean; presetDirty: boolean; presetBusy: boolean }>();
-const emit = defineEmits<{ set: [key: string, value: string]; toggleManual: [enabled: boolean]; save: []; restore: []; dismissError: [] }>();
-const fields = [
-  { key: 'pitch_shift', label: '音高增益', step: 1, min: -12, max: 12 },
-  { key: 'index_rate', label: '贴合音色比例', step: 0.05, min: 0, max: 1 },
-  { key: 'rms_mix_rate', label: '音量跟随', step: 0.05, min: 0, max: 1 },
-  { key: 'protect', label: '清辅音保护', step: 0.05, min: 0, max: 0.5 },
-] as const;
-type Key = typeof fields[number]['key'];
-// 调节后停顿片刻即应用；连点上下箭头只写一次最新值。
+const props = withDefaults(defineProps<{
+  params: RvcParams | null;
+  modelId: string | null;
+  manual: boolean;
+  manualPending: boolean | null;
+  sculptor: boolean;
+  ready: boolean;
+  blocked: boolean;
+  error?: string;
+  embedded?: boolean;
+  presetDirty: boolean;
+  presetBusy: boolean;
+  calibrationPhase?: CalibrationPhase;
+  calibrationCountdown?: number;
+  calibrationResult?: RvcCalibrateData | null;
+}>(), {
+  calibrationPhase: 'idle',
+  calibrationCountdown: 5,
+  calibrationResult: null,
+});
+const emit = defineEmits<{
+  set: [key: string, value: string];
+  toggleManual: [enabled: boolean];
+  save: [];
+  restore: [];
+  dismissError: [];
+  calibrate: [];
+  applyCalibration: [];
+  dismissCalibration: [];
+}>();
+// 调节后停顿片刻即应用；连点快捷按钮或拖动滑块只写一次最新值。
 const APPLY_MS = 200;
-const draft = reactive<Record<Key, string>>({ pitch_shift: '', index_rate: '', rms_mix_rate: '', protect: '' });
-const dirty = reactive<Record<Key, boolean>>({ pitch_shift: false, index_rate: false, rms_mix_rate: false, protect: false });
-// 已发出但未确认的值：报错时只回滚这些字段，不抹掉其他字段正在输入的内容。
-const submitted = reactive<Record<Key, string | undefined>>({ pitch_shift: undefined, index_rate: undefined, rms_mix_rate: undefined, protect: undefined });
-const timers = new Map<Key, ReturnType<typeof setTimeout>>();
-const live = (key: Key) => props.params ? String(props.params[key]) : null;
-const valid = (value: string) => value.trim() !== '' && Number.isFinite(Number(value));
-const reset = (key: Key) => { draft[key] = live(key) ?? ''; dirty[key] = false; submitted[key] = undefined; };
-const pending = computed(() => fields.some(({ key }) => dirty[key]));
-const inputsBlocked = computed(() => props.blocked || props.manualPending !== null);
+const draft = reactive<Record<RvcParamKey, number>>({ pitch_shift: 0, index_rate: 0, protect: 0, rms_mix_rate: 0 });
+const dirty = reactive<Record<RvcParamKey, boolean>>({ pitch_shift: false, index_rate: false, protect: false, rms_mix_rate: false });
+// 已发出但未确认的值：报错时只回滚这些字段，不抹掉其他字段正在调节的内容。
+const submitted = reactive<Record<RvcParamKey, string | undefined>>({ pitch_shift: undefined, index_rate: undefined, protect: undefined, rms_mix_rate: undefined });
+const timers = new Map<RvcParamKey, ReturnType<typeof setTimeout>>();
+const liveUi = (key: RvcParamKey) => props.params ? RVC_PARAM_MAP[key].toUi(props.params[key]) : 0;
+const reset = (key: RvcParamKey) => { draft[key] = liveUi(key); dirty[key] = false; submitted[key] = undefined; };
+const pending = computed(() => RVC_PARAM_FIELDS.some(({ key }) => dirty[key]));
+const inputsBlocked = computed(() =>
+  props.blocked
+  || props.manualPending !== null
+  || props.calibrationPhase === 'capturing'
+  || props.calibrationPhase === 'analyzing'
+  || props.calibrationPhase === 'applying',
+);
+const controlsDisabled = computed(() => inputsBlocked.value || !props.ready || !props.params);
+const calibrateButtonLabel = computed(() => {
+  if (props.calibrationPhase === 'capturing') return `采音中 ${props.calibrationCountdown}s`;
+  if (props.calibrationPhase === 'analyzing') return '分析中…';
+  if (props.calibrationPhase === 'applying') return '应用中…';
+  return '一键试音校准';
+});
+const diagnosticItems = computed(() => {
+  const d = props.calibrationResult?.diagnostics;
+  if (!d) return [];
+  return [
+    { label: '输入中位基频', value: `${d.user_median_f0_hz.toFixed(1)} Hz` },
+    { label: '目标模型基频', value: `${d.target_f0_hz.toFixed(1)} Hz` },
+    { label: '有效有声帧', value: `${d.voiced_frames} 帧` },
+    { label: '有效有声时长', value: `${d.voiced_duration_s.toFixed(2)} s` },
+    { label: '输入峰值电平', value: `${d.input_peak_dbfs.toFixed(1)} dBFS` },
+    { label: '底噪估计', value: `${d.noise_floor_dbfs.toFixed(1)} dBFS` },
+    { label: '信噪比', value: `${d.snr_db.toFixed(1)} dB` },
+    { label: '音色索引', value: d.has_index ? '可用' : '缺失' },
+  ];
+});
+function onApplyCalibration() {
+  if (!props.ready || !props.modelId || inputsBlocked.value || props.presetBusy || !props.calibrationResult) return;
+  discardDraft();
+  emit('applyCalibration');
+}
 function stopTimers() {
   for (const timer of timers.values()) clearTimeout(timer);
   timers.clear();
 }
 function discardDraft() {
   stopTimers();
-  for (const { key } of fields) reset(key);
+  for (const { key } of RVC_PARAM_FIELDS) reset(key);
 }
 function toggleManual() {
   if (props.manual) discardDraft();
   emit('toggleManual', !props.manual);
 }
+let resetSubmittedOnUnblock = false;
 watch(() => props.params, (params) => {
   if (!params) return;
-  for (const { key } of fields) {
-    const value = String(params[key]);
-    // 数值相等即视为已确认，吸收服务端的规范化格式。
-    if (!dirty[key] || (valid(draft[key]) && Number(draft[key]) === Number(value))) {
-      draft[key] = value;
-      dirty[key] = false;
-      submitted[key] = undefined;
+  for (const field of RVC_PARAM_FIELDS) {
+    const backendValue = params[field.key];
+    if (submitted[field.key] !== undefined && Number(submitted[field.key]) === Number(backendValue)) {
+      submitted[field.key] = undefined;
+    }
+    const inFlightDifferent = submitted[field.key] !== undefined && Number(submitted[field.key]) !== Number(backendValue);
+    // 转换回后端值相等且无异值在途写入时才视为已确认，保留未确认的脏滑块及在途回退前提不被 SSE 覆盖。
+    if (!inFlightDifferent && (!dirty[field.key] || field.toBackend(draft[field.key]) === Number(backendValue))) {
+      draft[field.key] = field.toUi(backendValue);
+      dirty[field.key] = false;
+      submitted[field.key] = undefined;
     }
   }
 }, { immediate: true, deep: true });
 watch(() => props.manual, enabled => { if (!enabled) discardDraft(); });
 watch(() => props.error, error => {
   if (!error) return;
-  for (const { key } of fields) if (dirty[key] && submitted[key] !== undefined && draft[key] === submitted[key]) reset(key);
+  for (const field of RVC_PARAM_FIELDS) {
+    if (dirty[field.key] && submitted[field.key] !== undefined && field.toBackendString(draft[field.key]) === submitted[field.key]) {
+      reset(field.key);
+    }
+  }
 });
-// 结果未知期间输入不可编辑；解除后重新提交仍然挂起的编辑。
-watch(inputsBlocked, blocked => {
-  if (blocked) { stopTimers(); return; }
+watch(() => props.blocked, blocked => {
+  if (blocked) resetSubmittedOnUnblock = true;
+}, { immediate: true });
+// 结果未知、模式切换或连接未就绪期间停止防抖；恢复可用后只重调未提交的脏草稿，已提交过的未知写入绝不自动重试。
+watch(controlsDisabled, disabled => {
+  if (disabled) { stopTimers(); return; }
+  if (resetSubmittedOnUnblock) {
+    resetSubmittedOnUnblock = false;
+    for (const field of RVC_PARAM_FIELDS) {
+      if (dirty[field.key] && submitted[field.key] !== undefined && field.toBackendString(draft[field.key]) === submitted[field.key]) {
+        reset(field.key);
+      }
+    }
+  }
   if (!props.manual) return;
-  for (const { key } of fields) if (dirty[key] && valid(draft[key])) schedule(key);
+  for (const field of RVC_PARAM_FIELDS) {
+    const isUnsubmitted = submitted[field.key] === undefined || field.toBackendString(draft[field.key]) !== submitted[field.key];
+    if (dirty[field.key] && Number.isFinite(draft[field.key]) && isUnsubmitted) schedule(field.key);
+  }
 });
-function apply(key: Key) {
+function apply(key: RvcParamKey) {
   timers.delete(key);
-  if (inputsBlocked.value || !props.manual) return;
-  const value = draft[key]; const target = live(key);
-  if (target === null || !valid(value)) return;
+  if (inputsBlocked.value || !props.manual || !props.ready || !props.params) return;
+  const field = RVC_PARAM_MAP[key];
+  const value = field.toBackendString(draft[key]);
+  const target = props.params[key];
   if (Number(value) === Number(target) && submitted[key] === undefined) {
-    draft[key] = target;
+    draft[key] = field.toUi(target);
     dirty[key] = false;
     return;
   }
   submitted[key] = value;
   emit('set', 'rvc.' + key, value);
 }
-function schedule(key: Key) { clearTimeout(timers.get(key)); timers.set(key, setTimeout(() => apply(key), APPLY_MS)); }
-function change(key: Key, event: Event) { draft[key] = (event.target as HTMLInputElement).value; dirty[key] = true; schedule(key); }
-function nudge(key: Key, delta: number) {
-  if (!props.params) return;
-  const field = fields.find(item => item.key === key)!;
-  const base = valid(draft[key]) ? Number(draft[key]) : props.params[key];
-  const clamped = Math.min(field.max, Math.max(field.min, base + delta));
-  const next = Number(clamped.toFixed(2));
-  draft[key] = String(next);
+function schedule(key: RvcParamKey) { clearTimeout(timers.get(key)); timers.set(key, setTimeout(() => apply(key), APPLY_MS)); }
+function onInput(key: RvcParamKey, event: Event) {
+  if (controlsDisabled.value || !props.manual) return;
+  const raw = Number((event.target as HTMLInputElement).value);
+  if (!Number.isFinite(raw)) return;
+  draft[key] = RVC_PARAM_MAP[key].clampUi(raw);
   dirty[key] = true;
   schedule(key);
 }
-function blur(key: Key) {
-  // 点击关闭开关会先触发失焦，不提前提交尚在防抖期的修改。
-  if (valid(draft[key])) return;
-  clearTimeout(timers.get(key)); timers.delete(key);
-  reset(key);
+function setShortcut(key: RvcParamKey, preset: number) {
+  if (controlsDisabled.value || !props.manual) return;
+  draft[key] = RVC_PARAM_MAP[key].clampUi(preset);
+  dirty[key] = true;
+  schedule(key);
 }
 onUnmounted(stopTimers);
 </script>
@@ -115,16 +190,97 @@ onUnmounted(stopTimers);
       <span class="text-xs text-ink-3">{{ manualPending !== null ? '切换中…' : !ready ? '状态未知' : manual ? '手动调参已开启' : sculptor ? '自动塑形 · L2 已就绪' : '默认基线' }}</span>
     </div>
     <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
-    <template v-if="manual">
-    <p class="text-xs md:text-micro text-ink-3 mb-2.5 md:mb-2">F0 方法：{{ params?.f0_method ?? '未知' }}（只读）</p>
-    <form v-for="field in fields" :key="field.key" class="grid grid-cols-[1fr_auto] items-center gap-3 py-3 md:py-2 border-b border-edge last:border-b-0" @submit.prevent>
-      <label :for="'param-' + field.key" class="text-sm md:text-xs font-bold text-ink-2 truncate">{{ field.label }}</label>
-      <div class="param-stepper">
-        <button type="button" class="stepper-btn md:hidden" :aria-label="'减小' + field.label" :disabled="inputsBlocked || !ready || !params" @click="nudge(field.key, -field.step)">−</button>
-        <input :id="'param-' + field.key" type="number" inputmode="decimal" :step="field.step" :min="field.min" :max="field.max" required class="field w-20 md:w-24 h-11 md:h-8 text-center md:text-right font-mono text-base md:text-sm font-extrabold px-2 tabular-nums" :value="draft[field.key]" :disabled="inputsBlocked || !ready || !params" @input="change(field.key, $event)" @blur="blur(field.key)">
-        <button type="button" class="stepper-btn md:hidden" :aria-label="'增大' + field.label" :disabled="inputsBlocked || !ready || !params" @click="nudge(field.key, field.step)">+</button>
+    <div class="calibrate-box mb-3 md:mb-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          :disabled="!ready || !modelId || inputsBlocked || presetBusy"
+          @click="emit('calibrate')"
+        >{{ calibrateButtonLabel }}</button>
+        <span class="text-micro text-ink-3">点击后自然说话或唱歌约 5 秒，无需固定念词。</span>
       </div>
-    </form>
+      <div v-if="calibrationPhase === 'capturing' || calibrationPhase === 'analyzing'" class="calibrate-status mt-2" role="status" aria-live="polite">
+        <template v-if="calibrationPhase === 'capturing'">
+          <p class="text-xs font-bold text-ink tabular-nums">采音倒计时 {{ calibrationCountdown }} s</p>
+          <p class="text-micro text-ink-3 mt-0.5">采音期间扬声器输出已临时静音，请自然说话或唱歌…</p>
+        </template>
+        <template v-else>
+          <p class="text-xs font-bold text-ink">正在闭环分析评分…</p>
+          <p class="text-micro text-ink-3 mt-0.5">正在评估音高与音色参数，扬声器将在完成后恢复。</p>
+        </template>
+      </div>
+      <div v-else-if="calibrationResult && (calibrationPhase === 'preview' || calibrationPhase === 'applying')" class="calibrate-preview mt-2.5" aria-label="试音校准推荐结果">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div class="min-w-0">
+            <h3 class="text-xs font-extrabold text-ink">校准推荐参数</h3>
+            <p class="text-micro text-ink-3">尚未写入，点击应用后生效</p>
+          </div>
+          <button
+            type="button"
+            class="link-muted text-micro shrink-0"
+            :disabled="calibrationPhase === 'applying'"
+            @click="emit('dismissCalibration')"
+          >关闭</button>
+        </div>
+        <dl class="calibrate-param-grid">
+          <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="calibrate-kv">
+            <dt class="text-micro text-ink-3 truncate">{{ field.label }}</dt>
+            <dd class="text-xs font-mono font-extrabold text-ink tabular-nums">{{ field.format(field.toUi(calibrationResult[field.key])) }}</dd>
+          </div>
+        </dl>
+        <div v-if="!calibrationResult.diagnostics.has_index" class="alert-box alert-box-warn mt-2" role="status">
+          <p class="alert-text">当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。</p>
+        </div>
+        <dl class="calibrate-diag-grid mt-2">
+          <div v-for="item in diagnosticItems" :key="item.label" class="calibrate-kv">
+            <dt class="text-micro text-ink-3 truncate">{{ item.label }}</dt>
+            <dd class="text-micro font-mono font-bold text-ink-2 tabular-nums">{{ item.value }}</dd>
+          </div>
+        </dl>
+        <button
+          type="button"
+          class="btn btn-accent btn-sm w-full mt-2.5"
+          :disabled="!ready || !modelId || inputsBlocked || presetBusy"
+          @click="onApplyCalibration"
+        >{{ calibrationPhase === 'applying' ? '应用中…' : '应用推荐参数' }}</button>
+      </div>
+    </div>
+    <template v-if="manual">
+      <p class="text-xs md:text-micro text-ink-3 mb-2.5 md:mb-2">F0 方法：{{ params?.f0_method ?? '未知' }}（只读）</p>
+      <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="py-3 md:py-2 border-b border-edge last:border-b-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5 md:mb-1">
+          <label :for="'param-' + field.key" class="text-sm md:text-xs font-bold text-ink-2 truncate">{{ field.label }}</label>
+          <div class="flex items-center gap-2 shrink-0">
+            <div v-if="field.shortcuts?.length" class="pitch-shortcuts" role="group" :aria-label="field.label + '快捷按钮'">
+              <button
+                v-for="preset in field.shortcuts"
+                :key="preset"
+                type="button"
+                class="pitch-shortcut-btn"
+                :class="{ 'is-active': draft[field.key] === preset }"
+                :aria-pressed="draft[field.key] === preset"
+                :title="'设为 ' + field.format(preset)"
+                :disabled="controlsDisabled"
+                @click="setShortcut(field.key, preset)"
+              >{{ preset > 0 ? '+' + preset : String(preset) }}</button>
+            </div>
+            <span class="param-readout font-mono text-sm md:text-xs font-extrabold text-ink tabular-nums" :data-param-readout="field.key">{{ field.format(draft[field.key]) }}</span>
+          </div>
+        </div>
+        <input
+          :id="'param-' + field.key"
+          type="range"
+          :min="field.min"
+          :max="field.max"
+          :step="field.step"
+          :value="draft[field.key]"
+          :aria-valuetext="field.ariaValueText(draft[field.key])"
+          class="param-slider w-full"
+          :disabled="controlsDisabled"
+          @input="onInput(field.key, $event)"
+        >
+      </div>
     </template>
   </section>
 </template>

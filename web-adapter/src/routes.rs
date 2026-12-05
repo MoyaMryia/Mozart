@@ -154,7 +154,8 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         | ["files", "pause" | "resume"]
         | ["files", _, "cancel"]
         | ["models", "import", "cancel"]
-        | ["models", "reload"] => "POST",
+        | ["models", "reload"]
+        | ["rvc", "calibrate"] => "POST",
         ["health" | "status" | "models" | "devices" | "preset" | "logs"]
         | ["events", "status" | "subtitles"]
         | ["files", _, "result"]
@@ -199,6 +200,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::GET, ["models", "import"]) => (ctl::DAEMON_MODEL_IMPORT_STATUS, json!({})),
                 (Method::POST, ["models", "import", "cancel"]) => (ctl::DAEMON_MODEL_IMPORT_CANCEL, body::<schema::ModelImportCancelRequest>(req).await?),
                 (Method::POST, ["models", "reload"]) => { body::<Empty>(req).await?; (ctl::DAEMON_MODEL_RELOAD, json!({})) },
+                (Method::POST, ["rvc", "calibrate"]) => { body::<Empty>(req).await?; (ctl::DAEMON_RVC_CALIBRATE, json!({})) },
                 (Method::DELETE, ["models", id]) => { optional_empty_body(req).await?; (ctl::DAEMON_MODEL_REMOVE, json!({"model_id": id})) },
                 (Method::GET, ["models", id, "meta"]) => (ctl::DAEMON_MODEL_META_GET, json!({"model_id": id})),
                 (Method::PUT, ["models", id, "meta"]) => {

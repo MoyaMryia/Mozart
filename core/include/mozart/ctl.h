@@ -86,6 +86,7 @@ enum {
     MOZART_CTL_DAEMON_MODEL_REMOVE        = 0x012B, // 体 {"model_id"}，data {"model_id","deleted_files":bool}
     MOZART_CTL_DAEMON_MODEL_RELOAD        = 0x012C, // 体 {}（空），data {"count":u32}
     MOZART_CTL_DAEMON_MODEL_AVATAR_FETCH  = 0x012D, // 体 {"model_id"}，data {"model_id","avatar_path","mime","sha256"}
+    MOZART_CTL_DAEMON_RVC_CALIBRATE       = 0x012E, // 体 {}（空），data RvcCalibrateData；5 s 闭环试音校准（SPEC-04）
 
     MOZART_CTL_PRE_HELLO      = 0x0201,
     MOZART_CTL_PRE_SET_ROUTE  = 0x0202,
@@ -121,6 +122,8 @@ enum {
     MOZART_CTL_RVC_SET_PARAMS      = 0x0308,
     // 体 {"models":[{"id","path"}]}；控制锁内原子替换注册表并清理未在用的已移除缓存（SPEC-13）。
     MOZART_CTL_RVC_RELOAD_REGISTRY = 0x0309,
+    // 体 {}（空），直采 rvc-in.sock 250 帧干声并闭环评分，返回推荐四参数与 8 项 diagnostics（SPEC-03）。
+    MOZART_CTL_RVC_CALIBRATE       = 0x030A,
 
     MOZART_CTL_ASR_HELLO      = 0x0401,
     MOZART_CTL_ASR_GET_STATUS = 0x0402,

@@ -205,4 +205,73 @@ describe('HTTP 契约', () => {
     expect(fetcher.mock.calls[5][0]).toBe('/api/v1/models/reload');
     expect(fetcher.mock.calls[5][1]).toMatchObject({ method: 'POST', body: '{}' });
   });
+  it('一键试音校准调用 POST /api/v1/rvc/calibrate 并校验 4 参数与 8 项诊断字段', async () => {
+    const calibrateReply = {
+      pitch_shift: 4,
+      index_rate: 0.5,
+      protect: 0.33,
+      rms_mix_rate: 0.25,
+      diagnostics: {
+        user_median_f0_hz: 185.07,
+        target_f0_hz: 228.0,
+        voiced_frames: 158,
+        voiced_duration_s: 1.58,
+        input_peak_dbfs: -2.39,
+        noise_floor_dbfs: -49.59,
+        snr_db: 26.33,
+        has_index: true,
+      },
+    };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(calibrateReply));
+    vi.stubGlobal('fetch', fetcher);
+    const result = await client.rvcCalibrate();
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/rvc/calibrate');
+    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'POST', body: '{}' });
+    expect(result).toEqual(calibrateReply);
+  });
+  it('一键试音校准缺少诊断字段或遇到 504/502/断网时绝不重试并正确标记 resultUnknown', async () => {
+    const missingDiag = {
+      pitch_shift: 0,
+      index_rate: 0.5,
+      protect: 0.33,
+      rms_mix_rate: 0.25,
+      diagnostics: {
+        user_median_f0_hz: 185.0,
+        target_f0_hz: 228.0,
+        voiced_frames: 158,
+        voiced_duration_s: 1.58,
+        input_peak_dbfs: -2.39,
+        noise_floor_dbfs: -49.59,
+        snr_db: 26.33,
+      },
+    };
+    const f1 = vi.fn().mockResolvedValue(jsonResponse(missingDiag));
+    vi.stubGlobal('fetch', f1);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'InvalidResponse', resultUnknown: true });
+    expect(f1).toHaveBeenCalledOnce();
+
+    const f2 = vi.fn().mockResolvedValue(errorResponse('InvalidArgument', 'voiced_frames=12 < 50', 400));
+    vi.stubGlobal('fetch', f2);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'InvalidArgument', httpStatus: 400, resultUnknown: false });
+
+    const f3 = vi.fn().mockResolvedValue(errorResponse('NotReady', 'sculptor.json missing', 409));
+    vi.stubGlobal('fetch', f3);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'NotReady', httpStatus: 409, resultUnknown: false });
+
+    const f4 = vi.fn().mockResolvedValue(errorResponse('GatewayTimeout', '控制请求超时，执行结果未知', 504));
+    vi.stubGlobal('fetch', f4);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'GatewayTimeout', httpStatus: 504, resultUnknown: true });
+    expect(f4).toHaveBeenCalledOnce();
+
+    const f5 = vi.fn().mockResolvedValue(errorResponse('BadGateway', '控制响应失败', 502));
+    vi.stubGlobal('fetch', f5);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'BadGateway', httpStatus: 502, resultUnknown: true });
+    expect(f5).toHaveBeenCalledOnce();
+
+    const f6 = vi.fn().mockRejectedValue(new TypeError('connection reset'));
+    vi.stubGlobal('fetch', f6);
+    await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'NetworkUnavailable', resultUnknown: true });
+    expect(f6).toHaveBeenCalledOnce();
+  });
 });

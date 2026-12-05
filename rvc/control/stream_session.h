@@ -44,6 +44,7 @@
 #include <nlohmann/json.hpp>
 
 #include "control/ctl_link.h"
+#include "rvc/calibrate.hpp"
 #include "rvc/pipeline.hpp"
 #include "rvc/realtime_geometry.hpp"
 
@@ -125,6 +126,15 @@ public:
     // kind=realtime / kind=file 的能力探测（单一探测点，搬运管线提供）。
     virtual bool supports_realtime() const = 0;
     virtual bool supports_file() const = 0;
+    // 是否至少有一套合成引擎（实时 front+decoder 或离线 generator）。
+    virtual bool has_synthesis_engine() const {
+        return supports_realtime() || supports_file();
+    }
+    // 执行 5 s 闭环试音校准（RVC_CALIBRATE）。
+    virtual CalibrateStatus calibrate(RvcCalibrateOutput& /*out*/, std::string& reason) {
+        reason = "calibration is not supported by backend";
+        return CalibrateStatus::Unsupported;
+    }
     // 启动流 worker：realtime → 帧泵，file → 整段批处理（file_options 生效）。
     // 失败时 reason 给出原因（数据面绑定失败等）。
     virtual std::unique_ptr<StreamWorker> start_worker(
@@ -167,6 +177,7 @@ private:
     std::vector<std::string> capabilities_;
     std::string stream_kind_;                // 空 = 无活动流
     bool manual_params_ = false;            // 仅在 worker_ 活动时报告
+    bool calibrating_ = false;              // true = 正在执行 RVC_CALIBRATE
     uint64_t model_handle_ = 0;              // 0 = 未加载
     uint64_t next_handle_ = 0;
     std::string last_error_;                 // 建 worker 失败等原因
@@ -175,6 +186,7 @@ private:
     std::vector<uint8_t> handle_start_stream(const nlohmann::json& body);
     std::vector<uint8_t> handle_set_params(const nlohmann::json& body);
     std::vector<uint8_t> handle_reload_registry(const nlohmann::json& body);
+    std::vector<uint8_t> handle_calibrate(const nlohmann::json& body);
     WorkerStats current_stats_locked() const;
 };
 
@@ -194,6 +206,8 @@ struct InferenceBackendConfig {
     std::filesystem::path output_socket;          // connect 发输出帧（实时 pre 绑定；
                                                   // 文件期间 pre 释放、daemon 接管同一 socket）
     size_t queue_frames = 8;                      // 数据面内核缓冲帧数
+    RVCModel::EngineFactory engine_factory = make_engine;
+    std::shared_ptr<FeatureExtractor> feature_extractor;
 };
 
 // 持有搬运的推理管线与模型缓存；构造时加载特征引擎（旧后端同次序）。
@@ -210,6 +224,8 @@ public:
     size_t reload_registry(std::vector<ModelEntry> entries) override;
     bool supports_realtime() const override;
     bool supports_file() const override;
+    bool has_synthesis_engine() const override;
+    CalibrateStatus calibrate(RvcCalibrateOutput& out, std::string& reason) override;
     std::unique_ptr<StreamWorker> start_worker(
         bool realtime, const RvcParameters& params,
         const FileBatchOptions& file_options,

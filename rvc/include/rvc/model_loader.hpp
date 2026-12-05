@@ -52,6 +52,7 @@ public:
     // 可选 L2 意图塑形器；has_sculptor() 为 false 时不得解引用。
     IEngine& realtime_sculptor_engine() { return *realtime_sculptor_engine_; }
     const SculptorParams& sculptor_params() const { return sculptor_params_; }
+    const std::filesystem::path& sculptor_params_path() const { return sculptor_params_path_; }
     bool has_sculptor() const {
         return realtime_sculptor_engine_ && realtime_sculptor_engine_->loaded();
     }

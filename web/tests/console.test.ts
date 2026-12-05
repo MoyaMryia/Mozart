@@ -5,9 +5,11 @@ import { useConsole } from '../src/useConsole';
 import { ApiError } from '../src/api';
 import DevicesPanel from '../src/components/DevicesPanel.vue';
 import ModelAvatar from '../src/components/ModelAvatar.vue';
+import ParamsPanel from '../src/components/ParamsPanel.vue';
 import SystemPanel from '../src/components/SystemPanel.vue';
 import { statusSchema } from '../src/contracts';
 import { generateModelId, MODEL_IMPORT_STAGE_LABELS, sanitizeImportError } from '../src/models';
+import { clamp, RVC_PARAM_FIELDS, RVC_PARAM_MAP } from '../src/rvcParams';
 import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, jsonResponse, errorResponse, envelope } from './fixtures';
 import type { FileJob, ModelEntry, SubtitleRecord } from '../src/contracts';
 
@@ -168,6 +170,24 @@ function mockBackend(manual = false, initialModels?: ModelEntry[]) {
       return jsonResponse({ model_id: body.model_id, previous_model_id: prev });
     }
     if (path === '/api/v1/preset/save' || path === '/api/v1/preset/use') { presetDirty = false; return jsonResponse({ model_id: 'model-a', preset: 'default', values: snapshot.rvc_params }); }
+    if (path === '/api/v1/rvc/calibrate' && method === 'POST') {
+      return jsonResponse({
+        pitch_shift: 4,
+        index_rate: 0.5,
+        protect: 0.33,
+        rms_mix_rate: 0.25,
+        diagnostics: {
+          user_median_f0_hz: 185.07,
+          target_f0_hz: 228.0,
+          voiced_frames: 158,
+          voiced_duration_s: 1.58,
+          input_peak_dbfs: -2.39,
+          noise_floor_dbfs: -49.59,
+          snr_db: 26.33,
+          has_index: true,
+        },
+      });
+    }
     if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
     if (path === '/api/v1/config?key=pre.capture_device') return jsonResponse({ value: baseline.capture });
     if (path === '/api/v1/config?key=pre.playback_device') return jsonResponse({ value: baseline.playback });
@@ -378,7 +398,7 @@ describe('控制台', () => {
     expect(panel.querySelector('.preset-actions')).toBeNull();
     manual.click(); await flush();
     expect(manual.getAttribute('aria-checked')).toBe('true');
-    expect(panel.querySelectorAll('input[type=number]')).toHaveLength(4);
+    expect(panel.querySelectorAll('input[type=range]')).toHaveLength(4);
     expect(panel.querySelector('.preset-actions.is-visible')).toBeNull();
     backend.snapshot.rvc!.capabilities = ['file'];
     manual.click(); await flush();
@@ -722,14 +742,14 @@ describe('控制台', () => {
     const root = mount(); await flush();
     const pitch = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     const index = root.querySelector<HTMLInputElement>('#param-index_rate')!;
-    pitch.value = '99'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
+    pitch.value = '6'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
     await vi.advanceTimersByTimeAsync(80);
-    index.value = '0.9'; index.dispatchEvent(new Event('input', { bubbles: true }));
+    index.value = '90'; index.dispatchEvent(new Event('input', { bubbles: true }));
     // 只让音高那次写入发生并被拒绝；索引比例仍在挂起，错误横幅可见。
     await vi.advanceTimersByTimeAsync(130); await flush();
     expect(section(root, '参数').textContent).toContain('InvalidArgument：音高超出范围');
     expect(pitch.value).toBe('0');
-    expect(index.value).toBe('0.9');
+    expect(index.value).toBe('90');
     await vi.advanceTimersByTimeAsync(150); await flush();
     expect(backend.snapshot.rvc_params!.index_rate).toBe(0.9);
   });
@@ -790,21 +810,43 @@ describe('控制台', () => {
     input.value = '4'; input.dispatchEvent(new Event('input', { bubbles: true }));
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(false);
-    iconButton(root, '增大音高增益').click();
+    button(section(root, '参数'), '+12').click();
     await vi.advanceTimersByTimeAsync(250); await flush();
-    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(5);
+    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(12);
   });
-  it('参数输入框使用各字段步进与边界，步进按钮不越界', async () => {
+  it('参数滑块使用正百分比与半音边界，快捷按钮合并防抖写回', async () => {
     const backend = mockBackend(true); const root = mount(); await flush();
-    const protect = root.querySelector<HTMLInputElement>('#param-protect')!;
-    const index = root.querySelector<HTMLInputElement>('#param-index_rate')!;
-    const pitch = root.querySelector<HTMLInputElement>('#param-pitch_shift')!;
-    expect(protect.step).toBe('0.05'); expect(protect.min).toBe('0'); expect(protect.max).toBe('0.5');
-    expect(index.step).toBe('0.05'); expect(index.min).toBe('0'); expect(index.max).toBe('1');
+    const panel = section(root, '参数');
+    const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
+    const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
+    const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
+    const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
+    expect([protect.type, index.type, rms.type, pitch.type]).toEqual(['range', 'range', 'range', 'range']);
+    expect(protect.step).toBe('1'); expect(protect.min).toBe('0'); expect(protect.max).toBe('100');
+    expect(index.step).toBe('1'); expect(index.min).toBe('0'); expect(index.max).toBe('100');
+    expect(rms.step).toBe('1'); expect(rms.min).toBe('0'); expect(rms.max).toBe('100');
     expect(pitch.step).toBe('1'); expect(pitch.min).toBe('-12'); expect(pitch.max).toBe('12');
-    for (let i = 0; i < 5; i += 1) iconButton(root, '增大清辅音保护').click();
+    expect(pitch.getAttribute('aria-valuetext')).toBe('0 半音');
+    expect(index.getAttribute('aria-valuetext')).toBe('0%');
+    expect(protect.getAttribute('aria-valuetext')).toBe('34%');
+    expect(rms.getAttribute('aria-valuetext')).toBe('0%');
+    expect(panel.querySelector('[data-param-readout="protect"]')!.classList.contains('tabular-nums')).toBe(true);
+    expect(panel.querySelector('label[for="param-protect"]')?.textContent).toBe('清辅音保护');
+    expect(panel.querySelector('label[for="param-rms_mix_rate"]')?.textContent).toBe('原声响度跟随');
+
+    button(panel, '-12').click(); await nextTick();
+    expect(pitch.value).toBe('-12');
+    expect(panel.querySelector('[data-param-readout="pitch_shift"]')!.textContent).toBe('-12 半音');
+    await vi.advanceTimersByTimeAsync(80);
+    button(panel, '+12').click(); await nextTick();
     await vi.advanceTimersByTimeAsync(250); await flush();
-    expect(backend.snapshot.rvc_params!.protect).toBe(0.5);
+    const pitchWrites = backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT' && String(init.body).includes('pitch_shift'));
+    expect(pitchWrites).toHaveLength(1);
+    expect(JSON.parse(String(pitchWrites[0][1]!.body))).toEqual({ key: 'rvc.pitch_shift', value: '12' });
+    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(12);
+    button(panel, '0').click();
+    await vi.advanceTimersByTimeAsync(250); await flush();
+    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(0);
   });
   it('左侧模型区仅展示当前角色，进入独立模型页后高亮当前角色且刷新不丢失搜索词', async () => {
     mockBackend();
@@ -1960,5 +2002,683 @@ describe('模型管理、导入与定制训练演示', () => {
     window.dispatchEvent(new HashChangeEvent('hashchange')); await nextTick();
     expect(root.querySelector('aside.right-sidebar')).toBeNull();
     expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('rvcParams 双向映射与 protect toFixed(3) 往返精确无误', () => {
+    expect(RVC_PARAM_FIELDS.map(field => field.key)).toEqual(['pitch_shift', 'index_rate', 'protect', 'rms_mix_rate']);
+    expect(clamp(150, 0, 100)).toBe(100);
+    expect(clamp(-20, -12, 12)).toBe(-12);
+    expect(clamp(Number.NaN, 0, 100)).toBe(0);
+
+    // protect: 1 - x/0.5，UI->后端必须使用 toFixed(3) 保持 0.005 粒度往返
+    const protect = RVC_PARAM_MAP.protect;
+    const protectCases: Array<[number, number, string]> = [
+      [0.33, 34, '0.33'],
+      [0.15, 70, '0.15'],
+      [0.0, 100, '0'],
+      [0.5, 0, '0.5'],
+      [0.005, 99, '0.005'],
+    ];
+    for (const [backendVal, uiVal, expectedStr] of protectCases) {
+      expect(protect.toUi(backendVal)).toBe(uiVal);
+      expect(protect.toBackend(uiVal)).toBe(backendVal);
+      expect(protect.toBackendString(uiVal)).toBe(expectedStr);
+      expect(protect.format(uiVal)).toBe(`${uiVal}%`);
+    }
+
+    // rms_mix_rate: 1 - x（1.0 <-> 0%，0.0 <-> 100%）
+    const rms = RVC_PARAM_MAP.rms_mix_rate;
+    expect(rms.toUi(1.0)).toBe(0);
+    expect(rms.toBackend(0)).toBe(1);
+    expect(rms.toUi(0.0)).toBe(100);
+    expect(rms.toBackend(100)).toBe(0);
+    expect(rms.toUi(0.25)).toBe(75);
+    expect(rms.toBackend(75)).toBe(0.25);
+
+    // index_rate: 0..1 <-> 0..100%
+    const index = RVC_PARAM_MAP.index_rate;
+    expect(index.toUi(0)).toBe(0);
+    expect(index.toBackend(0)).toBe(0);
+    expect(index.toUi(1)).toBe(100);
+    expect(index.toBackend(100)).toBe(1);
+    expect(index.toUi(0.5)).toBe(50);
+    expect(index.toBackend(50)).toBe(0.5);
+
+    // pitch_shift: -12..12 带符号半音显示
+    const pitch = RVC_PARAM_MAP.pitch_shift;
+    expect(pitch.toUi(4)).toBe(4);
+    expect(pitch.format(4)).toBe('+4 半音');
+    expect(pitch.format(0)).toBe('0 半音');
+    expect(pitch.format(-12)).toBe('-12 半音');
+    expect(pitch.toBackendString(4)).toBe('4');
+    expect(pitch.toBackendString(-12)).toBe('-12');
+    expect(pitch.toUi(99)).toBe(12);
+    expect(pitch.toUi(-99)).toBe(-12);
+  });
+
+  it('正向百分比滑块将 protect、rms_mix_rate 与 index_rate 准确转换为后端极性与精度', async () => {
+    const backend = mockBackend(true); const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
+    const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
+    const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
+
+    protect.value = '99'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    rms.value = '100'; rms.dispatchEvent(new Event('input', { bubbles: true }));
+    index.value = '50'; index.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(250); await flush();
+
+    const writes = backend.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(writes).toEqual([
+      { key: 'rvc.protect', value: '0.005' },
+      { key: 'rvc.rms_mix_rate', value: '0' },
+      { key: 'rvc.index_rate', value: '0.5' },
+    ]);
+    expect(backend.snapshot.rvc_params!.protect).toBe(0.005);
+    expect(backend.snapshot.rvc_params!.rms_mix_rate).toBe(0);
+    expect(backend.snapshot.rvc_params!.index_rate).toBe(0.5);
+    expect(panel.querySelector('[data-param-readout="protect"]')!.textContent).toBe('99%');
+    expect(panel.querySelector('[data-param-readout="rms_mix_rate"]')!.textContent).toBe('100%');
+    expect(panel.querySelector('[data-param-readout="index_rate"]')!.textContent).toBe('50%');
+  });
+
+  it('ParamsPanel 在 inputsBlocked 锁定期间暂停防抖定时器，解锁后重新调度脏草稿', async () => {
+    const onSet = vi.fn();
+    const state = reactive({
+      params: { pitch_shift: 0, index_rate: 0, rms_mix_rate: 1, protect: 0.33, f0_method: 'rmvpe' },
+      modelId: 'model-a',
+      manual: true,
+      manualPending: null as boolean | null,
+      sculptor: true,
+      ready: true,
+      blocked: false,
+      presetDirty: false,
+      presetBusy: false,
+    });
+    const root = mount(defineComponent({
+      render: () => h(ParamsPanel, { ...state, onSet }),
+    }));
+    await nextTick();
+    const protect = root.querySelector<HTMLInputElement>('#param-protect')!;
+    protect.value = '70'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onSet).not.toHaveBeenCalled();
+
+    state.blocked = true;
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(onSet).not.toHaveBeenCalled();
+
+    state.blocked = false;
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(onSet).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(80);
+    expect(onSet).toHaveBeenCalledTimes(1);
+    expect(onSet).toHaveBeenCalledWith('rvc.protect', '0.15');
+  });
+
+  it('参数写入 504 结果未知后刷新并点击「已核对参数」，绝不自动重试已提交写入且同步为已确认状态', async () => {
+    const backend = mockBackend(true);
+    const original = backend.fetcher.getMockImplementation()!;
+    let timeoutProtect = true;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/config' && init?.method === 'PUT' && timeoutProtect) {
+        timeoutProtect = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
+    expect(protect.value).toBe('34');
+
+    protect.value = '70'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(250); await flush();
+
+    const configPuts = () => backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT');
+    expect(configPuts()).toHaveLength(1);
+    expect(JSON.parse(String(configPuts()[0][1]!.body))).toEqual({ key: 'rvc.protect', value: '0.15' });
+    expect(root.textContent).toContain('执行结果未知');
+    const acknowledge = button(root, '已核对状态');
+    expect(acknowledge.disabled).toBe(true);
+    expect(protect.disabled).toBe(true);
+
+    iconButton(root, '刷新').click(); await flush();
+    expect(acknowledge.disabled).toBe(false);
+    acknowledge.click(); await flush();
+
+    await vi.advanceTimersByTimeAsync(500); await flush();
+    expect(configPuts()).toHaveLength(1);
+    expect(protect.disabled).toBe(false);
+    expect(protect.value).toBe('34');
+    expect(backend.snapshot.rvc_params!.protect).toBe(0.33);
+  });
+
+  it('前次参数写入在途时回退原值且期间收到兄弟字段 SSE 更新，仍发送回滚写入而不被吞掉', async () => {
+    const backend = mockBackend(true);
+    const original = backend.fetcher.getMockImplementation()!;
+    let finishFirst!: () => void;
+    let holdFirst = true;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/config' && init?.method === 'PUT' && holdFirst) {
+        holdFirst = false;
+        return new Promise<Response>(resolve => { finishFirst = () => resolve(original(path, init)); });
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
+
+    // 1. 先拖到 99%（0.005）并等待 200ms 发出在途请求。
+    protect.value = '99'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(250); await flush();
+
+    // 2. 立即回退到 34%（0.33），并在 200ms 防抖窗口内收到兄弟字段 pitch_shift 变化的 SSE（此时 protect 仍为 0.33）。
+    protect.value = '34'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(50);
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const siblingUpdated = { ...backend.snapshot, rvc_params: { ...backend.snapshot.rvc_params!, pitch_shift: 1, protect: 0.33 } };
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(siblingUpdated) }));
+    await nextTick();
+
+    // 3. 200ms 到期后仍必须发出 ['rvc.protect', '0.33'] 回滚写入，最终后端稳定在 0.33。
+    await vi.advanceTimersByTimeAsync(200); await flush();
+    finishFirst(); await flush();
+
+    const puts = backend.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(puts).toEqual([
+      { key: 'rvc.protect', value: '0.005' },
+      { key: 'rvc.protect', value: '0.33' },
+    ]);
+    expect(backend.snapshot.rvc_params!.protect).toBe(0.33);
+    expect(protect.value).toBe('34');
+  });
+
+  it('防抖窗口内 SSE 断连（ready=false, params=null）后重连，脏草稿重新调度发送而不永久滞留', async () => {
+    const backend = mockBackend(true);
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
+    const puts = () => backend.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+
+    // 1. 拖动到 80%，在 100ms 时断开状态流。
+    index.value = '80'; index.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    stream.onerror?.(new Event('error'));
+    await nextTick();
+    expect(index.disabled).toBe(true);
+
+    // 2. 越过原 200ms 窗口期间不发送写入。
+    await vi.advanceTimersByTimeAsync(200); await flush();
+    expect(puts()).toHaveLength(0);
+
+    // 3. 等待 1000ms 指数退避重连后新状态流推入状态恢复 ready=true（后端仍为 index_rate: 0），200ms 后重新调度并发出 0.8。
+    await vi.advanceTimersByTimeAsync(850);
+    const reconnectedStream = sources.filter(item => item.url.endsWith('/events/status')).at(-1)!;
+    reconnectedStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+    expect(index.disabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(250); await flush();
+
+    expect(puts()).toEqual([{ key: 'rvc.index_rate', value: '0.8' }]);
+    expect(backend.snapshot.rvc_params!.index_rate).toBe(0.8);
+    expect(index.value).toBe('80');
+  });
+
+  it('ParamsPanel 独立边界：504 解锁不重发、兄弟更新保留在途回滚、ready 断连重连恢复调度', async () => {
+    const onSet = vi.fn();
+    const state = reactive({
+      params: { pitch_shift: 0, index_rate: 0, rms_mix_rate: 1, protect: 0.33, f0_method: 'rmvpe' } as { pitch_shift: number; index_rate: number; rms_mix_rate: number; protect: number; f0_method: string } | null,
+      modelId: 'model-a',
+      manual: true,
+      manualPending: null as boolean | null,
+      sculptor: true,
+      ready: true,
+      blocked: false,
+      presetDirty: false,
+      presetBusy: false,
+    });
+    const root = mount(defineComponent({
+      render: () => h(ParamsPanel, { ...state, onSet }),
+    }));
+    await nextTick();
+    const protect = root.querySelector<HTMLInputElement>('#param-protect')!;
+    const index = root.querySelector<HTMLInputElement>('#param-index_rate')!;
+
+    // Case A: protect 提交后遇 blocked=true -> false（模拟 504 后核对），绝不重发
+    protect.value = '70'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(220);
+    expect(onSet).toHaveBeenCalledTimes(1);
+    state.blocked = true; await nextTick();
+    state.blocked = false; await nextTick();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(onSet).toHaveBeenCalledTimes(1);
+    expect(protect.value).toBe('34');
+
+    // Case B: protect 99% 在途 + 回退 34% + 兄弟 pitch_shift SSE 更新 -> 仍发出 0.33
+    onSet.mockClear();
+    protect.value = '99'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(220);
+    expect(onSet).toHaveBeenLastCalledWith('rvc.protect', '0.005');
+    protect.value = '34'; protect.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(50);
+    state.params = { ...state.params!, pitch_shift: 1 };
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(onSet).toHaveBeenNthCalledWith(2, 'rvc.protect', '0.33');
+    state.params = { ...state.params!, protect: 0.33 };
+    await nextTick();
+
+    // Case C: index_rate 80% 防抖中 ready=false, params=null -> ready=true, params={...}
+    onSet.mockClear();
+    index.value = '80'; index.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+    state.ready = false; state.params = null; await nextTick();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(onSet).not.toHaveBeenCalled();
+    state.ready = true; state.params = { pitch_shift: 1, index_rate: 0, rms_mix_rate: 1, protect: 0.33, f0_method: 'rmvpe' };
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(220);
+    expect(onSet).toHaveBeenCalledTimes(1);
+    expect(onSet).toHaveBeenCalledWith('rvc.index_rate', '0.8');
+  });
+
+  it('一键试音校准在 manual=false/true 与无 sculptor 能力下均可见，并在无模型或未知结果时禁用', async () => {
+    const backend = mockBackend(false);
+    backend.snapshot.rvc!.capabilities = ['realtime', 'file'];
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const calBtn = button(panel, '一键试音校准');
+    expect(calBtn.disabled).toBe(false);
+    expect(panel.textContent).toContain('点击后自然说话或唱歌约 5 秒，无需固定念词。');
+    expect(panel.querySelector('input')).toBeNull();
+
+    // manual=true 时同样可见且可用
+    button(panel, '手动调参（备用）').click(); await flush();
+    expect(button(panel, '一键试音校准').disabled).toBe(false);
+
+    // model_id 为空时禁用
+    backend.snapshot.rvc!.model_id = null;
+    sources.find(item => item.url.endsWith('/events/status'))!.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+    expect(button(panel, '一键试音校准').disabled).toBe(true);
+  });
+
+  it('一键试音校准展示 5 s 倒计时、扬声器静音提示、分析阶段并锁定冲突控件', async () => {
+    const backend = mockBackend(true);
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveCalibrate!: (resp: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate' && init?.method === 'POST') {
+        return new Promise<Response>(resolve => { resolveCalibrate = resolve; });
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    const routeSelect = root.querySelector<HTMLSelectElement>('#system-route')!;
+    const manualBtn = button(panel, '手动调参（备用）');
+    const pitchSlider = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
+
+    button(panel, '一键试音校准').click();
+    await nextTick();
+
+    // t=0: capturing 5 s，静音提示可见，路由/滑块/开关/切模均锁定
+    expect(panel.textContent).toContain('采音倒计时 5 s');
+    expect(panel.textContent).toContain('采音期间扬声器输出已临时静音');
+    expect(routeSelect.disabled).toBe(true);
+    expect(manualBtn.disabled).toBe(true);
+    expect(pitchSlider.disabled).toBe(true);
+    expect(button(panel, '采音中 5s').disabled).toBe(true);
+
+    // 切到模型页确认切换按钮也被锁定
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
+    button(root, '返回控制台').click(); await nextTick();
+
+    // 倒计时 5 -> 4 -> 3 -> 2 -> 1 -> 分析中…
+    await vi.advanceTimersByTimeAsync(1000); await nextTick();
+    expect(section(root, '参数').textContent).toContain('采音倒计时 4 s');
+    await vi.advanceTimersByTimeAsync(3000); await nextTick();
+    expect(section(root, '参数').textContent).toContain('采音倒计时 1 s');
+    await vi.advanceTimersByTimeAsync(1000); await nextTick();
+    expect(section(root, '参数').textContent).toContain('正在闭环分析评分');
+
+    resolveCalibrate(jsonResponse({
+      pitch_shift: -3,
+      index_rate: 0.0,
+      protect: 0.33,
+      rms_mix_rate: 0.25,
+      diagnostics: {
+        user_median_f0_hz: 140.2,
+        target_f0_hz: 210.5,
+        voiced_frames: 120,
+        voiced_duration_s: 1.2,
+        input_peak_dbfs: -3.5,
+        noise_floor_dbfs: -52.0,
+        snr_db: 48.5,
+        has_index: false,
+      },
+    }));
+    await flush();
+
+    const updatedPanel = section(root, '参数');
+    expect(updatedPanel.textContent).toContain('校准推荐参数');
+    expect(updatedPanel.textContent).toContain('-3 半音');
+    expect(updatedPanel.textContent).toContain('0%');
+    expect(updatedPanel.textContent).toContain('34%');
+    expect(updatedPanel.textContent).toContain('75%');
+    expect(updatedPanel.textContent).toContain('140.2 Hz');
+    expect(updatedPanel.textContent).toContain('210.5 Hz');
+    expect(updatedPanel.textContent).toContain('120 帧');
+    expect(updatedPanel.textContent).toContain('1.20 s');
+    expect(updatedPanel.textContent).toContain('-3.5 dBFS');
+    expect(updatedPanel.textContent).toContain('-52.0 dBFS');
+    expect(updatedPanel.textContent).toContain('48.5 dB');
+    expect(updatedPanel.textContent).toContain('缺失');
+    expect(updatedPanel.textContent).toContain('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。');
+    // 预览阶段绝不修改后端参数
+    expect(backend.snapshot.rvc_params!.pitch_shift).toBe(0);
+    expect(root.querySelector<HTMLSelectElement>('#system-route')!.disabled).toBe(false);
+  });
+
+  it('应用推荐参数先取消待发滑块防抖，再按四参数+manual_params顺序串行写回且不保存预设', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.rvc_params!.pitch_shift = 2;
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+
+    // 先拖动滑块留下未到期的 200 ms 防抖草稿
+    const indexSlider = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
+    indexSlider.value = '88'; indexSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+
+    button(panel, '一键试音校准').click(); await flush();
+    // 校准 mock 返回 pitch_shift: 4, index_rate: 0.5, protect: 0.33, rms_mix_rate: 0.25
+    expect(panel.textContent).toContain('校准推荐参数');
+    button(panel, '应用推荐参数').click(); await flush();
+    // 等足时间确认先前 88% 防抖草稿不会在解锁后覆盖回来
+    await vi.advanceTimersByTimeAsync(500); await flush();
+
+    const puts = backend.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(puts).toEqual([
+      { key: 'rvc.pitch_shift', value: '4' },
+      { key: 'rvc.index_rate', value: '0.5' },
+      { key: 'rvc.protect', value: '0.33' },
+      { key: 'rvc.rms_mix_rate', value: '0.25' },
+      { key: 'rvc.manual_params', value: 'true' },
+    ]);
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/preset/save')).toBe(false);
+    expect(backend.snapshot.rvc_params!.index_rate).toBe(0.5);
+    expect(backend.snapshot.rvc_params!.protect).toBe(0.33);
+    expect(backend.snapshot.rvc_manual_params).toBe(true);
+    expect(panel.textContent).not.toContain('校准推荐参数');
+  });
+
+  it('校准失败 409/400 保持可用；校准 504 resultUnknown 锁定直至刷新核对；串行应用部分失败保留预览与未知锁', async () => {
+    // Case A: 校准 409 NotReady
+    const backendA = mockBackend(false);
+    const origA = backendA.fetcher.getMockImplementation()!;
+    backendA.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate') return Promise.resolve(errorResponse('NotReady', 'sculptor.json 缺失', 409));
+      return origA(path, init);
+    });
+    const rootA = mount(); await flush();
+    const panelA = section(rootA, '参数');
+    button(panelA, '一键试音校准').click(); await flush();
+    expect(panelA.textContent).toContain('NotReady：sculptor.json 缺失');
+    expect(button(panelA, '一键试音校准').disabled).toBe(false);
+    expect(button(panelA, '手动调参（备用）').disabled).toBe(false);
+
+    // Case B: 校准 504 resultUnknown -> 锁定，需刷新后点击「已核对状态」解锁
+    const backendB = mockBackend(false);
+    const origB = backendB.fetcher.getMockImplementation()!;
+    let failCal = true;
+    backendB.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate' && failCal) {
+        failCal = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '控制请求超时，执行结果未知', 504));
+      }
+      return origB(path, init);
+    });
+    const rootB = mount(); await flush();
+    const voiceCardB = section(rootB, '变声参数');
+    const panelB = section(rootB, '参数');
+    button(panelB, '一键试音校准').click(); await flush();
+    expect(voiceCardB.textContent).toContain('执行结果未知');
+    expect(button(panelB, '一键试音校准').disabled).toBe(true);
+    expect(button(voiceCardB, '已核对状态').disabled).toBe(true);
+    iconButton(rootB, '刷新').click(); await flush();
+    expect(button(voiceCardB, '已核对状态').disabled).toBe(false);
+    button(voiceCardB, '已核对状态').click(); await flush();
+    expect(button(panelB, '一键试音校准').disabled).toBe(false);
+
+    // Case C: 串行应用第 3 步 (rvc.protect) 400 错误 -> 中止 4-5 步、保留预览卡、可重试成功
+    const backendC = mockBackend(false);
+    const origC = backendC.fetcher.getMockImplementation()!;
+    let failProtect = true;
+    backendC.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/config' && init?.method === 'PUT') {
+        const payload = JSON.parse(String(init.body));
+        if (payload.key === 'rvc.protect' && failProtect) {
+          failProtect = false;
+          return Promise.resolve(errorResponse('InvalidArgument', 'protect 超出范围', 400));
+        }
+      }
+      return origC(path, init);
+    });
+    const rootC = mount(); await flush();
+    const panelC = section(rootC, '参数');
+    button(panelC, '一键试音校准').click(); await flush();
+    button(panelC, '应用推荐参数').click(); await flush();
+    const putsC1 = backendC.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)).key);
+    expect(putsC1).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
+    expect(panelC.textContent).toContain('InvalidArgument：protect 超出范围');
+    expect(panelC.textContent).toContain('校准推荐参数');
+    // 重试成功
+    button(panelC, '应用推荐参数').click(); await flush(); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(panelC.textContent).not.toContain('校准推荐参数');
+    expect(panelC.textContent).not.toContain('InvalidArgument');
+    expect(backendC.snapshot.rvc_manual_params).toBe(true);
+
+    // Case D: 串行应用第 3 步 504 resultUnknown -> 立即中止、禁止自动重试、锁定直至刷新核对
+    const backendD = mockBackend(false);
+    const origD = backendD.fetcher.getMockImplementation()!;
+    let timeoutProtect = true;
+    backendD.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/config' && init?.method === 'PUT') {
+        const payload = JSON.parse(String(init.body));
+        if (payload.key === 'rvc.protect' && timeoutProtect) {
+          timeoutProtect = false;
+          return Promise.resolve(errorResponse('GatewayTimeout', '控制请求超时，执行结果未知', 504));
+        }
+      }
+      return origD(path, init);
+    });
+    const rootD = mount(); await flush();
+    const voiceCardD = section(rootD, '变声参数');
+    const panelD = section(rootD, '参数');
+    button(panelD, '一键试音校准').click(); await flush();
+    button(panelD, '应用推荐参数').click(); await flush();
+    await vi.advanceTimersByTimeAsync(500); await flush();
+    const putsD = backendD.fetcher.mock.calls
+      .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init?.body)).key);
+    expect(putsD).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
+    expect(voiceCardD.textContent).toContain('执行结果未知');
+    expect(button(panelD, '应用推荐参数').disabled).toBe(true);
+    expect(button(voiceCardD, '已核对状态').disabled).toBe(true);
+    iconButton(rootD, '刷新').click(); await flush();
+    expect(button(voiceCardD, '已核对状态').disabled).toBe(false);
+    button(voiceCardD, '已核对状态').click(); await flush();
+    expect(button(panelD, '应用推荐参数').disabled).toBe(false);
+  });
+
+  it('预览期间切换模型自动清除旧模型的校准推荐结果', async () => {
+    const backend = mockBackend(false);
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+    button(panel, '一键试音校准').click(); await flush();
+    expect(panel.textContent).toContain('校准推荐参数');
+
+    openModelsPage(root, '切换 / 管理'); await nextTick();
+    iconButton(root, '切换模型 model-b').click(); await flush();
+    button(root, '返回控制台').click(); await nextTick();
+    expect(section(root, '参数').textContent).not.toContain('校准推荐参数');
+  });
+
+  it('校准在途收到 SSE 切换模型推送时丢弃过期结果、不打开预览且零参数写回', async () => {
+    const backend = mockBackend(false);
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveCalibrate!: (resp: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate' && init?.method === 'POST') {
+        return new Promise<Response>(resolve => { resolveCalibrate = resolve; });
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+
+    button(panel, '一键试音校准').click(); await nextTick();
+    expect(panel.textContent).toContain('采音倒计时 5 s');
+
+    // 校准仍在途时，SSE 将当前模型从 model-a 切到 model-b
+    backend.snapshot.rvc!.model_id = 'model-b';
+    sources.find(item => item.url.endsWith('/events/status'))!
+      .dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+
+    resolveCalibrate(jsonResponse({
+      pitch_shift: 7,
+      index_rate: 0.6,
+      protect: 0.2,
+      rms_mix_rate: 0.3,
+      diagnostics: {
+        user_median_f0_hz: 150.0,
+        target_f0_hz: 225.0,
+        voiced_frames: 180,
+        voiced_duration_s: 1.8,
+        input_peak_dbfs: -4.0,
+        noise_floor_dbfs: -50.0,
+        snr_db: 46.0,
+        has_index: true,
+      },
+    }));
+    await flush();
+
+    const updatedPanel = section(root, '参数');
+    expect(updatedPanel.textContent).not.toContain('校准推荐参数');
+    expect(updatedPanel.querySelectorAll('button').length).toBeGreaterThan(0);
+    expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
+    expect(updatedPanel.textContent).toContain('当前模型已变更，请重新试音校准。');
+    expect(button(updatedPanel, '一键试音校准').disabled).toBe(false);
+    expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(0);
+  });
+
+  it('校准在途模型卸载（model_id=null）时丢弃结果并禁用应用按钮', async () => {
+    const backend = mockBackend(false);
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveCalibrate!: (resp: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/rvc/calibrate' && init?.method === 'POST') {
+        return new Promise<Response>(resolve => { resolveCalibrate = resolve; });
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const panel = section(root, '参数');
+
+    button(panel, '一键试音校准').click(); await nextTick();
+
+    // 校准仍在途时，SSE 将 model_id 置为 null
+    backend.snapshot.rvc!.model_id = null;
+    sources.find(item => item.url.endsWith('/events/status'))!
+      .dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+
+    resolveCalibrate(jsonResponse({
+      pitch_shift: 5,
+      index_rate: 0.5,
+      protect: 0.33,
+      rms_mix_rate: 0.25,
+      diagnostics: {
+        user_median_f0_hz: 160.0,
+        target_f0_hz: 220.0,
+        voiced_frames: 150,
+        voiced_duration_s: 1.5,
+        input_peak_dbfs: -5.0,
+        noise_floor_dbfs: -51.0,
+        snr_db: 46.0,
+        has_index: true,
+      },
+    }));
+    await flush();
+
+    const updatedPanel = section(root, '参数');
+    expect(updatedPanel.textContent).not.toContain('校准推荐参数');
+    expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
+    expect(updatedPanel.textContent).toContain('当前模型已变更，请重新试音校准。');
+    expect(button(updatedPanel, '一键试音校准').disabled).toBe(true);
+    expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(0);
+
+    // 独立 ParamsPanel 组件边界：预览存在但 modelId 为 null 时「应用推荐参数」必须禁用且不触发事件
+    const onApplyCalibration = vi.fn();
+    const state = reactive({
+      params: { pitch_shift: 0, index_rate: 0, rms_mix_rate: 1, protect: 0.33, f0_method: 'rmvpe' },
+      modelId: null as string | null,
+      manual: false,
+      manualPending: null as boolean | null,
+      sculptor: false,
+      ready: true,
+      blocked: false,
+      presetDirty: false,
+      presetBusy: false,
+      calibrationPhase: 'preview' as const,
+      calibrationCountdown: 0,
+      calibrationResult: {
+        pitch_shift: 5,
+        index_rate: 0.5,
+        protect: 0.33,
+        rms_mix_rate: 0.25,
+        diagnostics: {
+          user_median_f0_hz: 160.0,
+          target_f0_hz: 220.0,
+          voiced_frames: 150,
+          voiced_duration_s: 1.5,
+          input_peak_dbfs: -5.0,
+          noise_floor_dbfs: -51.0,
+          snr_db: 46.0,
+          has_index: true,
+        },
+      },
+    });
+    const standalone = mount(defineComponent({
+      render: () => h(ParamsPanel, { ...state, onApplyCalibration }),
+    }));
+    await nextTick();
+    const applyBtn = button(standalone, '应用推荐参数');
+    expect(applyBtn.disabled).toBe(true);
+    applyBtn.click();
+    expect(onApplyCalibration).not.toHaveBeenCalled();
+
+    state.modelId = 'model-a';
+    await nextTick();
+    expect(applyBtn.disabled).toBe(false);
   });
 });

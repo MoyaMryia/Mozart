@@ -94,6 +94,44 @@ public:
     );
     SessionParams snapshot_params() const;
 
+    static std::vector<float> highpass_48hz(const std::vector<float>& audio);
+    static void limit_peak(std::vector<float>& audio, float ceiling);
+    static std::vector<float> upsample_features(
+        const std::vector<float>& source,
+        size_t frames,
+        size_t emb_dim,
+        size_t start = 0
+    );
+    static void apply_realtime_protect(
+        std::vector<float>& resized_feats,
+        const std::vector<float>& unindexed_tail,
+        const std::vector<float>& pitchf,
+        size_t skip_head_frames,
+        size_t index_start_frames,
+        size_t feature_frames,
+        size_t emb_dim,
+        float protect
+    );
+    static std::vector<float> compute_rms_curve(
+        const float* samples,
+        size_t count,
+        size_t frame_size,
+        size_t hop_size
+    );
+    static void apply_realtime_rms_mix_pre_limit(
+        const float* input_16k,
+        size_t input_samples,
+        std::vector<float>& output,
+        uint32_t output_sr,
+        float rms_mix_rate
+    );
+    static std::vector<float> synthesize_calibration_audio(
+        RVCModel& model,
+        const std::vector<float>& feats_100hz,
+        const std::vector<float>& pitchf_100hz,
+        const std::vector<int64_t>& pitch_100hz
+    );
+
     static std::pair<std::vector<int64_t>, std::vector<float>> f0_to_pitch(
         const std::vector<float>& f0,
         int pitch_shift,
@@ -131,10 +169,6 @@ private:
     std::mt19937 realtime_random_{114514};
     std::atomic<uint64_t> generator_windows_{0};
 
-    static void apply_realtime_protect(std::vector<float>& resized_feats,
-        const std::vector<float>& unindexed_tail, const std::vector<float>& pitchf,
-        size_t skip_head_frames, size_t index_start_frames, size_t feature_frames,
-        size_t emb_dim, float protect);
     void push_realtime_pitch_cache(const std::vector<int64_t>& new_pitch,
                                    const std::vector<float>& new_pitchf, size_t shift);
     void push_realtime_intent_cache(const float* audio_16k, size_t audio_size,

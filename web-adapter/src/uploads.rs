@@ -977,11 +977,24 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(source.exists());
         assert_eq!(store.health()["active"], 1);
+        let budget = Duration::from_millis(ctl::request_timeout_ms(
+            fixture.config.daemon.rpc_timeout_ms,
+            ctl::DAEMON_FILE_SUBMIT,
+        ));
         let start = Instant::now();
         while store.health()["active"] != 0 {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(
+                start.elapsed() < budget + Duration::from_secs(5),
+                "timed out waiting for active upload cleanup after {:?}",
+                budget
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            start.elapsed() >= budget.saturating_sub(Duration::from_secs(1)),
+            "DAEMON_FILE_SUBMIT exited before configured budget {:?}",
+            budget
+        );
         assert_eq!(store.health()["retained"], 1);
         drop(store);
         let store = fixture.store();

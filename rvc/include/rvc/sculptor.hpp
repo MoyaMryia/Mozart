@@ -24,6 +24,10 @@ struct SculptorParams {
     std::array<float, 4> cond_vector() const;
 
     static std::optional<SculptorParams> from_json(const std::filesystem::path& path);
+    static std::optional<SculptorParams> from_json_strict(
+        const std::filesystem::path& path, std::string& reason);
+    static std::optional<SculptorParams> from_json_text_strict(
+        const std::string& text, std::string& reason);
 };
 
 // 跨块因果意图信号状态：EMA 均值/方差、F0 基线与平滑轮廓。

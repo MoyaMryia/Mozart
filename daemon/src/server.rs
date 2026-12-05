@@ -65,7 +65,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
     let socket_path = config.daemon_socket();
     let _ = std::fs::remove_file(&socket_path);
     let listener = Seqpacket::bind(&socket_path)?;
-    listener.listen(8)?;
+    listener.listen(64)?;
     eprintln!("mozart-daemon: listening on {}", socket_path.display());
 
     // 生效配置 = TOML 基线 + 运行时状态覆盖（SPEC-04）。状态文件是存档快照，
@@ -479,6 +479,10 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
         ctl::DAEMON_PRESET_SAVE => preset_reply(ctx.presets.save_current()),
         ctl::DAEMON_PRESET_USE => preset_reply(ctx.presets.use_default()),
         ctl::DAEMON_PRESET_LIST => preset_reply(ctx.presets.list()),
+        ctl::DAEMON_RVC_CALIBRATE => match parse_body::<schema::RvcCalibrateRequest>(&msg.body) {
+            Ok(_) => (rvc_calibrate_reply(ctx), false),
+            Err(reply) => (reply, false),
+        },
         _ => (
             schema::error_body(ctl::CODE_UNKNOWN_COMMAND, "unknown command"),
             false,
@@ -1189,6 +1193,20 @@ fn serialize_ok_reply<T: serde::Serialize>(data: T) -> Vec<u8> {
     match serde_json::to_value(data) {
         Ok(value) => schema::ok_body(value),
         Err(err) => schema::error_body(ctl::CODE_INTERNAL, &err.to_string()),
+    }
+}
+
+/// `DAEMON_RVC_CALIBRATE`（`0x012E`）：持 transition 锁编排 5 s 闭环试音校准（SPEC-04）。
+/// 不写回 TOML/状态/预设，也不修改 `State::mute`。
+fn rvc_calibrate_reply(ctx: &Ctx) -> Vec<u8> {
+    let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
+    let config = ctx.config.snapshot();
+    match services::rvc_calibrate_locked(&ctx.state, &ctx.services, &config) {
+        Ok(data) => serialize_ok_reply(data),
+        Err((code, reason)) => schema::error_body(&code, &reason),
     }
 }
 
