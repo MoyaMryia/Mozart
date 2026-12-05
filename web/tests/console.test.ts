@@ -2744,4 +2744,41 @@ describe('模型管理、导入与定制训练演示', () => {
       vi.useRealTimers();
     }
   });
+
+  it('削波告警在 10 秒无新增后自动收起，再次削波重新亮起并支持手动关闭', async () => {
+    vi.useFakeTimers();
+    try {
+      const aecState = reactive({
+        enabled: true, backend: 'webrtc-aec3', active: true, delay_ms: 16, erle_db: 0.2,
+        ref_dropped: 0, ref_underruns: 0, resets: 0, capture_clips: 12, last_error: null,
+      });
+      const status = reactive(statusFixture());
+      (status.pre as NonNullable<typeof status.pre> & { aec?: unknown }).aec = aecState;
+      const standalone = mount(defineComponent({
+        render: () => h(DevicesPanel, {
+          status,
+          baselines: { capture: 'mic-a', playback: 'speaker-a' },
+          devices: [],
+          ready: true,
+          busy: false,
+        }),
+      }));
+      await nextTick();
+      expect(standalone.textContent).toContain('削波 12');
+
+      await vi.advanceTimersByTimeAsync(10000);
+      await nextTick();
+      expect(standalone.textContent).not.toContain('削波');
+
+      aecState.capture_clips = 15;
+      await nextTick();
+      expect(standalone.textContent).toContain('削波 3');
+
+      iconButton(standalone, '关闭提示').click();
+      await nextTick();
+      expect(standalone.textContent).not.toContain('削波');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
