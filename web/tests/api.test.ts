@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, client, downloadResult, modelAvatarUrl } from '../src/api';
-import { envelopeSchema } from '../src/contracts';
+import { ApiError, client, downloadResult, finderStagingAvatarUrl, modelAvatarUrl, streamFinderChat } from '../src/api';
+import { envelopeSchema, modelImportStatusSchema, type FinderChatEvent } from '../src/contracts';
 import { jsonResponse, errorResponse, modelImportFixture, statusFixture } from './fixtures';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -292,5 +292,169 @@ describe('HTTP 契约', () => {
     vi.stubGlobal('fetch', f6);
     await expect(client.rvcCalibrate()).rejects.toMatchObject({ code: 'NetworkUnavailable', resultUnknown: true });
     expect(f6).toHaveBeenCalledOnce();
+  });
+
+  it('AI 找音色配置、数据源、会话、权重库与提案接口严格对齐契约', async () => {
+    const configReply = {
+      enabled: true,
+      idle_timeout_secs: 300,
+      llm_base_url: 'https://api.example.com/v1',
+      llm_model: 'demo-chat',
+      api_key_configured: true,
+      api_key_hint: 'sk-...demo',
+      llm_ready: true,
+      max_staging_bytes: 2 * 1024 * 1024 * 1024,
+      max_tool_steps: 12,
+      max_sessions: 20,
+      enabled_sources: ['demo-hub'],
+      token_slots: { hf_token: { configured: true, hint: 'hf_...1234' } },
+      secrets: {
+        llm_api_key: { configured: true, hint: 'sk-...demo' },
+        source_tokens: { hf_token: { configured: true, hint: 'hf_...1234' } },
+      },
+    };
+    const sourcesReply = {
+      sources: [{ name: 'demo-hub', display_name: 'Demo Hub', asset_kinds: ['rvc'], enabled: true, token_slot: 'hf_token', token_configured: true, builtin: true }],
+      rejected: [],
+    };
+    const stagingReply = {
+      items: [{ item_id: 'demo-item', model_id: 'demo-voice', display_name: 'Demo Voice', total_bytes: 42000, preflight: 'ok', preflight_ok: true, installed: false }],
+      raw_files: [],
+      used_bytes: 42000,
+      max_bytes: 1024 * 1024 * 1024,
+      max_staging_bytes: 1024 * 1024 * 1024,
+      free_disk_bytes: 10 * 1024 * 1024 * 1024,
+      download: null,
+      active_download: { active: false },
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(configReply))
+      .mockResolvedValueOnce(jsonResponse(configReply))
+      .mockResolvedValueOnce(jsonResponse(sourcesReply))
+      .mockResolvedValueOnce(jsonResponse({ reloaded: true, ...sourcesReply }))
+      .mockResolvedValueOnce(jsonResponse({ sessions: [{ id: 's/1', session_id: 's/1', title: 'demo', message_count: 2, created_unix_ms: 1000, updated_unix_ms: 2000, updated_at: '2' }] }))
+      .mockResolvedValueOnce(jsonResponse({ id: 's/1', session_id: 's/1', title: 'demo', created_unix_ms: 1000, updated_unix_ms: 2000, updated_at: '2', messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ id: 's/1', session_id: 's/1', deleted: true }))
+      .mockResolvedValueOnce(jsonResponse(stagingReply))
+      .mockResolvedValueOnce(jsonResponse({ download_id: 'dl-1', candidate_id: 'cand-1', item_id: null, state: 'downloading', status: 'downloading', auto_install: true }))
+      .mockResolvedValueOnce(jsonResponse({ cancelled: true, download_id: 'dl-1' }))
+      .mockResolvedValueOnce(jsonResponse({ item_id: 'demo/item', job_id: 'imp-1', model_id: 'demo-voice', state: 'running' }))
+      .mockResolvedValueOnce(jsonResponse({ item_id: 'demo/item', deleted: true, freed_bytes: 42000 }))
+      .mockResolvedValueOnce(jsonResponse({ proposal_id: 'prop-1', action_type: 'install_models', status: 'confirmed', job_id: 'imp-1', batch_id: null, result: { job_id: 'imp-1', model_id: 'demo-voice', state: 'running' } }))
+      .mockResolvedValueOnce(jsonResponse({ proposal_id: 'prop-2', action_type: 'delete_staging', status: 'rejected' }));
+    vi.stubGlobal('fetch', fetcher);
+
+    const cfg = await client.finderConfig();
+    expect(cfg.api_key_hint).toBe('sk-...demo');
+    expect(cfg.llm_ready).toBe(true);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/finder/config');
+
+    await client.setFinderConfig({ llm_model: 'demo-v2', api_key: null, tokens: { hf_token: 'tok-1' } });
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/finder/config');
+    expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({
+      llm_model: 'demo-v2',
+      api_key: null,
+      tokens: { hf_token: 'tok-1' },
+    });
+
+    expect((await client.finderSources()).sources).toHaveLength(1);
+    expect((await client.reloadFinderSources()).sources).toHaveLength(1);
+    expect(fetcher.mock.calls[3][0]).toBe('/api/v1/finder/sources/reload');
+
+    expect((await client.finderSessions()).sessions[0].session_id).toBe('s/1');
+    await client.finderSession('s/1');
+    expect(fetcher.mock.calls[5][0]).toBe('/api/v1/finder/sessions/s%2F1');
+    await client.deleteFinderSession('s/1');
+    expect(fetcher.mock.calls[6][1]).toMatchObject({ method: 'DELETE' });
+
+    expect((await client.finderStaging()).items[0].item_id).toBe('demo-item');
+    await client.finderDownload({ candidate_id: 'cand-1', auto_install: true, confirm_compliance: true });
+    expect(fetcher.mock.calls[8][0]).toBe('/api/v1/finder/staging/download');
+    await client.finderCancelDownload();
+    expect(fetcher.mock.calls[9][0]).toBe('/api/v1/finder/staging/cancel');
+    await client.finderInstallStaging('demo/item', { confirm_stop_services: true, tier: 'balanced' });
+    expect(fetcher.mock.calls[10][0]).toBe('/api/v1/finder/staging/demo%2Fitem/install');
+    await client.finderDeleteStaging('demo/item');
+    expect(fetcher.mock.calls[11][0]).toBe('/api/v1/finder/staging/demo%2Fitem');
+    await client.finderConfirmProposal('prop-1', { confirm_stop_services: true });
+    expect(fetcher.mock.calls[12][0]).toBe('/api/v1/finder/proposals/prop-1/confirm');
+    await client.finderRejectProposal('prop-2');
+    expect(fetcher.mock.calls[13][0]).toBe('/api/v1/finder/proposals/prop-2/reject');
+
+    expect(finderStagingAvatarUrl('demo/item', 'v2')).toBe('/api/v1/finder/staging/demo%2Fitem/avatar?v=v2');
+    expect(client.finderStagingAvatarUrl('demo-item')).toBe('/api/v1/finder/staging/demo-item/avatar');
+  });
+
+  it('streamFinderChat 逐块解析全部 7 类 SSE 事件并处理异常信封与取消', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      ': heartbeat\n\n',
+      'event: session\r\ndata: {"session_id":"sess-demo"}\r\n\r\n',
+      'event: status_hint\ndata: {"text":"正在公开社区检索…"}\n\n',
+      'event: text_delta\ndata: {"delta":"找到一个"}\n\n',
+      'event: text_delta\ndata: {"delta":"示例音色"}\n\n',
+      'event: cards\ndata: {"cards":[{"kind":"remote_candidate","candidate_id":"c-1","title":"Demo Voice","display_name":"Demo Voice","summary":"温柔清亮","installed":false}]}\n\n',
+      'event: action_proposal\ndata: {"proposal_id":"p-1","action_type":"install_models","item_ids":["i-1"],"summary":"安装 Demo Voice","requires_stop_services":true,"status":"pending","items":[{"id":"i-1","label":"Demo Voice"}]}\n\n',
+      'event: error\ndata: {"code":"RateLimit","reason":"访问较频繁"}\n\n',
+      'event: done\ndata: {"session_id":"sess-demo","message":"找到一个示例音色"}\n\n',
+    ];
+    // 刻意在任意字节位置切分，验证跨块拼接与 CRLF 兼容。
+    const full = chunks.join('');
+    const parts = [full.slice(0, 47), full.slice(47, 130), full.slice(130, 260), full.slice(260)];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const part of parts) controller.enqueue(encoder.encode(part));
+        controller.close();
+      },
+    });
+    const fetcher = vi.fn().mockResolvedValue(new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    }));
+    vi.stubGlobal('fetch', fetcher);
+
+    const received: FinderChatEvent[] = [];
+    await streamFinderChat({ message: '找一个柔和女声' }, event => received.push(event));
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/finder/chat');
+    expect(received.map(item => item.type)).toEqual([
+      'session',
+      'status_hint',
+      'text_delta',
+      'text_delta',
+      'cards',
+      'action_proposal',
+      'error',
+      'done',
+    ]);
+    expect(received[4].type === 'cards' && received[4].data.cards[0].candidate_id).toBe('c-1');
+    expect(received[5].type === 'action_proposal' && received[5].data.proposal_id).toBe('p-1');
+
+    // HTTP 错误 JSON 信封抛出带业务码的 ApiError。
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(errorResponse('Unsupported', 'weight finder disabled', 501)));
+    await expect(streamFinderChat({ message: 'hi' }, () => {})).rejects.toMatchObject({
+      code: 'Unsupported',
+      httpStatus: 501,
+    });
+
+    // AbortError 映射为 Aborted。
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('aborted', 'AbortError')));
+    await expect(streamFinderChat({ message: 'hi' }, () => {})).rejects.toMatchObject({ code: 'Aborted' });
+  });
+
+  it('ModelImportStatus 契约保留 failure_class 与批编译进度字段', () => {
+    const parsed = modelImportStatusSchema.parse(modelImportFixture({
+      state: 'failed',
+      failure_class: 'resource_or_timeout',
+      batch_id: 'batch-1',
+      batch_index: 2,
+      batch_total: 3,
+      batch_results: [
+        { model_id: 'demo-voice-1', display_name: '示例一', state: 'completed', error: null, failure_class: null },
+        { model_id: 'demo-voice-2', display_name: '示例二', state: 'failed', error: 'timeout', failure_class: 'resource_or_timeout' },
+      ],
+    }));
+    expect(parsed.failure_class).toBe('resource_or_timeout');
+    expect(parsed.batch_total).toBe(3);
+    expect(parsed.batch_results[1].failure_class).toBe('resource_or_timeout');
   });
 });

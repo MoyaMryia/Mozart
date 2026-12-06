@@ -86,7 +86,7 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
         </div>
       </div>
 
-      <!-- 三个分层跳转按钮：切换/管理（主）、导入（次，带进度点）、定制训练（次） -->
+      <!-- 分层跳转按钮：切换/管理（主）、AI 找音色、导入（带进度点）、定制训练 -->
       <div class="flex flex-wrap items-center gap-1.5 sm:justify-end shrink-0">
         <button
           type="button"
@@ -94,6 +94,16 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
           @click="emit('openModels', 'switch')"
         >
           切换 / 管理
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          @click="emit('openModels', 'finder')"
+        >
+          <svg class="w-3.5 h-3.5 text-[color:var(--state-ok)]" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+            <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
+          </svg>
+          <span>AI 找音色</span>
         </button>
         <button
           type="button"

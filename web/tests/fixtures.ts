@@ -11,7 +11,12 @@ export function modelImportFixture(overrides: Partial<ModelImportStatus> = {}): 
     stage: null,
     percent: 0,
     error: null,
+    failure_class: null,
     max_upload_bytes: 536870912,
+    batch_id: null,
+    batch_index: null,
+    batch_total: null,
+    batch_results: [],
     ...overrides,
   };
 }

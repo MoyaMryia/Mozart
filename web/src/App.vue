@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { client } from './api';
 import { useConsole } from './useConsole';
 import { requestSelect } from './inputs';
@@ -156,6 +156,16 @@ function closeModels() {
   if (typeof window !== 'undefined' && parseModelsHash(window.location.hash) !== null) {
     window.history.pushState(null, '', `${window.location.pathname}${window.location.search}`);
   }
+}
+
+async function goCalibrate(modelId?: string) {
+  if (modelId && modelId !== activeModelId.value) {
+    await ui.useModel(modelId);
+  }
+  closeModels();
+  await nextTick();
+  document.querySelector('section[aria-label="变声参数"]')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  ui.setNotice('已回到控制台变声参数，点击「一键试音校准」即可开始 5 秒试音。');
 }
 
 function syncFromHash() {
@@ -332,6 +342,7 @@ onUnmounted(() => {
       @cancel-import="jobId => void ui.cancelModelImport(jobId)"
       @remove-model="(id, done) => void ui.removeModel(id).then(done)"
       @reload-models="() => void ui.reloadModels()"
+      @go-calibrate="modelId => void goCalibrate(modelId)"
       @acknowledge-import="ui.acknowledge('modelImport')"
       @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
       @dismiss-meta-error="ui.dismissError('modelMeta')"
