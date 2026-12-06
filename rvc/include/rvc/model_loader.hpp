@@ -109,6 +109,7 @@ public:
     std::shared_ptr<RVCModel> get_model(const std::string& model_id);
     bool load_model(const std::string& model_id);
     std::shared_ptr<RVCModel> current_model() const;
+    void unload_all();
     void trim_cache();
     size_t cached_model_count() const;
     size_t cache_limit() const { return cache_limit_; }

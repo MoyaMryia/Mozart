@@ -137,7 +137,11 @@ fn supervise(
         };
         let log_path = config.log_dir().join(format!("{}.log", role.name()));
 
-        lock_state(state).process_starting(role);
+        let tts_defer_load = {
+            let mut st = lock_state(state);
+            st.process_starting(role);
+            role == Role::Tts && st.should_defer_tts_load()
+        };
         let mut child = match start_child(
             role,
             bin,
@@ -146,6 +150,7 @@ fn supervise(
             &shared,
             config_path,
             &log_path,
+            tts_defer_load,
         ) {
             Ok(child) => child,
             Err(err) => {
@@ -279,6 +284,7 @@ fn start_child(
     shared: &SharedConfig,
     config_path: Option<&Path>,
     log_path: &Path,
+    tts_defer_load: bool,
 ) -> io::Result<Child> {
     let log = OpenOptions::new()
         .create(true)
@@ -342,6 +348,9 @@ fn start_child(
         // 默认启动时无文件可传，不传 --config，子进程按同一顺序解析得同一默认值。
         if let Some(config_path) = config_path {
             command.arg("--config").arg(config_path);
+        }
+        if tts_defer_load {
+            command.arg("--defer-load");
         }
     }
     for (key, value) in &config.process.env {

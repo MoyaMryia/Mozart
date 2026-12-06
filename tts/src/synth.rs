@@ -18,6 +18,8 @@ use std::time::Duration;
 
 /// 队列轮询步长：让停止标志在百毫秒级生效（daemon 宽限 2 s）。
 const QUEUE_POLL: Duration = Duration::from_millis(100);
+/// 受管循环命令/任务轮询步长：在无任务空闲时及时响应按需加载与卸载。
+const CMD_POLL: Duration = Duration::from_millis(20);
 
 /// 合成段通道容量（段数）：输出线程按实时节拍消费，通道满时 sink 阻塞反压，
 /// 把引擎解码节流到播放速率；取值 32 使预合成中的下一句短句可先跑完解码
@@ -494,10 +496,208 @@ fn playback_loop(slot: &PrefetchSlot<'_>, writer: &mut FrameWriter, shared: &Sha
     }
 }
 
+fn submit_job<'a>(
+    job: Job,
+    engine: &dyn Synthesizer,
+    ref_samples: &[f32],
+    ref_rate: u32,
+    slot: &PrefetchSlot<'a>,
+    shared: &'a Shared,
+    stop: &'a AtomicBool,
+) -> bool {
+    if stop.load(Relaxed) {
+        shared.queue_pop();
+        return false;
+    }
+    // 先 enter_flight 再 queue_pop，避免两者之间出现 queue_depth==0 && state=="idle" 假窗口。
+    shared.enter_flight();
+    shared.queue_pop();
+    let abort = shared.abort_job(stop, job.issued_ns);
+    if abort.aborted() {
+        shared.leave_flight();
+        shared.add_stopped(1);
+        return true;
+    }
+
+    shared.set_synthesizing(true);
+    let (seg_tx, seg_rx) = mpsc::sync_channel::<Vec<f32>>(SEG_BUFFER);
+    let (done_tx, done_rx) = mpsc::sync_channel::<SynthOutcome>(1);
+    slot.push(PlaybackItem {
+        utterance_id: job.utterance_id.clone(),
+        abort: shared.abort_job(stop, job.issued_ns),
+        seg_rx,
+        done_rx,
+    });
+    let outcome = synthesize_utterance(&job, engine, ref_samples, ref_rate, &abort, seg_tx);
+    // 须在 done_tx.send 前清除 synthesizing，避免 playback_loop 先 leave_flight 并加
+    // 完成计数后，status() 在 idle 检查窗口读到残留的 synthesizing == true。
+    shared.set_synthesizing(false);
+    if done_tx.send(outcome).is_err() {
+        shared.set_last_error(&format!("{}: 播放线程已提前退出", job.utterance_id));
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SynthError {
+    Busy(String),
+    Failed(String),
+}
+
+pub enum SynthCmd {
+    Load(mpsc::Sender<Result<(), SynthError>>),
+    Unload(mpsc::Sender<Result<(), SynthError>>),
+}
+
+fn handle_cmd<F>(
+    cmd: SynthCmd,
+    engine: &mut Option<Box<dyn Synthesizer>>,
+    cached_ref_codes: &mut Option<Vec<i32>>,
+    load_engine: &mut F,
+    shared: &Shared,
+) where
+    F: FnMut(&mut Option<Vec<i32>>) -> Result<Box<dyn Synthesizer>, String>,
+{
+    match cmd {
+        SynthCmd::Load(reply) => {
+            if engine.is_some() {
+                shared.set_model_loaded(true);
+                let _ = reply.send(Ok(()));
+                return;
+            }
+            debug_assert!(!shared.is_busy());
+            shared.set_model_loading(true);
+            let result = load_engine(cached_ref_codes);
+            shared.set_model_loading(false);
+            match result {
+                Ok(loaded) => {
+                    *engine = Some(loaded);
+                    shared.set_model_loaded(true);
+                    let _ = reply.send(Ok(()));
+                }
+                Err(err) => {
+                    shared.set_last_error(&err);
+                    let _ = reply.send(Err(SynthError::Failed(err)));
+                }
+            }
+        }
+        SynthCmd::Unload(reply) => {
+            if engine.is_none() {
+                shared.set_model_loaded(false);
+                let _ = reply.send(Ok(()));
+                return;
+            }
+            // 先置 model_loaded=false（SeqCst），再复核 is_busy()，与 jobs::dispatch_submit 对偶消除入队竞态。
+            shared.set_model_loaded(false);
+            if shared.is_busy() {
+                shared.set_model_loaded(true);
+                let _ = reply.send(Err(SynthError::Busy("tts synthesis is active".to_string())));
+                return;
+            }
+            *engine = None;
+            let _ = reply.send(Ok(()));
+        }
+    }
+}
+
+/// 受管服务循环：支持延迟/按需加载与卸载引擎，并跨重载复用参考音频编码缓存。
+#[allow(clippy::too_many_arguments)]
+pub fn run_managed<F>(
+    jobs: Receiver<Job>,
+    cmds: Receiver<SynthCmd>,
+    initial_engine: Option<Box<dyn Synthesizer>>,
+    initial_cache: Option<Vec<i32>>,
+    mut load_engine: F,
+    reference: Option<&ReferenceAudio>,
+    writer: &mut FrameWriter,
+    shared: &Shared,
+    stop: &AtomicBool,
+) where
+    F: FnMut(&mut Option<Vec<i32>>) -> Result<Box<dyn Synthesizer>, String>,
+{
+    let (ref_samples, ref_rate) = match reference {
+        Some(reference) => (reference.samples.as_slice(), reference.sample_rate),
+        None => (&[][..], 0),
+    };
+    let mut engine = initial_engine;
+    let mut cached_ref_codes: Option<Vec<i32>> = initial_cache;
+    shared.set_model_loaded(engine.is_some());
+
+    let slot = PrefetchSlot::new();
+    std::thread::scope(|scope| {
+        let playback = scope.spawn(|| playback_loop(&slot, writer, shared));
+        let _close = CloseOnDrop(&slot);
+
+        while !stop.load(Relaxed) {
+            while let Ok(cmd) = cmds.try_recv() {
+                handle_cmd(
+                    cmd,
+                    &mut engine,
+                    &mut cached_ref_codes,
+                    &mut load_engine,
+                    shared,
+                );
+            }
+            if engine.is_none() {
+                match cmds.recv_timeout(CMD_POLL) {
+                    Ok(cmd) => handle_cmd(
+                        cmd,
+                        &mut engine,
+                        &mut cached_ref_codes,
+                        &mut load_engine,
+                        shared,
+                    ),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                continue;
+            }
+            if !slot.wait_empty(stop) {
+                break;
+            }
+            while let Ok(cmd) = cmds.try_recv() {
+                handle_cmd(
+                    cmd,
+                    &mut engine,
+                    &mut cached_ref_codes,
+                    &mut load_engine,
+                    shared,
+                );
+            }
+            let Some(ref active_engine) = engine else {
+                continue;
+            };
+            match jobs.recv_timeout(CMD_POLL) {
+                Ok(job) => {
+                    if !submit_job(
+                        job,
+                        active_engine.as_ref(),
+                        ref_samples,
+                        ref_rate,
+                        &slot,
+                        shared,
+                        stop,
+                    ) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(_close);
+        playback.join().expect("播放线程 panic");
+    });
+    shared.set_synthesizing(false);
+}
+
 /// 服务循环（引擎可注入，供测试）。合成线程与常驻播放线程通过单句预合成槽解耦：
 /// 播放线程按 20 ms 节拍输出当前句时，合成线程可提前合成下一句以消除句间空白。
 /// 进程停止标志置位后放弃在途结果与队列剩余；TTS_JOB_STOP 推进任务代际，在途
 /// 合成与预合成槽中的旧句经 Abort 中止并计 stopped。
+#[allow(dead_code)]
 pub fn run_with(
     jobs: Receiver<Job>,
     engine: &dyn Synthesizer,
@@ -524,35 +724,7 @@ pub fn run_with(
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            if stop.load(Relaxed) {
-                shared.queue_pop();
-                break;
-            }
-            // 先 enter_flight 再 queue_pop，避免两者之间出现 queue_depth==0 && state=="idle" 假窗口。
-            shared.enter_flight();
-            shared.queue_pop();
-            let abort = shared.abort_job(stop, job.issued_ns);
-            if abort.aborted() {
-                shared.leave_flight();
-                shared.add_stopped(1);
-                continue;
-            }
-
-            shared.set_synthesizing(true);
-            let (seg_tx, seg_rx) = mpsc::sync_channel::<Vec<f32>>(SEG_BUFFER);
-            let (done_tx, done_rx) = mpsc::sync_channel::<SynthOutcome>(1);
-            slot.push(PlaybackItem {
-                utterance_id: job.utterance_id.clone(),
-                abort: shared.abort_job(stop, job.issued_ns),
-                seg_rx,
-                done_rx,
-            });
-            let outcome = synthesize_utterance(&job, engine, ref_samples, ref_rate, &abort, seg_tx);
-            // 须在 done_tx.send 前清除 synthesizing，避免 playback_loop 先 leave_flight 并加
-            // 完成计数后，status() 在 idle 检查窗口读到残留的 synthesizing == true。
-            shared.set_synthesizing(false);
-            if done_tx.send(outcome).is_err() {
-                shared.set_last_error(&format!("{}: 播放线程已提前退出", job.utterance_id));
+            if !submit_job(job, engine, ref_samples, ref_rate, &slot, shared, stop) {
                 break;
             }
         }
@@ -1387,6 +1559,143 @@ mod tests {
         assert_eq!(status.stopped, 3, "播放中 1 + 预合成槽 1 + 队列 1 全部计 stopped");
         assert_eq!(status.queue_depth, 0);
         assert_eq!(status.state, "idle");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn managed_loop_supports_deferred_load_unload_cache_and_busy_rejection() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BlockingSynth {
+            entered: mpsc::Sender<()>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for BlockingSynth {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        impl Synthesizer for BlockingSynth {
+            fn sample_rate(&self) -> u32 {
+                OUTPUT_SAMPLE_RATE
+            }
+            fn synthesize(
+                &self,
+                _t: &str,
+                _r: &[f32],
+                _rr: u32,
+                _abort: &Abort<'_>,
+                sink: &mut dyn FnMut(&[f32]) -> bool,
+            ) -> Result<(), String> {
+                let _ = self.entered.send(());
+                let (lock, cv) = &*self.release;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+                let _ = sink(&vec![0.1; mozart_core::OUTPUT_SAMPLES]);
+                Ok(())
+            }
+        }
+
+        let (path, mut writer, shared, _rx) = writer_fixture("managed");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (jobs_tx, jobs_rx) = mpsc::sync_channel(4);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cache_hits = Arc::new(AtomicUsize::new(0));
+
+        let worker_shared = shared.clone();
+        let worker_stop = stop.clone();
+        let worker_loads = loads.clone();
+        let worker_drops = drops.clone();
+        let worker_cache_hits = cache_hits.clone();
+        let worker_release = release.clone();
+        let handle = std::thread::spawn(move || {
+            run_managed(
+                jobs_rx,
+                cmd_rx,
+                None,
+                None,
+                move |cache| {
+                    worker_loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if cache.is_some() {
+                        worker_cache_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        *cache = Some(vec![1, 2, 3]);
+                    }
+                    Ok(Box::new(BlockingSynth {
+                        entered: entered_tx.clone(),
+                        release: worker_release.clone(),
+                        dropped: worker_drops.clone(),
+                    }))
+                },
+                None,
+                &mut writer,
+                &worker_shared,
+                &worker_stop,
+            );
+        });
+
+        assert!(!shared.model_loaded());
+        let (tx, rx) = mpsc::channel();
+        cmd_tx.send(SynthCmd::Load(tx)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+        assert!(shared.model_loaded());
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cache_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 触发合成进入阻塞，验证 synthesizing 期间 control::dispatch_with_cmd 对 TTS_UNLOAD_MODEL 返回 Busy。
+        shared.queue_push();
+        jobs_tx.send(job("m:1")).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(shared.is_busy());
+        let unload_busy: serde_json::Value = serde_json::from_slice(&crate::control::dispatch_with_cmd(
+            &mozart_core::ctl::Message {
+                header: mozart_core::ctl::Header::new(mozart_core::ctl::TTS_UNLOAD_MODEL, 1, 0),
+                body: Vec::new(),
+            },
+            &shared,
+            &cmd_tx,
+        ))
+        .unwrap();
+        assert_eq!(unload_busy["status"], "error");
+        assert_eq!(unload_busy["code"], mozart_core::ctl::CODE_BUSY);
+
+        // 解除阻塞并等待播放完成，再卸载。
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.is_busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        cmd_tx.send(SynthCmd::Unload(tx)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+        assert!(!shared.model_loaded());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 重载时复用缓存的 reference_codes。
+        let (tx, rx) = mpsc::channel();
+        cmd_tx.send(SynthCmd::Load(tx)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+        assert!(shared.model_loaded());
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(cache_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        stop.store(true, Relaxed);
+        drop(jobs_tx);
+        drop(cmd_tx);
+        handle.join().unwrap();
         cleanup(&path);
     }
 }

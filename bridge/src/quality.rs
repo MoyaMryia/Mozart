@@ -16,6 +16,50 @@ const MIN_SOURCE_CHARS_FOR_UPPER_RATIO: usize = 2;
 pub const MAX_WORD_REPEATS: usize = 5;
 /// 任意词（含英文虚词）连续出现达到该次数视为退化复读（v1 补充规则）。
 pub const MAX_CONSECUTIVE_WORD_REPEATS: usize = 3;
+/// 原文自身存在连续叠词时，允许肯定/感叹短词最多连续 3 次（第 4 次拒）。
+const MAX_CONSECUTIVE_AFFIRMATIVE_REPEATS: usize = 4;
+const AFFIRMATIVE_REPEAT_TOKENS: &[&str] = &[
+    "yeah", "yes", "no", "ok", "okay", "ha", "oh", "uh", "um",
+];
+
+fn source_has_repetition(source: &str) -> bool {
+    let mut prev_non_ascii: Option<char> = None;
+    let mut prev_ascii_word: Option<&str> = None;
+    let mut word_start: Option<usize> = None;
+
+    for (idx, c) in source.char_indices() {
+        if c.is_ascii_alphanumeric() {
+            prev_non_ascii = None;
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+            continue;
+        }
+        if let Some(start) = word_start.take() {
+            let word = &source[start..idx];
+            if prev_ascii_word.is_some_and(|prev| prev.eq_ignore_ascii_case(word)) {
+                return true;
+            }
+            prev_ascii_word = Some(word);
+        }
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        prev_ascii_word = None;
+        if prev_non_ascii == Some(c) {
+            return true;
+        }
+        prev_non_ascii = Some(c);
+    }
+
+    if let Some(start) = word_start {
+        let word = &source[start..];
+        if prev_ascii_word.is_some_and(|prev| prev.eq_ignore_ascii_case(word)) {
+            return true;
+        }
+    }
+    false
+}
 
 /// 按 Unicode 字母与数字计数，包含汉字，排除标点和空白。
 pub fn content_char_count(text: &str) -> usize {
@@ -64,6 +108,7 @@ pub fn check(
     {
         return Err(format!("length ratio {ratio:.2} out of range"));
     }
+    let source_repeats = source_has_repetition(source);
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut prev_word: Option<String> = None;
     let mut consecutive = 0usize;
@@ -74,7 +119,12 @@ pub fn check(
         }
         if prev_word.as_deref() == Some(word.as_str()) {
             consecutive += 1;
-            if consecutive >= MAX_CONSECUTIVE_WORD_REPEATS {
+            let limit = if source_repeats && AFFIRMATIVE_REPEAT_TOKENS.contains(&word.as_str()) {
+                MAX_CONSECUTIVE_AFFIRMATIVE_REPEATS
+            } else {
+                MAX_CONSECUTIVE_WORD_REPEATS
+            };
+            if consecutive >= limit {
                 return Err(format!(
                     "word repeated {consecutive} times consecutively: {word}"
                 ));
@@ -393,5 +443,28 @@ mod tests {
         assert!(err.starts_with("Translation rejected: "), "{err}");
         assert!(err.contains("required numerals missing"), "{err}");
         assert!(err.contains("untranslated Chinese"), "{err}");
+    }
+
+    #[test]
+    fn consecutive_affirmative_repetition_allowed_only_when_source_repeats() {
+        assert!(check_ok("对对对", "Yeah, yeah, yeah.").is_ok());
+        assert!(check_ok("对，对，对", "Yeah, yeah, yeah.").is_ok());
+        assert!(check_ok("Yes, yes.", "Yeah, yeah, yeah.").is_ok());
+        assert!(check_ok("Yeah yeah", "Yes, yes, yes.").is_ok());
+        assert!(check_ok("你好", "Yeah, yeah, yeah.")
+            .unwrap_err()
+            .contains("consecutively"));
+        assert!(check_ok("Hello, I will go.", "Yes, yes, yes, I will go.")
+            .unwrap_err()
+            .contains("consecutively"));
+        assert!(check_ok("Good, see you.", "Yeah, yeah, yeah.")
+            .unwrap_err()
+            .contains("consecutively"));
+        assert!(check_ok("对对对", "Yeah, yeah, yeah, yeah.")
+            .unwrap_err()
+            .contains("consecutively"));
+        assert!(check_ok("对对对", "The the the.")
+            .unwrap_err()
+            .contains("consecutively"));
     }
 }

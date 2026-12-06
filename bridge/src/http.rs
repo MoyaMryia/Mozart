@@ -355,7 +355,7 @@ fn build_messages<'a>(
         for msg in messages.iter_mut() {
             if msg.role == "user" {
                 msg.content = Cow::Owned(format!(
-                    "这句翻译尚未结束。已输出的译文：\n{acc}\n请只翻译下面的新增片段，                     与已有译文自然衔接，不要重复已有内容，不要额外解释：\n{msg_text}",
+                    "这句翻译尚未结束。已输出的译文：\n{acc}\n请只翻译下面的新增片段，与已有译文自然衔接，不要重复已有内容，不要额外解释：\n{msg_text}",
                     msg_text = msg.content
                 ));
             }
@@ -865,6 +865,10 @@ mod tests {
         );
         assert!(content.contains("个小时"), "应携带新增片段：{content}");
         assert!(content.contains("尚未结束"), "应说明续译语义：{content}");
+        assert!(
+            !content.contains("，  "),
+            "续译提示词逗号后不应含多余空格：{content}"
+        );
     }
 
     #[test]

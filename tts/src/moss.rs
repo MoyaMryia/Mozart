@@ -788,9 +788,21 @@ fn build_prompt_rows(meta: &Meta, reference_codes: &[i32], text_ids: &[i32]) -> 
 impl MossTts {
     /// 按 `[tts]` 配置加载：`moss_dir` 需含四张运行期 onnx + `tts_meta.json` + `tokenizer.model`。
     /// `provider = "cuda"` 启用 CUDA EP + 设备常驻紧凑 KV；`provider = "cpu"` 走 CPU 回退。
+    #[allow(dead_code)]
     pub fn load(
         config: &mozart_core::config::TtsConfig,
         reference: Option<&ReferenceAudio>,
+    ) -> Result<Self, String> {
+        let mut cached = None;
+        Self::load_with_cache(config, reference, &mut cached)
+    }
+
+    /// 带参考音频编码缓存的加载入口：首次在 CPU 编出 `reference_codes` 后缓存，
+    /// 后续按需重载可直接复用而不必重新加载 `codec_encode.onnx`。
+    pub fn load_with_cache(
+        config: &mozart_core::config::TtsConfig,
+        reference: Option<&ReferenceAudio>,
+        cached_reference_codes: &mut Option<Vec<i32>>,
     ) -> Result<Self, String> {
         let use_cuda = match config.provider.as_str() {
             "cuda" => true,
@@ -827,10 +839,20 @@ impl MossTts {
         let tokenizer = SentencePieceProcessor::from_serialized_model(&sp_bytes)
             .map_err(|err| format!("加载 {}：{err}", tokenizer_path.display()))?;
 
-        // 参考音色在分配 GPU 常驻图之前完成编码并释放 codec_encode，降低峰值内存。
-        let reference_codes = match reference {
-            Some(ref_audio) => encode_reference_wav(dir, ref_audio, meta.n_vq, config.threads)?,
-            None => Vec::new(),
+        // 参考音色在分配 GPU 常驻图之前完成编码并释放 codec_encode，降低峰值内存；
+        // 重载时复用已缓存编码结果。
+        let reference_codes = match cached_reference_codes {
+            Some(codes) => codes.clone(),
+            None => {
+                let codes = match reference {
+                    Some(ref_audio) => {
+                        encode_reference_wav(dir, ref_audio, meta.n_vq, config.threads)?
+                    }
+                    None => Vec::new(),
+                };
+                *cached_reference_codes = Some(codes.clone());
+                codes
+            }
         };
 
         let (core, mut codec_step) = if use_cuda {
@@ -1048,11 +1070,25 @@ impl Synthesizer for MossTts {
 }
 
 /// 模块级加载入口（main.rs 按 `[tts].engine` 分派）。
+#[allow(dead_code)]
 pub fn load(
     config: &mozart_core::config::TtsConfig,
     reference: Option<&ReferenceAudio>,
 ) -> Result<Box<dyn Synthesizer>, String> {
     Ok(Box::new(MossTts::load(config, reference)?))
+}
+
+/// 带参考音色编码缓存的模块级加载入口。
+pub fn load_with_cache(
+    config: &mozart_core::config::TtsConfig,
+    reference: Option<&ReferenceAudio>,
+    cached_reference_codes: &mut Option<Vec<i32>>,
+) -> Result<Box<dyn Synthesizer>, String> {
+    Ok(Box::new(MossTts::load_with_cache(
+        config,
+        reference,
+        cached_reference_codes,
+    )?))
 }
 
 /// 资产探测（目录内四张运行期图 + meta + tokenizer）。

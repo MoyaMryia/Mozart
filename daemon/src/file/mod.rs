@@ -222,13 +222,20 @@ impl FileCoordinator {
         }
         let (owner, desired, active, rvc_ready, managed, reserved) = {
             let state = lock_state(&self.state);
+            let reserved = state.output_mode.as_ref().is_some_and(|mode| {
+                matches!(
+                    mode.requested,
+                    mozart_core::ctl::schema::OutputMode::Rvc
+                        | mozart_core::ctl::schema::OutputMode::Broadcast
+                ) || mode.phase != mozart_core::ctl::schema::OutputPhase::Applied
+            }) || state.tts_model_loaded();
             (
                 state.gpu_owner(),
                 state.route_desired(),
                 state.route_active(),
                 state.rvc_ready(),
                 state.output_mode.is_some(),
-                state.output_mode.as_ref().is_some_and(|mode| mode.requested == mozart_core::ctl::schema::OutputMode::Rvc),
+                reserved,
             )
         };
         let (paused, next) = {
@@ -591,6 +598,18 @@ impl FileCoordinator {
                 return;
             }
             *slot = None;
+        }
+        let in_direct_mode = lock_state(&self.state)
+            .output_mode
+            .as_ref()
+            .is_some_and(|mode| mode.requested == mozart_core::ctl::schema::OutputMode::Direct);
+        if in_direct_mode {
+            if let Err((code, reason)) = services::unload_rvc_for_mode(&self.state, &self.services)
+            {
+                lock_state(&self.state).push_degraded(format!("file rvc unload: {code}: {reason}"));
+            } else {
+                lock_state(&self.state).clear_degraded_prefix("file rvc unload:");
+            }
         }
         lock_state(&self.state).release_gpu_file();
     }

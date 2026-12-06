@@ -28,16 +28,20 @@ const SILENCE_IDLE_S: f32 = 0.16;
 /// 静音门的放宽区间（3 s → 8 s）。
 const SILENCE_RAMP_FROM_S: f32 = 3.0;
 const SILENCE_RAMP_TO_S: f32 = 8.0;
-/// 概率门的放宽区间：起点即最短段长，终点 8 s。
+/// 概率门的放宽区间：起点即最短段长，8 s 降到 `th_lo`，8–13 s 继续降到下限地板。
 const PROB_RAMP_TO_S: f32 = 8.0;
+const PROB_LONG_TO_S: f32 = 13.0;
 /// 概率门下限相对起始阈值的落差，以及下限地板。
 const PROB_DROP: f32 = 0.13;
 const PROB_FLOOR: f32 = 0.50;
-/// 中文左末字为 `的` 时的软抬门槛（不否决）。
+/// 中文左末字为 `的` 或英文句尾弱悬挂词时的软抬门槛（不否决）。
 const DE_SILENCE_S: f32 = 0.30;
 const DE_PROB: f32 = 0.85;
 /// 最小有效 token 数：更短的段落是 `啊` 一类的碎段，并入下一段。
 const MIN_TOKENS: usize = 4;
+/// 短答（段长 < 1.8 s 或未提交 token < 4）的高置信软切门限：静音与 SAVA 概率同时够高且 token 静止时允许开候选。
+const SHORT_TURN_SILENCE_S: f32 = 0.80;
+const SHORT_TURN_TOKEN_LAG_FRAMES: u64 = 40;
 /// 因果前瞻窗口：450 ms 向上取整到帧，候选满 23 帧才定案。
 const CONFIRM_WINDOW_FRAMES: u64 = 23;
 /// token 静默证明：候选期间最后 token 至少落后 22 帧（0.44 s），才说明没有续接片断。
@@ -61,19 +65,25 @@ pub const REASON_ADVANCE: &str = "sava_advance";
 
 /// 挂在停顿处会把论元切走的英文功能词（小写）。
 const HANG_EN: &[&str] = &[
-    "a", "an", "the", "of", "to", "in", "on", "for", "with", "and", "or", "but", "that", "which",
-    "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "have", "has",
-    "had", "will", "would", "can", "could", "should", "may", "might", "must", "my", "your", "his",
-    "her", "its", "our", "their", "this", "these", "those", "there", "here", "what", "who", "whom",
-    "whose", "when", "where", "why", "how", "as", "at", "by", "from", "into", "about", "over",
-    "under", "than", "then", "so", "if", "not", "no", "nor", "both", "each", "every", "some",
-    "any", "all", "more", "most", "very", "much", "many", "such", "own", "same", "other",
-    "another", "also", "just", "only", "even", "still", "yet",
+    "a", "an", "the", "of", "to", "in", "on", "for", "with", "and", "or", "but", "which", "is",
+    "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "have", "has", "had",
+    "will", "would", "can", "could", "should", "may", "might", "must", "my", "your", "his", "her",
+    "its", "our", "their", "these", "those", "what", "who", "whom", "whose", "when", "where",
+    "why", "how", "as", "at", "by", "from", "into", "about", "over", "under", "than", "if", "not",
+    "no", "nor", "each", "every", "any", "very", "much", "many", "such", "own", "same", "other",
+    "another", "also", "just", "only", "even",
 ];
+/// 常见可作句尾但也可续接的英文代词/副词（小写）：抬高门槛，不硬否决。
+const SOFT_HANG_EN: &[&str] = &["that", "this", "there", "here", "so", "then"];
 /// 英文右首缩写与撇号片断（小写）：切点落在它们之前等于切断了上一个词。
 const CLITIC_EN: &[&str] = &["n't", "s", "t", "d", "ll", "re", "ve", "m"];
 /// 悬在段尾就缺谓语的汉语虚词与助词（不含 `的`/`吧`/`吗`/`嘛`/`啊`/`呢`）。
 const HANG_ZH: &str = "在把被和与或及而但因就都也还又才很太更最不没未别让给对从向于为以所之其这那个些种位件次点是有会能要该可应必须并且地得着过们";
+/// 末字落在 `HANG_ZH` 但多字词尾本身已可收句的汉语常见结束语（不含连词/开句词）。
+const COMPLETE_ZH_ENDINGS: &[&str] = &[
+    "没有", "可以", "不可以", "不是", "我们", "你们", "他们", "她们", "它们", "人们", "应该",
+    "可能", "不会", "不能", "不要", "一点", "一些", "所有",
+];
 /// 汉语右首虚词：它们归下一段会失去依附。
 const DEP_ZH: &str = "的了着过们呢吗吧啊儿么地得之乎者";
 
@@ -165,7 +175,17 @@ impl EarlySegmenter {
             return Some(self.cap(&input, committed, pos_frame));
         }
         if let Some(pending) = self.pending.take() {
-            return self.confirm(&input, pending);
+            if let Some(decision) = self.confirm(&input, pending) {
+                return Some(decision);
+            }
+            if self
+                .pending
+                .as_ref()
+                .is_none_or(|p| input.frame.saturating_sub(p.since_frame) > CONFIRM_WINDOW_FRAMES)
+            {
+                return self.silence_fallback(&input, committed, elapsed_frames, pos_frame);
+            }
+            return None;
         }
         self.trigger(&input, committed, elapsed_frames, pos_frame);
         if self.pending.is_some() {
@@ -280,7 +300,7 @@ impl EarlySegmenter {
             .saturating_add(frame_of(input.tokens[input.tokens.len() - 1].timestamp_s));
         let token_quiet = input.frame.saturating_sub(last_token_frame) >= PROOF_LAG_FRAMES;
         if waited >= CONFIRM_WINDOW_FRAMES && token_quiet {
-            if left_gate(&left_word(&input.tokens[..pending.tokens])) {
+            if left_gate_tokens(&input.tokens[..pending.tokens]) {
                 return self.cut(pending, input.frame);
             }
             self.veto(pending.pos_frame);
@@ -290,7 +310,7 @@ impl EarlySegmenter {
         None
     }
 
-    /// 触发：段长、静音门与概率门同时满足后开候选。
+    /// 触发：段长、静音门与概率门同时满足后开候选；短段仅在长停顿+高概率+token 静止时开候选。
     fn trigger(
         &mut self,
         input: &StepInput<'_>,
@@ -301,10 +321,7 @@ impl EarlySegmenter {
         let Some(pos) = pos_frame else {
             return;
         };
-        if elapsed_frames < MIN_SEGMENT_FRAMES || pos < self.seg_start + CUT_MARGIN_FRAMES {
-            return;
-        }
-        if input.tokens.len() - committed < MIN_TOKENS {
+        if pos < self.seg_start + CUT_MARGIN_FRAMES {
             return;
         }
         if self.vetoed.contains(&pos) {
@@ -315,10 +332,23 @@ impl EarlySegmenter {
         let Some(last_prob) = self.last_prob else {
             return;
         };
-        if input.silence_s < silence_gate || last_prob < prob_gate {
+        let uncommitted = input.tokens.len() - committed;
+        if elapsed_frames < MIN_SEGMENT_FRAMES || uncommitted < MIN_TOKENS {
+            let last_token_frame = input
+                .stream_origin_frame
+                .saturating_add(frame_of(input.tokens[input.tokens.len() - 1].timestamp_s));
+            let token_lag = input.frame.saturating_sub(last_token_frame);
+            if uncommitted < 1
+                || input.silence_s < silence_gate.max(SHORT_TURN_SILENCE_S)
+                || token_lag < SHORT_TURN_TOKEN_LAG_FRAMES
+                || last_prob < prob_gate.max(self.th_hi)
+            {
+                return;
+            }
+        } else if input.silence_s < silence_gate || last_prob < prob_gate {
             return;
         }
-        if !left_gate(&left) {
+        if !left_gate_tokens(input.tokens) {
             self.veto(pos);
             return;
         }
@@ -330,7 +360,7 @@ impl EarlySegmenter {
         });
     }
 
-    /// 静音门与概率门：都随段长从起始值线性放宽到下限。
+    /// 静音门与概率门：都随段长从起始值线性放宽到下限；8–13 s 概率门继续放宽至地板。
     fn gates(&self, elapsed_frames: u64, left: &str) -> (f32, f32) {
         let elapsed_s = elapsed_frames as f32 * FRAME_S;
         let silence = ramp(
@@ -340,15 +370,26 @@ impl EarlySegmenter {
             SILENCE_HOLD_S,
             SILENCE_IDLE_S,
         );
-        let prob = ramp(
-            elapsed_s,
-            MIN_SEGMENT_FRAMES as f32 * FRAME_S,
-            PROB_RAMP_TO_S,
-            self.th_hi,
-            self.th_lo,
-        );
-        if left.ends_with('的') {
-            // `的` 后面常接名词：抬高门槛即可，不硬否决。
+        let prob = if elapsed_s <= PROB_RAMP_TO_S {
+            ramp(
+                elapsed_s,
+                MIN_SEGMENT_FRAMES as f32 * FRAME_S,
+                PROB_RAMP_TO_S,
+                self.th_hi,
+                self.th_lo,
+            )
+        } else {
+            ramp(
+                elapsed_s,
+                PROB_RAMP_TO_S,
+                PROB_LONG_TO_S,
+                self.th_lo,
+                PROB_FLOOR.min(self.th_lo),
+            )
+        };
+        let lower = left.to_ascii_lowercase();
+        if left.ends_with('的') || SOFT_HANG_EN.contains(&lower.as_str()) {
+            // `的` 与句末弱悬挂词后常接续接成分：抬高门槛即可，不硬否决。
             return (silence.max(DE_SILENCE_S), prob.max(DE_PROB));
         }
         (silence, prob)
@@ -413,9 +454,21 @@ fn is_continuation(prev: &str, current: &str) -> bool {
             .any(|c| c.is_ascii_alphabetic() || c == '\'')
 }
 
-/// 已吐 token 的末词词面：词中续接向前合并，中文单字自成词；调用方保证切片非空。
+/// 跳过尾部纯空白 token（仅含句首标记或空文本），避免尾随空格绕过左右文本门。
+fn trim_trailing_empty(tokens: &[TokenPiece]) -> &[TokenPiece] {
+    let end = tokens
+        .iter()
+        .rposition(|t| !strip_word_marker(&t.text).is_empty())
+        .map_or(0, |i| i + 1);
+    &tokens[..end]
+}
+
+/// 已吐 token 的末词词面：跳过尾部纯空白 token，词中续接向前合并，中文单字自成词。
 fn left_word(tokens: &[TokenPiece]) -> String {
-    let mut start = tokens.len() - 1;
+    let tokens = trim_trailing_empty(tokens);
+    let Some(mut start) = tokens.len().checked_sub(1) else {
+        return String::new();
+    };
     while start > 0 && is_continuation(&tokens[start - 1].text, &tokens[start].text) {
         start -= 1;
     }
@@ -435,12 +488,36 @@ fn left_gate(left: &str) -> bool {
     !HANG_EN.contains(&left.to_lowercase().as_str())
 }
 
-/// 右首文本门：撇号片断、汉语虚词与二字词粘连都会把词切成两段。
-fn text_gates(left_tokens: &[TokenPiece], right: &str) -> bool {
+/// 基于 token 序列的左末文本门：若末字落在 `HANG_ZH`，检查尾部连续汉字片段是否属于完整结束语。
+fn left_gate_tokens(left_tokens: &[TokenPiece]) -> bool {
+    let left_tokens = trim_trailing_empty(left_tokens);
     let left = left_word(left_tokens);
-    if !left_gate(&left) {
+    if left_gate(&left) {
+        return true;
+    }
+    if !left.chars().last().is_some_and(|c| HANG_ZH.contains(c)) {
         return false;
     }
+    let mut rev = Vec::new();
+    'tokens: for tok in left_tokens.iter().rev() {
+        for c in strip_word_marker(&tok.text).chars().rev() {
+            if ('\u{3400}'..='\u{9fff}').contains(&c) {
+                rev.push(c);
+            } else {
+                break 'tokens;
+            }
+        }
+    }
+    let cjk_tail: String = rev.into_iter().rev().collect();
+    COMPLETE_ZH_ENDINGS.iter().any(|end| cjk_tail.ends_with(end))
+}
+
+/// 右首文本门：撇号片断、汉语虚词与二字词粘连都会把词切成两段。
+fn text_gates(left_tokens: &[TokenPiece], right: &str) -> bool {
+    if !left_gate_tokens(left_tokens) {
+        return false;
+    }
+    let left = left_word(left_tokens);
     let right = strip_word_marker(right);
     let lower = right.to_lowercase();
     if lower.starts_with('\'') || CLITIC_EN.contains(&lower.as_str()) {
@@ -870,5 +947,210 @@ mod tests {
         let (frame, decision) = cut(run(&mut seg, 103..120, &stale, 0, 1.30, 0.10));
         assert_eq!(frame, 103);
         assert_eq!(cut_parts(&decision), (103, 1, REASON_SILENCE));
+    }
+
+    #[test]
+    fn chinese_complete_endings_pass_while_conjunctions_veto() {
+        let complete_cases = [
+            vec![
+                tok("这", 0.2),
+                tok("个", 0.4),
+                tok("方", 0.6),
+                tok("案", 0.8),
+                tok("可", 1.0),
+                tok("以", 1.2),
+            ],
+            vec![tok("其", 0.2), tok("实", 0.4), tok("没", 0.6), tok("有", 0.8)],
+            vec![tok("这", 0.2), tok("靠", 0.4), tok("我", 0.6), tok("们", 0.8)],
+            vec![
+                tok("用", 0.2),
+                tok(" GPU", 0.4),
+                tok("可", 0.6),
+                tok("以", 0.8),
+            ],
+        ];
+        for tokens in complete_cases {
+            let mut seg = EarlySegmenter::new(0.85);
+            let (_, decision) = cut(run(&mut seg, 90..130, &tokens, 0, 0.55, 1.0));
+            let (_, cut_idx, reason) = cut_parts(&decision);
+            assert_eq!(cut_idx, tokens.len());
+            assert_eq!(reason, REASON_PAUSE);
+        }
+
+        let veto_cases = [
+            vec![tok("这", 0.2), tok("是", 0.4), tok("因", 0.6), tok("为", 0.8)],
+            vec![tok("这", 0.2), tok("样", 0.4), tok("所", 0.6), tok("以", 0.8)],
+            vec![tok("我", 0.2), tok("们", 0.4), tok("就", 0.6), tok("在", 0.8)],
+            vec![tok("我", 0.2), tok("很", 0.4), tok("觉", 0.6), tok("得", 0.8)],
+            vec![tok("这", 0.2), tok("个", 0.4), tok("就", 0.6), tok("是", 0.8)],
+            vec![
+                tok("这", 0.2),
+                tok("个", 0.4),
+                tok(" GPU", 0.6),
+                tok("在", 0.8),
+            ],
+        ];
+        for tokens in veto_cases {
+            let mut seg = EarlySegmenter::new(0.85);
+            assert_eq!(run(&mut seg, 90..120, &tokens, 0, 0.55, 1.0), None);
+        }
+    }
+
+    #[test]
+    fn vetoed_confirm_falls_through_to_silence_fallback() {
+        // 1) confirm 的右首文本门（二字词粘连）否决时，同帧立即兜底成句，不拖延到下一帧。
+        let mut seg = EarlySegmenter::new(0.85);
+        let initial = [
+            tok("他", 0.2),
+            tok("被", 0.4),
+            tok("一", 0.6),
+            tok("惊", 0.8),
+        ];
+        assert_eq!(step_at(&mut seg, 90, &initial, 0, 0.60, 1.0), None);
+        let extended = [
+            tok("他", 0.2),
+            tok("被", 0.4),
+            tok("一", 0.6),
+            tok("惊", 0.8),
+            tok("醒", 0.82),
+            tok("在", 0.84),
+        ];
+        let decision = step_at(&mut seg, 110, &extended, 0, 1.30, 1.0)
+            .expect("confirm 否决后应同帧落入 silence_fallback");
+        assert_eq!(cut_parts(&decision), (frame_of(0.88), 6, REASON_SILENCE));
+
+        // 2) confirm 的左末文本门（词内续接成悬挂词 THE）否决时，同帧立即落入 silence_fallback。
+        let mut seg = EarlySegmenter::new(0.85);
+        let prefix = [
+            tok(" I", 0.2),
+            tok(" SAW", 0.4),
+            tok(" A", 0.6),
+            tok(" TH", 0.8),
+        ];
+        assert_eq!(step_at(&mut seg, 90, &prefix, 0, 0.60, 1.0), None);
+        let with_e = [
+            tok(" I", 0.2),
+            tok(" SAW", 0.4),
+            tok(" A", 0.6),
+            tok(" TH", 0.8),
+            tok("E", 0.84),
+        ];
+        assert_eq!(step_at(&mut seg, 95, &with_e, 0, 0.70, 1.0), None);
+        assert_eq!(run(&mut seg, 96..118, &with_e, 0, 1.30, 1.0), None);
+        let decision = step_at(&mut seg, 118, &with_e, 0, 1.30, 1.0)
+            .expect("confirm 左门否决后应同帧落入 silence_fallback");
+        assert_eq!(cut_parts(&decision), (frame_of(0.88), 5, REASON_SILENCE));
+    }
+
+    #[test]
+    fn short_turn_cuts_with_high_sava_and_silence_only() {
+        // 1) 「好的」：低概率或短静音不触发也不否决，满足 0.80 s + 40 帧滞后 + 0.85 概率后以 pause 切出。
+        let mut seg = EarlySegmenter::new(0.85);
+        let good = [tok("好", 0.2), tok("的", 0.4)];
+        assert_eq!(run(&mut seg, 60..80, &good, 0, 0.80, 0.70), None);
+        assert_eq!(run(&mut seg, 80..90, &good, 0, 0.70, 0.85), None);
+        let (frame, decision) = cut(run(&mut seg, 90..120, &good, 0, 0.80, 0.85));
+        assert_eq!(frame, 113);
+        assert_eq!(cut_parts(&decision), (frame_of(0.44), 2, REASON_PAUSE));
+
+        // 2) 单 token 短答「Yes」：lag < 40 不开候选，满 40 帧滞后后开候选并在前瞻后切出。
+        let mut seg = EarlySegmenter::new(0.85);
+        let yes = [tok(" Yes", 0.2)];
+        assert_eq!(run(&mut seg, 40..50, &yes, 0, 0.80, 0.85), None);
+        let (frame, decision) = cut(run(&mut seg, 50..80, &yes, 0, 0.80, 0.85));
+        assert_eq!(frame, 73);
+        assert_eq!(cut_parts(&decision), (frame_of(0.24), 1, REASON_PAUSE));
+
+        // 3) 悬挂短片段「啊这个」：高概率长静音仍被左门否决，不切。
+        let mut seg = EarlySegmenter::new(0.85);
+        let hanging = [tok("啊", 0.2), tok("这", 0.4), tok("个", 0.6)];
+        assert_eq!(run(&mut seg, 70..120, &hanging, 0, 0.80, 0.90), None);
+    }
+
+    #[test]
+    fn english_sentence_final_pronouns_and_adverbs_cut_after_soft_gate() {
+        let frame = frame_of(10.0);
+        let cases = [
+            vec![
+                tok(" I", 0.2),
+                tok(" LOOK", 0.4),
+                tok(" AT", 0.6),
+                tok(" THAT", 0.8),
+            ],
+            vec![
+                tok(" PLEASE", 0.2),
+                tok(" STOP", 0.4),
+                tok(" RIGHT", 0.6),
+                tok(" HERE", 0.8),
+            ],
+        ];
+        for tokens in cases {
+            let mut seg = EarlySegmenter::new(0.85);
+            // 仅提高门槛而不否决：静音 < 0.30 s 或概率 < 0.85 不开候选，达标后正常切出。
+            assert_eq!(run(&mut seg, frame..frame + 30, &tokens, 0, 0.25, 0.90), None);
+            assert_eq!(
+                run(&mut seg, frame + 30..frame + 60, &tokens, 0, 0.32, 0.80),
+                None
+            );
+            let (decided_frame, decision) =
+                cut(run(&mut seg, frame + 60..frame + 90, &tokens, 0, 0.32, 0.86));
+            assert_eq!(decided_frame, frame + 60 + CONFIRM_WINDOW_FRAMES);
+            assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+        }
+    }
+
+    #[test]
+    fn long_segment_ramps_prob_down_to_floor_before_cap() {
+        let mut seg = EarlySegmenter::new(0.85);
+        let tokens = [tok("今", 0.2), tok("天", 0.4), tok("很", 0.6), tok("好", 0.8)];
+        // 8 s 时概率门仍为 th_lo (0.72)，0.58 不触发。
+        assert_eq!(run(&mut seg, 400..430, &tokens, 0, 0.25, 0.58), None);
+        // 11.5 s（575 帧）时概率门已斜坡降到 ~0.566，0.58 触发软切而非等 20 s 硬切。
+        let (frame, decision) = cut(run(&mut seg, 575..610, &tokens, 0, 0.25, 0.58));
+        assert_eq!(frame, 575 + CONFIRM_WINDOW_FRAMES);
+        assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+    }
+
+    #[test]
+    fn trailing_whitespace_token_does_not_bypass_text_gates() {
+        for space in [" ", "\u{2581}"] {
+            let mut seg = EarlySegmenter::new(0.85);
+            let veto_zh = [
+                tok("今天", 0.4),
+                tok("因", 0.6),
+                tok("为", 0.8),
+                tok(space, 1.0),
+            ];
+            assert_eq!(run(&mut seg, 90..120, &veto_zh, 0, 0.55, 1.0), None);
+
+            let mut seg = EarlySegmenter::new(0.85);
+            let veto_en = [
+                tok(" I", 0.2),
+                tok(" SAW", 0.6),
+                tok(" THE", 1.0),
+                tok(space, 1.4),
+            ];
+            assert_eq!(run(&mut seg, 90..120, &veto_en, 0, 0.55, 1.0), None);
+
+            let mut seg = EarlySegmenter::new(0.85);
+            let pass_zh = [
+                tok("这", 0.2),
+                tok("个", 0.4),
+                tok("可", 0.6),
+                tok("以", 0.8),
+                tok(space, 1.0),
+            ];
+            let (_, decision) = cut(run(&mut seg, 90..130, &pass_zh, 0, 0.55, 1.0));
+            assert_eq!(cut_parts(&decision), (frame_of(1.04), 5, REASON_PAUSE));
+
+            let straddle_left = [
+                tok("他", 0.2),
+                tok("被", 0.4),
+                tok("一", 0.6),
+                tok("惊", 0.8),
+                tok(space, 1.0),
+            ];
+            assert!(!text_gates(&straddle_left, "醒"));
+        }
     }
 }

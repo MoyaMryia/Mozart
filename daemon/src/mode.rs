@@ -6,7 +6,7 @@ use crate::state::{lock_state, State};
 use crate::state_file::{BridgeRestore, StateFile};
 use mozart_core::config::{Config, StartupMode};
 use mozart_core::ctl::schema::{
-    OutputMode, OutputModeStatus, OutputPhase, PlayoutPolicy, PlayoutSetRequest, Route,
+    Activity, OutputMode, OutputModeStatus, OutputPhase, PlayoutPolicy, PlayoutSetRequest, Route,
 };
 use std::sync::{Mutex, TryLockError};
 
@@ -133,40 +133,90 @@ pub fn tick(
                 })
             })
         }
-        OutputPhase::Routing => {
-            let route = if current.requested == OutputMode::Rvc {
-                Route::Rvc
+        OutputPhase::Routing => match current.requested {
+            OutputMode::Direct => {
+                services::unload_tts_for_mode(state, services)
+                    .and_then(|()| {
+                        services::route_set_locked(state, services, config, presets, Route::Direct)
+                    })
+                    .and_then(|_| {
+                        let (on_direct, realtime_pending, file_owns_gpu) = {
+                            let state = lock_state(state);
+                            (
+                                state.route_active() == Route::Direct,
+                                state.realtime_return_pending(),
+                                state.gpu_owner() == Some(Activity::File)
+                                    || state.file_return_pending(),
+                            )
+                        };
+                        if !on_direct || realtime_pending {
+                            return Ok(None);
+                        }
+                        if !file_owns_gpu {
+                            services::unload_rvc_for_mode(state, services)?;
+                        }
+                        Ok(Some(OutputPhase::ConfiguringPlayout))
+                    })
+            }
+            OutputMode::Rvc => services::unload_tts_for_mode(state, services)
+                .and_then(|()| {
+                    services::route_set_locked(state, services, config, presets, Route::Rvc)
+                })
+                .map(|_| {
+                    let state = lock_state(state);
+                    if state.route_active() != Route::Rvc || state.realtime_return_pending() {
+                        None
+                    } else {
+                        Some(OutputPhase::ConfiguringPlayout)
+                    }
+                }),
+            OutputMode::Broadcast => {
+                services::route_set_locked(state, services, config, presets, Route::Direct)
+                    .and_then(|_| {
+                        let (on_direct, realtime_pending, file_owns_gpu) = {
+                            let state = lock_state(state);
+                            (
+                                state.route_active() == Route::Direct,
+                                state.realtime_return_pending(),
+                                state.gpu_owner() == Some(Activity::File)
+                                    || state.file_return_pending(),
+                            )
+                        };
+                        if !on_direct || realtime_pending || file_owns_gpu {
+                            return Ok(None);
+                        }
+                        services::unload_rvc_for_mode(state, services)?;
+                        services::tts_load_model_for_mode(state, services)?;
+                        Ok(Some(OutputPhase::OpeningSpeech))
+                    })
+            }
+        },
+        OutputPhase::OpeningSpeech => {
+            let ensure_tts = if services.tts_ready().is_ok() {
+                lock_state(state).clear_degraded_prefix(crate::state::RVC_CALIBRATE_TTS_RESTORE_REASON);
+                Ok(())
             } else {
-                Route::Direct
+                services::unload_rvc_for_mode(state, services)
+                    .and_then(|()| services::tts_load_model_for_mode(state, services))
+                    .and_then(|()| services.tts_ready())
             };
-            services::route_set_locked(state, services, config, presets, route).map(|_| {
-                let state = lock_state(state);
-                if state.route_active() != route || state.realtime_return_pending() {
-                    None
-                } else if broadcast {
-                    Some(OutputPhase::OpeningSpeech)
-                } else {
-                    Some(OutputPhase::ConfiguringPlayout)
-                }
-            })
+            ensure_tts
+                .and_then(|()| {
+                    lock_state(state).speech_drained = false;
+                    services::speech_set(services, true)
+                })
+                .and_then(|data| {
+                    if data["speech_enabled"] == true {
+                        bridge.speech = None; // The selected mode, not a legacy override, owns this setting.
+                        Ok(Some(OutputPhase::Applied))
+                    } else {
+                        Err((
+                            mozart_core::ctl::CODE_INTERNAL.into(),
+                            "bridge did not confirm new speech admission".into(),
+                        ))
+                    }
+                })
         }
-        OutputPhase::OpeningSpeech => services
-            .tts_ready()
-            .and_then(|()| {
-                lock_state(state).speech_drained = false;
-                services::speech_set(services, true)
-            })
-            .and_then(|data| {
-                if data["speech_enabled"] == true {
-                    bridge.speech = None; // The selected mode, not a legacy override, owns this setting.
-                    Ok(Some(OutputPhase::Applied))
-                } else {
-                    Err((
-                        mozart_core::ctl::CODE_INTERNAL.into(),
-                        "bridge did not confirm new speech admission".into(),
-                    ))
-                }
-            }),
         // Pre reconciliation owns reconnecting the current route and gate.
         OutputPhase::ReattachingPlayout | OutputPhase::Applied => return,
     };

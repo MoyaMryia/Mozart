@@ -20,11 +20,22 @@ pub struct StubArgs {
     pub reply_delay: Duration,
 }
 
+#[allow(dead_code)]
 pub fn parse_args(name: &'static str) -> StubArgs {
+    parse_args_inner(name, false).0
+}
+
+#[allow(dead_code)]
+pub fn parse_args_with_defer_load(name: &'static str) -> (StubArgs, bool) {
+    parse_args_inner(name, true)
+}
+
+fn parse_args_inner(name: &'static str, allow_defer_load: bool) -> (StubArgs, bool) {
     let mut socket = None;
     let mut config = None;
     let mut exit_after = None;
     let mut reply_delay = Duration::ZERO;
+    let mut defer_load = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -45,21 +56,27 @@ pub fn parse_args(name: &'static str) -> StubArgs {
                 let millis = value.parse().unwrap_or_else(|_| usage(name));
                 reply_delay = Duration::from_millis(millis);
             }
+            "--defer-load" if allow_defer_load => {
+                defer_load = true;
+            }
             _ => usage(name),
         }
     }
-    StubArgs {
-        name,
-        socket: socket.unwrap_or_else(|| usage(name)),
-        config,
-        exit_after,
-        reply_delay,
-    }
+    (
+        StubArgs {
+            name,
+            socket: socket.unwrap_or_else(|| usage(name)),
+            config,
+            exit_after,
+            reply_delay,
+        },
+        defer_load,
+    )
 }
 
 fn usage(name: &str) -> ! {
     eprintln!(
-        "{name}: usage: --socket <path> [--config <path>] [--exit-after-ms <ms>] [--delay-ms <ms>]"
+        "{name}: usage: --socket <path> [--config <path>] [--exit-after-ms <ms>] [--delay-ms <ms>] [--defer-load]"
     );
     std::process::exit(2);
 }
