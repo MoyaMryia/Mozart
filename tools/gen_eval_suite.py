@@ -106,19 +106,8 @@ def render_clean_chunk(
     sample_rate: int,
     channels: int,
 ) -> float:
-    # Decode + trim leading/trailing edge-tts silence padding (< -48 dB),
-    # leaving short 15 ms edges via afade to avoid clicks.
-    af_trim = (
-        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB:"
-        "detection=peak,"
-        "areverse,"
-        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB:"
-        "detection=peak,"
-        "areverse,"
-        "afade=t=in:ss=0:d=0.008,"
-        "afade=t=out:st=0:d=0.001"
-    )
-    # Apply only start fade + silence removal first, then measure duration for end fade.
+    # Trim leading/trailing edge-tts silence padding (< -48 dB) first,
+    # then measure trimmed duration so afade out aligns cleanly with the end.
     af_stage1 = (
         "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB:"
         "detection=peak,"
@@ -199,7 +188,6 @@ def render_clean_chunk(
             str(norm_wav),
         ]
     )
-    _ = af_trim  # kept for documentation clarity
     return ffprobe_duration_ms(norm_wav)
 
 
@@ -234,13 +222,20 @@ def make_interference_wav(
     path: Path,
     kind: str,
     duration_ms: int,
-    snr_db: float,
+    rel_db: float,
     speech_rms: float,
     sample_rate: int,
     channels: int,
 ) -> None:
+    """Synthesize a transient interference burst at `rel_db` dB relative to `speech_rms`.
+
+    Positive `rel_db` means the interference burst is louder than `speech_rms`
+    (interference-to-speech level: `speech_rms * 10**(rel_db / 20)`), unlike
+    steady-state `apply_steady_noise_hum` / `apply_competing_speech` where
+    `snr_db` denotes speech-to-interference SNR (`speech_rms * 10**(-snr_db / 20)`).
+    """
     dur_s = duration_ms / 1000.0
-    target_rms = max(0.02, speech_rms * (10.0 ** (snr_db / 20.0)))
+    target_rms = max(0.02, speech_rms * (10.0 ** (rel_db / 20.0)))
     target_rms = min(target_rms, 0.45)
     cl = "stereo" if channels == 2 else "mono"
     tmp_raw = path.with_suffix(".raw.wav")
@@ -987,13 +982,13 @@ async def build_case(
                 base_ms = 0.0
             start_ms = max(0.0, base_ms + offset_ms)
             dur_ms = int(item["duration_ms"])
-            snr_db = float(item["snr_db"])
+            rel_db = float(item.get("rel_db", item["snr_db"]))
             burst_wav = case_tmp / f"burst_{i_idx:02d}.wav"
             make_interference_wav(
                 burst_wav,
                 item["type"],
                 dur_ms,
-                snr_db,
+                rel_db,
                 TARGET_SPEECH_RMS,
                 sample_rate,
                 channels,
@@ -1010,7 +1005,7 @@ async def build_case(
                     "start_ms": round(start_ms, 2),
                     "end_ms": round(start_ms + dur_ms, 2),
                     "duration_ms": dur_ms,
-                    "snr_db": snr_db,
+                    "snr_db": rel_db,
                     "description": item.get("description", ""),
                 }
             )

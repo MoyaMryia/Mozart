@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 import os
@@ -40,6 +41,23 @@ DEFAULT_OUT_ROOT = Path(__file__).resolve().parents[2] / "assets" / "out"
 DEFAULT_RUNTIME_DIR = "~/mozart-runtime"
 DEFAULT_ASSETS_DIR = "~/mozart-assets"
 DEFAULT_HTTP_PORT = 8080
+DEFAULT_REMOTE_SUBTITLES_PATH = "~/.local/state/mozart/subtitles.jsonl"
+DMIX_PLAYBACK_DEVICE = "dmix:CARD=Device,DEV=0"
+VRAM_SAFE_THRESHOLD_MIB = 700.0
+VRAM_STRESS_MODES = ("direct", "rvc", "broadcast", "direct", "rvc", "broadcast")
+VERIFY_LANGUAGE_RUN_PATH = Path(__file__).resolve().parent / "verify-language-run.py"
+INHERIT_CASE_KEYS = (
+    "chunks",
+    "voice",
+    "rate",
+    "language",
+    "target_language",
+    "reference_text",
+    "expected_segments",
+    "expected_segment_count",
+    "expected_segment_range",
+    "short_response",
+)
 
 UNFINISHED_TAILS_ZH = (
     "因为", "但是", "所以", "然后", "就是", "这个", "那个", "如果", "虽然",
@@ -61,7 +79,7 @@ SSH_BASE_OPTS = [
 ]
 
 REMOTE_TELEMETRY_PY = r"""
-import json, os, re, signal, subprocess, sys, time, urllib.request
+import json, os, re, signal, subprocess, sys, time, urllib.error, urllib.request
 
 port = int(sys.argv[1])
 runtime_dir = os.path.expanduser(sys.argv[2])
@@ -75,6 +93,7 @@ PROC_NAMES = {
 }
 
 latest_tegra = {"raw": None}
+tegra_error = None
 stop_flag = False
 
 def on_sig(signum, frame):
@@ -102,8 +121,9 @@ try:
                 latest_tegra["raw"] = s
     t = threading.Thread(target=reader, daemon=True)
     t.start()
-except OSError:
+except OSError as exc:
     tegra_proc = None
+    tegra_error = f"{type(exc).__name__}:{exc}"
 
 def read_meminfo():
     out = {}
@@ -194,34 +214,42 @@ def parse_tegra(raw):
     return res
 
 def read_status():
+    errors = []
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/status", timeout=1.0) as resp:
             if resp.status == 200:
                 body = json.loads(resp.read().decode("utf-8"))
-                return body.get("data", body)
-    except Exception:
-        pass
+                return body.get("data", body), None
+            errors.append(f"http_status:{resp.status}")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        errors.append(f"http:{type(exc).__name__}:{exc}")
     try:
         proc = subprocess.run(
             [ctl_bin, "--config", cfg_path, "status", "--json"],
             capture_output=True, text=True, timeout=1.5,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return json.loads(proc.stdout)
-    except Exception:
-        pass
-    return None
+            return json.loads(proc.stdout), None
+        errors.append(f"ctl_rc:{proc.returncode}:{proc.stderr.strip()[:120]}")
+    except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError) as exc:
+        errors.append(f"ctl:{type(exc).__name__}:{exc}")
+    return None, "; ".join(errors) if errors else "status_unavailable"
 
 while not stop_flag:
     t0 = time.monotonic()
+    status_val, status_err = read_status()
     rec = {
         "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "ts_unix": round(time.time(), 3),
         "meminfo": read_meminfo(),
         "processes": read_proc_rss(),
         "tegrastats": parse_tegra(latest_tegra["raw"]),
-        "status": read_status(),
+        "status": status_val,
     }
+    if status_err is not None:
+        rec["status_error"] = status_err
+    if tegra_error is not None:
+        rec["tegrastats_error"] = tegra_error
     sys.stdout.write(json.dumps(rec, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     dt = time.monotonic() - t0
@@ -232,8 +260,12 @@ if tegra_proc is not None:
     try:
         tegra_proc.terminate()
         tegra_proc.wait(timeout=2)
-    except Exception:
+    except (subprocess.TimeoutExpired, OSError):
         tegra_proc.kill()
+        try:
+            tegra_proc.wait(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 """
 
 
@@ -242,7 +274,7 @@ def utc_now_iso() -> str:
 
 
 def utc_compact_ts() -> str:
-    return datetime.now().strftime("%Y%m%d-%H%M%S")
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
 
 def ssh_run(target: str, script: str, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -392,18 +424,22 @@ def compute_error_rate(ref_text: str, hyp_text: str, language: str) -> dict[str,
     }
 
 
-def parse_subtitles_slice(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
+def parse_latest_subtitle_records(text: str) -> tuple[list[dict[str, Any]], int]:
+    """Parse JSONL subtitle lines into ordered finalized utterances and malformed line count."""
     utts: dict[str, dict[str, Any]] = {}
     order: list[str] = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    malformed = 0
+    for raw in text.splitlines():
         raw = raw.strip()
         if not raw:
             continue
         try:
             row = json.loads(raw)
         except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(row, dict):
+            malformed += 1
             continue
         uid = row.get("utterance_id")
         if not isinstance(uid, str) or not uid:
@@ -419,12 +455,192 @@ def parse_subtitles_slice(path: Path) -> list[dict[str, Any]]:
             order.append(uid)
         entry = utts[uid]
         rev = row.get("revision")
-        if rev is None or not isinstance(entry["latest_rev"], (int, float)) or rev >= entry["latest_rev"]:
+        cur_rev = entry["latest_rev"]
+        if rev is None or not isinstance(cur_rev, (int, float)) or (isinstance(rev, (int, float)) and rev >= cur_rev):
             entry["latest"] = row
-            entry["latest_rev"] = rev if rev is not None else entry["latest_rev"]
+            if rev is not None:
+                entry["latest_rev"] = rev
         if row.get("final") is True and entry["first_final"] is None:
             entry["first_final"] = row
-    return [utts[uid] for uid in order if utts[uid]["first_final"] is not None]
+    return [utts[uid] for uid in order if utts[uid]["first_final"] is not None], malformed
+
+
+def parse_subtitles_slice(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    records, _ = parse_latest_subtitle_records(path.read_text(encoding="utf-8", errors="replace"))
+    return records
+
+
+def normalize_case_condition(case: dict[str, Any]) -> tuple[str, str]:
+    condition = str(
+        case.get("condition")
+        or ("interfered" if (case.get("interference") or case.get("perturbations")) else "clean")
+    )
+    interference_type = str(
+        case.get("interference_type") or ("none" if condition == "clean" else "unknown")
+    )
+    return condition, interference_type
+
+
+def resolve_manifest_cases(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_cases = manifest.get("cases") or []
+    cases_by_id = {c["id"]: c for c in raw_cases if isinstance(c, dict) and "id" in c}
+    resolved: list[dict[str, Any]] = []
+    for case in raw_cases:
+        eff = dict(case)
+        base_id = eff.get("base_case_id")
+        if base_id and base_id in cases_by_id:
+            base_case = cases_by_id[base_id]
+            for key in INHERIT_CASE_KEYS:
+                if key not in eff and key in base_case:
+                    eff[key] = base_case[key]
+        resolved.append(eff)
+    return resolved
+
+
+def extract_live_bridge_target_language(toml_text: str) -> str:
+    section = ""
+    for line in toml_text.splitlines():
+        m_sec = re.match(r"^\s*(\[\[[^\]]+\]\]|\[[^\]]+\])\s*(?:#.*)?$", line)
+        if m_sec:
+            hdr = m_sec.group(1)
+            section = hdr if hdr.startswith("[[") else hdr[1:-1].strip()
+            continue
+        if section == "bridge":
+            m_kv = re.match(r"^\s*target_language\s*=\s*['\"]([A-Za-z0-9_-]+)['\"]", line)
+            if m_kv:
+                return m_kv.group(1).lower()
+    return "en"
+
+
+def patch_stress_toml(
+    toml_text: str,
+    run_dir: str,
+    sub_path: str,
+    cap_sub: int,
+    pb_sub: int,
+) -> str:
+    """Section-aware TOML patcher for --vram-stress without leaking keys into [[models]]."""
+    targets: dict[str, dict[str, str]] = {
+        "daemon": {"run_dir": json.dumps(run_dir)},
+        "pre": {
+            "capture_device": json.dumps(f"plughw:CARD=Loopback,DEV=1,SUBDEV={cap_sub}"),
+            "playback_device": json.dumps(f"plughw:CARD=Loopback,DEV=0,SUBDEV={pb_sub}"),
+        },
+        "bridge": {"subtitles_path": json.dumps(sub_path)},
+    }
+    seen_sections: set[str] = set()
+    inserted_in_section: dict[str, set[str]] = {sec: set() for sec in targets}
+    out_lines: list[str] = []
+    current_section = ""
+
+    def flush_missing(sec: str) -> None:
+        if sec not in targets:
+            return
+        missing = [
+            f"{k} = {v}"
+            for k, v in targets[sec].items()
+            if k not in inserted_in_section[sec]
+        ]
+        if not missing:
+            return
+        # Insert missing keys before trailing blank lines of the section.
+        trail_blanks: list[str] = []
+        while out_lines and out_lines[-1].strip() == "":
+            trail_blanks.append(out_lines.pop())
+        for kv in missing:
+            out_lines.append(kv)
+        while trail_blanks:
+            out_lines.append(trail_blanks.pop())
+        inserted_in_section[sec].update(targets[sec].keys())
+
+    for line in toml_text.splitlines():
+        m_sec = re.match(r"^\s*(\[\[[^\]]+\]\]|\[[^\]]+\])\s*(?:#.*)?$", line)
+        if m_sec:
+            flush_missing(current_section)
+            hdr = m_sec.group(1)
+            current_section = hdr if hdr.startswith("[[") else hdr[1:-1].strip()
+            seen_sections.add(current_section)
+            out_lines.append(line)
+            continue
+        if current_section in targets:
+            m_kv = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", line)
+            if m_kv and m_kv.group(1) in targets[current_section]:
+                key = m_kv.group(1)
+                if key not in inserted_in_section[current_section]:
+                    out_lines.append(f"{key} = {targets[current_section][key]}")
+                    inserted_in_section[current_section].add(key)
+                continue
+        out_lines.append(line)
+
+    flush_missing(current_section)
+    for sec, kv_map in targets.items():
+        if sec not in seen_sections:
+            if out_lines and out_lines[-1].strip() != "":
+                out_lines.append("")
+            out_lines.append(f"[{sec}]")
+            for k, v in kv_map.items():
+                out_lines.append(f"{k} = {v}")
+    return "\n".join(out_lines) + "\n"
+
+
+def verify_vram_stress_steps(
+    step_records: list[tuple[int, str, dict[str, Any]]],
+) -> dict[str, Any]:
+    steps: list[dict[str, Any]] = []
+    all_passed = bool(step_records)
+    for step_idx, expected_mode, status in step_records:
+        om = status.get("output_mode") if isinstance(status, dict) else None
+        applied = om.get("applied") if isinstance(om, dict) else None
+        phase = om.get("phase") if isinstance(om, dict) else None
+        last_error = om.get("last_error") if isinstance(om, dict) else "missing_output_mode"
+        ok = (applied == expected_mode) and (phase == "applied") and (last_error is None)
+        if not ok:
+            all_passed = False
+        steps.append(
+            {
+                "step": step_idx,
+                "expected_mode": expected_mode,
+                "applied": applied,
+                "phase": phase,
+                "last_error": last_error,
+                "passed": ok,
+            }
+        )
+    return {
+        "enabled": True,
+        "passed": all_passed,
+        "step_count": len(steps),
+        "steps": steps,
+    }
+
+
+def _classify_mt_echo_mismatch(
+    zh_text: str,
+    en_text: str,
+    source_lang: str,
+    target_lang: str,
+    translate_ms: Any,
+    t_status: Any,
+) -> tuple[bool, bool]:
+    """Return (is_echo, is_target_mismatch) for a finalized utterance."""
+    if t_status != "completed" or not en_text:
+        return False, False
+    zh_norm = unicodedata.normalize("NFKC", zh_text).strip().casefold()
+    en_norm = unicodedata.normalize("NFKC", en_text).strip().casefold()
+    has_cjk = any(_is_cjk(ch) for ch in en_text)
+    has_ascii_alpha = any("a" <= ch.lower() <= "z" for ch in en_text)
+    if target_lang != source_lang:
+        same_text = bool(zh_norm and en_norm and zh_norm == en_norm)
+        script_mismatch = (
+            (target_lang == "zh" and not has_cjk and has_ascii_alpha)
+            or (target_lang == "en" and has_cjk and not has_ascii_alpha)
+        )
+        is_echo = same_text or (translate_ms == 0 and script_mismatch)
+        is_mismatch = is_echo or script_mismatch
+        return is_echo, is_mismatch
+    return False, False
 
 
 def is_unfinished_tail(text: str, language: str) -> bool:
@@ -476,6 +692,7 @@ def evaluate_case_metrics(
     isolated_counters: bool = False,
 ) -> dict[str, Any]:
     lang = case["language"]
+    target_lang = case["target_language"]
     finals = parse_subtitles_slice(subtitles_path)
     hyp_parts: list[str] = []
     online_parts: list[str] = []
@@ -490,6 +707,8 @@ def evaluate_case_metrics(
     failed_mt = 0
     skipped_mt = 0
     pending_mt = 0
+    echoed_mt = 0
+    target_mismatch_count = 0
     translate_ms_list: list[float] = []
     final_to_mt_ms_list: list[float] = []
 
@@ -547,6 +766,14 @@ def evaluate_case_metrics(
         elif t_status == "pending":
             pending_mt += 1
 
+        is_echo, is_mismatch = _classify_mt_echo_mismatch(
+            zh_text, en_text, lang, target_lang, lt.get("translate_ms"), t_status
+        )
+        if is_echo:
+            echoed_mt += 1
+        if is_mismatch:
+            target_mismatch_count += 1
+
         if lt.get("translate_ms") is not None:
             translate_ms_list.append(float(lt["translate_ms"]))
         rec_at = ff.get("received_at") or lt.get("received_at")
@@ -564,11 +791,13 @@ def evaluate_case_metrics(
                 "refinement_status": lt.get("refinement_status"),
                 "translation_status": t_status,
                 "translate_ms": lt.get("translate_ms"),
+                "mt_echo": is_echo,
+                "mt_target_mismatch": is_mismatch,
             }
         )
 
-    hyp_joined = " ".join(p for p in hyp_parts if p) if lang == "en" else "".join(hyp_parts)
-    online_joined = " ".join(p for p in online_parts if p) if lang == "en" else "".join(online_parts)
+    hyp_joined = " ".join(p for p in hyp_parts if p) if lang in ("en", "mixed") else "".join(hyp_parts)
+    online_joined = " ".join(p for p in online_parts if p) if lang in ("en", "mixed") else "".join(online_parts)
     err_refined = compute_error_rate(case["reference_text"], hyp_joined, lang)
     err_online = compute_error_rate(case["reference_text"], online_joined, lang)
 
@@ -655,15 +884,22 @@ def evaluate_case_metrics(
     aec_final = ((st_final or {}).get("pre") or {}).get("aec") or {}
     erle_db = aec_final.get("erle_db")
 
-    denom_finals = max(1, asr_finals_delta if asr_finals_delta is not None else n_finals)
-    qc_pass_rate = (
-        round(max(0.0, 1.0 - (qc_rejected_delta / denom_finals)), 4)
-        if qc_rejected_delta is not None
-        else (round(completed_mt / max(1, n_finals), 4) if n_finals > 0 else None)
-    )
+    observed_finals = asr_finals_delta if asr_finals_delta is not None else n_finals
+    if observed_finals <= 0:
+        qc_pass_rate = None
+    elif completed_mt + failed_mt == 0 and skipped_mt > 0 and (bridge_translated_delta or 0) == 0:
+        qc_pass_rate = None
+    elif qc_rejected_delta is not None or bridge_translate_failed_delta is not None:
+        mt_failures = max(qc_rejected_delta or 0, bridge_translate_failed_delta or 0, failed_mt)
+        qc_pass_rate = round(max(0.0, 1.0 - (mt_failures / observed_finals)), 4)
+    elif completed_mt + failed_mt > 0:
+        qc_pass_rate = round(completed_mt / (completed_mt + failed_mt), 4)
+    else:
+        qc_pass_rate = None
+
     silent_drop_rate = (
-        round(max(0.0, 1.0 - (tts_synth_delta / denom_finals)), 4)
-        if tts_synth_delta is not None and (asr_finals_delta or n_finals) > 0
+        round(max(0.0, 1.0 - (tts_synth_delta / observed_finals)), 4)
+        if tts_synth_delta is not None and observed_finals > 0
         else None
     )
 
@@ -697,13 +933,7 @@ def evaluate_case_metrics(
         except json.JSONDecodeError:
             pass
 
-    condition = str(
-        case.get("condition")
-        or ("interfered" if (case.get("interference") or case.get("perturbations")) else "clean")
-    )
-    interference_type = str(
-        case.get("interference_type") or ("none" if condition == "clean" else "unknown")
-    )
+    condition, interference_type = normalize_case_condition(case)
 
     return {
         "case_id": case["id"],
@@ -712,7 +942,7 @@ def evaluate_case_metrics(
         "condition": condition,
         "interference_type": interference_type,
         "language": lang,
-        "target_language": case["target_language"],
+        "target_language": target_lang,
         "short_response": bool(case.get("short_response", False)),
         "reference_text": case["reference_text"],
         "hypothesis_text": hyp_joined,
@@ -746,6 +976,8 @@ def evaluate_case_metrics(
             "failed": failed_mt,
             "skipped": skipped_mt,
             "pending": pending_mt,
+            "echoed_mt": echoed_mt,
+            "target_mismatch_count": target_mismatch_count,
             "completed_rate": round(completed_mt / n_finals, 4) if n_finals else 0.0,
             "bridge_translated_delta": bridge_translated_delta,
             "bridge_translate_failed_delta": bridge_translate_failed_delta,
@@ -777,6 +1009,63 @@ def evaluate_case_metrics(
         "turn_trace": turn_trace_summary,
         "verify_language_run": verify_summary,
         "utterances": utt_details,
+    }
+
+
+def summarize_telemetry_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    if not samples:
+        return {"sample_count": 0}
+    mem_total_mib = None
+    mem_avail: list[float] = []
+    mem_used: list[float] = []
+    swap_used: list[float] = []
+    gpu_loads: list[float] = []
+    proc_rss_max: dict[str, float] = {}
+    proc_hwm_max: dict[str, float] = {}
+
+    for s in samples:
+        mi = s.get("meminfo") or {}
+        tot_kb = mi.get("MemTotal_kB")
+        avail_kb = mi.get("MemAvailable_kB")
+        if tot_kb:
+            mem_total_mib = round(tot_kb / 1024.0, 1)
+        if avail_kb is not None:
+            avail_mib = avail_kb / 1024.0
+            mem_avail.append(avail_mib)
+            if tot_kb:
+                mem_used.append((tot_kb - avail_kb) / 1024.0)
+        st_kb = mi.get("SwapTotal_kB")
+        sf_kb = mi.get("SwapFree_kB")
+        if st_kb is not None and sf_kb is not None:
+            swap_used.append((st_kb - sf_kb) / 1024.0)
+        tg = s.get("tegrastats") or {}
+        if tg.get("gr3d_pct") is not None:
+            gpu_loads.append(float(tg["gr3d_pct"]))
+        for pname, pinfo in (s.get("processes") or {}).items():
+            rss = pinfo.get("vm_rss_kb")
+            hwm = pinfo.get("vm_hwm_kb")
+            if rss is not None:
+                mib = round(rss / 1024.0, 1)
+                proc_rss_max[pname] = max(proc_rss_max.get(pname, 0.0), mib)
+            if hwm is not None:
+                mib = round(hwm / 1024.0, 1)
+                proc_hwm_max[pname] = max(proc_hwm_max.get(pname, 0.0), mib)
+
+    return {
+        "sample_count": len(samples),
+        "mem_total_mib": mem_total_mib,
+        "mem_available_min_mib": round(min(mem_avail), 1) if mem_avail else None,
+        "mem_available_max_mib": round(max(mem_avail), 1) if mem_avail else None,
+        "mem_used_start_mib": round(mem_used[0], 1) if mem_used else None,
+        "mem_used_end_mib": round(mem_used[-1], 1) if mem_used else None,
+        "mem_growth_mib": round(mem_used[-1] - mem_used[0], 1) if len(mem_used) >= 2 else 0.0,
+        "swap_used_max_mib": round(max(swap_used), 1) if swap_used else None,
+        "gpu_load_pct_p50": round(median(gpu_loads), 1) if gpu_loads else None,
+        "gpu_load_pct_p95": round(percentile(gpu_loads, 95.0), 1) if gpu_loads else None,
+        "gpu_load_pct_max": round(max(gpu_loads), 1) if gpu_loads else None,
+        "process_rss_max_mib": dict(sorted(proc_rss_max.items())),
+        "process_hwm_max_mib": dict(sorted(proc_hwm_max.items())),
+        "mem_available_above_700_mib": (min(mem_avail) >= VRAM_SAFE_THRESHOLD_MIB) if mem_avail else None,
     }
 
 
@@ -842,16 +1131,20 @@ class JetsonTelemetryCollector:
                     "processes": rec.get("processes"),
                     "tegrastats": rec.get("tegrastats"),
                 }
+                if rec.get("tegrastats_error") is not None:
+                    mem_rec["tegrastats_error"] = rec.get("tegrastats_error")
                 mem_fh.write(json.dumps(mem_rec, ensure_ascii=False) + "\n")
                 mem_fh.flush()
                 with self._lock:
                     self.samples.append(mem_rec)
-                if rec.get("status") is not None:
+                if rec.get("status") is not None or rec.get("status_error") is not None:
                     st_rec = {
                         "ts_utc": rec.get("ts_utc"),
                         "ts_unix": rec.get("ts_unix"),
                         "status": rec.get("status"),
                     }
+                    if rec.get("status_error") is not None:
+                        st_rec["status_error"] = rec.get("status_error")
                     st_fh.write(json.dumps(st_rec, ensure_ascii=False) + "\n")
                     st_fh.flush()
 
@@ -870,60 +1163,7 @@ class JetsonTelemetryCollector:
     def summarize(self) -> dict[str, Any]:
         with self._lock:
             samples = list(self.samples)
-        if not samples:
-            return {"sample_count": 0}
-        mem_total_mib = None
-        mem_avail: list[float] = []
-        mem_used: list[float] = []
-        swap_used: list[float] = []
-        gpu_loads: list[float] = []
-        proc_rss_max: dict[str, float] = {}
-        proc_hwm_max: dict[str, float] = {}
-
-        for s in samples:
-            mi = s.get("meminfo") or {}
-            tot_kb = mi.get("MemTotal_kB")
-            avail_kb = mi.get("MemAvailable_kB")
-            if tot_kb:
-                mem_total_mib = round(tot_kb / 1024.0, 1)
-            if avail_kb is not None:
-                avail_mib = avail_kb / 1024.0
-                mem_avail.append(avail_mib)
-                if tot_kb:
-                    mem_used.append((tot_kb - avail_kb) / 1024.0)
-            st_kb = mi.get("SwapTotal_kB")
-            sf_kb = mi.get("SwapFree_kB")
-            if st_kb is not None and sf_kb is not None:
-                swap_used.append((st_kb - sf_kb) / 1024.0)
-            tg = s.get("tegrastats") or {}
-            if tg.get("gr3d_pct") is not None:
-                gpu_loads.append(float(tg["gr3d_pct"]))
-            for pname, pinfo in (s.get("processes") or {}).items():
-                rss = pinfo.get("vm_rss_kb")
-                hwm = pinfo.get("vm_hwm_kb")
-                if rss is not None:
-                    mib = round(rss / 1024.0, 1)
-                    proc_rss_max[pname] = max(proc_rss_max.get(pname, 0.0), mib)
-                if hwm is not None:
-                    mib = round(hwm / 1024.0, 1)
-                    proc_hwm_max[pname] = max(proc_hwm_max.get(pname, 0.0), mib)
-
-        return {
-            "sample_count": len(samples),
-            "mem_total_mib": mem_total_mib,
-            "mem_available_min_mib": round(min(mem_avail), 1) if mem_avail else None,
-            "mem_available_max_mib": round(max(mem_avail), 1) if mem_avail else None,
-            "mem_used_start_mib": round(mem_used[0], 1) if mem_used else None,
-            "mem_used_end_mib": round(mem_used[-1], 1) if mem_used else None,
-            "mem_growth_mib": round(mem_used[-1] - mem_used[0], 1) if len(mem_used) >= 2 else 0.0,
-            "swap_used_max_mib": round(max(swap_used), 1) if swap_used else None,
-            "gpu_load_pct_p50": round(median(gpu_loads), 1) if gpu_loads else None,
-            "gpu_load_pct_p95": round(percentile(gpu_loads, 95.0), 1) if gpu_loads else None,
-            "gpu_load_pct_max": round(max(gpu_loads), 1) if gpu_loads else None,
-            "process_rss_max_mib": dict(sorted(proc_rss_max.items())),
-            "process_hwm_max_mib": dict(sorted(proc_hwm_max.items())),
-            "mem_available_above_700_mib": (min(mem_avail) >= 700.0) if mem_avail else None,
-        }
+        return summarize_telemetry_samples(samples)
 
 
 def jetson_get_status(target: str, runtime_dir: str, cfg_override: str | None = None) -> dict[str, Any]:
@@ -941,15 +1181,20 @@ def jetson_wait_drain_acoustic(
     runtime_dir: str,
     sub_offset_start: int,
     timeout_s: int,
-) -> tuple[bool, dict[str, Any]]:
+) -> tuple[bool, dict[str, Any], str | None]:
+    parse_fn_src = inspect.getsource(parse_latest_subtitle_records)
     script = f"""
 python3 - <<'PY'
+from __future__ import annotations
 import json, os, subprocess, sys, time
+from typing import Any
+
+{parse_fn_src}
 
 runtime_dir = os.path.expanduser({runtime_dir!r})
 ctl_bin = os.path.join(runtime_dir, "bin", "mozart-ctl")
 cfg_path = os.path.join(runtime_dir, "mozart.toml")
-sub_path = os.path.expanduser("~/.local/state/mozart/subtitles.jsonl")
+sub_path = os.path.expanduser({DEFAULT_REMOTE_SUBTITLES_PATH!r})
 sub_offset = {int(sub_offset_start)}
 timeout_s = {int(timeout_s)}
 
@@ -957,17 +1202,21 @@ deadline = time.monotonic() + timeout_s
 stable = 0
 prev_sig = None
 last_st = None
+last_err = None
 
 while time.monotonic() < deadline:
     try:
         proc = subprocess.run([ctl_bin, "--config", cfg_path, "status", "--json"], capture_output=True, text=True, timeout=4.0)
         if proc.returncode != 0 or not proc.stdout.strip():
+            last_err = f"ctl_rc:{{proc.returncode}}:{{proc.stderr.strip()[:160]}}"
             stable = 0
             time.sleep(1.0)
             continue
         st = json.loads(proc.stdout)
         last_st = st
-    except Exception:
+        last_err = None
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError, ValueError) as exc:
+        last_err = f"{{type(exc).__name__}}:{{exc}}"
         stable = 0
         time.sleep(1.0)
         continue
@@ -988,28 +1237,13 @@ while time.monotonic() < deadline:
         with open(sub_path, "rb") as fh:
             fh.seek(sub_offset)
             chunk = fh.read().decode("utf-8", errors="replace")
-        latest = {{}}
-        for ln in chunk.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                row = json.loads(ln)
-            except json.JSONDecodeError:
+        records, malformed = parse_latest_subtitle_records(chunk)
+        sub_pending += malformed
+        for u in records:
+            sub_finals += 1
+            row = u["latest"]
+            if row.get("refinement_status") == "pending" or row.get("translation_status") == "pending":
                 sub_pending += 1
-                continue
-            uid = row.get("utterance_id")
-            if not uid:
-                continue
-            rev = row.get("revision", -1)
-            prev = latest.get(uid)
-            if prev is None or rev >= prev[0]:
-                latest[uid] = (rev, row)
-        for _, row in latest.values():
-            if row.get("final") is True:
-                sub_finals += 1
-                if row.get("refinement_status") == "pending" or row.get("translation_status") == "pending":
-                    sub_pending += 1
 
     sig = (asr.get("finals"), br.get("translated"), br.get("qc_rejected"), tts.get("synthesized"), pre.get("tts_frames_played"), sub_finals)
     if tq == 0 and sq == 0 and tts_q == 0 and tts_idle and sub_pending == 0:
@@ -1019,19 +1253,19 @@ while time.monotonic() < deadline:
             prev_sig = sig
             stable = 1
         if stable >= 3:
-            print(json.dumps({{"drained": True, "status": st}}))
+            print(json.dumps({{"drained": True, "status": st, "drain_error": None}}))
             sys.exit(0)
     else:
         prev_sig = None
         stable = 0
     time.sleep(1.0)
 
-print(json.dumps({{"drained": False, "status": last_st}}))
+print(json.dumps({{"drained": False, "status": last_st, "drain_error": last_err or "drain_timeout"}}))
 PY
 """
     proc = ssh_run(target, script, timeout=float(timeout_s) + 15.0)
     res = json.loads(proc.stdout.strip().splitlines()[-1])
-    return bool(res.get("drained")), res.get("status") or {}
+    return bool(res.get("drained")), res.get("status") or {}, res.get("drain_error")
 
 
 def run_acoustic_mode(
@@ -1053,16 +1287,15 @@ def run_acoustic_mode(
         f"""
 set -euo pipefail
 systemctl is-active mozart.service
-cp {runtime_dir}/mozart.toml /tmp/.mozart_eval_snap_toml.$$
 cat {runtime_dir}/mozart.toml
-rm -f /tmp/.mozart_eval_snap_toml.$$
 """,
     )
     lines = probe.stdout.splitlines()
     if not lines or lines[0].strip() != "active":
         raise RuntimeError(f"mozart.service is not active on {target}: {probe.stdout}")
     (logs_dir / "mozart.toml").write_text("\n".join(lines[1:]) + "\n", encoding="utf-8")
-    scp_from_remote(target, f"{runtime_dir}/deploy.json", logs_dir / "deploy.json")
+    if not scp_from_remote(target, f"{runtime_dir}/deploy.json", logs_dir / "deploy.json"):
+        print(f"Warning: optional {runtime_dir}/deploy.json not found on {target}", file=sys.stderr)
 
     st_baseline = jetson_get_status(target, runtime_dir)
     (logs_dir / "st-baseline.json").write_text(json.dumps(st_baseline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1147,8 +1380,8 @@ CFG={runtime_dir}/mozart.toml
             scp_to_remote(target, local_wav, f"{remote_work}/{fn}")
 
         # Share card 0: Device between mozart-pre and Jetson aplay via 2-step dmix hot-swap.
-        if orig_pb != "dmix:CARD=Device,DEV=0":
-            print(f"Hot-swapping Jetson playback_device ({orig_pb} -> null -> dmix:CARD=Device,DEV=0)...", flush=True)
+        if orig_pb != DMIX_PLAYBACK_DEVICE:
+            print(f"Hot-swapping Jetson playback_device ({orig_pb} -> null -> {DMIX_PLAYBACK_DEVICE})...", flush=True)
             changed_pb = True
             ssh_run(
                 target,
@@ -1157,7 +1390,7 @@ set -euo pipefail
 CTL={runtime_dir}/bin/mozart-ctl
 CFG={runtime_dir}/mozart.toml
 "$CTL" --config "$CFG" device use playback null
-"$CTL" --config "$CFG" device use playback "dmix:CARD=Device,DEV=0"
+"$CTL" --config "$CFG" device use playback {shlex.quote(DMIX_PLAYBACK_DEVICE)}
 """,
                 timeout=30.0,
             )
@@ -1175,7 +1408,7 @@ CFG={runtime_dir}/mozart.toml
         time.sleep(0.5)
         sub_init_proc = ssh_run(
             target,
-            "stat -c '%s' ~/.local/state/mozart/subtitles.jsonl 2>/dev/null || echo 0",
+            f"stat -c '%s' {DEFAULT_REMOTE_SUBTITLES_PATH} 2>/dev/null || echo 0",
         )
         prev_sub_end_offset = int(sub_init_proc.stdout.strip() or "0")
 
@@ -1199,7 +1432,7 @@ CFG={runtime_dir}/mozart.toml
 python3 - <<'PY'
 import json, os, subprocess
 runtime_dir = os.path.expanduser({runtime_dir!r})
-sub_path = os.path.expanduser("~/.local/state/mozart/subtitles.jsonl")
+sub_path = os.path.expanduser({DEFAULT_REMOTE_SUBTITLES_PATH!r})
 log_dir = os.path.join(runtime_dir, "run", "logs")
 sub_size = os.path.getsize(sub_path) if os.path.isfile(sub_path) else 0
 log_lines = {{}}
@@ -1233,14 +1466,14 @@ PY
                         fh.write(json.dumps(amb_rec, ensure_ascii=False) + "\n")
 
                 print(
-                    f"[{idx}/{len(cases)}] (rep {rep+1}/{args.repeat}) playing {case_tag} on Jetson ({target}) via dmix:CARD=Device,DEV=0...",
+                    f"[{idx}/{len(cases)}] (rep {rep+1}/{args.repeat}) playing {case_tag} on Jetson ({target}) via {DMIX_PLAYBACK_DEVICE}...",
                     flush=True,
                 )
                 t_play_start = utc_now_iso()
                 t0_mono = time.monotonic()
                 play_proc = ssh_run(
                     target,
-                    f'aplay -q -D "dmix:CARD=Device,DEV=0" {shlex.quote(remote_wav)}',
+                    f"aplay -q -D {shlex.quote(DMIX_PLAYBACK_DEVICE)} {shlex.quote(remote_wav)}",
                     timeout=max(120.0, float(case.get("total_duration_s", 30.0)) + 60.0),
                     check=False,
                 )
@@ -1252,7 +1485,7 @@ PY
                         f"{play_proc.stderr.strip()}"
                     )
 
-                drained, st_final = jetson_wait_drain_acoustic(
+                drained, st_final, drain_error = jetson_wait_drain_acoustic(
                     target, runtime_dir, sub_start, args.drain_timeout
                 )
                 if not st_final:
@@ -1266,7 +1499,7 @@ PY
 python3 - <<'PY'
 import json, os
 runtime_dir = os.path.expanduser({runtime_dir!r})
-sub_path = os.path.expanduser("~/.local/state/mozart/subtitles.jsonl")
+sub_path = os.path.expanduser({DEFAULT_REMOTE_SUBTITLES_PATH!r})
 log_dir = os.path.join(runtime_dir, "run", "logs")
 sub_start = {sub_start}
 log_lines_start = {json.dumps(log_lines_start)}
@@ -1311,6 +1544,8 @@ PY
                 case_metric["t_play_end"] = t_play_end
                 case_metric["play_wall_s"] = play_dur_s
                 case_metric["drained"] = drained
+                if drain_error is not None:
+                    case_metric["drain_error"] = drain_error
 
                 # Check acoustic capture / interference anomalies
                 aec_resets_d = case_metric["pipeline_health"].get("aec_resets_delta") or 0
@@ -1326,6 +1561,7 @@ PY
                                     "aec_resets_delta": aec_resets_d,
                                     "aec_capture_clips_delta": aec_clips_d,
                                     "drained": drained,
+                                    "drain_error": drain_error,
                                     "tag": args.tag,
                                 },
                                 ensure_ascii=False,
@@ -1345,13 +1581,107 @@ PY
                 if args.inter_case_gap > 0 and idx < len(cases):
                     time.sleep(args.inter_case_gap)
     finally:
-        signal.signal(signal.SIGTERM, old_sigterm)
-        signal.signal(signal.SIGINT, old_sigint)
-        restore_acoustic_state()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            restore_acoustic_state()
+        finally:
+            signal.signal(signal.SIGTERM, old_sigterm)
+            signal.signal(signal.SIGINT, old_sigint)
 
     if not interference_log.exists():
         interference_log.write_text("", encoding="utf-8")
     return case_results, telemetry.summarize() if telemetry is not None else {"sample_count": 0}
+
+
+def build_vram_stress_remote_script(
+    runtime_dir: str,
+    assets_dir: str,
+    remote_work: str,
+    stress_toml_text: str,
+) -> str:
+    modes_str = " ".join(VRAM_STRESS_MODES)
+    toml_body = stress_toml_text.rstrip("\n")
+    return f"""
+set -euo pipefail
+RUNTIME_DIR={runtime_dir}
+ASSETS_DIR={assets_dir}
+BIN_DIR="$RUNTIME_DIR/bin"
+RSTRESS={shlex.quote(remote_work)}/vram_stress
+mkdir -p "$RSTRESS/run" "$RSTRESS/state"
+
+cat > "$RSTRESS/stress.toml" <<'MOZART_STRESS_TOML'
+{toml_body}
+MOZART_STRESS_TOML
+
+export PATH="$BIN_DIR:$PATH"
+export LD_LIBRARY_PATH="$ASSETS_DIR/lib:$ASSETS_DIR/llama${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"
+export ORT_DYLIB_PATH="$ASSETS_DIR/lib/ort/libonnxruntime.so"
+export MOZART_LLAMA_BIN="$ASSETS_DIR/llama/llama-server"
+export MOZART_STATE_DIR="$RSTRESS/state"
+
+cleanup_stress() {{
+  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" down >/dev/null 2>&1 || true
+}}
+trap cleanup_stress EXIT
+
+"$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" up
+
+STRESS_READY=0
+for _ in $(seq 1 60); do
+  if "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" status --json > "$RSTRESS/st_up.json"; then
+    OK=$(python3 - "$RSTRESS/st_up.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+om = d.get("output_mode") or {{}}
+print("1" if d.get("services_active") is True and om.get("phase") == "applied" else "0")
+PY
+)
+    if [ "$OK" = "1" ]; then
+      STRESS_READY=1
+      break
+    fi
+  fi
+  sleep 1
+done
+if [ "$STRESS_READY" != "1" ]; then
+  echo "vram-stress stack failed to become ready" >&2
+  [ -f "$RSTRESS/st_up.json" ] && cat "$RSTRESS/st_up.json" >&2 || true
+  exit 1
+fi
+
+step_idx=0
+for mode in {modes_str}; do
+  step_idx=$((step_idx + 1))
+  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" mode "$mode"
+  STEP_SNAP="$RSTRESS/st_step_${{step_idx}}_${{mode}}.json"
+  MODE_APPLIED=0
+  for _ in $(seq 1 30); do
+    "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" status --json > "$STEP_SNAP"
+    OK=$(python3 - "$STEP_SNAP" "$mode" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+om = d.get("output_mode") or {{}}
+print("1" if om.get("applied") == sys.argv[2] and om.get("phase") == "applied" else "0")
+PY
+)
+    if [ "$OK" = "1" ]; then
+      MODE_APPLIED=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$MODE_APPLIED" != "1" ]; then
+    echo "vram-stress step ${{step_idx}} failed to apply mode=$mode" >&2
+    cat "$STEP_SNAP" >&2
+    exit 1
+  fi
+  sleep 4
+  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" status --json > "$STEP_SNAP"
+done
+"$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" down
+trap - EXIT
+"""
 
 
 def run_loopback_mode(
@@ -1360,7 +1690,7 @@ def run_loopback_mode(
     cases: list[dict[str, Any]],
     audio_dir: Path,
     out_dir: Path,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     target = args.target
     runtime_dir = args.runtime_dir
     assets_dir = args.assets_dir
@@ -1375,6 +1705,8 @@ def run_loopback_mode(
     telemetry: JetsonTelemetryCollector | None = None
     remote_work = f"/tmp/mozart-eval-loopback-{utc_compact_ts()}"
     case_results: list[dict[str, Any]] = []
+    vram_stress_result: dict[str, Any] | None = None
+    parse_fn_src = inspect.getsource(parse_latest_subtitle_records)
 
     def restore_service() -> None:
         nonlocal stopped_service
@@ -1452,7 +1784,6 @@ done
                 rcase = f"{remote_work}/{case_tag}"
                 rwav = f"{remote_work}/wavs/{case['wav_filename']}"
                 target_lang = case["target_language"]
-                short_flag = "--short-response" if case.get("short_response") else ""
                 print(f"[{idx}/{len(cases)}] (rep {rep+1}/{args.repeat}) loopback {case_tag} ({case['language']}->{target_lang})...", flush=True)
 
                 remote_script = f"""
@@ -1630,8 +1961,13 @@ PREV_SIG=""
 for _ in $(seq 1 "$DRAIN_TIMEOUT"); do
   if "$BIN_DIR/mozart-ctl" --config "$CFG" status --json > "$RCASE/st-wait.json" 2>/dev/null; then
     RES=$(python3 - "$RCASE/st-wait.json" "$SUB" <<'PY'
+from __future__ import annotations
 import json, os, sys
-st = json.load(open(sys.argv[1]))
+from typing import Any
+
+{parse_fn_src}
+
+st = json.load(open(sys.argv[1], encoding="utf-8"))
 asr, br, tts = st["asr"], st["bridge"], st["tts"]
 tq = br["translate_queue_depth"]
 sq = br["speech_queue_depth"]
@@ -1640,22 +1976,13 @@ tts_idle = (tts["state"] == "idle")
 sub_pending = 0
 sub_finals = 0
 if os.path.isfile(sys.argv[2]):
-    latest = {{}}
-    for ln in open(sys.argv[2], encoding="utf-8"):
-        ln = ln.strip()
-        if not ln: continue
-        try: r = json.loads(ln)
-        except Exception: sub_pending += 1; continue
-        uid = r.get("utterance_id")
-        if not uid: continue
-        rev = r.get("revision", -1)
-        if uid not in latest or rev >= latest[uid][0]:
-            latest[uid] = (rev, r)
-    for _, r in latest.values():
-        if r.get("final") is True:
-            sub_finals += 1
-            if r.get("refinement_status") == "pending" or r.get("translation_status") == "pending":
-                sub_pending += 1
+    records, malformed = parse_latest_subtitle_records(open(sys.argv[2], encoding="utf-8", errors="replace").read())
+    sub_pending += malformed
+    for u in records:
+        sub_finals += 1
+        r = u["latest"]
+        if r.get("refinement_status") == "pending" or r.get("translation_status") == "pending":
+            sub_pending += 1
 sig = f"{{asr.get('finals')}}:{{br.get('translated')}}:{{tts.get('synthesized')}}:{{sub_finals}}"
 ok = (asr.get("finals", 0) >= 1 and sub_finals >= asr.get("finals", 0) and tq == 0 and sq == 0 and tts_q == 0 and tts_idle and sub_pending == 0)
 print(f"{{1 if ok else 0}} {{sig}}")
@@ -1684,16 +2011,43 @@ wait "$AREC_PID" 2>/dev/null || true
 AREC_PID=""
 
 "$BIN_DIR/mozart-ctl" --config "$CFG" status --json > "$RCASE/st-final.json"
-python3 "$HOME/Mozart/tools/verify-language-run.py" "$RCASE" --mode smoke {short_flag} --out-json "$RCASE/verify.json" || true
 "$BIN_DIR/mozart-ctl" --config "$CFG" down
 trap - EXIT
 """
                 ssh_run(target, remote_script, timeout=float(args.drain_timeout) + 180.0)
 
-                for fname in ("subtitles.jsonl", "st-final.json", "turn_trace.jsonl", "verify.json", "rec.raw"):
-                    scp_from_remote(target, f"{rcase}/{fname}", case_dir / fname)
+                for fname in ("subtitles.jsonl", "st-final.json"):
+                    if not scp_from_remote(target, f"{rcase}/{fname}", case_dir / fname):
+                        raise RuntimeError(f"Failed to download required file {rcase}/{fname} from {target}")
+
+                rec_ok = scp_from_remote(target, f"{rcase}/rec.raw", case_dir / "rec.raw")
+                if not rec_ok and args.verify_scope != "subtitles":
+                    print(f"Warning: rec.raw missing from {target}:{rcase}/rec.raw", file=sys.stderr)
+                turn_trace_ok = scp_from_remote(target, f"{rcase}/turn_trace.jsonl", case_dir / "turn_trace.jsonl")
+                missing_logs: list[str] = []
                 for lname in ("asr.log", "bridge.log", "tts.log", "pre.log", "llama.log"):
-                    scp_from_remote(target, f"{rcase}/run/logs/{lname}", case_dir / "logs" / lname)
+                    if not scp_from_remote(target, f"{rcase}/run/logs/{lname}", case_dir / "logs" / lname):
+                        missing_logs.append(lname)
+
+                verify_cmd = [
+                    sys.executable,
+                    str(VERIFY_LANGUAGE_RUN_PATH),
+                    str(case_dir),
+                    "--mode",
+                    "smoke",
+                    "--scope",
+                    args.verify_scope,
+                    "--out-json",
+                    str(case_dir / "verify.json"),
+                ]
+                if case.get("short_response"):
+                    verify_cmd.append("--short-response")
+                verify_proc = subprocess.run(verify_cmd, capture_output=True, text=True, check=False)
+                if verify_proc.returncode not in (0, 1) or not (case_dir / "verify.json").is_file():
+                    raise RuntimeError(
+                        f"verify-language-run.py failed for {case_tag} (rc={verify_proc.returncode}): "
+                        f"{verify_proc.stderr.strip() or verify_proc.stdout.strip()}"
+                    )
 
                 st_final_local = json.loads((case_dir / "st-final.json").read_text(encoding="utf-8"))
                 case_metric = evaluate_case_metrics(
@@ -1701,10 +2055,14 @@ trap - EXIT
                     case_dir / "subtitles.jsonl",
                     None,
                     st_final_local,
-                    turn_trace_path=case_dir / "turn_trace.jsonl",
+                    turn_trace_path=(case_dir / "turn_trace.jsonl") if turn_trace_ok else None,
                     verify_json_path=case_dir / "verify.json",
                     isolated_counters=True,
                 )
+                if case_metric.get("verify_language_run") is not None:
+                    case_metric["verify_language_run"]["exit_code"] = verify_proc.returncode
+                if missing_logs:
+                    case_metric["missing_logs"] = missing_logs
                 case_metric["repeat_index"] = rep
                 case_metric["tag"] = args.tag
                 case_results.append(case_metric)
@@ -1718,62 +2076,37 @@ trap - EXIT
                 )
 
         if args.vram_stress:
-            print("Running --vram-stress mode cycling (direct -> rvc -> broadcast)...", flush=True)
-            stress_script = f"""
-set -euo pipefail
-RUNTIME_DIR={runtime_dir}
-ASSETS_DIR={assets_dir}
-BIN_DIR="$RUNTIME_DIR/bin"
-RSTRESS={shlex.quote(remote_work)}/vram_stress
-mkdir -p "$RSTRESS/run" "$RSTRESS/state"
-
-python3 - "$RUNTIME_DIR/mozart.toml" "$RSTRESS/stress.toml" "$RSTRESS/run" "$RSTRESS/subtitles.jsonl" {int(args.cap_sub)} {int(args.pb_sub)} <<'PY'
-import sys, tomllib
-base_path, out_path, run_dir, sub_path, cap_sub, pb_sub = sys.argv[1:]
-txt = open(base_path, encoding="utf-8").read()
-# Replace daemon run_dir, pre capture/playback, and bridge subtitles_path cleanly via regex/TOML
-import re
-txt = re.sub(r'(?m)^run_dir\\s*=.*$', f'run_dir = "{{run_dir}}"', txt)
-txt = re.sub(r'(?m)^capture_device\\s*=.*$', f'capture_device = "plughw:CARD=Loopback,DEV=1,SUBDEV={{cap_sub}}"', txt)
-txt = re.sub(r'(?m)^playback_device\\s*=.*$', f'playback_device = "plughw:CARD=Loopback,DEV=0,SUBDEV={{pb_sub}}"', txt)
-txt = re.sub(r'(?m)^subtitles_path\\s*=.*$', f'subtitles_path = "{{sub_path}}"', txt)
-if 'subtitles_path' not in txt:
-    txt = txt.replace('[bridge]', f'[bridge]\\nsubtitles_path = "{{sub_path}}"', 1)
-open(out_path, "w", encoding="utf-8").write(txt)
-PY
-
-export PATH="$BIN_DIR:$PATH"
-export LD_LIBRARY_PATH="$ASSETS_DIR/lib:$ASSETS_DIR/llama${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"
-export ORT_DYLIB_PATH="$ASSETS_DIR/lib/ort/libonnxruntime.so"
-export MOZART_LLAMA_BIN="$ASSETS_DIR/llama/llama-server"
-export MOZART_STATE_DIR="$RSTRESS/state"
-
-cleanup_stress() {{
-  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" down >/dev/null 2>&1 || true
-}}
-trap cleanup_stress EXIT
-
-"$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" up
-sleep 8
-for mode in direct rvc broadcast direct rvc broadcast; do
-  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" route "$mode" || true
-  sleep 6
-  "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" status --json > "$RSTRESS/st_$mode.json" || true
-done
-"$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" down
-trap - EXIT
-"""
-            ssh_run(target, stress_script, timeout=180.0)
-            for mode in ("direct", "rvc", "broadcast"):
-                scp_from_remote(target, f"{remote_work}/vram_stress/st_{mode}.json", logs_dir / f"vram_stress_{mode}.json")
+            print(f"Running --vram-stress mode cycling ({' -> '.join(VRAM_STRESS_MODES)})...", flush=True)
+            stress_toml = patch_stress_toml(
+                base_toml_text,
+                f"{remote_work}/vram_stress/run",
+                f"{remote_work}/vram_stress/subtitles.jsonl",
+                int(args.cap_sub),
+                int(args.pb_sub),
+            )
+            stress_script = build_vram_stress_remote_script(
+                runtime_dir, assets_dir, remote_work, stress_toml
+            )
+            ssh_run(target, stress_script, timeout=300.0)
+            step_records: list[tuple[int, str, dict[str, Any]]] = []
+            for step_idx, mode in enumerate(VRAM_STRESS_MODES, 1):
+                local_snap = logs_dir / f"vram_stress_step_{step_idx}_{mode}.json"
+                if not scp_from_remote(target, f"{remote_work}/vram_stress/st_step_{step_idx}_{mode}.json", local_snap):
+                    raise RuntimeError(f"Failed to download vram-stress snapshot st_step_{step_idx}_{mode}.json from {target}")
+                step_records.append((step_idx, mode, json.loads(local_snap.read_text(encoding="utf-8"))))
+            vram_stress_result = verify_vram_stress_steps(step_records)
 
     finally:
-        signal.signal(signal.SIGTERM, old_sigterm)
-        signal.signal(signal.SIGINT, old_sigint)
-        restore_service()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            restore_service()
+        finally:
+            signal.signal(signal.SIGTERM, old_sigterm)
+            signal.signal(signal.SIGINT, old_sigint)
 
     vram_summary = telemetry.summarize() if telemetry is not None else {"sample_count": 0}
-    return case_results, vram_summary
+    return case_results, vram_summary, vram_stress_result
 
 
 def summarize_case_subset(case_results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1802,6 +2135,8 @@ def summarize_case_subset(case_results: list[dict[str, Any]]) -> dict[str, Any]:
     total_completed_mt = sum(c["translation_qc"]["completed"] for c in case_results)
     total_failed_mt = sum(c["translation_qc"]["failed"] for c in case_results)
     total_skipped_mt = sum(c["translation_qc"]["skipped"] for c in case_results)
+    total_echoed_mt = sum(c["translation_qc"].get("echoed_mt", 0) for c in case_results)
+    total_mismatch_mt = sum(c["translation_qc"].get("target_mismatch_count", 0) for c in case_results)
     total_tts_synth = sum((c["pipeline_health"]["tts_synthesized_delta"] or 0) for c in case_results)
     total_tts_skip = sum((c["pipeline_health"]["tts_skipped_delta"] or 0) for c in case_results)
     total_tts_fail = sum((c["pipeline_health"]["tts_failed_delta"] or 0) for c in case_results)
@@ -1828,6 +2163,8 @@ def summarize_case_subset(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         "translation_completed_total": total_completed_mt,
         "translation_failed_total": total_failed_mt,
         "translation_skipped_total": total_skipped_mt,
+        "translation_echoed_total": total_echoed_mt,
+        "translation_target_mismatch_total": total_mismatch_mt,
         "translate_ms_p50_median": round(median(mt_p50s), 1) if mt_p50s else None,
         "translate_ms_p95_max": round(max(mt_p95s), 1) if mt_p95s else None,
         "final_to_mt_p50_ms_median": round(median(f2mt_p50s), 1) if f2mt_p50s else None,
@@ -1844,8 +2181,8 @@ def summarize_case_subset(case_results: list[dict[str, Any]]) -> dict[str, Any]:
 
 def aggregate_metrics(case_results: list[dict[str, Any]], vram_summary: dict[str, Any]) -> dict[str, Any]:
     overall = summarize_case_subset(case_results)
-    clean_cases = [c for c in case_results if c.get("condition", "clean") == "clean"]
-    interfered_cases = [c for c in case_results if c.get("condition", "clean") != "clean"]
+    clean_cases = [c for c in case_results if normalize_case_condition(c)[0] == "clean"]
+    interfered_cases = [c for c in case_results if normalize_case_condition(c)[0] != "clean"]
 
     by_condition = {
         "clean": summarize_case_subset(clean_cases),
@@ -1854,7 +2191,7 @@ def aggregate_metrics(case_results: list[dict[str, Any]], vram_summary: dict[str
 
     groups: dict[str, list[dict[str, Any]]] = {}
     for c in case_results:
-        itype = str(c.get("interference_type") or ("none" if c.get("condition", "clean") == "clean" else "unknown"))
+        _, itype = normalize_case_condition(c)
         groups.setdefault(itype, []).append(c)
 
     ordered_types = sorted(groups.keys(), key=lambda k: (0 if k == "none" else 1, k))
@@ -1872,12 +2209,14 @@ def render_report_md(
     meta: dict[str, Any],
     agg: dict[str, Any],
     cases: list[dict[str, Any]],
+    vram_stress: dict[str, Any] | None = None,
 ) -> str:
     vram = agg.get("vram_telemetry") or {}
     by_cond = agg.get("by_condition") or {}
     clean_agg = by_cond.get("clean") or {}
     interf_agg = by_cond.get("interfered") or {}
     by_itype = agg.get("by_interference_type") or {}
+    thresh_int = int(VRAM_SAFE_THRESHOLD_MIB)
 
     def fmt(val: Any, suffix: str = "") -> str:
         return f"{val}{suffix}" if val is not None else "n/a"
@@ -1888,6 +2227,15 @@ def render_report_md(
         f"- Timestamp (UTC): `{meta['started_utc']}`",
         f"- Mode: `{meta['mode']}` | Tag: `{meta['tag']}` | Target: `{meta['target']}`",
         f"- Cases evaluated: `{agg['case_count']}` (clean: `{clean_agg.get('case_count', 0)}`, interfered: `{interf_agg.get('case_count', 0)}`) | Total ASR finals: `{agg['total_finals']}` (expected `{agg['total_expected_segments']}`)",
+    ]
+    live_br_lang = meta.get("live_bridge_target_language")
+    if meta.get("mode") == "acoustic" and (live_br_lang == "en" or agg.get("translation_target_mismatch_total", 0) > 0):
+        lines.append(
+            f"- Note: Live acoustic `mozart.service` runs with `[bridge].target_language = \"{live_br_lang or 'en'}\"` "
+            "(service config is not modified in acoustic mode); `en->zh` cases therefore echo English (`zh == en`, `translate_ms == 0`) "
+            "and are counted under `echoed_mt` / `target_mismatch_count`."
+        )
+    lines.extend([
         "",
         "## Aggregate Metrics",
         "",
@@ -1901,12 +2249,13 @@ def render_report_md(
         f"| Unfinished tail rate (mean) | `{agg['unfinished_tail_rate_mean']}` |",
         f"| QC pass rate (mean) | `{agg['qc_pass_rate_mean']}` |",
         f"| Translations (ok/fail/skip) | `{agg['translation_completed_total']}/{agg['translation_failed_total']}/{agg['translation_skipped_total']}` |",
+        f"| MT echoed / target mismatch | `{agg.get('translation_echoed_total', 0)} / {agg.get('translation_target_mismatch_total', 0)}` |",
         f"| `translate_ms` p50 / p95 max | `{agg['translate_ms_p50_median']} / {agg['translate_ms_p95_max']} ms` |",
         f"| `final_to_mt` p50 / p95 max | `{agg['final_to_mt_p50_ms_median']} / {agg['final_to_mt_p95_ms_max']} ms` |",
         f"| TTS (synth/skip/fail) | `{agg['tts_synthesized_total']}/{agg['tts_skipped_total']}/{agg['tts_failed_total']}` |",
         f"| `asr_ring_dropped` / `playback_underruns` | `{agg['asr_ring_dropped_total']} / {agg['pre_playback_underruns_total']}` |",
         f"| `aec_resets` / `aec_capture_clips` | `{agg['aec_resets_total']} / {agg['aec_capture_clips_total']}` |",
-        f"| `MemAvailable` min / max (MiB) | `{vram.get('mem_available_min_mib')} / {vram.get('mem_available_max_mib')}` (`>= 700`: `{vram.get('mem_available_above_700_mib')}`) |",
+        f"| `MemAvailable` min / max (MiB) | `{vram.get('mem_available_min_mib')} / {vram.get('mem_available_max_mib')}` (`>= {thresh_int}`: `{vram.get('mem_available_above_700_mib')}`) |",
         f"| `MemUsed` start -> end (growth MiB) | `{vram.get('mem_used_start_mib')} -> {vram.get('mem_used_end_mib')}` (`{vram.get('mem_growth_mib')}`) |",
         f"| `Swap` max (MiB) / GPU load max | `{vram.get('swap_used_max_mib')} MiB` / `{vram.get('gpu_load_pct_max')}%` |",
         "",
@@ -1925,13 +2274,14 @@ def render_report_md(
         f"| Under-split >10s count | `{clean_agg.get('under_split_over_10s_total', 0)}` | `{interf_agg.get('under_split_over_10s_total', 0)}` |",
         f"| QC pass rate (mean) | `{fmt(clean_agg.get('qc_pass_rate_mean'))}` | `{fmt(interf_agg.get('qc_pass_rate_mean'))}` |",
         f"| Translations (ok/fail/skip) | `{clean_agg.get('translation_completed_total', 0)}/{clean_agg.get('translation_failed_total', 0)}/{clean_agg.get('translation_skipped_total', 0)}` | `{interf_agg.get('translation_completed_total', 0)}/{interf_agg.get('translation_failed_total', 0)}/{interf_agg.get('translation_skipped_total', 0)}` |",
+        f"| MT echoed / target mismatch | `{clean_agg.get('translation_echoed_total', 0)} / {clean_agg.get('translation_target_mismatch_total', 0)}` | `{interf_agg.get('translation_echoed_total', 0)} / {interf_agg.get('translation_target_mismatch_total', 0)}` |",
         f"| `translate_ms` p50 / p95 max | `{fmt(clean_agg.get('translate_ms_p50_median'))} / {fmt(clean_agg.get('translate_ms_p95_max'), ' ms')}` | `{fmt(interf_agg.get('translate_ms_p50_median'))} / {fmt(interf_agg.get('translate_ms_p95_max'), ' ms')}` |",
         "",
         "## Breakdown by Interference Type",
         "",
-        "| Interference Type | Cases | Finals/Exp (Ratio) | ZH CER | EN WER | Overall Err | Premature | OverMerge | >10s | QC Pass | MT (ok/fail/skip) | `translate_ms` p50 / p95 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
+        "| Interference Type | Cases | Finals/Exp (Ratio) | ZH CER | EN WER | Overall Err | Premature | OverMerge | >10s | QC Pass | MT (ok/fail/skip) | Echo/Mismatch | `translate_ms` p50 / p95 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ])
     for itype, sub in by_itype.items():
         lines.append(
             f"| `{itype}` | {sub['case_count']} | "
@@ -1940,13 +2290,29 @@ def render_report_md(
             f"{fmt(sub.get('premature_split_rate_mean'))} | {fmt(sub.get('over_merge_rate_mean'))} | "
             f"{sub.get('under_split_over_10s_total', 0)} | {fmt(sub.get('qc_pass_rate_mean'))} | "
             f"{sub['translation_completed_total']}/{sub['translation_failed_total']}/{sub['translation_skipped_total']} | "
+            f"{sub.get('translation_echoed_total', 0)}/{sub.get('translation_target_mismatch_total', 0)} | "
             f"{fmt(sub.get('translate_ms_p50_median'))} / {fmt(sub.get('translate_ms_p95_max'), ' ms')} |"
         )
+    if vram_stress is not None:
+        lines.extend([
+            "",
+            "## VRAM Stress Mode Cycling",
+            "",
+            f"- Passed: `{vram_stress.get('passed')}` ({vram_stress.get('step_count', 0)} steps)",
+            "",
+            "| Step | Expected Mode | Applied | Phase | Last Error | Passed |",
+            "|---|---|---|---|---|---|",
+        ])
+        for s in vram_stress.get("steps", []):
+            lines.append(
+                f"| {s.get('step')} | `{s.get('expected_mode')}` | `{s.get('applied')}` | "
+                f"`{s.get('phase')}` | `{s.get('last_error')}` | `{s.get('passed')}` |"
+            )
     lines.extend([
         "",
         "## Per-Case Results",
         "",
-        "| Case | Cond | Interf Type | Cat | Lang | Finals (Exp) | Err Rate | Premature | OverMerge | MT (ok/tot) | Underrun/RingDrop |",
+        "| Case | Cond | Interf Type | Cat | Lang | Finals (Exp) | Err Rate | Premature | OverMerge | MT (ok/tot/echo/mismatch) | Underrun/RingDrop |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ])
     for c in cases:
@@ -1959,7 +2325,7 @@ def render_report_md(
             f"{seg['segment_count']} ({seg['expected_segment_count']}) | "
             f"{acc['metric'].upper()}={acc['rate']:.3f} | "
             f"{seg['premature_split_rate']:.2f} | {seg['over_merge_rate']:.2f} | "
-            f"{tq['completed']}/{seg['segment_count']} | "
+            f"{tq['completed']}/{seg['segment_count']}/{tq.get('echoed_mt', 0)}/{tq.get('target_mismatch_count', 0)} | "
             f"{ph['pre_playback_underruns_delta']}/{ph['asr_ring_dropped_delta']} |"
         )
     lines.extend(["", "## Per-Case Reference vs Hypothesis", ""])
@@ -1977,9 +2343,135 @@ def render_report_md(
     return "\n".join(lines)
 
 
+def recompute_run_dir(run_dir: Path) -> int:
+    snap_path = run_dir / "manifest_snapshot.json"
+    if not snap_path.is_file():
+        print(f"Error: missing {snap_path}", file=sys.stderr)
+        return 2
+    snapshot = json.loads(snap_path.read_text(encoding="utf-8"))
+    old_metrics_path = run_dir / "metrics.json"
+    old_metrics = json.loads(old_metrics_path.read_text(encoding="utf-8")) if old_metrics_path.is_file() else {}
+    old_meta = old_metrics.get("meta") or {}
+    old_cases_map: dict[tuple[str, int], dict[str, Any]] = {}
+    for oc in old_metrics.get("cases") or []:
+        old_cases_map[(str(oc.get("case_id")), int(oc.get("repeat_index", 0)))] = oc
+
+    mode = str(snapshot.get("mode") or old_meta.get("mode") or "acoustic")
+    isolated_counters = mode == "loopback"
+    cases_by_id = {c["id"]: c for c in resolve_manifest_cases(snapshot["manifest"])}
+    selected_ids = snapshot.get("selected_case_ids") or list(cases_by_id.keys())
+    cases_dir = run_dir / "cases"
+
+    case_results: list[dict[str, Any]] = []
+    for cid in selected_ids:
+        case = cases_by_id.get(cid)
+        if case is None:
+            continue
+        direct_dir = cases_dir / cid
+        matched_dirs: list[tuple[int, Path]] = []
+        if direct_dir.is_dir():
+            matched_dirs.append((0, direct_dir))
+        elif cases_dir.is_dir():
+            rep_dirs: list[tuple[int, Path]] = []
+            for p in cases_dir.iterdir():
+                if p.is_dir() and p.name.startswith(f"{cid}__rep"):
+                    try:
+                        rep_idx = int(p.name.split("__rep", 1)[1])
+                    except ValueError:
+                        continue
+                    rep_dirs.append((rep_idx, p))
+            matched_dirs.extend(sorted(rep_dirs, key=lambda x: x[0]))
+
+        for rep_idx, cdir in matched_dirs:
+            st_start_path = cdir / "st-start.json"
+            st_final_path = cdir / "st-final.json"
+            st_start = json.loads(st_start_path.read_text(encoding="utf-8")) if st_start_path.is_file() else None
+            st_final = json.loads(st_final_path.read_text(encoding="utf-8")) if st_final_path.is_file() else None
+            cm = evaluate_case_metrics(
+                case,
+                cdir / "subtitles.jsonl",
+                st_start,
+                st_final,
+                turn_trace_path=cdir / "turn_trace.jsonl",
+                verify_json_path=cdir / "verify.json",
+                isolated_counters=isolated_counters,
+            )
+            cm["repeat_index"] = rep_idx
+            cm["tag"] = snapshot.get("tag") or old_meta.get("tag") or "clean"
+            oc = old_cases_map.get((cid, rep_idx)) or {}
+            for k in ("t_play_start", "t_play_end", "play_wall_s", "drained", "drain_error", "missing_logs"):
+                if k in oc:
+                    cm[k] = oc[k]
+            case_results.append(cm)
+
+    samples: list[dict[str, Any]] = []
+    mem_path = run_dir / "telemetry_mem.jsonl"
+    if mem_path.is_file():
+        for ln in mem_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                samples.append(json.loads(ln))
+            except json.JSONDecodeError:
+                continue
+    vram_summary = summarize_telemetry_samples(samples)
+
+    vram_stress: dict[str, Any] | None = None
+    logs_dir = run_dir / "logs"
+    if logs_dir.is_dir():
+        step_files: list[tuple[int, str, Path]] = []
+        for p in logs_dir.iterdir():
+            m = re.match(r"^vram_stress_step_(\d+)_([a-z]+)\.json$", p.name)
+            if m and p.is_file():
+                step_files.append((int(m.group(1)), m.group(2), p))
+        if step_files:
+            step_files.sort(key=lambda x: x[0])
+            step_records = [
+                (idx, mode_name, json.loads(path.read_text(encoding="utf-8")))
+                for idx, mode_name, path in step_files
+            ]
+            vram_stress = verify_vram_stress_steps(step_records)
+
+    meta: dict[str, Any] = {
+        "started_utc": old_meta.get("started_utc") or snapshot.get("started_utc") or utc_now_iso(),
+        "finished_utc": old_meta.get("finished_utc") or utc_now_iso(),
+        "recomputed_utc": utc_now_iso(),
+        "mode": mode,
+        "phase": old_meta.get("phase") or snapshot.get("phase") or ("phase1-acoustic" if mode == "acoustic" else "phase2-loopback"),
+        "iter": old_meta.get("iter") or snapshot.get("iter") or "recompute",
+        "tag": old_meta.get("tag") or snapshot.get("tag") or "clean",
+        "target": old_meta.get("target") or snapshot.get("target") or "",
+        "git_sha": old_meta.get("git_sha") or snapshot.get("git_sha") or "",
+    }
+    toml_snap = logs_dir / "mozart.toml"
+    if mode == "acoustic" and toml_snap.is_file():
+        meta["live_bridge_target_language"] = extract_live_bridge_target_language(
+            toml_snap.read_text(encoding="utf-8", errors="replace")
+        )
+
+    agg = aggregate_metrics(case_results, vram_summary)
+    full_metrics: dict[str, Any] = {
+        "meta": meta,
+        "aggregate": agg,
+        "cases": case_results,
+    }
+    if vram_stress is not None:
+        full_metrics["vram_stress"] = vram_stress
+
+    (run_dir / "metrics.json").write_text(json.dumps(full_metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (run_dir / "report.md").write_text(
+        render_report_md(meta, agg, case_results, vram_stress=vram_stress) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Recomputed metrics & report -> {run_dir}", flush=True)
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Mozart end-to-end backend & VRAM evaluation harness")
-    p.add_argument("--mode", choices=["acoustic", "loopback"], required=True)
+    p.add_argument("--mode", choices=["acoustic", "loopback"], default="", help="Execution mode (required unless --recompute)")
+    p.add_argument("--recompute", default="", help="Offline recompute metrics.json and report.md from an existing run_dir")
     p.add_argument("--target", default=os.environ.get("MOZART_JETSON", ""), help="SSH target (or MOZART_JETSON)")
     p.add_argument("--manifest", default=str(DEFAULT_MANIFEST), help="Path to manifest JSON")
     p.add_argument("--audio-dir", default=str(DEFAULT_AUDIO_DIR), help="Directory containing generated WAVs")
@@ -1997,12 +2489,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT, help="web-adapter HTTP port on Jetson")
     p.add_argument("--runtime-dir", default=DEFAULT_RUNTIME_DIR, help="Jetson runtime directory")
     p.add_argument("--assets-dir", default=DEFAULT_ASSETS_DIR, help="Jetson assets directory")
+    p.add_argument("--verify-scope", choices=["full", "subtitles"], default="full", help="verify-language-run.py scope in loopback mode")
     p.add_argument("--vram-stress", action="store_true", help="Run direct/rvc/broadcast VRAM stress cycle in loopback mode")
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.recompute:
+        return recompute_run_dir(Path(args.recompute).resolve())
+
+    if not args.mode:
+        print("Error: --mode is required unless --recompute is specified", file=sys.stderr)
+        return 2
     if not args.target:
         print("Error: --target or MOZART_JETSON is required", file=sys.stderr)
         return 2
@@ -2012,7 +2511,7 @@ def main() -> int:
     manifest_path = resolved_cand if resolved_cand.is_file() and args.manifest == str(DEFAULT_MANIFEST) else Path(args.manifest).resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    cases = manifest["cases"]
+    cases = resolve_manifest_cases(manifest)
     if args.case:
         wanted = {item.strip() for arg in args.case for item in arg.split(",") if item.strip()}
         cases = [c for c in cases if c["id"] in wanted]
@@ -2024,7 +2523,12 @@ def main() -> int:
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (DEFAULT_OUT_ROOT / f"{utc_compact_ts()}_{phase}_{args.iter}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pid_path = Path(args.pid_file).resolve() if args.pid_file else (out_dir / ".eval_pipeline.pid")
+    if args.pid_file:
+        pid_path = Path(args.pid_file).resolve()
+    elif args.mode == "acoustic":
+        pid_path = out_dir.parent / ".phase1_acoustic.pid"
+    else:
+        pid_path = out_dir / ".eval_pipeline.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
@@ -2050,29 +2554,46 @@ def main() -> int:
     (out_dir / "manifest_snapshot.json").write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     try:
+        vram_stress: dict[str, Any] | None = None
         if args.mode == "acoustic":
             case_results, vram_summary = run_acoustic_mode(args, manifest, cases, audio_dir, out_dir)
         else:
-            case_results, vram_summary = run_loopback_mode(args, manifest, cases, audio_dir, out_dir)
+            case_results, vram_summary, vram_stress = run_loopback_mode(args, manifest, cases, audio_dir, out_dir)
 
         agg = aggregate_metrics(case_results, vram_summary)
-        full_metrics = {
-            "meta": {
-                "started_utc": started_utc,
-                "finished_utc": utc_now_iso(),
-                "mode": args.mode,
-                "phase": phase,
-                "iter": args.iter,
-                "tag": args.tag,
-                "target": args.target,
-                "git_sha": git_sha,
-            },
+        meta: dict[str, Any] = {
+            "started_utc": started_utc,
+            "finished_utc": utc_now_iso(),
+            "mode": args.mode,
+            "phase": phase,
+            "iter": args.iter,
+            "tag": args.tag,
+            "target": args.target,
+            "git_sha": git_sha,
+        }
+        toml_snap = out_dir / "logs" / "mozart.toml"
+        if args.mode == "acoustic" and toml_snap.is_file():
+            meta["live_bridge_target_language"] = extract_live_bridge_target_language(
+                toml_snap.read_text(encoding="utf-8", errors="replace")
+            )
+
+        full_metrics: dict[str, Any] = {
+            "meta": meta,
             "aggregate": agg,
             "cases": case_results,
         }
+        if vram_stress is not None:
+            full_metrics["vram_stress"] = vram_stress
+
         (out_dir / "metrics.json").write_text(json.dumps(full_metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        (out_dir / "report.md").write_text(render_report_md(full_metrics["meta"], agg, case_results) + "\n", encoding="utf-8")
+        (out_dir / "report.md").write_text(
+            render_report_md(meta, agg, case_results, vram_stress=vram_stress) + "\n",
+            encoding="utf-8",
+        )
         print(f"Evaluation complete -> {out_dir}", flush=True)
+        if vram_stress is not None and not vram_stress.get("passed", False):
+            print("Error: --vram-stress verification failed", file=sys.stderr)
+            return 1
         return 0
     finally:
         try:

@@ -132,6 +132,7 @@ sudo -n true
 SVC_STATE=$(systemctl is-active mozart.service || true)
 ALOOP_OK=$(aplay -l 2>/dev/null | grep -c 'Loopback' || true)
 echo "sudo=ok svc=$SVC_STATE aloop_matches=$ALOOP_OK"
+[ "$ALOOP_OK" -ge 1 ] || { echo "Error: snd-aloop device not found (aloop_matches=$ALOOP_OK)" >&2; exit 1; }
 REMOTE
 )
 log "Jetson probe: $PROBE_OUT"
