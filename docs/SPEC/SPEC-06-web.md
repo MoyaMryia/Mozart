@@ -136,7 +136,7 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 `config set` 的支持键和生效成本归 daemon；不得因为配置表列了某键，就假定写回已经接通。
 变声参数面板以 `status.rvc_manual_params` 显示开关生效值，旧快照省略时按 `false`。关闭时隐藏四个参数调节器和预设操作。此时 `status.rvc.capabilities` 含 `sculptor` 显示「自动塑形」，否则显示「默认基线」。开关通过已有 `PUT /config` 写 `rvc.manual_params`；状态与预设值的五键比较不包含开关。切换在途时锁定参数输入。发起关闭时先取消防抖和未发送的旋钮修改；已发送的请求先收尾。执行结果未知时须刷新核对，明确拒绝时保留最后确认的模式。
 设备键写入成功后，前端按 `restart_required`/`affected` 自动调用 `POST /services/{service}/restart` 使基线生效；其余重启类提示与 `status.pending_restart` 原样展示。
-设备面板提供「回声消除 (AEC)」开关，写 `pre.aec.enabled`（R 类，即时生效），并展示 `status.pre.aec` 的后端、延时估计、ERLE 与参考丢帧；后端为 `unavailable` 时开关置灰并显示「未链接」，`last_error` 以告警条展示。
+设备面板提供「回声消除 (AEC)」开关，写 `pre.aec.enabled`（R 类，即时生效），`last_error` 以告警条展示；后端为 `unavailable` 时开关置灰并显示「未链接」，后端、延时估计、ERLE 与参考丢帧等工程遥测统一收拢到可折叠的 `INFO` 面板中展示。
 设备面板内嵌可折叠的「麦克风调校」抽屉（默认折叠，出现 `capture_clips > 0` 时在折叠头部与抽屉内提示削波告警）：（1）硬件增益与硬件 AGC 走 `PUT /api/v1/devices/capture-mixer`（映射 `DAEMON_MIC_MIXER_SET` → `PRE_SET_MIC_MIXER`），无硬件混音器控件的设备显式提示不支持；（2）软件前级增益写 `pre.capture_gain_db`（`-24..=24 dB`，R 类即时生效并带一键归零）；（3）嵌套可折叠「降噪模式」横向单选框（以 `关闭` + `status.pre.denoise_backends` 动态渲染 `WOLA`、`UL-UNAS` 及后续扩展模型，不可用模型置灰并显示原因；单次点击写 `pre.dsp.denoise_mode` 实现三选一或 N 选一运行时热切换）；（4）独立前置处理三开关（`音量门` / `软件 AGC` / `防爆限幅`）直接读写既有 `pre.dsp.{gate,agc,limiter}`（R 类）与 `status.pre.dsp` 快照。
 设置路由走 `PUT /api/v1/mode`（`direct`/`rvc`/`broadcast`），前端按 `output_mode.requested`、`output_mode.applied`、`output_mode.phase` 与 `output_mode.last_error` 分开展示请求意图、实际模式、过渡阶段及故障原因，不把等待切换显示为已经切换。
 
@@ -374,6 +374,8 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 两者先在提供方定义命令与状态所有权，再补 HTTP 映射；不得由适配器绕过 daemon 或修改桥正在写的字幕文件。
 - [ ] 补齐术语修改生效及安全清除字幕的提供方与 HTTP 契约。
 - [x] 模型管理、头像展示与线上训练演示页：补齐 `/api/v1/models/{id}/meta`、`/avatar`、`/import`、`DELETE /models/{id}`、`POST /models/reload` 路由（沿用安全上传与无本机路径泄露约束）；保持顶栏不变，主页左侧主工作区上方展示当前在用模型紧凑卡片并附「切换/管理」「导入」「定制训练」跳转按钮，点击进入占满主内容整页的独立模型视图（带返回控制台与三分页切换）；前端屏蔽底层编译工具链细节，提交导入前显式弹窗确认停服，演示页与真实设备状态及模型清单完全隔离；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/TrainingDemoTab.vue`）
+- [x] 修复手动调参开关未启用态外观与主页模型舞台交互升级：为 `ParamsPanel` 的「手动调参（备用）」补齐明确的开关轨道、边框与底色；在主页 `ActiveModelCard` 增加「快速切换」弹窗实现主页直接换模，并放大主页与模型页头像及角色名称强化舞台层次感。（`web/src/components/ParamsPanel.vue`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/App.vue`、`web/src/styles.css`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
+- [x] 精简控制台冗余小字与技术标签：移除「变声参数」卡重复模型徽章、双层标题与底部音高提取说明，移除「设备」卡 `REALTIME`/`UNKNOWN` 徽章与常驻「实际/基线」ALSA 路径小字（仅在临时生效或未应用时提示），将 AEC、增强后端与 GPU 占用等工程遥测统一收拢至可折叠 `INFO` 面板，仅在路由过渡/不一致时显示实际模式标签，并移除文件区空状态/0 项计数、播报零计数、文件队列内部阶段名与 `L2 已就绪` 等内部/占位文案。（`web/src/App.vue`、`web/src/components/ParamsPanel.vue`、`web/src/components/DevicesPanel.vue`、`web/src/components/SystemPanel.vue`、`web/src/components/ConnectionLog.vue`、`web/src/components/FilesPanel.vue`、`web/src/components/BroadcastPanel.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 
 当前主线迁移和控制台复核记录见[2026-11-22 报告](../../reports/web-console-20261122/RESULTS.md)。
 

@@ -31,7 +31,6 @@ const toneOf = (service: Service) => stateOf(service) === 'running' ? 'state-ok'
     <AlertBanner :message="error" dismissible class="mb-2.5 md:mb-2" @dismiss="emit('dismissError')" />
 
     <p v-if="connected && status?.pending_restart.length" class="text-micro text-ink-3 mb-1">待重启：{{ status.pending_restart.join('、') }}</p>
-    <p v-if="connected && status?.pending_restart_keys.length" class="text-micro text-ink-4 font-mono mb-1 break-all">{{ status.pending_restart_keys.join('、') }}</p>
 
     <ul class="list-none">
       <li v-for="service in services" :key="service" class="py-2.5 md:py-1.5 border-t border-edge-soft first:border-t-0">
@@ -48,9 +47,7 @@ const toneOf = (service: Service) => stateOf(service) === 'running' ? 'state-ok'
       </li>
     </ul>
 
-    <p v-if="connected && status?.enhance" class="text-micro text-ink-3 mt-2 leading-relaxed">增强后端：{{ status.enhance.backend }} · 输入 {{ status.enhance.frames_in }} · 输出 {{ status.enhance.frames_out }} · 会话 {{ status.enhance.sessions }} · 算法延迟 {{ status.enhance.algorithm_delay_samples }} 采样</p>
     <AlertBanner v-if="connected && status?.enhance?.last_error" :message="status.enhance.last_error" class="mt-2" />
-    <p class="mt-2 text-micro text-ink-3 tabular-nums">GPU 占用：{{ connected && status ? (status.arbiter.gpu.owner ?? '空闲') : '空闲' }}<template v-if="connected && status?.hw?.gpu.available && status.hw.gpu.load_percent !== null"> · {{ status.hw.gpu.load_percent }}%</template></p>
 
     <div v-if="connected && status?.degraded.length" class="space-y-1.5 mt-2">
       <AlertBanner v-for="reason in status.degraded" :key="reason" :message="reason" tone="warn" />

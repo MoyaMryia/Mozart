@@ -1,38 +1,53 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
   activeImportStageLabel,
   findCurrentModel,
+  matchesModelQuery,
   modelDisplayName,
+  resolveCurrentModelId,
   type ModelWorkspaceTab,
 } from '../models';
 import AlertBanner from './AlertBanner.vue';
 import ModelAvatar from './ModelAvatar.vue';
 import PendingResult from './PendingResult.vue';
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   models: ModelEntry[];
   activeModelId: string;
   modelImport: ModelImportStatus | null;
   modelImportActive: boolean;
   ready: boolean;
   modelsFresh: boolean;
+  systemBlocked?: boolean;
+  busySwitch?: boolean;
   error: string;
   unknowns: string[];
   importUnknowns: string[];
+  systemUnknowns?: string[];
   ackImportReady: boolean;
   manualImportAck?: boolean;
   busyImport: boolean;
-}>();
+}>(), {
+  systemBlocked: false,
+  busySwitch: false,
+  systemUnknowns: () => [],
+});
 
 const emit = defineEmits<{
+  useModel: [id: string];
   openModels: [tab: ModelWorkspaceTab];
   acknowledgeImport: [];
   dismissError: [];
 }>();
 
+const pickerOpen = ref(false);
+const pickerQuery = ref('');
+const pickerDialogRef = ref<HTMLElement | null>(null);
+
 const currentModel = computed(() => props.ready ? findCurrentModel(props.models, props.activeModelId) : null);
+const currentModelId = computed(() => resolveCurrentModelId(props.models, props.activeModelId));
 const displayName = computed(() => {
   if (!props.ready) return '状态未知';
   if (currentModel.value) return modelDisplayName(currentModel.value);
@@ -40,7 +55,7 @@ const displayName = computed(() => {
 });
 const emptySubtext = computed(() => {
   if (!props.ready) return '等待设备状态连接';
-  return props.activeModelId || '点击右侧入口切换或导入本地模型';
+  return props.activeModelId || '点击右侧入口快速切换或导入本地模型';
 });
 const statusChip = computed(() => {
   if (!props.ready) return { text: '未知', cls: 'chip-muted' };
@@ -49,13 +64,60 @@ const statusChip = computed(() => {
   return { text: '未加载', cls: 'chip-muted' };
 });
 const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
+const canOpenPicker = computed(() => props.ready && props.modelsFresh && !props.modelImportActive && props.models.length > 0);
+const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
+const filteredModels = computed(() => props.models.filter(item => matchesModelQuery(item, pickerQuery.value)));
+
+function openPicker() {
+  pickerQuery.value = '';
+  pickerOpen.value = true;
+}
+
+function closePicker() {
+  pickerOpen.value = false;
+  pickerQuery.value = '';
+}
+
+function selectQuickModel(item: ModelEntry) {
+  emit('useModel', item.id);
+  closePicker();
+}
+
+function goManageModels() {
+  closePicker();
+  emit('openModels', 'switch');
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closePicker();
+}
+
+watch(pickerOpen, async open => {
+  if (open) {
+    window.addEventListener('keydown', onWindowKeydown);
+    await nextTick();
+    pickerDialogRef.value?.focus();
+  } else {
+    window.removeEventListener('keydown', onWindowKeydown);
+  }
+});
+
+watch(() => props.modelImportActive, active => {
+  if (active && pickerOpen.value) closePicker();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeydown);
+});
 </script>
 
 <template>
-  <section id="sec-voice" class="card p-4 md:p-3.5 space-y-2.5 scroll-mt-4" aria-label="变声音色">
-    <div class="flex items-center justify-between gap-2 min-w-0">
+  <section id="sec-voice" class="card voice-stage-card shrink-0 p-4 md:p-4 space-y-2.5 scroll-mt-4" aria-label="变声音色">
+    <div class="voice-stage-ambient" aria-hidden="true" />
+
+    <div class="relative z-[1] flex items-center justify-between gap-2 min-w-0">
       <div class="flex items-center gap-2 min-w-0">
-        <h2 class="text-sm md:text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声音色</h2>
+        <h2 class="text-xs font-extrabold tracking-widest text-ink-3 uppercase section-title shrink-0">变声音色</h2>
         <span :class="['chip shrink-0', statusChip.cls]">{{ statusChip.text }}</span>
       </div>
       <span v-if="ready && modelsFresh && models.length" class="text-micro font-mono text-ink-3 tabular-nums shrink-0">
@@ -63,10 +125,10 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
       </span>
     </div>
 
-    <!-- 紧凑主体：左侧当前 1 个模型，右侧 3 个独立页跳转入口 -->
-    <div class="flex flex-col sm:flex-row sm:items-center gap-3 min-w-0">
+    <!-- 主角舞台：大尺寸头像 + 醒目展示名 + 主操作「快速切换」与次级跳转入口 -->
+    <div class="relative z-[1] flex flex-col sm:flex-row sm:items-center gap-3.5 md:gap-4 min-w-0">
       <div
-        class="flex items-center gap-3.5 min-w-0 flex-1"
+        class="flex items-center gap-4 md:gap-5 min-w-0 flex-1"
         :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
       >
         <ModelAvatar
@@ -76,55 +138,162 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
           size="lg"
           :active="ready && Boolean(currentModel || activeModelId)"
         />
-        <div class="min-w-0 flex-1">
-          <div class="flex items-baseline gap-2 min-w-0">
-            <h3 class="text-sm md:text-base font-extrabold text-ink truncate" :title="displayName">{{ displayName }}</h3>
-            <span v-if="currentModel" class="text-micro font-mono text-ink-3 truncate shrink-0" translate="no">{{ currentModel.id }}</span>
-          </div>
-          <p v-if="!currentModel" class="text-xs text-ink-3 truncate mt-0.5">{{ emptySubtext }}</p>
-          <p v-else-if="currentModel.meta?.note" class="text-xs text-ink-2 model-card-note mt-1" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
+        <div class="min-w-0 flex-1 space-y-1">
+          <h3 class="voice-hero-name text-ink truncate" :title="displayName">{{ displayName }}</h3>
+          <p v-if="currentModel" class="voice-hero-id font-mono text-ink-3 truncate" translate="no">{{ currentModel.id }}</p>
+          <p v-if="!currentModel" class="text-xs text-ink-3 truncate">{{ emptySubtext }}</p>
+          <p v-else-if="currentModel.meta?.note" class="text-xs md:text-[13px] text-ink-2 model-card-note" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
         </div>
       </div>
 
-      <!-- 三个分层跳转按钮：切换/管理（主）、导入（次，带进度点）、定制训练（次） -->
-      <div class="flex flex-wrap items-center gap-1.5 sm:justify-end shrink-0">
+      <!-- 主按钮「快速切换」原地选角；次级入口跳往独立模型整页 -->
+      <div class="flex flex-col sm:items-end gap-2 shrink-0">
         <button
           type="button"
-          class="btn btn-accent btn-sm"
-          @click="emit('openModels', 'switch')"
+          class="btn btn-accent voice-switch-cta w-full sm:w-auto"
+          :disabled="!canOpenPicker"
+          @click="openPicker"
         >
-          切换 / 管理
+          <svg class="w-4 h-4 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+            <path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>
+          </svg>
+          <span>快速切换</span>
         </button>
-        <button
-          type="button"
-          class="btn btn-outline btn-sm"
-          @click="emit('openModels', 'import')"
-        >
-          <span v-if="modelImportActive" class="model-tab-dot dot-pulse" aria-hidden="true"></span>
-          <span>{{ modelImportActive ? `导入中 ${modelImport?.percent ?? 0}%` : '导入' }}</span>
-        </button>
-        <button
-          type="button"
-          class="btn btn-outline btn-sm"
-          @click="emit('openModels', 'training')"
-        >
-          定制训练
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5 sm:justify-end">
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            @click="emit('openModels', 'switch')"
+          >
+            切换 / 管理
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            @click="emit('openModels', 'import')"
+          >
+            <span v-if="modelImportActive" class="model-tab-dot dot-pulse" aria-hidden="true"></span>
+            <span>{{ modelImportActive ? `导入中 ${modelImport?.percent ?? 0}%` : '导入' }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            @click="emit('openModels', 'training')"
+          >
+            定制训练
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- 后台导入进行中状态提示条 -->
     <div
       v-if="modelImportActive"
-      class="alert-box alert-box-warn items-center"
+      class="relative z-[1] alert-box alert-box-warn items-center"
       role="status"
     >
       <p class="alert-text font-bold">{{ activeImportStageText }}（{{ modelImport?.percent ?? 0 }}%）· 导入期间暂不可切换角色</p>
       <button type="button" class="btn btn-outline btn-sm shrink-0" @click="emit('openModels', 'import')">查看进度</button>
     </div>
 
-    <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :manual="false" />
-    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" :manual="manualImportAck ?? true" @acknowledge="emit('acknowledgeImport')" />
+    <AlertBanner :message="error" dismissible class="relative z-[1]" @dismiss="emit('dismissError')" />
+    <PendingResult :messages="unknowns" :manual="false" class="relative z-[1]" />
+    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" :manual="manualImportAck ?? true" class="relative z-[1]" @acknowledge="emit('acknowledgeImport')" />
+
+    <!-- 主页快速选角弹窗（Teleport 至 body 顶层） -->
+    <Teleport to="body">
+      <div
+        v-if="pickerOpen"
+        class="modal-backdrop"
+        @click.self="closePicker"
+      >
+        <div
+          ref="pickerDialogRef"
+          tabindex="-1"
+          class="modal-panel voice-picker-modal card p-5 space-y-3.5 outline-none"
+          role="dialog"
+          aria-modal="true"
+          aria-label="快速切换角色"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <h3 class="text-base font-extrabold text-ink truncate">快速切换角色</h3>
+              <span class="chip chip-muted tabular-nums shrink-0">{{ models.length }} 个</span>
+            </div>
+            <button
+              type="button"
+              class="icon-button"
+              aria-label="关闭快速切换"
+              @click="closePicker"
+            >
+              <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
+          </div>
+
+          <PendingResult :messages="systemUnknowns" :manual="false" />
+
+          <div class="relative min-w-0">
+            <label for="quick-model-search" class="sr-only">搜索角色</label>
+            <input
+              id="quick-model-search"
+              v-model="pickerQuery"
+              type="search"
+              class="field w-full px-3 py-2 text-xs pr-8"
+              placeholder="搜索角色名、ID、标签或备注…"
+              autocomplete="off"
+            >
+            <button
+              v-if="pickerQuery"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 text-ink-3 hover:text-ink p-1"
+              aria-label="清空快速搜索"
+              @click="pickerQuery = ''"
+            >
+              <svg class="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
+          </div>
+
+          <div v-if="!filteredModels.length" class="rounded-xl border border-edge bg-surface px-4 py-6 text-center space-y-1.5">
+            <p class="text-xs text-ink-3">未找到匹配「{{ pickerQuery }}」的角色</p>
+            <button type="button" class="link-muted text-xs" @click="pickerQuery = ''">清空搜索条件</button>
+          </div>
+          <div v-else class="voice-picker-list">
+            <button
+              v-for="item in filteredModels"
+              :key="item.id"
+              type="button"
+              :data-quick-model-id="item.id"
+              :aria-label="`快速切换模型 ${item.id}`"
+              :class="['voice-picker-item', { 'is-active': item.id === currentModelId, 'is-missing': !item.exists }]"
+              :disabled="!item.exists || item.id === currentModelId || !canSwitchAny"
+              @click="selectQuickModel(item)"
+            >
+              <ModelAvatar
+                :model-id="item.id"
+                :display-name="modelDisplayName(item)"
+                :avatar-version="item.meta?.avatar_version"
+                size="md"
+                :active="item.id === currentModelId"
+              />
+              <div class="min-w-0 flex-1 text-left">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-base font-extrabold text-ink truncate">{{ modelDisplayName(item) }}</span>
+                </div>
+                <p class="text-micro font-mono text-ink-3 truncate mt-0.5" translate="no">{{ item.id }}</p>
+                <p v-if="item.meta?.note" class="text-xs text-ink-2 truncate mt-1">{{ item.meta.note }}</p>
+              </div>
+              <span v-if="item.id === currentModelId" class="chip chip-ok shrink-0">当前</span>
+              <span v-else-if="!item.exists" class="chip chip-err shrink-0">缺失</span>
+              <span v-else class="text-xs font-extrabold text-ink-2 shrink-0">切换</span>
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 pt-2 border-t border-edge-soft">
+            <button type="button" class="btn btn-outline btn-sm" @click="goManageModels">管理全部角色</button>
+            <button type="button" class="btn btn-outline btn-sm" @click="closePicker">取消</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>

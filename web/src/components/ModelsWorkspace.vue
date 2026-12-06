@@ -4,7 +4,6 @@ import type { ModelImportSubmitPayload, ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
   activeImportStageLabel,
-  findCurrentModel,
   matchesModelQuery,
   modelDisplayName,
   resolveCurrentModelId,
@@ -72,13 +71,7 @@ const removingModel = ref<ModelEntry | null>(null);
 const removeDialogRef = ref<HTMLElement | null>(null);
 const tabRefs = ref<Array<HTMLButtonElement | null>>([]);
 
-const activeModelEntry = computed(() => findCurrentModel(props.models, props.activeModelId));
 const currentModelId = computed(() => resolveCurrentModelId(props.models, props.activeModelId));
-const currentBadge = computed(() => {
-  if (!props.ready) return '未知';
-  if (activeModelEntry.value) return modelDisplayName(activeModelEntry.value);
-  return props.activeModelId || '未加载';
-});
 const filteredModels = computed(() => props.models.filter(item => matchesModelQuery(item, searchQuery.value)));
 const editingModel = computed(() => editingModelId.value ? (props.models.find(item => item.id === editingModelId.value) ?? null) : null);
 const opsBlocked = computed(() => !!props.unknowns.length);
@@ -173,12 +166,6 @@ onUnmounted(() => {
           <span>返回控制台</span>
         </button>
         <h2 class="text-base md:text-lg font-extrabold text-ink shrink-0">变声音色与模型管理</h2>
-        <span
-          class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[14rem] truncate"
-          :title="currentBadge"
-        >
-          {{ currentBadge }}
-        </span>
       </div>
 
       <div class="model-tabs ml-auto" role="tablist" aria-label="变声音色功能分页">
@@ -297,7 +284,7 @@ onUnmounted(() => {
             />
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5 min-w-0">
-                <h3 class="text-sm font-extrabold text-ink truncate" :title="modelDisplayName(item)">{{ modelDisplayName(item) }}</h3>
+                <h3 class="text-base md:text-lg font-extrabold tracking-tight text-ink truncate" :title="modelDisplayName(item)">{{ modelDisplayName(item) }}</h3>
                 <span v-if="isModelCurrent(item)" class="chip chip-ok shrink-0">当前</span>
                 <span v-if="!item.exists" class="chip chip-err shrink-0">缺失</span>
               </div>

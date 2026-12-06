@@ -42,18 +42,6 @@ const aecStateLabel = computed(() => {
   if (!aecAvailable.value) return '未链接';
   return aec.value.enabled ? (aec.value.active ? '已开启' : '待激活') : '已关闭';
 });
-const aecDetail = computed(() => {
-  if (!aec.value) return '';
-  const parts = [aec.value.backend];
-  if (aec.value.delay_ms != null) parts.push(`延迟 ${aec.value.delay_ms} ms`);
-  if (aec.value.active && aec.value.erle_db != null) parts.push(`ERLE ${aec.value.erle_db.toFixed(1)} dB`);
-  if (aec.value.active && aec.value.erl_db != null) parts.push(`ERL ${aec.value.erl_db.toFixed(1)} dB`);
-  if (aec.value.active && aec.value.divergent_fraction != null && aec.value.divergent_fraction > 0.1) {
-    parts.push(`发散 ${(aec.value.divergent_fraction * 100).toFixed(0)}%`);
-  }
-  if (aec.value.enabled && aec.value.ref_dropped > 0) parts.push(`参考丢帧 ${aec.value.ref_dropped}`);
-  return parts.join(' · ');
-});
 
 const micMixer = computed(() => props.status?.pre?.mic_mixer ?? null);
 const captureClips = computed(() => props.status?.pre?.aec?.capture_clips ?? 0);
@@ -240,12 +228,16 @@ function formatDb(value: number) {
 }
 
 const micSummary = computed(() => {
-  if (!props.ready || !props.status?.pre) return '未知';
-  const hw = micMixer.value?.supported && micMixer.value.volume_percent != null
-    ? `硬件 ${micMixer.value.volume_percent}%`
-    : '无硬件混音';
-  const sw = `软件 ${formatDb(Math.round(props.status.pre.capture_gain_db ?? 0))} dB`;
-  return `${hw} · ${sw}`;
+  if (!props.ready || !props.status?.pre) return '';
+  const parts: string[] = [];
+  if (micMixer.value?.supported && micMixer.value.volume_percent != null) {
+    parts.push(`硬件 ${micMixer.value.volume_percent}%`);
+  }
+  const swDb = Math.round(props.status.pre.capture_gain_db ?? 0);
+  if (swDb !== 0) {
+    parts.push(`软件 ${formatDb(swDb)} dB`);
+  }
+  return parts.join(' · ');
 });
 
 function onHwInput(event: Event) {
@@ -295,7 +287,6 @@ function nudgeSwGain(delta: number) {
           <svg v-if="muted" class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m3 3 18 18"/></svg>
           <svg v-else class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07m3.54-10.61a9 9 0 0 1 0 14.14"/></svg>
         </label>
-        <span class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-1" translate="no">{{ (status?.pre?.speaker_state ?? 'unknown').toUpperCase() }}</span>
       </div>
     </div>
     <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
@@ -311,9 +302,9 @@ function nudgeSwGain(delta: number) {
           <svg class="w-5 h-5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
-      <div class="flex items-center justify-between gap-2 mt-1.5 md:mt-1 min-w-0">
-        <small class="text-micro min-w-0 truncate" :class="differsFromBaseline(kind) ? 'text-ink-2' : 'text-ink-3'" :title="`实际：${actual[kind] || '未知'} · 基线：${baselines[kind] ?? '未读取'}`">实际：{{ actual[kind] || '未知' }} · 基线：{{ baselines[kind] ?? '未读取' }}</small>
-        <div class="flex items-center gap-1.5 shrink-0">
+      <div v-if="dirty[kind] || canSaveDefault(kind)" class="flex items-center justify-between gap-2 mt-1.5 md:mt-1 min-w-0">
+        <small v-if="canSaveDefault(kind)" class="text-micro min-w-0 truncate text-ink-2" :title="`当前：${actual[kind] || '未知'} · 默认：${baselines[kind] ?? '未设置'}`">{{ differsFromBaseline(kind) ? '当前仅临时生效' : '未保存为默认' }}</small>
+        <div class="flex items-center gap-1.5 shrink-0 ml-auto">
           <small v-if="dirty[kind]" class="chip chip-warn shrink-0">未应用</small>
           <button
             v-if="canSaveDefault(kind)"
@@ -339,7 +330,6 @@ function nudgeSwGain(delta: number) {
         <span>回声消除 (AEC)</span>
         <span class="translate-toggle-state">{{ aecStateLabel }}</span>
       </button>
-      <small v-if="aecDetail" class="block text-micro text-ink-3 mt-1.5 md:mt-1 truncate" translate="no">{{ aecDetail }}</small>
       <AlertBanner v-if="aec?.last_error" :message="aec.last_error" tone="warn" class="mt-2" />
     </div>
     <details class="mic-tuning-details mt-4 md:mt-3 pt-3 md:pt-2.5 border-t border-edge">
@@ -347,7 +337,7 @@ function nudgeSwGain(delta: number) {
         <svg class="console-chevron w-3.5 h-3.5 shrink-0 text-ink-3" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
         <span class="shrink-0">麦克风调校</span>
         <span v-if="recentClips > 0" class="chip chip-warn shrink-0">削波 {{ recentClips }}</span>
-        <span class="ml-auto text-micro font-mono font-normal text-ink-3 truncate">{{ micSummary }}</span>
+        <span v-if="micSummary" class="ml-auto text-micro font-mono font-normal text-ink-3 truncate">{{ micSummary }}</span>
       </summary>
       <div class="pt-3 md:pt-2.5 space-y-3.5 md:space-y-3">
         <AlertBanner v-if="recentClips > 0" :message="`近期检测到 ${recentClips} 帧采集削波，建议调低增益。`" tone="warn" dismissible @dismiss="dismissClipWarning" />

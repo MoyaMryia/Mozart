@@ -273,8 +273,21 @@ try {
   await card('播报设置').waitFor({ state: 'detached' });
 
   const manual = page.getByRole('switch', { name: '手动调参（备用）', exact: true });
-  await page.getByText('自动塑形 · L2 已就绪', { exact: true }).waitFor();
+  await page.getByText('自动塑形', { exact: true }).waitFor();
   assert.equal(await manual.getAttribute('aria-checked'), 'false');
+  const manualOffStyle = await manual.evaluate(el => {
+    const cs = getComputedStyle(el);
+    return {
+      borderWidth: parseFloat(cs.borderTopWidth),
+      borderColor: cs.borderTopColor,
+      backgroundColor: cs.backgroundColor,
+      hasTrack: Boolean(el.querySelector('.manual-switch-track')),
+    };
+  });
+  assert.ok(manualOffStyle.borderWidth > 0, `手动调参未启用态应有可见边框：${JSON.stringify(manualOffStyle)}`);
+  assert.notEqual(manualOffStyle.borderColor, 'rgba(0, 0, 0, 0)');
+  assert.notEqual(manualOffStyle.backgroundColor, 'rgba(0, 0, 0, 0)');
+  assert.equal(manualOffStyle.hasTrack, true);
   assert.equal(await page.getByLabel('音高偏移', { exact: true }).count(), 0);
   assert.equal(await page.locator('.preset-actions').count(), 0);
   await manual.click();
@@ -351,20 +364,26 @@ try {
   await manual.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
-  await page.getByText('实际：mic-b · 基线：mic-a', { exact: true }).waitFor();
+  await card('设备').getByText('当前仅临时生效', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/devices/use'), true);
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), false);
   await card('设备').getByRole('button', { name: '设为默认', exact: true }).click();
-  await page.getByText('实际：mic-b · 基线：mic-b', { exact: true }).waitFor();
+  await card('设备').getByRole('button', { name: '设为默认', exact: true }).waitFor({ state: 'detached' });
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
+  const devicesText = await card('设备').innerText();
+  assert.doesNotMatch(devicesText, /REALTIME|实际：|webrtc-aec3|ERLE/);
+  const paramsText = await card('变声参数').innerText();
+  assert.doesNotMatch(paramsText, /星野示例|未加载|音高提取|L2 已就绪/);
+  const systemText = await card('服务').innerText();
+  assert.doesNotMatch(systemText, /增强后端|算法延迟|GPU 占用/);
 
-  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型（大头像、无标签徽章）且实时字幕完整落在首屏视口内。
+  // 两层页面结构回归：顶栏不新增导航，主页上方角色舞台卡片只展示当前 1 个模型（116px 大头像、无标签徽章）并支持主页「快速切换」弹窗直接换模，且实时字幕完整落在首屏视口内。
   assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
   assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
   const homeVoiceCard = card('变声音色');
   await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
   const homeAvatarBox = await homeVoiceCard.locator('.model-avatar.model-avatar-lg').boundingBox();
-  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 76 && Math.round(homeAvatarBox.height) === 76, `主页头像尺寸应为 76px：${JSON.stringify(homeAvatarBox)}`);
+  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 116 && Math.round(homeAvatarBox.height) === 116, `主页头像尺寸应为 116px：${JSON.stringify(homeAvatarBox)}`);
   const homeChips = await homeVoiceCard.locator('.chip').allTextContents();
   assert.deepEqual(homeChips.map(text => text.trim()), ['当前']);
   const homeCardText = await homeVoiceCard.innerText();
@@ -380,7 +399,21 @@ try {
   assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
-  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 72px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
+  // 主页「快速切换」弹窗：打开后居中无遮挡，点击角色直接切换并关闭弹窗。
+  await homeVoiceCard.getByRole('button', { name: '快速切换', exact: true }).click();
+  const quickPicker = page.locator('[role="dialog"][aria-label="快速切换角色"]');
+  await quickPicker.waitFor({ state: 'visible' });
+  assert.equal(await quickPicker.evaluate(el => el.closest('.modal-backdrop')?.parentElement === document.body), true);
+  await quickPicker.getByLabel('快速切换模型 model-b', { exact: true }).click();
+  await quickPicker.waitFor({ state: 'detached' });
+  await homeVoiceCard.getByText('晴空男声', { exact: true }).first().waitFor();
+  await homeVoiceCard.getByRole('button', { name: '快速切换', exact: true }).click();
+  await quickPicker.waitFor({ state: 'visible' });
+  await quickPicker.getByLabel('快速切换模型 model-a', { exact: true }).click();
+  await quickPicker.waitFor({ state: 'detached' });
+  await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+
+  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 88px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
   await homeVoiceCard.getByRole('button', { name: '切换 / 管理', exact: true }).click();
   const modelsPage = card('变声音色与模型管理');
   await modelsPage.waitFor({ state: 'visible' });
@@ -390,7 +423,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
   const gridAvatarBox = await modelsPage.locator('[data-model-id="model-a"] .model-avatar.model-avatar-md').boundingBox();
-  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 72 && Math.round(gridAvatarBox.height) === 72, `卡片头像尺寸应为 72px：${JSON.stringify(gridAvatarBox)}`);
+  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 88 && Math.round(gridAvatarBox.height) === 88, `卡片头像尺寸应为 88px：${JSON.stringify(gridAvatarBox)}`);
   assert.equal(await modelsPage.locator('[data-model-id="model-b"] .model-avatar').count(), 0);
   assert.deepEqual((await modelsPage.locator('[data-model-id="model-a"] .chip').allTextContents()).map(t => t.trim()), ['当前']);
   assert.equal(await modelsPage.locator('[data-model-id="model-d"] .chip').count(), 0);
