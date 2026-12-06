@@ -71,6 +71,7 @@ struct FakeBackend : SessionBackend {
     std::atomic<int> set_params_calls{0};
     std::atomic<int> skip_silence_calls{0};
     std::atomic<int> reload_calls{0};
+    std::atomic<int> unload_calls{0};
     std::atomic<int> calibrate_calls{0};
     std::atomic<int> calibrate_delay_ms{0};
     CalibrateStatus calibrate_status = CalibrateStatus::Ok;
@@ -94,6 +95,10 @@ struct FakeBackend : SessionBackend {
         }
         loaded_model = model_id;
         return LoadResult::Ok;
+    }
+    void unload_all() override {
+        loaded_model.clear();
+        unload_calls.fetch_add(1);
     }
     std::string current_model_id() const override { return loaded_model; }
     std::string model_version() const override { return "v9"; }
@@ -1456,6 +1461,10 @@ int main() {
                       MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "qiqi"}})))
                       .code == MOZART_CTL_CODE_BUSY,
                   "LoadModel during active calibration returns Busy");
+            CHECK(parse_reply(session->handle(make_message(
+                      MOZART_CTL_RVC_UNLOAD_MODEL, nlohmann::json::object())))
+                      .code == MOZART_CTL_CODE_BUSY,
+                  "UnloadModel during active calibration returns Busy");
             t.join();
             backend->calibrate_delay_ms.store(0);
             CHECK(async_reply.status == "ok", "async calibration completed ok");
@@ -1502,6 +1511,207 @@ int main() {
                   (std::string("calibrate error ") + expected_code + " returns data=null").c_str());
         }
         backend->calibrate_status = CalibrateStatus::Ok;
+    }
+
+    std::printf("test_unload_model_gates_and_reload\n");
+    {
+        auto [session, backend] = make_session();
+        // 1. Unload when already idle is idempotent Ok.
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_UNLOAD_MODEL, nlohmann::json::object()))).status == "ok"
+              && backend->unload_calls.load() == 1,
+              "unload_model on idle session succeeds idempotently");
+
+        // 2. Load -> StartStream -> UnloadModel rejects Busy.
+        const Reply loaded = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "alpha"}})));
+        const uint64_t handle1 = loaded.data.at("model_handle").get<uint64_t>();
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(handle1)))).status == "ok",
+              "start stream before unload Busy test");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_UNLOAD_MODEL, nlohmann::json::object())))
+                  .code == MOZART_CTL_CODE_BUSY,
+              "unload_model during active stream returns Busy");
+        CHECK(backend->unload_calls.load() == 1
+              && parse_reply(session->handle(make_message(
+                     MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())))
+                     .data.at("state") == "streaming",
+              "rejected unload_model leaves stream active");
+
+        // 3. StopStream -> reject non-empty body -> UnloadModel Ok -> state is idle.
+        parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_UNLOAD_MODEL, {{"extra", 1}})))
+                  .code == MOZART_CTL_CODE_INVALID_ARGUMENT,
+              "unload_model rejects unknown fields");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_UNLOAD_MODEL, nlohmann::json::object()))).status == "ok"
+              && backend->unload_calls.load() == 2,
+              "unload_model after StopStream succeeds");
+
+        const Reply idle_status = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())));
+        CHECK(idle_status.data.at("state") == "idle"
+              && idle_status.data.at("model_id").is_null()
+              && idle_status.data.at("model_version").is_null()
+              && idle_status.data.at("capabilities").empty(),
+              "GetStatus returns idle with empty model metadata after UnloadModel");
+        const Reply list_after_unload = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_LIST_MODELS, nlohmann::json::object())));
+        CHECK(list_after_unload.data.at("models")[0].at("loaded") == false,
+              "ListModels reports loaded=false after UnloadModel");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(handle1))))
+                  .code == MOZART_CTL_CODE_NOT_LOADED,
+              "StartStream after UnloadModel returns NotLoaded");
+
+        // 4. Reload after UnloadModel succeeds and can StartStream.
+        const Reply reloaded = parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "alpha"}})));
+        CHECK(reloaded.status == "ok", "reload after UnloadModel succeeds");
+        const uint64_t handle2 = reloaded.data.at("model_handle").get<uint64_t>();
+        CHECK(handle2 > handle1, "reloaded model gets fresh handle");
+        CHECK(parse_reply(session->handle(make_message(
+                  MOZART_CTL_RVC_START_STREAM, start_body(handle2)))).status == "ok",
+              "StartStream succeeds after reload");
+        parse_reply(session->handle(make_message(
+            MOZART_CTL_RVC_STOP_STREAM, nlohmann::json::object())));
+    }
+
+    std::printf("test_model_manager_feature_extractor_and_backend_unload\n");
+    {
+        const auto dir = std::filesystem::temp_directory_path()
+            / ("mozart-rvc-unload-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        create_fake_model_assets(dir / "models" / "alpha", "alpha");
+        create_fake_model_assets(dir / "models" / "beta", "beta");
+
+        // 1. ModelManager::unload_all drops cached engines outside locks and allows reload.
+        ModelManager* manager_ptr = nullptr;
+        std::atomic<bool> check_unlock{false};
+        std::atomic<int> destroyed_count{0};
+        auto stub_factory = [&](const std::filesystem::path&) -> std::unique_ptr<IEngine> {
+            return std::make_unique<StubLoadedEngine>([&] {
+                if (check_unlock.load() && manager_ptr != nullptr) {
+                    (void)manager_ptr->cached_model_count();
+                    destroyed_count.fetch_add(1);
+                }
+            });
+        };
+        ModelManager manager(
+            dir / "models", "cpu", false, /*cache_limit=*/2,
+            {
+                {"alpha", "rvc", dir / "models" / "alpha"},
+                {"beta", "rvc", dir / "models" / "beta"},
+            },
+            stub_factory);
+        manager_ptr = &manager;
+        CHECK(manager.load_model("alpha"),
+              "ModelManager loads alpha before unload_all");
+        {
+            auto keep_alpha = manager.get_model("alpha");
+            CHECK(manager.load_model("beta"),
+                  "ModelManager loads beta while alpha is pinned");
+        }
+        CHECK(manager.cached_model_count() == 2
+              && manager.current_model() && manager.current_model()->id() == "beta",
+              "ModelManager caches loaded models");
+        check_unlock.store(true);
+        manager.unload_all();
+        check_unlock.store(false);
+        CHECK(destroyed_count.load() == 2
+              && manager.cached_model_count() == 0
+              && manager.current_model() == nullptr,
+              "ModelManager::unload_all evicts all models outside locks");
+        CHECK(manager.load_model("alpha") && manager.current_model()->id() == "alpha",
+              "ModelManager reloads cleanly after unload_all");
+        manager.unload_all();
+        manager_ptr = nullptr;
+
+        // 2. FeatureExtractor lazy defer_realtime + release_all_engines + quality reload.
+        FeatureExtractor extractor(
+            dir / "missing_hubert.onnx", dir / "missing_rmvpe.onnx",
+            "cpu", false, /*mock_hubert=*/true, /*mock_rmvpe=*/true,
+            dir / "missing_rt_hubert.onnx", dir / "missing_rt_rmvpe.onnx",
+            /*defer_quality=*/true, /*defer_realtime=*/true);
+        auto info = extractor.runtime_info();
+        CHECK(info["hubert_backend"] == "deferred"
+              && info["realtime_hubert_backend"] == "deferred"
+              && !extractor.is_hubert_loaded()
+              && !extractor.supports_realtime_hubert_samples(32000)
+              && !extractor.supports_realtime_rmvpe_frames(64),
+              "FeatureExtractor defers quality and realtime engines on construction");
+
+        std::vector<float> dummy_audio(1600, 0.0f);
+        auto f0 = extractor.extract_f0(dummy_audio, 16000, "rmvpe");
+        auto feats = extractor.extract_features(dummy_audio, 16000);
+        CHECK(!f0.empty() && !feats.empty(),
+              "FeatureExtractor extracts with lazy quality initialization");
+        info = extractor.runtime_info();
+        CHECK(info.find("hubert_backend") == info.end()
+              || info["hubert_backend"] != "deferred",
+              "FeatureExtractor marks quality engines initialized after extract");
+
+        extractor.ensure_realtime_engines();
+        info = extractor.runtime_info();
+        CHECK(info.find("realtime_hubert_backend") == info.end()
+              || info["realtime_hubert_backend"] != "deferred",
+              "ensure_realtime_engines transitions realtime state from deferred");
+
+        extractor.release_all_engines();
+        info = extractor.runtime_info();
+        CHECK(info["hubert_backend"] == "deferred"
+              && info["realtime_hubert_backend"] == "deferred",
+              "release_all_engines resets quality and realtime initialized state");
+
+        // Re-extract after release_all_engines must re-initialize quality engines cleanly.
+        auto f0_reload = extractor.extract_f0(dummy_audio, 16000, "rmvpe");
+        CHECK(!f0_reload.empty(), "FeatureExtractor re-initializes quality engines after release_all_engines");
+        info = extractor.runtime_info();
+        CHECK(info.find("hubert_backend") == info.end()
+              || info["hubert_backend"] != "deferred",
+              "quality engines become initialized again on reload");
+
+        // 3. InferenceBackend + StreamSession full LoadModel -> UnloadModel -> LoadModel lifecycle.
+        std::atomic<int> backend_destroyed{0};
+        InferenceBackendConfig cfg;
+        cfg.models_dir = dir / "models";
+        cfg.models = {{"alpha", "rvc", dir / "models" / "alpha"}};
+        cfg.engine_factory = [&](const std::filesystem::path&) -> std::unique_ptr<IEngine> {
+            return std::make_unique<StubLoadedEngine>([&] {
+                backend_destroyed.fetch_add(1);
+            });
+        };
+        StreamSession session(std::make_unique<InferenceBackend>(cfg));
+        CHECK(parse_reply(session.handle(make_message(
+                  MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "alpha"}}))).status == "ok",
+              "InferenceBackend LoadModel succeeds");
+        CHECK(parse_reply(session.handle(make_message(
+                  MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())))
+                  .data.at("state") == "loaded",
+              "InferenceBackend status is loaded before UnloadModel");
+        CHECK(parse_reply(session.handle(make_message(
+                  MOZART_CTL_RVC_UNLOAD_MODEL, nlohmann::json::object()))).status == "ok",
+              "InferenceBackend UnloadModel succeeds");
+        CHECK(backend_destroyed.load() >= 1,
+              "InferenceBackend UnloadModel destroys loaded model engine");
+        const Reply post_unload = parse_reply(session.handle(make_message(
+            MOZART_CTL_RVC_GET_STATUS, nlohmann::json::object())));
+        CHECK(post_unload.data.at("state") == "idle"
+              && post_unload.data.at("model_id").is_null()
+              && post_unload.data.at("capabilities").empty(),
+              "InferenceBackend GetStatus reports idle after UnloadModel");
+        CHECK(parse_reply(session.handle(make_message(
+                  MOZART_CTL_RVC_LIST_MODELS, nlohmann::json::object())))
+                  .data.at("models")[0].at("loaded") == false,
+              "InferenceBackend ListModels reports loaded=false after UnloadModel");
+        CHECK(parse_reply(session.handle(make_message(
+                  MOZART_CTL_RVC_LOAD_MODEL, {{"model_id", "alpha"}}))).status == "ok",
+              "InferenceBackend reloads model cleanly after UnloadModel");
+
+        std::filesystem::remove_all(dir);
     }
 
     std::printf("test_wire_roundtrip_and_version_gate\n");
@@ -1591,6 +1801,29 @@ int main() {
               && cal_reply.status == "ok"
               && cal_reply.data.at("diagnostics").size() == 8,
               "wire calibrate echoes type, request_id and 8-field diagnostics");
+
+        // RVC_UNLOAD_MODEL 线上往返：回显 0x030B，状态回到 idle。
+        const std::string unload_body = "{}";
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                         MOZART_CTL_RVC_UNLOAD_MODEL, 19,
+                         reinterpret_cast<const uint8_t*>(unload_body.data()),
+                         unload_body.size()) > 0,
+              "wire unload model sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0, "wire unload model reply arrives");
+        header = parse_frame(buffer, n);
+        CHECK(header.version == MOZART_CTL_VERSION
+              && header.type == MOZART_CTL_RVC_UNLOAD_MODEL
+              && header.request_id == 19
+              && parse_reply(header.body).status == "ok",
+              "wire unload model echoes type, request_id and ok");
+        CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION,
+                         MOZART_CTL_RVC_GET_STATUS, 20, nullptr, 0) > 0,
+              "wire get status after unload sent");
+        n = recv_frame(fd, buffer, sizeof(buffer), 2000);
+        CHECK(n > 0
+              && parse_reply(parse_frame(buffer, n).body).data.at("state") == "idle",
+              "wire status reports idle after UnloadModel");
 
         // 版本不兼容：拒绝应答后断链。
         CHECK(send_frame(fd, MOZART_CTL_MAGIC, MOZART_CTL_VERSION + 1,

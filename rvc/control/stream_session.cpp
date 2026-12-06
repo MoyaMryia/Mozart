@@ -187,6 +187,8 @@ std::vector<uint8_t> StreamSession::handle(const CtlMessage& message) {
                                   "calibrate request body must be {}");
             }
             return handle_calibrate(body);
+        case MOZART_CTL_RVC_UNLOAD_MODEL:
+            return handle_unload_model(body);
         case MOZART_CTL_RVC_STOP_STREAM: {
             shutdown();
             return ok_body(nlohmann::json::object());
@@ -241,6 +243,7 @@ std::vector<uint8_t> StreamSession::handle_load_model(
         return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
                           "model_id must be a non-empty string");
     }
+    std::lock_guard<std::mutex> op_lock(model_op_mutex_);
     bool idle = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -282,6 +285,31 @@ std::vector<uint8_t> StreamSession::handle_load_model(
     data["model_handle"] = model_handle_;
     data["capabilities"] = capabilities_;
     return ok_body(std::move(data));
+}
+
+std::vector<uint8_t> StreamSession::handle_unload_model(
+    const nlohmann::json& body) {
+    if (!body.empty()) {
+        return error_body(MOZART_CTL_CODE_INVALID_ARGUMENT,
+                          "unload_model request body must be {}");
+    }
+    std::lock_guard<std::mutex> op_lock(model_op_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (worker_ != nullptr || calibrating_) {
+            return error_body(MOZART_CTL_CODE_BUSY,
+                              calibrating_ ? "calibration is active"
+                                           : "stream already active");
+        }
+        model_id_.clear();
+        model_version_.clear();
+        capabilities_.clear();
+        model_handle_ = 0;
+        last_error_.clear();
+    }
+    backend_->unload_all();
+    spdlog::info("UnloadModel ok (state=idle)");
+    return ok_body(nlohmann::json::object());
 }
 
 std::vector<uint8_t> StreamSession::handle_start_stream(
@@ -801,6 +829,10 @@ LoadResult InferenceBackend::load_model(const std::string& model_id,
         return LoadResult::Failed;
     }
     return LoadResult::Ok;
+}
+
+void InferenceBackend::unload_all() {
+    pipeline_->unload_all();
 }
 
 std::string InferenceBackend::current_model_id() const {

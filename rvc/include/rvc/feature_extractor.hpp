@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <filesystem>
 #include <optional>
@@ -24,7 +26,8 @@ public:
         bool mock_rmvpe = true,
         const std::optional<std::filesystem::path>& realtime_hubert_path = std::nullopt,
         const std::optional<std::filesystem::path>& realtime_rmvpe_path = std::nullopt,
-        bool defer_quality = false
+        bool defer_quality = false,
+        bool defer_realtime = true
     );
 
     virtual ~FeatureExtractor();
@@ -51,13 +54,24 @@ public:
         uint32_t sample_rate = 16000
     );
 
+    void ensure_realtime_engines();
+    void release_all_engines();
+
     bool is_hubert_loaded() const {
-        std::lock_guard<std::mutex> lock(quality_mutex_);
+        std::shared_lock<std::shared_mutex> lock(quality_mutex_);
         return hubert_engine_ && hubert_engine_->loaded();
     }
     bool is_rmvpe_loaded() const {
-        std::lock_guard<std::mutex> lock(quality_mutex_);
+        std::shared_lock<std::shared_mutex> lock(quality_mutex_);
         return rmvpe_engine_ && rmvpe_engine_->loaded();
+    }
+    bool is_realtime_hubert_loaded() const {
+        std::shared_lock<std::shared_mutex> lock(realtime_mutex_);
+        return realtime_hubert_engine_ && realtime_hubert_engine_->loaded();
+    }
+    bool is_realtime_rmvpe_loaded() const {
+        std::shared_lock<std::shared_mutex> lock(realtime_mutex_);
+        return realtime_rmvpe_engine_ && realtime_rmvpe_engine_->loaded();
     }
     std::map<std::string, std::string> runtime_info() const;
     bool supports_realtime_hubert_samples(size_t samples) const;
@@ -75,9 +89,11 @@ private:
         const std::vector<int64_t>& shape, const std::vector<float>& data,
         const char* output, const std::string& reason = "");
     void ensure_quality_engines();
-    std::once_flag quality_once_;
-    mutable std::mutex quality_mutex_;
+    mutable std::shared_mutex quality_mutex_;
+    mutable std::shared_mutex realtime_mutex_;
+    mutable std::mutex onnx_fallback_mutex_;
     bool quality_initialized_ = false;
+    bool realtime_initialized_ = false;
     mutable std::mutex runtime_mutex_;
     std::map<std::string, std::string> active_runtime_;
     std::filesystem::path hubert_path_;

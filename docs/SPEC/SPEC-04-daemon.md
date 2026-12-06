@@ -31,7 +31,7 @@
 - 输出契约：stdout 放数据、stderr 放日志与错误；`--json` 的 schema 是稳定机器契约，人读输出可变；退出码分类（成功 / 连接失败 / 参数错 / 拒绝 / 超时）。（`ctl/src/main.rs`，退出码 0/1/2/3/4/5）
 - 标志用全名，常用才给短名；非终端不出颜色与动画（认 `NO_COLOR`）；改状态要告知，危险操作确认或 `--force`，命令幂等。
 - 启动方式：CLI 直接 spawn 控制 daemon；daemon 拉起并监管 pre、rvc 等服务进程。不依赖 systemd，systemd 部署留到流水线阶段再议。daemon spawn 子进程时传 `--socket`（控制面）与 `--config`（同一 TOML），子进程各读自己的配置段。（`daemon/src/supervisor.rs`）
-- `--config` 传的是 daemon 自己解析出的 TOML 路径；内置默认启动（无配置文件）时不传，子进程按同一解析顺序得到同一默认值。（`daemon/src/supervisor.rs:260-269@27627ff`）
+- `--config` 传的是 daemon 自己解析出的 TOML 路径；内置默认启动（无配置文件）时不传，子进程按同一解析顺序得到同一默认值。（`daemon/src/supervisor.rs:347-351@de99e3c`）
 - 部署布局：所有运行时二进制安装到 `~/mozart-runtime/bin`，daemon 按自身可执行文件同目录解析 pre/rvc（`process.*_bin` 为裸名时）；rvc 的 CMake 产物复制到同一目录，或用 `MOZART_RVC_BIN` 指绝对路径。目录规范见 [SETUP.md](../SETUP.md)。（`core/src/config.rs:202@81300ac`）
 - 控制 socket 固定在 `run_dir`（默认 `/run/mozart`）：`daemon.sock`、`pre.sock`、`rvc.sock`、`asr.sock`、`bridge.sock`、`tts.sock`；daemon 用 `daemon.lock` 独占实例。运行目录与 `run_dir/logs` 统一由 `ctl` 与 `daemon` 经共用入口收敛为 `0700`，避免默认 `umask 0002` 放宽目录权限。（`core/src/config.rs`）
 - daemon 平面命令：`Hello`、`GetStatus`、`RouteSet`、`MuteSet`、`Shutdown`。配置读 TOML：`--config` > `MOZART_CONFIG` > `./mozart.toml` > 内置默认；`MOZART_RUN_DIR`、`MOZART_PRE_BIN`、`MOZART_RVC_BIN`、`MOZART_DAEMON_BIN`、`MOZART_POLL_INTERVAL_MS` 覆盖。（`daemon/src/server.rs`）
@@ -60,7 +60,7 @@
 - 文件队列暂停/恢复保留：`file pause` 置暂停标志，不再启动新任务，正在执行的任务跑完；`file resume` 清除标志继续。暂停是队列级布尔标志，独立于 GPU 仲裁。
 - 文件任务按任务选模型保留：`file submit <path> [--model <id>]`，不带 `--model` 用当前已加载模型。rvc 增 `ListModels` 查询，供 CLI `model list`（`--available` 滤空）。入队不预检模型存在性，报错统一归推理层（SPEC-10）：执行时 `LoadModel` 缺失回 InvalidArgument、损坏回 InferenceFailed，失败标 failed 带原因、队列继续。
 - 文件转换数据面中间层归 daemon（Rust）：解码文件为 16 kHz 帧喂给 rvc、收 48 kHz 输出帧编码为结果文件；文件期间 daemon 绑定输出 socket 作数据面对端。此路径离线，不在实时音频路径上，不影响实时延迟。（`daemon/src/file/`）
-- 数据面所有权归 daemon 单一权威（根治共享 socket 约定式所有权竞态）：pre 的 rvc AI 支路（发 `input_socket` + 绑 `output_socket`）仅在 daemon 断言实时态时活跃，pre 启动/重启后静默待断言、不单边 reclaim。daemon 每轮对账 pre 模式到权威态（`gpu_owner==File` → 文件接管），并按 pre 上报的 `startup_id` 识别重启重新断言；文件交接窗口内对账让位给交接守卫。文件任务期间 pre 重启不再丢失交接：pre 静默不污染攒帧、不孤儿化输出绑定，daemon 重断言恢复交接、任务继续；仅 pre 持续不可达才带原因中止。（`daemon/src/services.rs:1308-1332@e599bd8`）
+- 数据面所有权归 daemon 单一权威（根治共享 socket 约定式所有权竞态）：pre 的 rvc AI 支路（发 `input_socket` + 绑 `output_socket`）仅在 daemon 断言实时态时活跃，pre 启动/重启后静默待断言、不单边 reclaim。daemon 每轮对账 pre 模式到权威态（`gpu_owner==File` → 文件接管），并按 pre 上报的 `startup_id` 识别重启重新断言；文件交接窗口内对账让位给交接守卫。文件任务期间 pre 重启不再丢失交接：pre 静默不污染攒帧、不孤儿化输出绑定，daemon 重断言恢复交接、任务继续；仅 pre 持续不可达才带原因中止。（`daemon/src/services.rs` `reconcile_pre_mode`）
 - 文件降噪保留（旧 `file_denoise`，默认关）：daemon 离线调用与 pre 同一套共享 DSP（SPEC-02）对文件先降噪再喂 rvc；实时链路降噪不受影响。（`daemon/Cargo.toml:11@78143e0` 共用 `mozart-dsp`）
 - 文件任务取消由 daemon 编排：排队中→移出队列、标 cancelled、删源副本；执行中→发 `StopStream` 给 rvc、停后标 cancelled。临时文件（解码裸音频、半成品输出）归 daemon 清理：取消/失败删除，成功改名发布；C++ 不碰文件。CLI `file cancel <job_id>`。
 - 文件存储与结果生命周期：源副本与结果同放一个受管存储目录，默认 `~/.local/state/mozart/files/`（持久存储，不放 /run tmpfs），TOML 可配。结果原子发布：先写 `.part`、成功再 rename。驱逐沿用旧策略：每任务后目录总大小超上限（默认 1000 MiB，TOML 键）按时间戳从旧到新删至 80%，未完成任务的源/结果受保护，已完成结果可被删——结果是有限缓存，需及时取走。（`daemon/src/file/storage.rs:12,86-91@3ee74f3`）
@@ -70,11 +70,11 @@
 - 监控归 daemon，不独立进程：进程存活与崩溃重启；每秒轮询各服务 `GetStatus` 汇总业务指标与降级原因；收集子进程日志。（`daemon/src/poller.rs`、`daemon/src/supervisor.rs`）
 - 音频设备识别归 daemon（硬件发现，与 hwmon 一类）：用 ALSA API（`snd_device_name_hint`）枚举采集/播放设备，不 shell `arecord`/`aplay`；按需查询不缓存（USB 插拔）；返回设备 id（ALSA 名，配置用）+ 人读标签。CLI `device list` 缺省只列配置首选（`plughw:` 与 `default`），并隐藏 `tegra-ape` 上 mixer 路由未接通的 ADMAIF 通道（采集/播放分方向判断）与 jack 控件为 off 的设备；标签取 ALSA 描述首行。`--all` 返回完整 ALSA 别名清单。配置/切换设备时对照当前清单校验存在。pre 只打开配置的设备（使用）、不做枚举；持久配置 `config set` 仍由 daemon 重启 pre，运行时临时热切换见下方 `device use`。（`daemon/src/device.rs`、`ctl/src/main.rs`）
 - 语言服务（识别、桥、TTS）各绑控制 socket，daemon 连接并每秒轮询，接法与 pre/rvc 一致。llama-server 不说控制协议：daemon 只管其进程存活与重启，业务可达性由桥的 `GetStatus` 带报。（`daemon/src/services.rs`）
-- 监管退避：崩溃后从 500 ms 起倍增，上限 10 s；连续稳定运行 30 s 后重置。子进程日志追加到 `run_dir/logs/<name>.log`，daemon 退出前先停止子进程。（`daemon/src/supervisor.rs:87-175@27627ff`）
+- 监管退避：崩溃后从 500 ms 起倍增，上限 10 s；连续稳定运行 30 s 后重置。子进程日志追加到 `run_dir/logs/<name>.log`，daemon 退出前先停止子进程。（`daemon/src/supervisor.rs:87-229@ab3ae70`）
 - 路由执行顺序：切到 rvc 先 `LoadModel` / `StartStream` 再让 pre `SetRoute(rvc)`，失败回滚停流；切回 direct 先 pre `SetRoute(direct)` 再 `StopStream` 并释放 GPU。轮询对账按同一顺序：rvc 方向先确保实时流在跑再切 pre 路由，流未就绪（rvc 缺席或起流失败）本轮不切、下一轮重试；direct 方向先切路由再停流，文件 GPU 门控不变。（`daemon/src/services.rs`；次序回归 `daemon/tests/linkage.rs`）
 - 主机硬件指标（CPU/内存/GPU/可用性）由 daemon 读 `/proc`、`/sys` 采集（移植旧 `SystemMonitor`），并入 status。监控出口经 CLI `status`/`logs`，HTTP 适配器推网页；历史时序、告警、面板推迟。（`daemon/src/hwmon.rs`）
 - RPC 超时（`rpc_timeout_ms`）覆盖 connect、send、recv 全程；控制通道任何一步不得无限阻塞，卡死的子进程不得拖住控制面。
-- 子进程设 `PDEATHSIG` 后校验父进程仍存活（ppid 未变为 1），daemon 崩溃瞬间不留孤儿。（`daemon/src/supervisor.rs:275-286@27627ff`）
+- 子进程设 `PDEATHSIG` 后校验父进程仍存活（ppid 未变为 1），daemon 崩溃瞬间不留孤儿。（`daemon/src/supervisor.rs:369-381@12de4d5`）
 - 关停幂等：关停进行中再次收到 `Shutdown` 仍应答 ok；其余命令返回 `Busy`，原因为 "daemon is shutting down"。
 - daemon 捕获 SIGTERM/SIGINT，走与 `Shutdown` 相同的优雅关停（停子进程、退出），幂等。运行时状态每次改动已落盘，关停无需额外写盘。
 
@@ -116,7 +116,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
     1. 关停标志置位 → `Busy`（`"daemon is shutting down"`）。
     2. `!state.services_active()` → `NotReady`（`"business services are stopped"`）。
     3. 资源与过渡仲裁：`state.gpu_owner() == Some(Activity::File)`、`state.file_return_pending()`、`state.realtime_return_pending()` 或 `state.output_mode` 非空且 `phase != Applied` → `Busy`；并发校准请求由 `transition` 锁串行化或返回 `Busy`。
-    4. 查询 `services.rvc_status()`：不可达 → `NotReady`；`model_id.is_none()` 或 `state == "idle"` → `NotLoaded`（`"no model loaded"`）；`stream_kind == "file"` → `Busy`。
+    4. 查询 `services.rvc_status()`：不可达 → `NotReady`；`stream_kind == "file"` → `Busy`；`model_id` 为空或 `state == "idle"` 时，在 `Manual` 模式或 `config.rvc.model_id` 为空回 `NotLoaded`（`"no model loaded"`），在受管 `Direct` / `Broadcast` 且 `!config.rvc.model_id.is_empty()` 时按显存互斥临时载入试音（`Broadcast` 下先卸载 TTS → 临时 `RVC_LOAD_MODEL` → 试音 → 无条件 `RVC_UNLOAD_MODEL` → 恢复 `TTS_LOAD_MODEL`）。
     5. `DAEMON_GET_STATUS` 不获取 `transition` 锁，校准期间保持非阻塞状态查询；`poller` 先轮询 `rvc` 并释放句柄后再调用 `try_transition()`，与「`transition` → `services.rvc()`」锁序不相交、无死锁，且校准持锁期间 `poller` 自动跳过 `reconcile` 与 `reconcile_pre_mode`。
   - **三路由适配与“停输出、不停进程”静音恢复**：
     - 全程**严禁修改 `State::mute`**（仅在局部读取 `saved_mute = state.mute()`），保持 `State::mute` 作为静音权威不变。
@@ -160,6 +160,13 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - [x] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`daemon/src/model_meta.rs`、`daemon/src/model_import.rs`、`ctl/src/main.rs`、`daemon/tests/model_import.rs`）
 - [x] 真实 USB 音频设备热插拔自动切换与回切：在 `PreStatus` 暴露 `capture_active` / `playback_active`（旧快照缺省 `true`）；`daemon` 每轮轮询按 `/proc/asound/cards` 的 `USB-Audio` 驱动筛选实际可用的 USB 采/播设备（排掉 `Loopback`、板载 `APE`/`HDA` 与 `default`），按以下规则经 `PRE_SET_DEVICE` 临时热切换（不写回 `mozart.toml`，崩溃重启经 `--effective-*-device` 沿用）：① 开机优先使用配置基线，首轮只建立基线不误切；② 某侧缺设备待机满 `5 s` 后，若期望主设备在线则先尝试唤醒恢复，否则按「同名 `_<数字>` 后缀 USB 设备 → 纯 USB 麦（仅采集）→ 其他在线 USB 设备」自动降级切换并记录降级；③ 运行中新插真实 USB 设备直接切换（输出直接切；输入在原期望设备插回、新插纯 USB 麦、或当前待机/降级时切，当前正常独立麦不被新插二合一 USB 声卡抢占；降级态下备用设备本身闪断重插保持降级不覆写原期望主设备；首次热插打开失败 `2 s` 后单次短重试覆盖 udev 权限竞态，再次失败按归一化键 `10 s` 冷却并保留失败原因）；④ 降级态下原期望设备重新插回即自动切回并清降级；⑤ 手动 `device use` 更新期望主设备，`restart pre` / `services start`（有 TOML 路径时）重读 TOML 恢复设备基线并隔离重启过渡期旧快照；待机、降级与自动切换失败原因统一汇入顶层 `degraded`。（`core/src/ctl/schema.rs`、`pre/src/state.rs`、`daemon/src/device.rs`、`daemon/src/services.rs`、`daemon/src/server.rs`、`daemon/src/model_import.rs`）
 - [ ] 真实 USB 音频设备热插拔自动切换的板端验收：全栈部署至 Jetson 后，实测拔插 `HK MIC` 与 `USB PnP Sound Device` 验证待机 5 s 降级切换、插回主麦自动切回、以及拔插二合一音箱不抢占独立麦（阻塞原因：当前并行的 `web-adapter` 改动尚未完成，未安排全栈部署窗口；解除条件：全栈部署至 Jetson 后按上述场景实测验证）。
+- [x] 8 GB 显存互斥生命周期与文件/校准仲裁：
+  - 新增控制命令号 `RVC_UNLOAD_MODEL`（`0x030B`）、`TTS_LOAD_MODEL`（`0x0603`）与 `TTS_UNLOAD_MODEL`（`0x0604`），`request_timeout_ms` 为 `TTS_LOAD_MODEL` 与 `RVC_LOAD_MODEL` 分配 `>= 30_000 ms` 超时预算。（`core/include/mozart/ctl.h`、`core/src/ctl.rs`）
+  - `supervisor` 每次启动/重启 `Role::Tts` 时经 `State::should_defer_tts_load()` 动态判定是否传入 `--defer-load`：仅当前请求模式为 `Broadcast` 且 RVC 处于空闲直通态（`route_active == Direct`、无 GPU 占用/归还待决且 `rvc.state == "idle"`）时省略 `--defer-load`，其余情况均延迟加载以避免 8 GB 双模型显存并存。（`daemon/src/supervisor.rs`、`daemon/src/state.rs`）
+  - `mode::tick` 保持既有 `OutputPhase` 枚举不变（兼容 `web/`），在 `OutputPhase::Routing` / `OpeningSpeech` 内执行显存先卸后载：`Direct` 卸载 `tts` 与空闲 `rvc`（手动 `DAEMON_ROUTE_SET` 维持原语义不强制卸载 `rvc`）；`Rvc` 先卸载 `tts` 再加载 `rvc`；`Broadcast` 先停流并卸载 `rvc` 再加载 `tts`（`tts` 缺席时 `Direct <-> Rvc` 仍可切换）；`reconcile` 在 `Broadcast` 已应用但 `tts` 重启回未加载态时自动重入重载。（`daemon/src/mode.rs`、`daemon/src/services.rs`）
+  - `FileCoordinator` 在 `OutputMode::Broadcast`（含过渡阶段或 `tts.model_loaded == true`）期间阻塞启动新的 GPU 文件任务；在 `OutputMode::Direct` 下文件任务完成并归还租约时执行 `RVC_UNLOAD_MODEL` 退回空闲显存余量。（`daemon/src/file/mod.rs`）
+  - 主机验证：`daemon/tests/{language,file_worker,calibrate}.rs` 已覆盖启动 `--defer-load`、`Direct -> Rvc -> Broadcast -> Direct` 互斥顺序、`Broadcast` 阻塞文件任务、`Direct` 文件收尾卸载 RVC 与 `Broadcast` 显存让位试音校准。
+- [ ] 8 GB 显存互斥的板端 Jetson 实机内存余量验收：部署至 Jetson 后实测 `Direct`、`Rvc`、`Broadcast` 往返切换与 `Broadcast` 试音校准期间 `/proc/meminfo` 的 `MemAvailable >= 700 MiB`（阻塞原因：尚未部署本次改动至 Jetson 硬件；解除条件：部署至 Jetson 运行模式往返与 `tools/jetson-e2e.sh` 实测）。
 
 ## 待讨论
 

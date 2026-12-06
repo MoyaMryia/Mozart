@@ -28,12 +28,40 @@ const RECV_POLL: Duration = Duration::from_millis(100);
 /// 降级原因：翻译重试耗尽（整句成功时解除；具体原因见最近失败原因字段）。
 pub const DEGRADED_TRANSLATE_FAILED: &str = "translation failed";
 
-/// 原文至少含一个目标文字，且不混入其他文字的字母。数字、空白和标点不影响直通。
+const MIN_EN_PASSTHROUGH_ASCII_ALPHA: usize = 2;
+
+/// 英文至少含 2 个 ASCII 字母且无其他非 ASCII 字母；中文允许代码混排短英文词，拒绝其他文字字母。
 fn is_target_language(text: &str, target: TargetLanguage) -> bool {
     match target {
-        TargetLanguage::En => text.chars().any(|c| c.is_ascii_alphabetic())
-            && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic()),
-        TargetLanguage::Zh => crate::checks::only_han_letters(text),
+        TargetLanguage::En => {
+            text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= MIN_EN_PASSTHROUGH_ASCII_ALPHA
+                && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic())
+        }
+        TargetLanguage::Zh => crate::checks::is_code_switched_han(text),
+    }
+}
+
+fn join_fragments(left: &str, right: &str) -> String {
+    let left = left.trim_end();
+    let right = right.trim_start();
+    if left.is_empty() {
+        return right.to_string();
+    }
+    if right.is_empty() {
+        return left.to_string();
+    }
+    let left_needs_space = left.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '\'')
+    });
+    let right_needs_space = right
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '[' | '"'));
+    if left_needs_space && right_needs_space {
+        format!("{left} {right}")
+    } else {
+        format!("{left}{right}")
     }
 }
 
@@ -125,7 +153,7 @@ pub fn run(
                 let mut ids = held.ids;
                 ids.push(job.utterance_id.clone());
                 PendingFragment {
-                    text: format!("{}{}", held.text, job.text),
+                    text: join_fragments(&held.text, &job.text),
                     speech_generation: held.speech_generation.or(job.speech_generation),
                     ids,
                     since: held.since,
@@ -1038,10 +1066,10 @@ mod tests {
 
     #[test]
     fn chinese_passthrough_requires_han_without_other_letters() {
-        for text in ["二十五", "天气：25 ℃。", "𠀀"] {
+        for text in ["二十五", "天气：25 ℃。", "𠀀", "我在用 GPU"] {
             assert!(is_target_language(text, TargetLanguage::Zh), "{text}");
         }
-        for text in ["hello", "今天 OK", "汉あ", "汉한", "汉Я", "123。"] {
+        for text in ["hello", "Today is 今天", "汉あ", "汉한", "汉Я", "123。"] {
             assert!(!is_target_language(text, TargetLanguage::Zh), "{text}");
         }
     }
@@ -1287,5 +1315,25 @@ mod tests {
             .publish_translation_provisional("missing", "provisional", &shared)
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_fragments_inserts_space_for_ascii_only() {
+        assert_eq!(join_fragments("Yes", "sir"), "Yes sir");
+        assert_eq!(join_fragments("Hello,", "world"), "Hello, world");
+        assert_eq!(join_fragments("Yes", ","), "Yes,");
+        assert_eq!(join_fragments("好", "的"), "好的");
+        assert_eq!(join_fragments("我用", "GPU"), "我用GPU");
+        assert_eq!(join_fragments("Hello ", " world"), "Hello world");
+    }
+
+    #[test]
+    fn code_switched_target_language_passthrough() {
+        assert!(is_target_language("我在用 GPU", TargetLanguage::Zh));
+        assert!(!is_target_language("Today is 今天", TargetLanguage::Zh));
+        assert!(!is_target_language("我在用 TensorFlow", TargetLanguage::Zh));
+        assert!(!is_target_language("A", TargetLanguage::En));
+        assert!(is_target_language("OK", TargetLanguage::En));
+        assert!(is_target_language("3 pm", TargetLanguage::En));
     }
 }

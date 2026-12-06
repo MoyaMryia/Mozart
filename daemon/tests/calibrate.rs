@@ -1310,3 +1310,123 @@ fn calibrate_route_set_and_output_mode_direct_unblock_during_returning_realtime(
     );
     fs::remove_file(&start_fail_file).unwrap();
 }
+
+#[test]
+fn calibrate_direct_and_broadcast_idle_rvc_swap_and_restore_vram_exclusion() {
+    let work = TempDir::new("cal-vram-swap");
+    let log = work.path().join("commands.log");
+    let cfg = format!(
+        "[daemon]\nrpc_timeout_ms = 500\n\n[rvc]\nmodel_id = \"demo\"\n\n[process.env]\nMOZART_STUB_LOG = \"{}\"\nMOZART_PRE_STUB_FLOOD = \"1\"\nMOZART_RVC_STUB_CALIBRATE_REQUIRE_FRAMES = \"8\"\n",
+        log.display()
+    );
+    let daemon = DaemonProcess::start_with_config(
+        "cal-vram-swap",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &cfg,
+    );
+    let conn = daemon.connect();
+    wait_ready(&conn);
+    let entries = || {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.lines().filter_map(parse_entry).collect::<Vec<_>>()
+    };
+
+    // 1. Managed Direct：RVC 为 idle，校准临时加载 -> 校准 -> 卸载回 idle。
+    assert_eq!(
+        call(&conn, ctl::DAEMON_OUTPUT_MODE_SET, br#"{"mode":"direct"}"#).status,
+        "ok"
+    );
+    assert!(wait_until(POLL_TIMEOUT, || {
+        let s = status(&conn);
+        s.output_mode
+            .as_ref()
+            .is_some_and(|m| m.applied == Some(OutputMode::Direct) && m.phase == OutputPhase::Applied)
+            && s.rvc.as_ref().is_some_and(|r| r.state == "idle")
+    }));
+    fs::write(&log, "").unwrap();
+    let direct_cal = call_timeout(
+        &conn,
+        ctl::DAEMON_RVC_CALIBRATE,
+        b"{}",
+        Duration::from_millis(ctl::request_timeout_ms(1000, ctl::DAEMON_RVC_CALIBRATE)),
+    );
+    assert_eq!(direct_cal.status, "ok", "{}", direct_cal.reason);
+    assert!(
+        wait_until(POLL_TIMEOUT, || {
+            status(&conn).rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "Direct 校准后 RVC 必须卸载回 idle"
+    );
+    let direct_rvc_cmds: Vec<u16> = entries()
+        .into_iter()
+        .filter(|e| e.stub == "mozart-rvc-stub")
+        .map(|e| e.type_)
+        .collect();
+    let pos_load = direct_rvc_cmds.iter().position(|&c| c == ctl::RVC_LOAD_MODEL).unwrap();
+    let pos_cal = direct_rvc_cmds.iter().position(|&c| c == ctl::RVC_CALIBRATE).unwrap();
+    let pos_unload = direct_rvc_cmds.iter().position(|&c| c == ctl::RVC_UNLOAD_MODEL).unwrap();
+    assert!(pos_load < pos_cal && pos_cal < pos_unload, "{direct_rvc_cmds:?}");
+
+    // 2. Managed Broadcast：TTS 已加载且 RVC 为 idle；校准先卸 TTS -> 载 RVC -> 校准 -> 卸 RVC -> 复载 TTS。
+    assert_eq!(
+        call(&conn, ctl::DAEMON_OUTPUT_MODE_SET, br#"{"mode":"broadcast"}"#).status,
+        "ok"
+    );
+    assert!(wait_until(POLL_TIMEOUT, || {
+        let s = status(&conn);
+        s.output_mode
+            .as_ref()
+            .is_some_and(|m| m.applied == Some(OutputMode::Broadcast) && m.phase == OutputPhase::Applied)
+            && s.tts.as_ref().is_some_and(|t| t.model_loaded)
+            && s.rvc.as_ref().is_some_and(|r| r.state == "idle")
+    }));
+    fs::write(&log, "").unwrap();
+    let bcast_cal = call_timeout(
+        &conn,
+        ctl::DAEMON_RVC_CALIBRATE,
+        b"{}",
+        Duration::from_millis(ctl::request_timeout_ms(1000, ctl::DAEMON_RVC_CALIBRATE)),
+    );
+    assert_eq!(bcast_cal.status, "ok", "{}", bcast_cal.reason);
+    assert!(
+        wait_until(POLL_TIMEOUT, || {
+            let s = status(&conn);
+            s.tts.as_ref().is_some_and(|t| t.model_loaded)
+                && s.rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "Broadcast 校准后必须卸载 RVC 并恢复 TTS"
+    );
+    let bcast_cmds: Vec<(String, u16)> = entries()
+        .into_iter()
+        .filter(|e| e.stub == "mozart-rvc-stub" || e.stub == "mozart-tts-stub")
+        .map(|e| (e.stub, e.type_))
+        .collect();
+    let p_tts_unload = bcast_cmds
+        .iter()
+        .position(|(s, c)| s == "mozart-tts-stub" && *c == ctl::TTS_UNLOAD_MODEL)
+        .unwrap();
+    let p_rvc_load = bcast_cmds
+        .iter()
+        .position(|(s, c)| s == "mozart-rvc-stub" && *c == ctl::RVC_LOAD_MODEL)
+        .unwrap();
+    let p_rvc_cal = bcast_cmds
+        .iter()
+        .position(|(s, c)| s == "mozart-rvc-stub" && *c == ctl::RVC_CALIBRATE)
+        .unwrap();
+    let p_rvc_unload = bcast_cmds
+        .iter()
+        .position(|(s, c)| s == "mozart-rvc-stub" && *c == ctl::RVC_UNLOAD_MODEL)
+        .unwrap();
+    let p_tts_load = bcast_cmds
+        .iter()
+        .position(|(s, c)| s == "mozart-tts-stub" && *c == ctl::TTS_LOAD_MODEL)
+        .unwrap();
+    assert!(
+        p_tts_unload < p_rvc_load
+            && p_rvc_load < p_rvc_cal
+            && p_rvc_cal < p_rvc_unload
+            && p_rvc_unload < p_tts_load,
+        "Broadcast 校准显存交换顺序错误：{bcast_cmds:?}"
+    );
+}

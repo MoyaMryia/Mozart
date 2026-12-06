@@ -955,9 +955,35 @@ pub fn values_changed_to_item_counts(source: &str, translation: &str) -> Vec<Str
     out
 }
 
+const SMALL_WORD_LIMIT: usize = 12;
+
+fn standalone_small_word_regexes() -> &'static [(String, Regex)] {
+    static RES: OnceLock<Vec<(String, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        SMALL_WORDS[..=SMALL_WORD_LIMIT]
+            .iter()
+            .enumerate()
+            .filter(|(value, _)| *value != 1)
+            .map(|(value, word)| {
+                (
+                    value.to_string(),
+                    Regex::new(&format!(
+                        r"(?i)\b{word}\b(?!\s+(?:times|fold|days?|months?|years?|yuan)\b)"
+                    ))
+                    .expect("standalone small word regex"),
+                )
+            })
+            .collect()
+    })
+}
+
 /// 译文缺失源文必须保留的数字。
 pub fn missing_numbers(source: &str, translation: &str) -> Vec<String> {
     let mut actual = translation_number_counts(translation);
+    let expanded = english_quantity_digits(translation);
+    for (number, re) in standalone_small_word_regexes() {
+        actual.add(number, count_matches(re, &expanded));
+    }
     // 日历翻译 2022年5月 → May 2022 保留月份；月份名不能掩盖同值的其他数量。
     let stripped = sub(month_re(), source, |_| String::new());
     let other_values: Vec<String> = required_numbers(&stripped);
@@ -1022,14 +1048,39 @@ pub fn changed_loan_repayment(source: &str, translation: &str) -> bool {
 // 统一表意文字及中文数字〇；假名、谚文不是汉字。
 const HAN: &str = r"[\p{Unified_Ideograph}〇]";
 cached_re!(han_re, HAN);
-cached_re!(other_letters_re, &format!(r"[\p{{Alphabetic}}--{HAN}]"));
+
+const MIN_CONTEXT_REPEAT_NORM_LEN: usize = 15;
+const MAX_ZH_PASSTHROUGH_ASCII_RUN: usize = 8;
 
 pub fn contains_han(text: &str) -> bool {
     is_match(han_re(), text)
 }
 
-pub fn only_han_letters(text: &str) -> bool {
-    contains_han(text) && !is_match(other_letters_re(), text)
+/// 中文目标语直通判定：允许常见中英混排（如「我在用 GPU」），但拒绝含其他非 ASCII 字母、
+/// 长英文词（> 8 字母）或英文占主导的句子。
+pub fn is_code_switched_han(text: &str) -> bool {
+    let han_count = han_re().find_iter(text).filter_map(Result::ok).count();
+    if han_count == 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    let mut ascii_alpha_count = 0usize;
+    let mut run = 0usize;
+    for c in text.chars() {
+        if c.is_ascii_alphabetic() {
+            ascii_alpha_count += 1;
+            run += 1;
+            if run > MAX_ZH_PASSTHROUGH_ASCII_RUN {
+                return false;
+            }
+        } else {
+            run = 0;
+            if c.is_alphabetic() && !is_match(han_re(), c.encode_utf8(&mut buf)) {
+                return false;
+            }
+        }
+    }
+    han_count * 2 >= ascii_alpha_count
 }
 
 /// 中文没有空格词界，同时核对相邻及用标点分隔的重复片段。
@@ -1062,7 +1113,7 @@ pub struct ContextItem {
 /// 译文重复了另一条先前源文的译文（归一化后比较）。
 pub fn context_repeated(source: &str, translation: &str, context: &[ContextItem]) -> bool {
     let normalized = sub(non_word_re(), translation, |_| String::new()).to_lowercase();
-    if normalized.is_empty() {
+    if normalized.len() < MIN_CONTEXT_REPEAT_NORM_LEN {
         return false;
     }
     context.iter().any(|item| {
@@ -1470,5 +1521,63 @@ mod tests {
         // 同一源文不算重复。
         assert!(!context_repeated("最后的结果一定是输", "The result is a loss.", &context));
         assert!(!context_repeated("任意", "Anything.", &[]));
+    }
+
+    #[test]
+    fn missing_numbers_accepts_standalone_small_words_except_one() {
+        assert_eq!(
+            missing_numbers(
+                "0个6月7点8分",
+                "zero items, six months, seven o'clock, eight minutes"
+            ),
+            empty()
+        );
+        assert_eq!(missing_numbers("2个", "two times"), empty());
+        assert_eq!(missing_numbers("2个和2个", "two times"), ["2"]);
+        assert_eq!(missing_numbers("2个和2个", "two times and two"), empty());
+        assert_eq!(missing_numbers("6个和6个", "6 and six"), empty());
+        assert_eq!(missing_numbers("0个和0个", "0 and zero"), empty());
+        assert_eq!(missing_numbers("6元", "Six thousand yuan."), ["6"]);
+        assert_eq!(missing_numbers("1元", "One person was there."), ["1"]);
+    }
+
+    #[test]
+    fn context_repeated_exempts_short_replies() {
+        let context = vec![
+            ContextItem {
+                source: "好的".to_string(),
+                translation: "Okay.".to_string(),
+            },
+            ContextItem {
+                source: "谢谢".to_string(),
+                translation: "Thanks.".to_string(),
+            },
+            ContextItem {
+                source: "是的".to_string(),
+                translation: "Yes.".to_string(),
+            },
+            ContextItem {
+                source: "明白了".to_string(),
+                translation: "I see.".to_string(),
+            },
+            ContextItem {
+                source: "Thanks.".to_string(),
+                translation: "谢谢。".to_string(),
+            },
+            ContextItem {
+                source: "最后的结果一定是输".to_string(),
+                translation: "The result is a loss.".to_string(),
+            },
+        ];
+        assert!(!context_repeated("好吧", "Okay.", &context));
+        assert!(!context_repeated("非常感谢", "Thanks.", &context));
+        assert!(!context_repeated("没错", "Yes.", &context));
+        assert!(!context_repeated("我懂了", "I see.", &context));
+        assert!(!context_repeated("Thank you.", "谢谢。", &context));
+        assert!(context_repeated(
+            "没有人能逃掉这个循环",
+            "The result is a loss.",
+            &context
+        ));
     }
 }
