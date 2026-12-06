@@ -10,7 +10,7 @@ MAX_TRACKED_BYTES=$((5 * 1024 * 1024))
 
 # 阶段名与触发路径（扩展正则，匹配暂存文件路径）。
 NATIVE_PATHS='^(core|pre|enhance|rvc|daemon|api|tests|aec3|cmake)/|^CMake(Lists\.txt|Presets\.json)$|^tools/(model/|ci-local\.sh$)'
-RUST_PATHS='^(core|dsp|pre|daemon|ctl|asr|tts|bridge|web-adapter|aec3)/|^Cargo\.toml$|^Cargo\.lock$|^tools/(ci-local|deploy-jetson|install-jetson-systemd|jetson-e2e|jetson-unit-test|jetson-aec-acoustic)\.sh$'
+RUST_PATHS='^(core|dsp|pre|daemon|ctl|asr|tts|bridge|web-adapter|finder|aec3)/|^Cargo\.toml$|^Cargo\.lock$|^tools/(ci-local|deploy-jetson|install-jetson-systemd|jetson-e2e|jetson-unit-test|jetson-aec-acoustic)\.sh$'
 WEB_PATHS='^web/'
 
 skip() { echo "跳过 $1：$2" >&2; }
