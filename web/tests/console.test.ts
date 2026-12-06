@@ -2820,6 +2820,53 @@ describe('模型管理、导入与定制训练演示', () => {
     }
   });
 
+  it('播放欠载与采集溢出已恢复告警中文化并 10 秒无新增自动收起，真设备错误保持常驻', async () => {
+    vi.useFakeTimers();
+    try {
+      const status = reactive(statusFixture());
+      status.pre!.last_error = 'playback underrun recovered (total 1)';
+      const standalone = mount(defineComponent({
+        render: () => h(DevicesPanel, {
+          status,
+          baselines: { capture: 'mic-a', playback: 'speaker-a' },
+          devices: [],
+          ready: true,
+          busy: false,
+        }),
+      }));
+      await nextTick();
+      expect(standalone.textContent).toContain('播放缓冲发生短暂欠载并已恢复（近期 1 次）');
+      expect(standalone.textContent).not.toContain('playback underrun recovered');
+
+      await vi.advanceTimersByTimeAsync(10000);
+      await nextTick();
+      expect(standalone.textContent).not.toContain('播放缓冲发生短暂欠载');
+
+      status.pre!.last_error = 'playback underrun recovered (total 3)';
+      await nextTick();
+      expect(standalone.textContent).toContain('播放缓冲发生短暂欠载并已恢复（近期 2 次）');
+
+      iconButton(standalone, '关闭提示').click();
+      await nextTick();
+      expect(standalone.textContent).not.toContain('播放缓冲发生短暂欠载');
+
+      status.pre!.last_error = 'capture overrun recovered (total 1)';
+      await nextTick();
+      expect(standalone.textContent).toContain('采集缓冲发生短暂溢出并已恢复（近期 1 次）');
+      await vi.advanceTimersByTimeAsync(10000);
+      await nextTick();
+      expect(standalone.textContent).not.toContain('采集缓冲发生短暂溢出');
+
+      status.pre!.last_error = 'playback open (speaker-a): ENODEV';
+      await nextTick();
+      await vi.advanceTimersByTimeAsync(15000);
+      await nextTick();
+      expect(standalone.textContent).toContain('playback open (speaker-a): ENODEV');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('按需刷新：普通写入与局部刷新绝不误拉设备与模型列表，系统拉起与断线恢复才全量补拉', async () => {
     const backend = mockBackend(true);
     backend.snapshot.output_mode = { requested: 'broadcast', applied: 'broadcast', phase: 'applied', last_error: null };

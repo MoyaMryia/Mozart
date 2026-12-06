@@ -57,8 +57,9 @@ const aecDetail = computed(() => {
 
 const micMixer = computed(() => props.status?.pre?.mic_mixer ?? null);
 const captureClips = computed(() => props.status?.pre?.aec?.capture_clips ?? 0);
-// 后端 capture_clips 为进程期累计值；前端按近期增量提醒，10 秒无新削波自动收起，支持手动关闭。
-const CLIP_DECAY_MS = 10000;
+// 后端 capture_clips 与已恢复欠载/溢出计数均为进程期累计值；前端按近期增量提醒，10 秒无新增自动收起，支持手动关闭。
+const TRANSIENT_ALERT_DECAY_MS = 10000;
+const RECOVERED_XRUN_RE = /^(playback underrun|capture overrun) recovered \(total (\d+)\)$/;
 const ackedClips = ref(0);
 const recentClips = computed(() => Math.max(0, captureClips.value - ackedClips.value));
 let clipTimer: ReturnType<typeof setTimeout> | undefined;
@@ -81,10 +82,67 @@ watch(captureClips, next => {
     clipTimer = setTimeout(() => {
       clipTimer = undefined;
       ackedClips.value = captureClips.value;
-    }, CLIP_DECAY_MS);
+    }, TRANSIENT_ALERT_DECAY_MS);
   }
 }, { immediate: true });
-onUnmounted(clearClipTimer);
+
+type XrunKind = 'playback' | 'capture';
+const recoveredXrun = computed<{ kind: XrunKind; total: number } | null>(() => {
+  const raw = props.status?.pre?.last_error;
+  if (!raw) return null;
+  const match = RECOVERED_XRUN_RE.exec(raw.trim());
+  if (!match) return null;
+  const total = Number(match[2]);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  return { kind: match[1].startsWith('playback') ? 'playback' : 'capture', total };
+});
+const persistentPreError = computed(() =>
+  recoveredXrun.value ? '' : (props.status?.pre?.last_error ?? ''),
+);
+const ackedXrun = ref<Record<XrunKind, number>>({ playback: 0, capture: 0 });
+let xrunTimer: ReturnType<typeof setTimeout> | undefined;
+function clearXrunTimer() {
+  if (xrunTimer !== undefined) {
+    clearTimeout(xrunTimer);
+    xrunTimer = undefined;
+  }
+}
+function dismissXrunWarning() {
+  clearXrunTimer();
+  const current = recoveredXrun.value;
+  if (current) {
+    ackedXrun.value = { ...ackedXrun.value, [current.kind]: current.total };
+  }
+}
+const recentXrunMessage = computed(() => {
+  const current = recoveredXrun.value;
+  if (!current) return '';
+  const delta = current.total - ackedXrun.value[current.kind];
+  if (delta <= 0) return '';
+  return current.kind === 'playback'
+    ? `播放缓冲发生短暂欠载并已恢复（近期 ${delta} 次）。`
+    : `采集缓冲发生短暂溢出并已恢复（近期 ${delta} 次）。`;
+});
+watch(recoveredXrun, next => {
+  clearXrunTimer();
+  if (!next) return;
+  if (next.total < ackedXrun.value[next.kind]) {
+    ackedXrun.value = { ...ackedXrun.value, [next.kind]: 0 };
+  }
+  if (next.total > ackedXrun.value[next.kind]) {
+    xrunTimer = setTimeout(() => {
+      xrunTimer = undefined;
+      const latest = recoveredXrun.value;
+      if (latest && latest.kind === next.kind) {
+        ackedXrun.value = { ...ackedXrun.value, [latest.kind]: latest.total };
+      }
+    }, TRANSIENT_ALERT_DECAY_MS);
+  }
+}, { immediate: true });
+onUnmounted(() => {
+  clearClipTimer();
+  clearXrunTimer();
+});
 const dsp = computed(() => props.status?.pre?.dsp ?? null);
 const enhancement = computed(() => props.status?.pre?.enhancement ?? null);
 const denoiseOptions = computed(() =>
@@ -392,6 +450,7 @@ function nudgeSwGain(delta: number) {
       </div>
     </details>
     <AlertBanner v-if="status?.pending_restart.includes('pre')" message="设备设置待重启 pre 生效。" tone="warn" class="mt-2.5" />
-    <AlertBanner v-if="status?.pre?.last_error" :message="status.pre.last_error" class="mt-2.5" />
+    <AlertBanner v-if="recentXrunMessage" :message="recentXrunMessage" tone="warn" dismissible class="mt-2.5" @dismiss="dismissXrunWarning" />
+    <AlertBanner v-if="persistentPreError" :message="persistentPreError" class="mt-2.5" />
   </section>
 </template>
