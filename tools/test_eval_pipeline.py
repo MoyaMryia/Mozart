@@ -133,18 +133,86 @@ run_dir = "must_not_change"
 
     def test_verify_vram_stress_steps_pass_and_fail(self) -> None:
         ok_records = [
-            (idx, m, {"output_mode": {"applied": m, "phase": "applied", "last_error": None}})
+            (
+                idx,
+                m,
+                {
+                    "services_active": True,
+                    "output_mode": {"applied": m, "phase": "applied", "last_error": None},
+                    "processes": {"rvc": {"restarts": 0}, "asr": {"restarts": 0}},
+                },
+            )
             for idx, m in enumerate(eval_pipeline.VRAM_STRESS_MODES, 1)
         ]
         res_ok = eval_pipeline.verify_vram_stress_steps(ok_records)
         self.assertTrue(res_ok["passed"])
         self.assertEqual(res_ok["step_count"], 6)
+        self.assertTrue(all(s["services_active"] is True and s["restarts_total"] == 0 for s in res_ok["steps"]))
 
         bad_records = list(ok_records)
-        bad_records[2] = (3, "broadcast", {"output_mode": {"applied": "rvc", "phase": "opening_speech", "last_error": None}})
+        bad_records[2] = (
+            3,
+            "broadcast",
+            {
+                "services_active": True,
+                "output_mode": {"applied": "rvc", "phase": "opening_speech", "last_error": None},
+                "processes": {"rvc": {"restarts": 0}},
+            },
+        )
         res_bad = eval_pipeline.verify_vram_stress_steps(bad_records)
         self.assertFalse(res_bad["passed"])
         self.assertFalse(res_bad["steps"][2]["passed"])
+
+    def test_verify_vram_stress_steps_fails_on_restarts_inactive_or_incomplete(self) -> None:
+        def make_ok(idx: int, mode: str) -> tuple[int, str, dict]:
+            return (
+                idx,
+                mode,
+                {
+                    "services_active": True,
+                    "output_mode": {"applied": mode, "phase": "applied", "last_error": None},
+                    "processes": {"rvc": {"restarts": 0}},
+                },
+            )
+
+        restarted = [make_ok(i, m) for i, m in enumerate(eval_pipeline.VRAM_STRESS_MODES, 1)]
+        restarted[1] = (
+            2,
+            "rvc",
+            {
+                "services_active": True,
+                "output_mode": {"applied": "rvc", "phase": "applied", "last_error": None},
+                "processes": {"rvc": {"restarts": 3}},
+            },
+        )
+        res_restart = eval_pipeline.verify_vram_stress_steps(restarted)
+        self.assertFalse(res_restart["passed"])
+        self.assertFalse(res_restart["steps"][1]["passed"])
+        self.assertEqual(res_restart["steps"][1]["restarts_total"], 3)
+
+        inactive = [make_ok(i, m) for i, m in enumerate(eval_pipeline.VRAM_STRESS_MODES, 1)]
+        inactive[0] = (
+            1,
+            "direct",
+            {
+                "services_active": False,
+                "output_mode": {"applied": "direct", "phase": "applied", "last_error": None},
+                "processes": {"rvc": {"restarts": 0}},
+            },
+        )
+        res_inactive = eval_pipeline.verify_vram_stress_steps(inactive)
+        self.assertFalse(res_inactive["passed"])
+        self.assertFalse(res_inactive["steps"][0]["passed"])
+        self.assertFalse(res_inactive["steps"][0]["services_active"])
+
+        partial = [make_ok(i, m) for i, m in enumerate(eval_pipeline.VRAM_STRESS_MODES[:5], 1)]
+        res_partial = eval_pipeline.verify_vram_stress_steps(partial)
+        self.assertFalse(res_partial["passed"])
+        self.assertEqual(res_partial["step_count"], 5)
+
+        wrong_order = [make_ok(i, m) for i, m in enumerate(reversed(eval_pipeline.VRAM_STRESS_MODES), 1)]
+        res_order = eval_pipeline.verify_vram_stress_steps(wrong_order)
+        self.assertFalse(res_order["passed"])
 
 
 class TestMetricsAndReporting(unittest.TestCase):
@@ -340,6 +408,59 @@ class TestHelpersAndOfflineRecompute(unittest.TestCase):
             self.assertEqual(metrics["cases"][1]["translation_qc"]["echoed_mt"], 1)
             report = (run_dir / "report.md").read_text(encoding="utf-8")
             self.assertIn('[bridge].target_language = "en"', report)
+
+    def test_recompute_preserves_verify_exit_code_and_checks_vram_stress(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            logs_dir = run_dir / "logs"
+            logs_dir.mkdir()
+            c1 = _sample_case(case_id="c_loop", language="zh", target_language="en", reference_text="你好")
+            snapshot = {
+                "started_utc": "2026-12-06T14:00:00Z",
+                "mode": "loopback",
+                "phase": "phase2-loopback",
+                "iter": "smoke",
+                "tag": "clean",
+                "target": "jetson",
+                "git_sha": "deadbeef",
+                "selected_case_ids": ["c_loop"],
+                "manifest": {"cases": [c1]},
+            }
+            (run_dir / "manifest_snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+            cdir = run_dir / "cases" / "c_loop"
+            cdir.mkdir(parents=True)
+            _write_subtitles(cdir / "subtitles.jsonl", [])
+            (cdir / "verify.json").write_text(
+                json.dumps({"mode": "smoke", "passed": True, "strict_passed": False, "summary": {"required_passed": 9}}),
+                encoding="utf-8",
+            )
+            (run_dir / "metrics.json").write_text(
+                json.dumps(
+                    {
+                        "meta": {"mode": "loopback"},
+                        "cases": [{"case_id": "c_loop", "repeat_index": 0, "verify_language_run": {"exit_code": 0}}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Only 5 of 6 vram_stress step snapshots -> recompute must mark vram_stress.passed=False
+            for idx, m in enumerate(eval_pipeline.VRAM_STRESS_MODES[:5], 1):
+                (logs_dir / f"vram_stress_step_{idx}_{m}.json").write_text(
+                    json.dumps(
+                        {
+                            "services_active": True,
+                            "output_mode": {"applied": m, "phase": "applied", "last_error": None},
+                            "processes": {"rvc": {"restarts": 0}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            rc = eval_pipeline.recompute_run_dir(run_dir)
+            self.assertEqual(rc, 0)
+            metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["cases"][0]["verify_language_run"]["exit_code"], 0)
+            self.assertFalse(metrics["vram_stress"]["passed"])
+            self.assertEqual(metrics["vram_stress"]["step_count"], 5)
 
     def test_phase2_script_cli_and_aloop_guard(self) -> None:
         script_path = TOOLS_DIR / "phase2_loopback_transition.sh"

@@ -24,7 +24,6 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
 import re
 import shlex
 import signal
@@ -589,13 +588,30 @@ def verify_vram_stress_steps(
     step_records: list[tuple[int, str, dict[str, Any]]],
 ) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
-    all_passed = bool(step_records)
+    all_passed = True
     for step_idx, expected_mode, status in step_records:
-        om = status.get("output_mode") if isinstance(status, dict) else None
+        is_dict = isinstance(status, dict)
+        om = status.get("output_mode") if is_dict else None
         applied = om.get("applied") if isinstance(om, dict) else None
         phase = om.get("phase") if isinstance(om, dict) else None
         last_error = om.get("last_error") if isinstance(om, dict) else "missing_output_mode"
-        ok = (applied == expected_mode) and (phase == "applied") and (last_error is None)
+        services_active = is_dict and (status.get("services_active") is True)
+        procs = status.get("processes") if is_dict else None
+        restarts_total = (
+            sum(
+                int((pinfo.get("restarts") or 0) if isinstance(pinfo, dict) else 0)
+                for pinfo in procs.values()
+            )
+            if isinstance(procs, dict)
+            else 0
+        )
+        ok = (
+            (applied == expected_mode)
+            and (phase == "applied")
+            and (last_error is None)
+            and services_active
+            and (restarts_total == 0)
+        )
         if not ok:
             all_passed = False
         steps.append(
@@ -604,10 +620,19 @@ def verify_vram_stress_steps(
                 "expected_mode": expected_mode,
                 "applied": applied,
                 "phase": phase,
+                "services_active": services_active,
+                "restarts_total": restarts_total,
                 "last_error": last_error,
                 "passed": ok,
             }
         )
+    complete_sequence = (
+        len(steps) == len(VRAM_STRESS_MODES)
+        and [s["expected_mode"] for s in steps] == list(VRAM_STRESS_MODES)
+        and [s["step"] for s in steps] == list(range(1, len(VRAM_STRESS_MODES) + 1))
+    )
+    if not complete_sequence:
+        all_passed = False
     return {
         "enabled": True,
         "passed": all_passed,
@@ -2300,13 +2325,14 @@ def render_report_md(
             "",
             f"- Passed: `{vram_stress.get('passed')}` ({vram_stress.get('step_count', 0)} steps)",
             "",
-            "| Step | Expected Mode | Applied | Phase | Last Error | Passed |",
-            "|---|---|---|---|---|---|",
+            "| Step | Expected Mode | Applied | Phase | Services Active | Restarts | Last Error | Passed |",
+            "|---|---|---|---|---|---|---|---|",
         ])
         for s in vram_stress.get("steps", []):
             lines.append(
                 f"| {s.get('step')} | `{s.get('expected_mode')}` | `{s.get('applied')}` | "
-                f"`{s.get('phase')}` | `{s.get('last_error')}` | `{s.get('passed')}` |"
+                f"`{s.get('phase')}` | `{s.get('services_active')}` | `{s.get('restarts_total')}` | "
+                f"`{s.get('last_error')}` | `{s.get('passed')}` |"
             )
     lines.extend([
         "",
@@ -2402,6 +2428,12 @@ def recompute_run_dir(run_dir: Path) -> int:
             for k in ("t_play_start", "t_play_end", "play_wall_s", "drained", "drain_error", "missing_logs"):
                 if k in oc:
                     cm[k] = oc[k]
+            if cm.get("verify_language_run") is not None:
+                old_vlr = oc.get("verify_language_run")
+                if isinstance(old_vlr, dict) and "exit_code" in old_vlr:
+                    cm["verify_language_run"]["exit_code"] = old_vlr["exit_code"]
+                elif isinstance(cm["verify_language_run"].get("passed"), bool):
+                    cm["verify_language_run"]["exit_code"] = 0 if cm["verify_language_run"]["passed"] else 1
             case_results.append(cm)
 
     samples: list[dict[str, Any]] = []
