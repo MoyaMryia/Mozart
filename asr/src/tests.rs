@@ -850,13 +850,13 @@ fn sava_soft_cut_keeps_the_stream_and_slices_pcm_by_token_timestamp() {
     // 软切不立即复位连续流：识别器上下文与 SAVA 状态都保留。
     assert_eq!(resets.load(Relaxed), 0);
 
-    // 切句后的 partial 只含未提交增量，不重复已切文本。
+    // 切句后的 partial 只含未提交增量，不重复已切文本（有声续说不触发长静音兜底或空闲复位）。
     for idx in 80..145 {
-        dec.feed(frame_amp(idx, 0.0)).unwrap();
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
     }
     std::thread::sleep(Duration::from_millis(110));
     for idx in 145..160 {
-        dec.feed(frame_amp(idx, 0.0)).unwrap();
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
     }
     let events = events_now(&rx);
     let partials: Vec<&Event> = events.iter().filter(|e| e.kind == PARTIAL).collect();
@@ -865,6 +865,8 @@ fn sava_soft_cut_keeps_the_stream_and_slices_pcm_by_token_timestamp() {
         Some("下一"),
         "切句后的 partial 只含未提交增量"
     );
+    assert_eq!(shared.status(0).finals, 1, "续说期间不应额外切句");
+    assert_eq!(resets.load(Relaxed), 0, "续说期间应保持连续流不复位");
 }
 
 #[test]
@@ -898,12 +900,25 @@ fn sava_cut_defers_to_the_word_end_when_a_fragment_arrives() {
 #[test]
 fn sava_pure_silence_advances_at_the_cap_without_cutting() {
     let (mut dec, shared, resets, rx, _review_rx) = sava_decoder(&[], 0.0);
-    // 20 s 上限到点前移段起点，不发空 final，也不触发 30 s 缓冲致命退出。
+    // 纯静音期按空闲复位定期清理缓冲，不发空 final，也不触发 30 s 缓冲致命退出。
     for idx in 0..1200 {
         dec.feed(frame_amp(idx, 0.0)).unwrap();
     }
     assert_eq!(shared.status(0).finals, 0);
-    assert!(resets.load(Relaxed) >= 1, "前移后应复位连续流");
+    assert!(resets.load(Relaxed) >= 1, "纯静音期应复位连续流");
+    let events = events_now(&rx);
+    assert!(events.iter().all(|e| e.kind != FINAL));
+}
+
+#[test]
+fn sava_non_silent_without_tokens_advances_at_the_cap_without_cutting() {
+    let (mut dec, shared, resets, rx, _review_rx) = sava_decoder(&[], 0.0);
+    // 持续非静音（如音乐/稳态噪声）但无 token：不触发空闲复位，满 20 s 上限走 AdvanceEmpty 前移复位。
+    for idx in 0..1050 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0);
+    assert_eq!(resets.load(Relaxed), 1, "20 s 无 token 应经 AdvanceEmpty 复位 1 次");
     let events = events_now(&rx);
     assert!(events.iter().all(|e| e.kind != FINAL));
 }
@@ -934,6 +949,216 @@ fn sava_finish_utterance_flushes_remaining_tokens_and_pcm() {
     // 新流从脚本帧 0 重新计数：一帧输入加一次收尾静音只吐出「你」。
     assert_eq!(finals[0].text, "你");
     assert_eq!(finals[0].audio_start_pts_ns, Some(50 * FRAME_NS));
+}
+
+#[test]
+fn sava_long_silence_fallback_cuts_short_phrase_and_resets_stream() {
+    // 2 个 token（< 4）且 SAVA 恒低（0.1）：靠长静音兜底在 ~1.3 s 内切句并复位流，不等 20 s 硬上限。
+    let script = [(8, "好", 0.1), (18, "的", 0.3)];
+    let (mut dec, shared, resets, rx, review_rx) = sava_decoder(&script, 0.1);
+    feed_until_final(&mut dec, &shared, 150, 1, |idx| {
+        if idx < 25 {
+            0.25
+        } else {
+            0.0
+        }
+    });
+
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].text, "好的");
+    assert_eq!(finals[0].audio_start_pts_ns, Some(0));
+    assert_eq!(finals[0].audio_end_pts_ns, Some(17 * FRAME_NS));
+    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 17 * INPUT_SAMPLES);
+    assert_eq!(resets.load(Relaxed), 1, "长静音兜底切句后应复位连续流");
+}
+
+#[test]
+fn sava_idle_silence_resets_stream_to_bound_leading_silence() {
+    // 仅在收到非零人声后才按帧吐词的脚本流，用于模拟长时间纯静音后再开口的真实场景。
+    struct SpeechTriggeredRecognizer {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+    }
+    struct SpeechTriggeredStream {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+        fed: usize,
+        speech_started: bool,
+        speech_fed: usize,
+        released: usize,
+    }
+    impl Recognizer for SpeechTriggeredRecognizer {
+        fn create_stream(&self) -> Box<dyn Stream> {
+            Box::new(SpeechTriggeredStream {
+                script: self.script.clone(),
+                resets: self.resets.clone(),
+                fed: 0,
+                speech_started: false,
+                speech_fed: 0,
+                released: 0,
+            })
+        }
+    }
+    impl Stream for SpeechTriggeredStream {
+        fn accept_waveform(&mut self, samples: &[f32]) {
+            self.fed += 1;
+            if samples.iter().any(|&s| s.abs() > 0.05) {
+                self.speech_started = true;
+            }
+            if self.speech_started {
+                self.speech_fed += 1;
+                while self.released < self.script.len()
+                    && self.script[self.released].0 <= self.speech_fed
+                {
+                    self.released += 1;
+                }
+            }
+        }
+        fn decode(&mut self) {}
+        fn get_result(&self) -> String {
+            self.get_result_tokens().text
+        }
+        fn get_result_tokens(&self) -> crate::ffi::StreamResult {
+            let offset_s = (self.fed.saturating_sub(self.speech_fed)) as f32 * 0.02;
+            let tokens: Vec<TokenPiece> = self.script[..self.released]
+                .iter()
+                .map(|(_, text, ts)| TokenPiece {
+                    text: text.clone(),
+                    timestamp_s: offset_s + *ts,
+                })
+                .collect();
+            let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+            crate::ffi::StreamResult { text, tokens }
+        }
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Relaxed);
+            self.fed = 0;
+            self.speech_started = false;
+            self.speech_fed = 0;
+            self.released = 0;
+        }
+        fn is_endpoint(&self) -> bool {
+            false
+        }
+        fn input_finished(&mut self) {}
+    }
+
+    let resets = Arc::new(AtomicU64::new(0));
+    let script = Arc::new(vec![
+        (10, "你".to_string(), 0.2),
+        (20, "好".to_string(), 0.4),
+        (30, "世".to_string(), 0.6),
+        (40, "界".to_string(), 0.8),
+    ]);
+    let recognizer: Box<dyn Recognizer> = Box::new(SpeechTriggeredRecognizer {
+        script,
+        resets: resets.clone(),
+    });
+    let (review_tx, review_rx) = mpsc::sync_channel::<ReviewJob>(4);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(
+        recognizer,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
+    dec.enable_sava(
+        Box::new(ScriptedTurn {
+            probability: 1.0,
+            pushes: 0,
+        }),
+        0.85,
+    );
+
+    // 先经历 10 s（500 帧）纯静音，空闲静音复位应定期清空段前空白（保留 20 帧预卷，每 130 帧复一次）。
+    for idx in 0..500 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    assert_eq!(resets.load(Relaxed), 3, "500 帧纯静音应在第 150/280/410 帧复位 3 次");
+    assert_eq!(shared.status(0).finals, 0);
+
+    // 从第 500 帧开口说一句（500..560 有声，之后静音），送复核的 PCM 不应夹带 10 s 空白。
+    for idx in 500..700 {
+        let amp = if idx < 560 { 0.25 } else { 0.0 };
+        dec.feed(frame_amp(idx, amp)).unwrap();
+        if shared.status(0).finals >= 1 {
+            break;
+        }
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    let events = events_now(&rx);
+    let final_event = events.iter().find(|e| e.kind == FINAL).expect("应有 final");
+    assert_eq!(final_event.text, "你好世界");
+    // 第 410 帧复位时保留 20 帧预卷（origin = 390），句首音频起点为 390 帧（前导静音仅 2.2 s），而不是 0。
+    assert_eq!(final_event.audio_start_pts_ns, Some(390 * FRAME_NS));
+    let job = review_rx.try_recv().unwrap();
+    assert!(
+        job.pcm.len() <= 200 * INPUT_SAMPLES,
+        "送复核 PCM 不应夹带 10 s 空白，实际 {} 帧",
+        job.pcm.len() / INPUT_SAMPLES
+    );
+}
+
+#[test]
+fn sava_long_segment_silence_fallback_keeps_stream_when_pause_below_reset_threshold() {
+    // 10 s 长段在 0.86 s 停顿（43 帧 < 60 帧复位门）处经长静音兜底切句：保持连续流不复位。
+    let script = [
+        (10, "这", 0.2),
+        (200, "是", 4.0),
+        (350, "长", 7.0),
+        (440, "句", 8.8),
+        (450, "的", 9.0),
+    ];
+    let (mut dec, shared, resets, rx, review_rx) = sava_decoder(&script, 0.15);
+    feed_until_final(&mut dec, &shared, 560, 1, |idx| {
+        if idx < 460 {
+            0.25
+        } else {
+            0.0
+        }
+    });
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].text, "这是长句的");
+    assert_eq!(finals[0].audio_end_pts_ns, Some(452 * FRAME_NS));
+    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 452 * INPUT_SAMPLES);
+    assert_eq!(resets.load(Relaxed), 0, "静音未满 1.2 s 应保持连续流不复位");
+}
+
+#[test]
+fn sava_idle_reset_fires_after_soft_cut_silence_and_skips_uncommitted_tokens() {
+    // 软切后不立即复位，若随后持续静音满 3 s（无未提交 token）应空闲复位且不泄漏旧 token。
+    let script = [
+        (8, "你", 0.1),
+        (18, "好", 0.3),
+        (28, "世", 0.5),
+        (38, "界", 0.7),
+    ];
+    let (mut dec, shared, resets, rx, _review_rx) = sava_decoder(&script, 1.0);
+    feed_until_final(&mut dec, &shared, 200, 1, |idx| {
+        if idx < 80 {
+            0.25
+        } else {
+            0.0
+        }
+    });
+    assert_eq!(resets.load(Relaxed), 0);
+    let _ = events_now(&rx);
+    // 再喂 120 帧静音，使累计静音满 150 帧触发空闲复位。
+    for idx in 200..320 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    assert!(resets.load(Relaxed) >= 1, "软切后持续静音满 3 s 应触发空闲复位");
+    let events = events_now(&rx);
+    assert!(
+        events.iter().all(|e| e.kind != PARTIAL && e.kind != FINAL),
+        "空闲复位期间不得泄漏旧词"
+    );
 }
 
 // ---------------------------------------------------------------------------

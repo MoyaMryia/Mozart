@@ -72,8 +72,15 @@ const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 const SAVA_VALLEY_RATIO: f32 = 0.40;
 /// SAVA 连续流：连续静音达到 60 帧（1.2 s）且无未提交 token 时复位。
 const SAVA_RESET_SILENCE_FRAMES: usize = 60;
-/// SAVA 连续流最短存活帧数（50 帧 = 1 s），避免静音期每帧复位。
+/// SAVA 连续流空闲静音复位门限（150 帧 = 3.0 s）：无未提交 token 且连续静音达此值时
+/// 主动复位流并清空前导静音缓冲，避免十几秒空白混进下一句送复核或提前拉满段长斜坡。
+const SAVA_IDLE_RESET_SILENCE_FRAMES: usize = 150;
+/// SAVA 连续流最短存活帧数（50 帧 = 1 s），避免切句后在静音期每帧复位。
 const SAVA_RESET_MIN_FRAMES: u64 = 50;
+/// SAVA 空闲静音期主动复位的最小流存活帧数（150 帧 = 3.0 s），每 3 s 清一次前导静音。
+const SAVA_IDLE_RESET_MIN_FRAMES: u64 = 150;
+/// SAVA 空闲静音复位时保留的预卷帧数（20 帧 = 0.40 s），避免边界处的轻声/清辅音起音被截断。
+const SAVA_IDLE_PREROLL_FRAMES: usize = 20;
 /// 句末标点（中文句号/问号/叹号/分号与英文对应）。
 const SENTENCE_END_PUNCT: &[char] = &['。', '？', '！', '；', '?', '!', ';', '.'];
 
@@ -790,7 +797,11 @@ impl Decoder {
                 self.advance_empty(end_frame, speech_rms);
                 return Ok(());
             }
-            None => {}
+            None => {
+                if self.maybe_reset_idle_sava_stream(result.tokens.len()) {
+                    return Ok(());
+                }
+            }
         }
         self.cut_tokens = self.cut_tokens.min(result.tokens.len());
         let delta = sava_text(&result.tokens[self.cut_tokens..]);
@@ -856,6 +867,55 @@ impl Decoder {
             return false;
         }
         self.reset_sava_stream();
+        true
+    }
+
+    /// 空闲静音主动复位：无未提交 token 且连续静音与流时长均达 3 s 时清空前导静音并重对齐段起点，
+    /// 同时保留尾部 0.40 s 预卷并回放进流，避免边界处的轻声/清辅音起音被截断，并衰减过高的语音参考 RMS。
+    fn maybe_reset_idle_sava_stream(&mut self, token_len: usize) -> bool {
+        let idle = self
+            .sava
+            .as_ref()
+            .is_some_and(|sava| sava.trailing_silence >= SAVA_IDLE_RESET_SILENCE_FRAMES);
+        if self.cut_tokens != token_len || self.stream_frames < SAVA_IDLE_RESET_MIN_FRAMES || !idle {
+            return false;
+        }
+        let avail_frames = (self.pcm.len() / INPUT_SAMPLES).min(self.frame_pts.len());
+        let keep = avail_frames.min(SAVA_IDLE_PREROLL_FRAMES);
+        let tail_pcm = self.pcm[self.pcm.len() - keep * INPUT_SAMPLES..].to_vec();
+        let tail_pts: VecDeque<u64> = self
+            .frame_pts
+            .iter()
+            .skip(self.frame_pts.len() - keep)
+            .copied()
+            .collect();
+        let origin = self.fed_frames - keep as u64;
+        {
+            let stream = self.stream.as_mut().expect("stream 存在");
+            stream.reset();
+            for chunk in tail_pcm.chunks_exact(INPUT_SAMPLES) {
+                stream.accept_waveform(chunk);
+            }
+            if !tail_pcm.is_empty() {
+                stream.decode();
+            }
+        }
+        self.pcm = tail_pcm;
+        self.frame_pts = tail_pts;
+        self.pcm_origin_frame = origin;
+        self.stream_origin_frame = origin;
+        self.stream_frames = keep as u64;
+        self.cut_tokens = 0;
+        self.start_pts = self.frame_pts.front().copied();
+        self.last_partial.clear();
+        if let Some(sava) = self.sava.as_mut() {
+            sava.segmenter.reset(origin);
+            // 久默后柔和回落参考 RMS，避免偶发大声后轻声开口长期落入静音门。
+            sava.speech_rms *= 0.5;
+        }
+        if let Some(trace) = &mut self.turn_trace {
+            trace.stats = TurnTraceStats::default();
+        }
         true
     }
 
