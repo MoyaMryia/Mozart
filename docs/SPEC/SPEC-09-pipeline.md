@@ -1,6 +1,6 @@
 # pipeline：开发与部署流水线
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
 设备目录、部署与测试操作见 [SETUP.md](../SETUP.md)；本文只记录流水线边界、待办与验收口径。
 
 ## 目的
@@ -88,6 +88,7 @@
 - [x] 轻量前端部署 `tools/deploy-web.sh`：纯前端改动不必走全栈部署。主机构建 web（按需 `npm ci`，复用 lock stamp）→ 备份设备 `web/dist` 到 `web.prev` → `rsync --checksum --delete` 替换运行位 `web/dist`；不编后端、不停栈、不重启（适配器按请求读盘，立即生效）。SSH 目标由参数或 `MOZART_JETSON` 提供，`MOZART_RUNTIME_DIR` 覆盖运行目录。接口（适配器路由或 daemon schema）变更仍须走 `deploy-jetson.sh`。板端实测：构建 628 ms，替换后适配器立即提供新哈希资源，web/daemon 进程号不变。
 - [x] Jetson 开机定频与 `systemd` 自启模板及部署/E2E 适配：在仓库独立维护两个单元模板 `deploy/systemd/mozart-clocks.service.in`（开机在 `nvpmodel.service` 之后备份原调频状态并执行 `jetson_clocks`，默认保留自动调速风扇、可选 `--fan` 满载，停服恢复）与 `deploy/systemd/mozart.service.in`（在定频完成后以运行用户前台托管 `~/mozart-runtime/bin/mozart-daemon`，`KillMode=mixed` + `SIGTERM` 平滑退场，经 `--restart <on-failure|no>` 可选故障自动重启）；由 `tools/install-jetson-systemd.sh`（支持远程 SSH 落临时脚本 + 按需 PTY 执行，或 `--local`）按当前用户、动态探测二进制路径与运行目录渲染安装，并写入经 `visudo -cf` 校验的最小权限 `/etc/sudoers.d/mozart-deploy`。`tools/deploy-jetson.sh`（含回滚脚本）与 `tools/jetson-e2e.sh` 核对 `WorkingDirectory` 匹配后，对 `active|activating|reloading|deactivating` 状态的 `mozart.service` 自动改走 `systemctl stop / start` 并补最多 `3 s` 进程收割等待；未装 `systemd` 或指向隔离目录时回退 `mozart-ctl down / up`。
 - [x] `systemd` 服务板端实机验收：安装、重启与冷启动见[原报告](../../reports/realtime-quality-latency-20261125/RESULTS.md)。原运行栈的 `jetson-e2e.sh --smoke` 停复往返见[部署加固报告](../../reports/deploy-hardening-20261126/RESULTS.md)。
+- [ ] `pre` / `dsp` 局部编译优化与 `systemd` 实时调度配额：板端 Rust 构建继续保持 `dev` 路径（不改全量 `--release`），在 `Cargo.toml` 仅为 `mozart-dsp` 与 `mozart-pre` 配置 `opt-level = 3`；在 `deploy/systemd/mozart.service.in` 增加 `LimitRTPRIO=90` 以支持 `mozart-pre` 采播线程申请 `SCHED_FIFO`（衔接 [SPEC-02](SPEC-02-pre.md)）。验收：板端增量部署耗时无明显回退，`mozart.service` 启动后 `mozart-pre` 采播线程实时优先级生效。
 
 ## 待讨论
 

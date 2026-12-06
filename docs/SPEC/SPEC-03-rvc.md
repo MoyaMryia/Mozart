@@ -378,4 +378,8 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
   - 导出图盘点：hubert-realtime 含全序列位置卷积（k=128 s=1 group=16）与全局注意力（MatMul/Softmax），感受野 `41039/44800` 样本盖满整窗，每帧输出依赖全部输入；逐块增量缓存不可行。流式注意力变体（分块 KV 或限看历史）需重导出并重过 golden 门，移入 [FUTURE](../FUTURE.md)。f0 窗内 HuBERT 的并行墙钟收益维持现状（并行窗 `13.5 ms`，GPU 占空比 `11%`）。
 - [x] **O3-c：意图缓存与中间缓冲复用等微优化**
   - 已随 O3-a 契约简化落地（适配后特征直接拷贝替代逐帧加法）；意图信号计算与缓存推进经黄金夹具与板端单测验证无新增开销项，其余候选微优化在 `26.7 ms` 占空比 `11%` 下无收益，不再单列。
+- [ ] **O3-d（同精度降内存争抢）：特征与塑形链 GPU 驻留串联（纯 `cudaMemcpy2DAsync`，零 `nvcc`）**
+  - 背景与目标：保持现有 ONNX / TensorRT 引擎资产与 CMake 链路不变（不引入 `nvcc`、不重导模型），在 `rvc/include/rvc/trt_engine.hpp`、`rvc/src/rvc/trt_engine.cpp`、`rvc/src/rvc/inferencer.cpp` 打通 `hubert → sculptor / front → decoder` 显存内直连，消除每块约 `840 KB` 内容特征的多次 CPU↔GPU 折返与 `SculptorWindow` 每块堆分配，降低 Jetson `8 GB` 统一内存总线竞争与 CPU L2 缓存冲刷。
+  - 方案：1）`hubert` 显存输出 `[1, 139, 768]` 通过跨步 `cudaMemcpy2DAsync`（Device-to-Device）直接在显存内 2 倍上采样并补齐末帧为 `[1, 280, 768]`，不回拷 CPU；2）自动塑形路径中，`sculptor` 输出 `[1, 280, 771]` 经 `cudaMemcpy2DAsync` 仅回拷前 3 列元数据（`3.36 KB`）到锁页内存供 CPU 计算 `f0_to_pitch` 与增益平滑，后 768 列（`840 KB`）在显存内整理为连续 `[1, 280, 768]` 并直绑 `front` 输入；3）手动路径中，`index_rate == 0` 时特征全程驻留 GPU，`index_rate > 0` 时仅回拷新块尾部待检索帧（约 `14` 帧 / `43 KB`）在 CPU 执行 `IndexSearch` 与 `protect` 后写回显存尾部；非 TRT 回退路径沿用原 CPU 实现。
+  - 验收：本机 `tools/ci-local.sh all` 通过（覆盖 mock / CPU 回退路径与边界回归）；板端用 `MOZART_RVC_PROFILE=1` 对比改前后单块各阶段耗时（均值 / P95）与并发抖动，并在固定起点直驱下核验与原实现数值等价且通过 golden 门。
 - [ ] **O4（板端实测收口）**：本机回归以模拟引擎覆盖这轮改动，不能测真实 TensorRT 性能与听感。解除条件：在 Jetson 用正式资产做净延迟物理回录、60 s 零欠载零缺帧长跑与听感对照。达标后记录报告并向正式模型扩展 Sculptor 资产。

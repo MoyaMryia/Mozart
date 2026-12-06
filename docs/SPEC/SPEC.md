@@ -105,6 +105,7 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 只做索引：一行写日期、对象与动词，不复述方案内容；换方案的理由写在提交说明正文里。
 取全文用 `git log -S <关键词>`，按日取用 `git log --grep=2026-11-12`。
 
+- 2026-12-06：立项实时变声链路两项无损提效待办：`pre` / `dsp` 局部 `opt-level = 3` 与采播线程实时调度（SPEC-02、SPEC-09），以及 RVC 特征与塑形链 `cudaMemcpy2DAsync` GPU 驻留串联（SPEC-03）。
 - 2026-12-05：实现并完成变声参数正向百分比滑块与 5 s 闭环一键试音校准本机全链验收（SPEC-03、SPEC-04、SPEC-06）。
 - 2026-12-04：定稿变声参数正向百分比滑块交互与 5 s 闭环一键试音校准规格（SPEC-03、SPEC-04、SPEC-06；`RVC_CALIBRATE` `0x030A`、`DAEMON_RVC_CALIBRATE` `0x012E` 与 `rvc-in.sock` 干声直采）。
 - 2026-12-04：新增模型资产管理规格（`meta/` 元数据与头像、`.pth`/`.zip` 导入转化流水线、`RVC_RELOAD_REGISTRY` 热重载、左侧模型区与线上训练演示页边界；SPEC-13、SPEC-03、SPEC-04、SPEC-06、SPEC-10、config）。
