@@ -34,7 +34,7 @@
 | 11 | [SPEC-11-preset.md](SPEC-11-preset.md) | 模型预设（按模型持久化会话参数） | 已实现 |
 | 12 | [SPEC-12-file-chain-params.md](SPEC-12-file-chain-params.md) | 文件链参数与档位单一来源 | 讨论中 |
 | 13 | [SPEC-13-model-management.md](SPEC-13-model-management.md) | 模型展示元数据、本地导入转化、注册表热重载与前端展示/定制演示页 | 已实现 |
-| 14 | [SPEC-14-weight-finder.md](SPEC-14-weight-finder.md) | AI 开源权重检索、单文件数据源 Skill、原料工作区整理与安装衔接 | 已定稿（待实现） |
+| 14 | [SPEC-14-weight-finder.md](SPEC-14-weight-finder.md) | AI 开源权重检索、单文件数据源 Skill、原料工作区整理与安装衔接 | 本机实现验收通过，待板端实测 |
 
 阅读顺序按数据流：core → pre → rvc → daemon。语言、前端、设备、验证按需插入。
 
@@ -106,6 +106,7 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 只做索引：一行写日期、对象与动词，不复述方案内容；换方案的理由写在提交说明正文里。
 取全文用 `git log -S <关键词>`，按日取用 `git log --grep=2026-11-12`。
 
+- 2026-12-06：完成 SPEC-14 全栈实现与主机协议桩闭环验收（`mozart-finder`、`daemon` 批编译与按需监管、`ctl`、`web-adapter` 与前端「AI 找音色」页；SPEC-14）。
 - 2026-12-06：定稿 AI 权重检索与原料工作区规格（基于 rig-core 的独立子进程 mozart-finder、单文件 Skill 域名策略注入、7 个正交工具、原料工作区解析整理、单次停服批编译安装与极简 AI 质感前端；SPEC-14）。
 - 2026-12-06：立项实时变声链路两项无损提效待办：`pre` / `dsp` 局部 `opt-level = 3` 与采播线程实时调度（SPEC-02、SPEC-09），以及 RVC 特征与塑形链 `cudaMemcpy2DAsync` GPU 驻留串联（SPEC-03）。
 - 2026-12-05：实现并完成变声参数正向百分比滑块与 5 s 闭环一键试音校准本机全链验收（SPEC-03、SPEC-04、SPEC-06）。
