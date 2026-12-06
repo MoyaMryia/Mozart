@@ -89,13 +89,123 @@ fn sanitize(pcm: &mut [f32], sample_rate: u32, cap_s: f64) -> Result<(), String>
     sanitize_segment(pcm, sample_rate, &mut remaining, &mut running_gain)
 }
 
-/// 句尾闭引号/括号：标点归一化时允许终标点出现在它们之前（沿用旧实现）。
+/// 句尾闭引号/括号：标点归一化与句界判断时允许终标点出现在它们之前（沿用旧实现）。
 const CLOSERS: [char; 5] = ['"', '\'', '”', '’', ')'];
+/// 句首开引号/括号：子句拆句后跳过它们，再对紧随的首字母做大写归一化。
+const OPENERS: [char; 5] = ['"', '\'', '“', '‘', '('];
+/// 句内子句标点与句末终标点（单源定义，供归一化与长句拆句共用）。
+const CLAUSE_PUNCT: [char; 3] = [',', ';', ':'];
+const SENTENCE_END: [char; 3] = ['.', '?', '!'];
+/// PocketTTS 按 `.!?` 整句跑完 LM 才吐首块音频；单句超过触发长度时在安全子句标点
+/// （`, ` / `; ` / `: `）处改写为句号，提前首声并经流式回调与播放线程重叠合成后续小句。
+const CLAUSE_SPLIT_TRIGGER_CHARS: usize = 60;
+const CLAUSE_SPLIT_MIN_LEFT_CHARS: usize = 28;
+const CLAUSE_SPLIT_MIN_TAIL_CHARS: usize = 20;
 
-/// 文本预处理（沿用旧 pocket_input_text）：
+fn is_sentence_terminator(chars: &[char], idx: usize) -> bool {
+    match chars[idx] {
+        '?' | '!' => true,
+        '.' => match chars.get(idx + 1) {
+            None => true,
+            Some(&next) => next.is_whitespace() || CLOSERS.contains(&next),
+        },
+        _ => false,
+    }
+}
+
+/// 统计去首尾空白且连续空白折叠为 1 的规范长度，避免多余空格绕过长度门。
+fn normalized_len(slice: &[char]) -> usize {
+    let mut len = 0usize;
+    let mut seen_non_ws = false;
+    let mut pending_ws = false;
+    for &ch in slice {
+        if ch.is_whitespace() {
+            if seen_non_ws {
+                pending_ws = true;
+            }
+        } else {
+            if pending_ws {
+                len += 1;
+                pending_ws = false;
+            }
+            len += 1;
+            seen_non_ws = true;
+        }
+    }
+    len
+}
+
+fn split_sentence_clauses(span: &[char], term_offset: usize, out: &mut String) {
+    if normalized_len(span) <= CLAUSE_SPLIT_TRIGGER_CHARS {
+        out.extend(span.iter().copied());
+        return;
+    }
+    let mut clause_start = 0usize;
+    let mut capitalize_next = false;
+    for i in 0..term_offset {
+        let ch = span[i];
+        let can_split = CLAUSE_PUNCT.contains(&ch)
+            && span.get(i + 1).is_some_and(|c| c.is_whitespace())
+            && !span[clause_start..i]
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| CLAUSE_PUNCT.contains(c) || SENTENCE_END.contains(c))
+            && span[i + 1..term_offset]
+                .iter()
+                .copied()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|next| {
+                    !next.is_ascii_digit()
+                        && !CLAUSE_PUNCT.contains(&next)
+                        && !SENTENCE_END.contains(&next)
+                        && !matches!(next, ')' | '”' | '’')
+                })
+            && normalized_len(&span[clause_start..i]) >= CLAUSE_SPLIT_MIN_LEFT_CHARS
+            && normalized_len(&span[i + 1..term_offset]) >= CLAUSE_SPLIT_MIN_TAIL_CHARS;
+        if can_split {
+            out.push('.');
+            clause_start = i + 1;
+            capitalize_next = true;
+            continue;
+        }
+        if capitalize_next {
+            if ch.is_whitespace() || OPENERS.contains(&ch) {
+                out.push(ch);
+            } else {
+                out.extend(ch.to_uppercase());
+                capitalize_next = false;
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.extend(span[term_offset..].iter().copied());
+}
+
+fn split_long_clauses(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0usize;
+    while let Some(rel) = (start..chars.len()).position(|i| is_sentence_terminator(&chars, i)) {
+        let mut end = start + rel + 1;
+        while end < chars.len()
+            && (SENTENCE_END.contains(&chars[end]) || CLOSERS.contains(&chars[end]))
+        {
+            end += 1;
+        }
+        split_sentence_clauses(&chars[start..end], rel, &mut out);
+        start = end;
+    }
+    debug_assert_eq!(start, chars.len());
+    out
+}
+
+/// 文本预处理（沿用旧 pocket_input_text，并叠加长句安全子句拆分）：
 /// 1) 去首尾空白，".." 与 "…" 折叠为单个 "."；
-/// 2) 尾部 ",;:"（可带闭引号/括号）归一为 "."；
-/// 3) 无终标点（.!?，可带闭引号/括号）时补 "."。
+/// 2) 尾部 `CLAUSE_PUNCT`（可带闭引号/括号）归一为 "."；
+/// 3) 无 `SENTENCE_END`（可带闭引号/括号）时补 "."；
+/// 4) 规范长度超过 `CLAUSE_SPLIT_TRIGGER_CHARS` 的单句在满足左右长度门的安全子句标点处改写为 `. `。
 pub fn precondition(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     let mut in_dots = false;
@@ -113,15 +223,15 @@ pub fn precondition(text: &str) -> String {
     }
     let core_end = out.trim_end_matches(CLOSERS).len();
     let core = &out[..core_end];
-    let stripped = core.trim_end_matches([',', ';', ':']);
+    let stripped = core.trim_end_matches(CLAUSE_PUNCT);
     if stripped.len() < core.len() {
         out = format!("{stripped}.{}", &out[core_end..]);
     }
     let core_end = out.trim_end_matches(CLOSERS).len();
-    if !out[..core_end].ends_with(['.', '?', '!']) {
+    if !out[..core_end].ends_with(SENTENCE_END) {
         out.push('.');
     }
-    out
+    split_long_clauses(&out)
 }
 
 /// 音色参考音频：启动时从配置 WAV 加载，单声道 f32。
@@ -485,6 +595,57 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(precondition(input), expected, "输入 {input:?}");
         }
+    }
+
+    #[test]
+    fn precondition_splits_long_clauses_without_breaking_numbers_or_short_tails() {
+        let long = "If you count mobile phones as well, then these two threads form the vertical axis, while looking across historical milestones reveals a horizontal thread running through the entire industry.";
+        assert_eq!(
+            precondition(long),
+            "If you count mobile phones as well. Then these two threads form the vertical axis. While looking across historical milestones reveals a horizontal thread running through the entire industry."
+        );
+        // Short tail after comma is preserved.
+        let short_tail = "It is probably a usage duration of six or seven hours or more, right?";
+        assert_eq!(precondition(short_tail), short_tail);
+        // Commas inside numbers and decimals do not trigger splits or reset clause length.
+        let numeric = "Version 3.14 shipped 1,000,000 devices at 12:30, and cut synthesis startup latency significantly.";
+        assert_eq!(
+            precondition(numeric),
+            "Version 3.14 shipped 1,000,000 devices at 12:30. And cut synthesis startup latency significantly."
+        );
+        // Sentences at or below the trigger length stay intact, even after another sentence.
+        let medium = "If you count mobile phones as well, it becomes much easier.";
+        assert_eq!(precondition(medium), medium);
+        let multi = format!("Yes. {medium}");
+        assert_eq!(precondition(&multi), multi);
+        // Mid-sentence dots in domains/identifiers do not count as terminators.
+        let domain = "We hosted the repository on github.com and tested Node.js, which made deployment far easier for everyone.";
+        assert_eq!(
+            precondition(domain),
+            "We hosted the repository on github.com and tested Node.js. Which made deployment far easier for everyone."
+        );
+        // Opening quote after split stays intact and capitalizes the first letter inside.
+        let quoted = "He reviewed the long-term silicon roadmap, \"this changes everything for mobile devices.\"";
+        assert_eq!(
+            precondition(quoted),
+            "He reviewed the long-term silicon roadmap. \"This changes everything for mobile devices.\""
+        );
+        // Consecutive spaces do not inflate length to bypass thresholds.
+        let padded = "A very long introductory phrase here,                              ok.";
+        assert_eq!(precondition(padded), padded);
+        // Adjacent punctuation, leading decimals, and date-year numbers do not produce broken splits.
+        let adj = "On the bright morning of December 6, 2026, we shipped the first board to early testers.";
+        assert_eq!(
+            precondition(adj),
+            "On the bright morning of December 6, 2026. We shipped the first board to early testers."
+        );
+        let double_comma = "This is a long opening clause with bad punctuation,, and it should stay intact without dot-comma.";
+        assert_eq!(precondition(double_comma), double_comma);
+        let leading_decimal = "The measured improvement across the benchmark runs, .5 seconds per turn, stayed consistent overall.";
+        assert_eq!(
+            precondition(leading_decimal),
+            "The measured improvement across the benchmark runs, .5 seconds per turn. Stayed consistent overall."
+        );
     }
 
     #[test]

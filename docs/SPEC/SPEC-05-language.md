@@ -113,6 +113,7 @@
   - 中文样本 qc 拒绝偏高（12.9% vs 3.3%）由长句数字听写错误触发 en 向数字校验，归步骤 5.1/8 修复（a32ca3c 已实现，待板端复测）。
   - 未验证项：双语模型在 canonical 最坏并发口径（实时 RVC + 翻译播报同时运行）的稳定性。阻塞原因：内存增量实测超 `300 MB` 门限，且未逐进程实测 RSS；解除条件：板端 `900 s` 同口径压测记录峰值内存与零 OOM 结果。
   - 验收：英文样本实时链短碎句率 `≤ 15%`；中文样本短碎句率、finals 量级与复核失败率不退化；`jetson-e2e.sh --language` 通过。
+- [ ] PocketTTS 长句按子句标点拆句止血：`tts/src/synth.rs` 的 `precondition` 对规范长度超过 `60` 字符的英文单句，在满足左段 `≥ 28` 字符且句尾剩余 `≥ 20` 字符的安全 `, ` / `; ` / `: ` 处改写为句号（跳过域名/小数点、数字内逗号、日期年份与紧邻标点，跨开引号大写首字），使 PocketTTS 在单次 `synthesize` 调用内按小句借 `stream_callback` 提前吐出首段音频，经有界段通道（`SEG_BUFFER = 32`）与播放线程重叠合成后续小句。板端单句微测（Jetson Orin Nano 8 GB，直接调用 `libsherpa-onnx-c-api.so`，PocketTTS int8 CPU，`threads=2`、`num_steps=5`、`speed=1.0`，190 字符长句）：首回调 `4380 ms → 1151 ms`，总耗时 `5969 ms → 6018 ms`，音频时长 `9.04 s → 9.28 s`；主机单测已覆盖各类边界。未验证项：部署到板端后的真实同传 E2E `MT→首声` 延迟与连读听感（解除条件：全量部署并完成板端语言链路实测）。（`tts/src/synth.rs`）
 - [ ] **同传改造步骤 7：TTS 引擎换型——MOSS-TTS-Nano**
   - 新目标 MOSS-TTS-Nano（0.1B、48 kHz 双声道、20 语种、原生流式、Apache 2.0、零样本克隆；权重已入设备 `tts/MOSS-TTS-Nano/`）：
     1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 MOSS 模型仓库的 modeling_moss_audio_tokenizer.py 实际结构适配导出脚本。
