@@ -3,7 +3,7 @@
 //! → 复核（独立队列容量 2，SenseVoice 离线）；输出线程独占事件 SEQPACKET（桥连接），
 //! 控制线程独立服务 asr.sock。计数全部原子，控制只读。
 //! 停止：SIGTERM/SIGINT 置停止标志；解码喂 0.3 s 静音切出最后 final，复核限时 1 s 排空、
-//! 剩余标 skipped。句音频缓冲超 700 帧即致命退出，由 daemon 重启。
+//! 剩余标 skipped。句音频缓冲超 1500 帧（30 s）即致命退出，由 daemon 重启。
 
 mod control;
 mod decoder;

@@ -1,6 +1,6 @@
 # SPEC 索引
 
-状态：讨论中。最后更新：2026-12-05。
+状态：讨论中。最后更新：2026-12-06。
 
 ## 总体
 
@@ -80,7 +80,7 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 2. **运行时状态归属**（已实现）：daemon 统一管运行时状态文件 `state.json`，桥不再自写 `bridge-state.json`。
 3. **对外控制面**（已定）：Rust 独立适配器进程，全包静态文件 + REST + SSE + 文件上传下载。进程生命周期已按方案 1 归 `daemon` 监管（与业务子进程同级），控制面角色与 `mozart-ctl` 同级——一切控制读写均经 `daemon.sock` 单一权威，不直控业务子进程（仅字幕流只读 `subtitles.jsonl`）。循环等待已破。
 4. **部署布局**（已定）：固定运行位 `~/mozart-runtime/bin` 为唯一部署目录，子进程同目录解析不变。releases 版本目录 + 原子切换为后续增强（SPEC-09 待办），不破坏同目录前提。
-5. **pre 分发消费者**（已定）：配置化，允许多支路，按统一规范声明消费者。待实现。
+5. **pre 分发消费者**（已实现）：配置化，允许多支路，按统一规范声明消费者（`[[pre.consumers]]`，见 `core/src/config.rs` 与 `pre/src/ai.rs`）。
 6. **控制信封对齐**（已实现）：TTS 任务应答改标准信封，type 回显请求号、体 `status`/`code`/`reason`/`data`，`utterance_id` 放 `data`。
 
 - [x] 实时与文件变声统一选择自动塑形或备用手动调参；保留五键模型预设，贯通配置、状态与控制台（[SPEC-03](SPEC-03-rvc.md#塑形与备用手动调参)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)、[SPEC-11](SPEC-11-preset.md)）。

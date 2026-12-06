@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-05。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
 
 ## 边界
 
@@ -257,7 +257,8 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 **Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），5.0 s 干声单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），加上 5.0 s 采音总耗时仍远低于 `daemon` `15,000 ms` 内部调用超时预算。
 
-- [ ] `RVC_CALIBRATE`（`0x030A`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。
+- [x] `RVC_CALIBRATE`（`0x030A`）主机验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`（见 `tests/test_rvc_calibrate.cpp`、`tests/test_rvc_control.cpp`）。
+- [ ] `RVC_CALIBRATE`（`0x030A`）板端验收：Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。阻塞原因：尚未部署至 Jetson 实机跑闭环测时；解除条件：部署后在板端实测并记录结果。
 
 ## 改进点
 
@@ -281,11 +282,11 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 - [ ] front/decoder 的 ONNX 实时回退耗时：日常板端使用 TensorRT，没有同设备的 ONNX 测量。解除条件：用同一模型和音频在目标板端对比两个后端的块耗时。
 - 板端已实测（2026-11-18，接入 `SetParams` 后）：`tools/jetson-e2e.sh --unit --smoke --preset --realtime-mm --file` 全部通过（设备端 `cargo test` 30 套 647 项、`ctest` 10/10 全部通过；三进程冒烟与 `--file` 通过；`--preset` 8 场景含实时 `preset use` 通过；`--realtime-mm` 10 场景全过，含新增 `SetParams 在线调参不断流` 场景：6 次调参均落入 `rvc.log`、`StartStream` 计数未增、`frames_in` 与 `blocks` 单调递增、`帧守恒=94`、`last_error=None`）。
 - 本机已实测（2026-11-18，接入 `SetParams` 后）：`tools/ci-local.sh all` 通过（repo、lint、native、rust 等全部本地检查；含 C++ `RVCInferencer`/`RealRVCPipeline`/`StreamSession` 与 Rust `rvc_params`/`preset` 在线调参用例）。
-- [ ] Python 镜像单测接入检查入口：`tools/model/test_realtime_chain_params.py` 覆盖 32k/40k 几何与旋钮边界，但 `tools/ci-local.sh` 与 CTest 都未调用它，目前只能人工运行。解除条件：在检查脚本加一个 Python 单测调用。
+- [x] Python 镜像单测接入检查入口：`tools/model/test_realtime_chain_params.py` 已接入 `tools/ci-local.sh` 的 `native` 阶段，覆盖 32k/40k 几何与旋钮边界。
 - [ ] 长文件改分块，限制内存。（FUTURE）正文已定推迟（分块流式见 FUTURE），本条同步标推迟。
 - [x] 离线推理三条路径共用输出增益、重采样和峰值限幅。
 - [ ] 多说话人模型缺 per-job 选说话人：`spk_id` 只从 config 读，202 个说话人只用到 0。需每任务参数（与 SetParams 协同）。（`rvc/src/rvc/inferencer.cpp`）
-- [ ] `apply_rms_mix` 逐样本计算 `std::pow`，可在 RMS 网格计算后插值。
+- [ ] 离线文件 `apply_rms_mix` 仍逐样本计算 `std::pow`，可在 RMS 网格计算后插值（实时侧 `apply_realtime_rms_mix_pre_limit` 已改为网格计算后插值）。
 
 ## 实时变声衔接自然度与延迟分步优化
 
