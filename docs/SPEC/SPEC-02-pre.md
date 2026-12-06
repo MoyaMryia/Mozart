@@ -19,7 +19,7 @@
 
 - 采集输出原生格式块；DSP 归预处理。
 - 采集到 DSP 使用 core 的环形队列。
-- 处理阶段顺序沿用旧实现；禁用阶段直接跳过。（禁用降噪跳过全部计算：`dsp/src/lib.rs:88-93@d48fcfa`）
+- 处理阶段顺序沿用旧实现；禁用阶段直接跳过。（禁用降噪跳过全部计算：`dsp/src/lib.rs:304-309@d48fcfa`）
 - 直出与变声切换用显式状态机；参数入口校验一次。（`pre/src/route.rs`）
 - DSP 用 Rust 重写，逐阶段与旧输出对拍。第一版覆盖全部阶段：80 Hz 高通、WOLA 谱降噪、gate、AGC、limiter、FIR 3:1 降采样与 VAD；对拍夹具由旧 C 核心离线生成，小型 PCM 放 `tests/fixtures/` 并在 `.gitignore` 白名单。（`dsp/src/golden.rs:128-344@d48fcfa`，夹具 `tests/fixtures/dsp/` 共 11 项）
 - DSP 抽成独立共享 crate：pre 实时链路与 daemon 离线文件降噪共用同一实现，不做两套；逐阶段对拍口径不变。（`pre/Cargo.toml:9@78143e0`、`daemon/Cargo.toml:11@78143e0`）
@@ -27,7 +27,7 @@
 - `[pre]` 配置段键：`capture_device`、`playback_device`（默认 `default`）、`capture_queue_frames`（采集→DSP 环容量，默认 8，1..=1024）、`capture_gain_db`（软件前级数字增益，默认 `0.0`，`-24.0..=24.0` dB，R 类运行时键）、`capture_file`（测试采集文件路径，默认不设置）、`consumers`（消费者列表，见下条分发；未设置回退 rvc+asr）。（`core/src/config.rs` PreConfig）
 - 文件采集源（测试注入）：`capture_file` 设置后，采集线程读 WAV 文件替代 ALSA 采集，播放仍走 ALSA；用于无麦克风环境的离线对拍，下游 DSP 与分发链路不变。文件契约：PCM16（format tag 1，不含 WAVE_FORMAT_EXTENSIBLE）、48000 Hz、至少 1 声道，取首声道（与设备采集取 FL 一致）；启动时入口校验一次，不合契约报错退出，由 daemon 退避重启。按实时节拍每 20 ms 发射一帧，文件播完循环；`frame_idx` 与 `pts_ns` 语义与设备采集一致。`GetStatus` 的采集设备名报告文件路径。换文件与换设备一样由重启生效，不做在线命令。（`pre/src/file_capture.rs`）
 - `[pre.dsp]` 配置段键：`denoise`（降噪总开关，默认 `true`，沿用旧 main.c 代码默认）、`backend`（可选降噪后端，缺省有 `[enhance]` 时取 `ulunas`、否则 `wola`；通过 `core/src/denoise.rs` 目录注册扩展）、`gate`、`agc`、`limiter`（整形级开关，默认 `false`）。禁用降噪时跳过降噪计算，48 kHz 主干无发射延迟、置信度恒 0 且 16 kHz 打包由统一 `resolve_vad` 按主干可闻度驱动能量型 VAD（修复此前 `conf = 0` 导致 `vad_flag` 恒 0 的问题）；禁用整形级时逐位恒等跳过。（`core/src/config.rs`、`core/src/denoise.rs`、`dsp/src/lib.rs`）
-- WOLA 谱降噪流式合同（旧实现实测口径）：960 样本定块首块发射 896、其后每块 960；发射流滞后输入流 64 样本，处理级对首块缺口补零保持 20 ms 帧节拍（旧 dsp.c wrapper 语义）。旧注释的“192 样本发射延迟”指 64 样本 hop 的完整重建跨度（frame 128 + hop 64）。（`dsp/src/lib.rs:84-107@d48fcfa`、`dsp/src/noise_suppressor.rs:96-114@0c2239f`）
+- WOLA 谱降噪流式合同（旧实现实测口径）：960 样本定块首块发射 896、其后每块 960；发射流滞后输入流 64 样本，处理级对首块缺口补零保持 20 ms 帧节拍（旧 dsp.c wrapper 语义）。旧注释的“192 样本发射延迟”指 64 样本 hop 的完整重建跨度（frame 128 + hop 64）。（`dsp/src/lib.rs:195-219@d48fcfa`、`dsp/src/noise_suppressor.rs:96-114@0c2239f`）
 - 整形级作用于 WOLA 发射样本（旧 dsp.c enhance 次序：NS 发射后、补零前）；参数固定为旧实现出厂默认，无配置键。
 - 16 kHz 打包：主干 960 对齐帧经 33 抽头 FIR 3:1 降采样为 320 样本契约帧，FIR 历史跨帧连续；InputFrame 的 meta 时间轴与主干帧同窗。`pts_ns` 取采集时间戳（frame.h 语义）；`frame_idx` 为打包序号（旧 `++frame_idx`，从 1 起；旧 main.c 打包时刻改写 pts 的做法不沿用）。（`dsp/src/decimator.rs:9-58@49bdd8e`）
 - AI 支路发送：处理线程对每帧主干恒定发送 InputFrame 到 rvc `input_socket`，不随路由停发（旧 main.c「AI 路径永不停」）。唯一例外是文件接管：`SetFileMode{active:true}` 期间 rvc 支路停发，把 `input_socket` 让给 daemon 的文件数据面（SPEC-03 复用 + 状态门控交接），避免实时帧污染整段攒帧；`active:false` 恢复恒发。asr 识别支路不受文件接管影响，始终恒发。rvc AI 支路（发送 + 绑 `output_socket`）受 daemon 权威断言门控（SPEC-04 单一权威）：pre 启动/重启后未断言则静默，收到首个 `SetFileMode` 才激活，不单边绑定/恒发，杜绝重启无条件 reclaim 孤儿化 daemon 绑定；断言先置 `file_mode` 再置断言标志，避免激活窗口抢发实时帧。非阻塞发送，过载与对端不在一律丢弃计数；pre 对 input_socket 惰性建链——对端后起不阻塞 pre 启动，未建链期发送丢弃计数，对端就绪后自动接通。（`pre/src/ai.rs:19,57-108,170-217@b0d9669`）
@@ -88,7 +88,7 @@
 
 - 参考抓取：播放线程仅在 AEC 启用时于 `fade_in` 与 `mute` 之后、ALSA 写成功后（遇欠载先推进 `discontinuity` 再推送新帧），把最终单声道参考帧经定长无锁 SPSC 环（`rtrb`，容量 16 帧）送入处理线程；零分配、非阻塞，环满丢弃并计数。首帧开启或播放待机恢复时将积压修剪到目标 1 帧；稳态超出 2 帧（仅 1 帧漂移）时温和抽丢最旧 1 帧而不重置，突发积压 >= 2 帧则回退到目标 1 帧并重置 AEC。（`pre/src/aec.rs` RefSender/RefReceiver/AecProcessor、`pre/src/playback.rs`）
 - 延时估计：AEC 启用时，播放线程以 `snd_pcm_delay`（`runtime_render_delay_ms`，静态开口估算 `buffer_delay_ms` 兜底 25 ms）推算参考首样本抵达 DAC 的单调时刻 `render_at_ns`，采集线程以采读耗时与 `snd_pcm_delay` 推算 `cap_start_ns`，处理线程配对 `(render_at_ns - cap_start_ns) / 1e6`（夹到 `0..=500 ms`）作为动态 `stream_delay_ms` 传入 `ProcessStream`。（`pre/src/playback.rs`、`pre/src/capture.rs`、`pre/src/aec.rs`）
-- 因果重置：启用瞬间、采集 `capture_epoch` 跳变（含 ALSA 溢出丢弃残余半帧并复位与处理前环丢帧）、播放 `playback_epoch` 跳变、播放待机恢复、连续 >= 3 帧参考欠载后恢复、突发积压丢帧 >= 2，以及软件前级增益累计偏离基线 `>= 6 dB` 或硬件混音器累计音量偏离 `>= 15%`/AGC 切换均触发 `aec_gain_epoch` / AEC3 重置并计数；播放缺设备待机期间不虚计 `ref_underruns`，短暂参考欠载沿用最近一次配对延时；`capture_clips` 综合统计软件增益及 80 Hz 高通前后的 `|样本| >= 0.99` 削波。（`pre/src/aec.rs`、`pre/src/capture.rs`、`pre/src/control.rs`、`pre/src/main.rs`、`pre/src/playback.rs`、`pre/src/state.rs`）
+- 因果重置：启用瞬间、采集 `capture_epoch` 跳变（含 ALSA 溢出丢弃残余半帧并复位与处理前环丢帧）、播放 `playback_epoch` 跳变、播放待机恢复、连续 >= 25 帧（500 ms）参考欠载后恢复、突发积压丢帧 >= 2，以及软件前级增益累计偏离基线 `>= 6 dB` 或硬件混音器累计音量偏离 `>= 15%`/AGC 切换均触发 `aec_gain_epoch` / AEC3 重置并计数；播放缺设备待机期间不虚计 `ref_underruns`，短暂参考欠载沿用最近一次配对延时；`capture_clips` 综合统计软件增益及 80 Hz 高通前后的 `|样本| >= 0.99` 削波。（`pre/src/aec.rs`、`pre/src/capture.rs`、`pre/src/control.rs`、`pre/src/main.rs`、`pre/src/playback.rs`、`pre/src/state.rs`）
 - 处理位序：`Dsp::process_frame_with_hook` 在 `TrunkProcessor` 的 80 Hz 高通之后、降噪与整形级之前调用 AEC，同时关闭 WebRTC APM 内重复的 80 Hz 高通滤波；禁用时排空参考环、主干逐位直通。（`aec3/src/mozart_aec3.cpp`、`dsp/src/lib.rs`、`pre/src/main.rs` process_thread）
 - 配置与控制面：`[pre.aec].enabled`（bool，默认 false，R 类）；`PRE_SET_AEC`（`0x020A`，体 `{"enabled": bool}`）运行时启停，应答回显请求；`config set pre.aec.enabled` 由 daemon 下发，失败保留 TOML 基线与生效值不变。崩溃自愈经 `--effective-aec` 沿用生效开关。（`core/src/config.rs` PreAecConfig、`core/include/mozart/ctl.h`、`pre/src/control.rs`、`daemon/src/services.rs` set_aec、`daemon/src/server.rs` apply_runtime_key）
 - 可观测：`GetStatus` 的 `aec` 字段报告 enabled/backend/active/delay_ms/erle_db/erl_db/divergent_fraction/residual_echo_likelihood/delay_median_ms/delay_std_ms/stream_delay_ms/ref_dropped/ref_underruns/resets/capture_clips/last_error；遥测每 25 帧同步一次，热路径只更新原子，AEC 故障只记 `aec.last_error`（禁停/恢复即清零，不污染全局 `pre.last_error`），启用状态下由 `daemon` 汇入 `degraded`，Web 设备面板展示 ERLE 与发散提示。后端不可用时显式记录原因，不修改采集。（`aec3/`、`core/src/ctl/schema.rs`、`daemon/src/services.rs`、`pre/src/aec.rs`、`web/src/contracts.ts`、`web/src/components/DevicesPanel.vue`）
@@ -117,13 +117,13 @@
 
 ## 改进点
 
-- [x] 麦克风增益与调校：`[pre].capture_gain_db` 经 `PRE_SET_CAPTURE_GAIN`（`0x020B`）运行时切换并在 `process_thread` 入口（高通与 AEC 之前）就地缩放且钳位 `±1.0`（`0.0 dB` 逐位直通），daemon 重启自愈通过 `--effective-capture-gain-db` 沿用；同时 `pre/src/mixer.rs` 在采集卡打开/热切换及 `PRE_SET_MIC_MIXER`（`0x020C`，体 `{"volume_percent"?:0..=100,"agc_enabled"?:bool}`）控制路径按需读写 ALSA 硬件 `Capture` 增益与 `Auto Gain Control` 开关（不进入实时采集线程，虚拟/无混音器卡报 `supported=false`）；`GetStatus` 同步上报 `dsp`、`capture_gain_db` 与 `mic_mixer` 快照。主机单测覆盖配置校验、控制协议与 `mixer` 解析；板端真机 USB 麦削波抑制与硬件混音调节未验证（阻塞原因：本阶段尚未部署至 Jetson 硬件实测环境；解除条件：部署后在目标设备网页「麦克风调校」折叠栏调低物理采集卡硬件增益，确认 `capture_clips` 不再递增且近端人声/RVC 输出正常）。（`pre/src/mixer.rs`、`pre/src/main.rs`、`pre/src/control.rs`、`pre/src/state.rs`）
+- [x] 麦克风增益与调校：`[pre].capture_gain_db` 经 `PRE_SET_CAPTURE_GAIN`（`0x020B`）运行时切换并在 `process_thread` 入口（高通与 AEC 之前）就地缩放（保留线性余量给高通与 AEC，`±1.0` 钳位后移至 AEC 与降噪之后，`0.0 dB` 逐位直通），daemon 重启自愈通过 `--effective-capture-gain-db` 沿用；同时 `pre/src/mixer.rs` 在采集卡打开/热切换及 `PRE_SET_MIC_MIXER`（`0x020C`，体 `{"volume_percent"?:0..=100,"agc_enabled"?:bool}`）控制路径按需读写 ALSA 硬件 `Capture` 增益与 `Auto Gain Control` 开关（不进入实时采集线程，虚拟/无混音器卡报 `supported=false`）；`GetStatus` 同步上报 `dsp`、`capture_gain_db` 与 `mic_mixer` 快照。主机单测覆盖配置校验、控制协议与 `mixer` 解析；板端真机 USB 麦削波抑制与硬件混音调节未验证（阻塞原因：本阶段尚未部署至 Jetson 硬件实测环境；解除条件：部署后在目标设备网页「麦克风调校」折叠栏调低物理采集卡硬件增益，确认 `capture_clips` 不再递增且近端人声/RVC 输出正常）。（`pre/src/mixer.rs`、`pre/src/main.rs`、`pre/src/control.rs`、`pre/src/state.rs`）
 - [x] 受监管 pre 静音启动，重接 `PRE_SET_PLAYOUT` 在同一请求携带路由、静音和播放策略。实时播放确认前选定正确路由；后台未就绪时保持静音，daemon 报告 `reattaching_playout`。
 - [x] 零有效样本的 48 kHz 帧进入欠载淡出，不索引 PCM。 见[本机回归](../../reports/postprocessing-stability-20261124/RESULTS.md)。
 
 - [x] 播放连续性：按有效样本数区别后端补零，缺样淡出、恢复淡入；短帧保持原采样率比例。变声与直出取帧等待上限 20 ms（`FRAME_MS`）；采播缓冲均请求 `period × 4 + 960 × 2` 样本，播放起播阈值为两帧契约帧（上限夹到实际缓冲）。`rvc_playout_gap_frames` 与 ALSA 的 `playback_underruns` 分开报告。单测覆盖完整缺帧、恢复、短帧与抖动等待。
 
-- [x] 禁用降噪时跳过全部计算。（`dsp/src/lib.rs:88-93@d48fcfa`）
+- [x] 禁用降噪时跳过全部计算。（`dsp/src/lib.rs:304-309@d48fcfa`）
 - [x] 淡变逻辑加重入保护，参数做边界校验。（`pre/src/route.rs:72-75@cde09f4`）
 - [x] 拆开旧单体主程序。（pre 与 dsp 分 crate）
 - [x] 实时原生多采样率（播放端）：播放采样率固定 48 kHz，不按流协商。`BoundaryResampler` 在播放线程入口把模型原生帧重采样到 48 kHz（40k/32k 用 32 抽头多相 Kaiser-sinc 低通抗镜像，β=7.0、截止 0.92×输入奈奎斯特、阻带抑制 >65 dB、群延迟 0.40/0.50 ms），只取 `valid_samples` 有效段；`sample_rate` 48000 且 `valid_samples` 960 时直通。覆盖 32k/40k/48k 与运行中切率。（`pre/src/playback.rs`）
@@ -134,4 +134,4 @@
 - [x] 扬声器主模式门控：`PRE_SET_PLAYOUT` 在播放帧边界确认策略。托管播报模式只输出 TTS，空窗补零；托管实时变声与直出模式不播放 TTS。pre 受监管重启时静音待断言，旧命令退出托管后恢复原分时。
 - [ ] 板端验收播放缓冲余量（衔接 SPEC-03 实时衔接步骤 2）：旧配置的 30 s 实时变声记录有 6 次 ALSA 播放欠载。需要 Jetson 采播设备窗口，使用同一输入重测；验收仍为 30 s 内 ALSA 播放欠载为 0。另记录 RVC 后端欠载和播放缺帧，不能用短淡变掩盖计数。
 - [x] 待机自动重连：启动阶段采集或播放 ALSA 设备打开失败进入待机（`pcm == None`）后，按指数退避（`500 ms` 起步、上限 `5 s`）自动重试打开当前配置设备，不阻塞停机与 `PRE_SET_DEVICE` 热切，竞态发生时优先让位给显式热切；重连成功同步刷新状态（采集侧更新 `capture_epoch` 与硬件混音器，播放侧重置 AEC 连续性与 10 ms 淡入），双侧均活跃后自动清除启动打开报错；相同重连报错保留已有 `last_error` 不刷屏，报错原因变化或被覆盖时刷新 `last_error` 与日志；运行中物理拔线仍按 `Fatal` 退出交 daemon 重启（主机单测与进程级集成测试已通过；未验证项同「已确认」节设备待机条目）。（`pre/src/state.rs`、`pre/src/capture.rs`、`pre/src/playback.rs`、`pre/tests/set_device.rs`）
-- [ ] `pre` / `dsp` 局部编译优化与采播线程实时优先级（不改 `20 ms` 契约帧）：保持工作区 `dev` 构建路径，在 `Cargo.toml` 仅为 `mozart-dsp` 与 `mozart-pre` 启用 `opt-level = 3`，降低 WOLA FFT、FIR 与多相重采样的 CPU 耗时与抖动；在 `pre/src/capture.rs`、`pre/src/playback.rs` 线程入口申请 `SCHED_FIFO` 实时调度（无权限时记录降级原因并继续以默认调度运行，不崩溃），配合 `deploy/systemd/mozart.service.in` 放开 `LimitRTPRIO`（见 [SPEC-09](SPEC-09-pipeline.md)），为后续在不改 `20 ms` 契约下收紧 ALSA 播放缓冲铺底。验收：本机 `tools/ci-local.sh all` 通过；板端核验实时调度生效、对比改前后 `mozart-pre` CPU 占用与处理耗时抖动，并通过 `smoke` 与 60 s 实时流零 XRUN 复验。
+- [ ] `pre` / `dsp` 局部编译优化与采播线程实时优先级（不改 `20 ms` 契约帧）：保持工作区 `dev` 构建路径，在 `Cargo.toml` 为 `mozart-dsp`、`mozart-pre`、`mozart-asr`、`mozart-tts` 启用 `opt-level = 3`，降低 WOLA FFT、FIR、多相重采样与流式推理循环的 CPU 耗时与抖动；在 `pre/src/capture.rs`、`pre/src/playback.rs` 线程入口申请 `SCHED_FIFO`（prio `10`，无权限时记录降级原因并继续以默认调度运行，不崩溃），配合 `deploy/systemd/mozart.service.in` 放开 `LimitRTPRIO=50`（见 [SPEC-09](SPEC-09-pipeline.md)），为后续在不改 `20 ms` 契约下收紧 ALSA 播放缓冲铺底。主机端代码与单测/`ci-local.sh` 检查已完成；未验证项：板端实时调度生效、`mozart-pre` CPU 占用与处理耗时抖动对比、`smoke` 与 60 s 实时流零 XRUN 复验（阻塞原因：M2 开发阶段仅在主机验证，未执行 Jetson 部署与实测；解除条件：合并至主干工作树并部署到目标 Jetson 设备后实机验证）。

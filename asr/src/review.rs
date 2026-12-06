@@ -31,11 +31,12 @@ pub fn run(
     rx: Receiver<ReviewJob>,
     model_dir: PathBuf,
     threads: u32,
+    language: String,
     events: SyncSender<Event>,
     shared: Arc<Shared>,
     stop: &'static AtomicBool,
 ) {
-    let recognizer = ffi::load_offline(&model_dir, threads);
+    let recognizer = ffi::load_offline(&model_dir, threads, &language);
     if let Err(err) = &recognizer {
         shared.set_last_error(err);
     }
@@ -108,20 +109,24 @@ fn process(
         Err(err) => Err(err.clone()),
     };
     let event = match result {
-        Ok(text) if crate::decoder::has_text_content(&text) => job.final_event.into_refined(
-            REVIEW_COMPLETED,
-            Some(text),
-            None,
-            began.elapsed().as_millis() as u64,
-        ),
-        Ok(_) => {
-            shared.add_review_failed(1);
-            job.final_event.into_refined(
-                REVIEW_FAILED,
-                None,
-                Some("复核未返回有效文本".to_string()),
-                0,
-            )
+        Ok(text) => {
+            let trimmed = text.trim();
+            if crate::decoder::has_text_content(trimmed) {
+                job.final_event.into_refined(
+                    REVIEW_COMPLETED,
+                    Some(trimmed.to_string()),
+                    None,
+                    began.elapsed().as_millis() as u64,
+                )
+            } else {
+                shared.add_review_failed(1);
+                job.final_event.into_refined(
+                    REVIEW_FAILED,
+                    None,
+                    Some("复核未返回有效文本".to_string()),
+                    0,
+                )
+            }
         }
         Err(err) => {
             shared.add_review_failed(1);

@@ -79,6 +79,12 @@ fn frame_amp(idx: u32, amp: f32) -> InputFrame {
     f
 }
 
+fn frame_amp_vad(idx: u32, amp: f32, vad_flag: u8) -> InputFrame {
+    let mut f = frame_amp(idx, amp);
+    f.meta.vad_flag = vad_flag;
+    f
+}
+
 fn frame(idx: u32) -> InputFrame {
     InputFrame {
         meta: FrameMeta {
@@ -1572,7 +1578,7 @@ fn stub_returns_empty_results_by_default() {
     let stream = online.create_stream();
     assert_eq!(stream.get_result(), "");
     assert!(!stream.is_endpoint());
-    let offline = crate::ffi::load_offline(Path::new(""), 1).unwrap();
+    let offline = crate::ffi::load_offline(Path::new(""), 1, "auto").unwrap();
     assert_eq!(offline.decode(&[0.0; INPUT_SAMPLES]).unwrap(), "");
 }
 #[test]
@@ -1770,4 +1776,253 @@ fn early_valley_state_does_not_leak_across_utterances() {
         dec.feed(frame_amp(idx, 0.25)).unwrap();
     }
     assert!(shared.status(0).finals >= 1);
+}
+
+#[test]
+fn sava_ignores_transient_spike_and_gates_vad_zero_frames() {
+    let script = [
+        (8, "你", 0.1),
+        (16, "好", 0.3),
+        (24, "世", 0.5),
+        (30, "界", 0.6),
+    ];
+    // 1. vad_flag=0 的瞬态尖峰（0.90）不得污染 speech_rms。
+    let (mut dec, shared, _, _rx, _review_rx) = sava_decoder(&script, 1.0);
+    for idx in 0..32 {
+        dec.feed(frame_amp_vad(idx, 0.10, 1)).unwrap();
+    }
+    dec.feed(frame_amp_vad(32, 0.90, 0)).unwrap();
+    for idx in 33..70 {
+        dec.feed(frame_amp_vad(idx, 0.10, 1)).unwrap();
+    }
+    assert_eq!(
+        shared.status(0).finals,
+        0,
+        "非语音尖峰不得拉高 speech_rms 导致后续 0.10 语音被误判静音"
+    );
+
+    // 2. vad_flag=1 的单帧瞬态敲击（0.90）受斜率限幅保护，也不会使 0.10 语音落入停顿门。
+    let (mut dec, shared, _, rx, _review_rx) = sava_decoder(&script, 1.0);
+    for idx in 0..32 {
+        dec.feed(frame_amp_vad(idx, 0.10, 1)).unwrap();
+    }
+    dec.feed(frame_amp_vad(32, 0.90, 1)).unwrap();
+    for idx in 33..70 {
+        dec.feed(frame_amp_vad(idx, 0.10, 1)).unwrap();
+    }
+    assert_eq!(
+        shared.status(0).finals,
+        0,
+        "单帧脉冲限幅后不得导致后续正常语音被误判静音"
+    );
+
+    // 3. 进入 vad_flag=0 的 0.03 噪声期后应干净触发切句。
+    for idx in 70..140 {
+        dec.feed(frame_amp_vad(idx, 0.03, 0)).unwrap();
+        if shared.status(0).finals >= 1 {
+            break;
+        }
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    let events = events_now(&rx);
+    assert!(events.iter().any(|e| e.kind == FINAL && e.text == "你好世界"));
+}
+
+#[test]
+fn sava_noise_floor_gates_hangover_after_quiet_pause() {
+    // 真实噪声底 0.03 略高于 0.06 * 0.40 = 0.024：即使前段语音结束时 VAD 仍在 500 ms 拖尾期（vad=1），
+    // 跌入 0.025（< noise_rms * 1.35）也应立即判为 quiet 并切出句子。
+    let script = [
+        (25, "你", 0.5),
+        (35, "好", 0.7),
+        (45, "世", 0.9),
+        (55, "界", 1.1),
+    ];
+    let (mut dec, shared, _, rx, _review_rx) = sava_decoder(&script, 0.1);
+    for idx in 0..20 {
+        dec.feed(frame_amp_vad(idx, 0.03, 0)).unwrap();
+    }
+    for idx in 20..70 {
+        dec.feed(frame_amp_vad(idx, 0.06, 1)).unwrap();
+    }
+    for idx in 70..170 {
+        dec.feed(frame_amp_vad(idx, 0.025, 1)).unwrap();
+        if shared.status(0).finals >= 1 {
+            break;
+        }
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    let events = events_now(&rx);
+    assert!(events.iter().any(|e| e.kind == FINAL && e.text == "你好世界"));
+}
+
+#[test]
+fn sava_token_cache_matches_uncached_tokens_and_invalidates_on_reset() {
+    struct CachedCountingRecognizer {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+        full_reads: Arc<AtomicU64>,
+    }
+    struct CachedCountingStream {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+        full_reads: Arc<AtomicU64>,
+        fed: usize,
+        released: usize,
+    }
+    impl Recognizer for CachedCountingRecognizer {
+        fn create_stream(&self) -> Box<dyn Stream> {
+            Box::new(CachedCountingStream {
+                script: self.script.clone(),
+                resets: self.resets.clone(),
+                full_reads: self.full_reads.clone(),
+                fed: 0,
+                released: 0,
+            })
+        }
+    }
+    impl Stream for CachedCountingStream {
+        fn accept_waveform(&mut self, _samples: &[f32]) {
+            self.fed += 1;
+            while self.released < self.script.len() && self.script[self.released].0 <= self.fed {
+                self.released += 1;
+            }
+        }
+        fn decode(&mut self) {}
+        fn get_result(&self) -> String {
+            self.script[..self.released]
+                .iter()
+                .map(|(_, text, _)| text.as_str())
+                .collect()
+        }
+        fn get_result_tokens(&self) -> crate::ffi::StreamResult {
+            self.full_reads.fetch_add(1, Relaxed);
+            let tokens: Vec<TokenPiece> = self.script[..self.released]
+                .iter()
+                .map(|(_, text, ts)| TokenPiece {
+                    text: text.clone(),
+                    timestamp_s: *ts,
+                })
+                .collect();
+            let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+            crate::ffi::StreamResult { text, tokens }
+        }
+        fn get_result_tokens_if_changed(&self, prev_text: &str) -> Option<crate::ffi::StreamResult> {
+            let current = self.get_result();
+            if current == prev_text {
+                None
+            } else {
+                Some(self.get_result_tokens())
+            }
+        }
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Relaxed);
+            self.fed = 0;
+            self.released = 0;
+        }
+        fn is_endpoint(&self) -> bool {
+            false
+        }
+        fn input_finished(&mut self) {}
+    }
+
+    let script = Arc::new(vec![
+        (47, " I".to_string(), 1.2),
+        (52, " PULLED".to_string(), 1.4),
+        (57, " THE".to_string(), 1.6),
+        (105, " MOTHER".to_string(), 2.0),
+        (140, "BOARD".to_string(), 2.06),
+    ]);
+    let resets = Arc::new(AtomicU64::new(0));
+    let full_reads = Arc::new(AtomicU64::new(0));
+    let recognizer: Box<dyn Recognizer> = Box::new(CachedCountingRecognizer {
+        script,
+        resets: resets.clone(),
+        full_reads: full_reads.clone(),
+    });
+    let (review_tx, _review_rx) = mpsc::sync_channel::<ReviewJob>(4);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(
+        recognizer,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
+    dec.enable_sava(
+        Box::new(ScriptedTurn {
+            probability: 1.0,
+            pushes: 0,
+        }),
+        0.85,
+    );
+
+    for idx in 0..200 {
+        let amp = if idx < 105 { 0.25 } else { 0.0 };
+        dec.feed(frame_amp(idx, amp)).unwrap();
+    }
+    let events = events_now(&rx);
+    let final_event = events.iter().find(|e| e.kind == FINAL).expect("应有 final");
+    assert_eq!(final_event.text, "I PULLED THE MOTHERBOARD");
+    assert_eq!(final_event.audio_end_pts_ns, Some(105 * FRAME_NS));
+    assert!(
+        full_reads.load(Relaxed) <= 15,
+        "文本未变化时应命中缓存，实际全量读取 {} 次",
+        full_reads.load(Relaxed)
+    );
+
+    // 连续静音触发空闲复位后，新句仍可正常重新建立缓存并解码。
+    for idx in 200..320 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    assert!(resets.load(Relaxed) >= 1, "空闲静音应触发流复位");
+    for idx in 320..420 {
+        dec.feed(frame_amp(idx, 0.25)).unwrap();
+    }
+    dec.finish_utterance();
+    let after_reset = events_now(&rx);
+    assert!(
+        after_reset
+            .iter()
+            .any(|e| e.kind == FINAL && e.text == "I PULLED THE MOTHERBOARD"),
+        "复位后新流应干净重建缓存"
+    );
+}
+
+#[test]
+fn review_trims_whitespace_and_rejects_blank_only() {
+    let (fake_padded, _) = FakeOffline::new("  你好世界 \n\t ", Duration::ZERO);
+    let (job_tx, job_rx) = mpsc::sync_channel::<ReviewJob>(2);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let worker_shared = shared.clone();
+    let handle = std::thread::spawn(move || {
+        review::run_with(job_rx, Ok(fake_padded), tx, worker_shared, stop_flag())
+    });
+    job_tx.send(review_job(1)).unwrap();
+    drop(job_tx);
+    handle.join().unwrap();
+
+    let events = events_now(&rx);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].refinement_status.as_deref(), Some(REVIEW_COMPLETED));
+    assert_eq!(events[0].refined_text.as_deref(), Some("你好世界"));
+
+    let (fake_blank, _) = FakeOffline::new("   \n\t ", Duration::ZERO);
+    let (job_tx, job_rx) = mpsc::sync_channel::<ReviewJob>(2);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let worker_shared = shared.clone();
+    let handle = std::thread::spawn(move || {
+        review::run_with(job_rx, Ok(fake_blank), tx, worker_shared, stop_flag())
+    });
+    job_tx.send(review_job(2)).unwrap();
+    drop(job_tx);
+    handle.join().unwrap();
+
+    let events = events_now(&rx);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].refinement_status.as_deref(), Some(REVIEW_FAILED));
+    assert_eq!(shared.status(0).review_failed, 1);
 }
