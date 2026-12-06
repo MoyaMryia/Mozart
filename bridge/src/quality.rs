@@ -21,6 +21,18 @@ const MAX_CONSECUTIVE_AFFIRMATIVE_REPEATS: usize = 4;
 const AFFIRMATIVE_REPEAT_TOKENS: &[&str] = &[
     "yeah", "yes", "no", "ok", "okay", "ha", "oh", "uh", "um",
 ];
+const LEAKED_PROMPT_PHRASES: &[&str] = &[
+    "based on the above information",
+    "translate the following text",
+    "参考上面的信息",
+];
+
+fn has_leaked_prompt_instruction(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    LEAKED_PROMPT_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
 
 fn source_has_repetition(source: &str) -> bool {
     let mut prev_non_ascii: Option<char> = None;
@@ -166,6 +178,9 @@ pub fn check(
     }
     if finish_reason == Some("length") {
         reasons.push("output token limit reached before completion".to_string());
+    }
+    if has_leaked_prompt_instruction(trimmed) {
+        reasons.push("translation contains leaked prompt instruction".to_string());
     }
     if checks::context_repeated(source, trimmed, context) {
         reasons.push("translation repeats a different previous source segment".to_string());
@@ -466,5 +481,30 @@ mod tests {
         assert!(check_ok("对对对", "The the the.")
             .unwrap_err()
             .contains("consecutively"));
+    }
+
+    #[test]
+    fn rejects_leaked_hymt_prompt_instructions() {
+        let source = "如果发现延迟交送并及时记录日志，请先确认今天的排期情况。";
+        for leaked in [
+            "Please confirm today's schedule. Based on the above information, here is the result.",
+            "Translate the following text into English: Please confirm today's schedule.",
+            "参考上面的信息，把下面的文本翻译为英文：请确认排期。",
+        ] {
+            let err = check(TargetLanguage::En, source, leaked, None, &[]).unwrap_err();
+            assert!(
+                err.contains("leaked prompt instruction"),
+                "应拦截提示词泄漏：{leaked} -> {err}"
+            );
+        }
+        let zh_err = check(
+            TargetLanguage::Zh,
+            "Please confirm today's schedule and record any delay in the log.",
+            "参考上面的信息：请确认今天的排期。",
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(zh_err.contains("leaked prompt instruction"), "{zh_err}");
     }
 }

@@ -131,7 +131,7 @@ fn final_event(seq: u64) -> Event {
 fn review_job(seq: u64) -> ReviewJob {
     ReviewJob {
         final_event: final_event(seq),
-        pcm: vec![0.1; INPUT_SAMPLES],
+        pcm: vec![0.1; review::MIN_REVIEW_SAMPLES],
     }
 }
 
@@ -958,8 +958,9 @@ fn sava_finish_utterance_flushes_remaining_tokens_and_pcm() {
 }
 
 #[test]
-fn sava_long_silence_fallback_cuts_short_phrase_and_resets_stream() {
-    // 2 个 token（< 4）且 SAVA 恒低（0.1）：靠长静音兜底在 ~1.3 s 内切句并复位流，不等 20 s 硬上限。
+fn sava_long_silence_fallback_cuts_short_phrase_and_preserves_stream_until_idle_reset() {
+    // 2 个 token（< 4）且 SAVA 恒低（0.1）：靠长静音兜底在 ~1.0 s 内切句且不立即复位流（< 2.0 s），
+    // 继续静音直到空闲阈值才复位。
     let script = [(8, "好", 0.1), (18, "的", 0.3)];
     let (mut dec, shared, resets, rx, review_rx) = sava_decoder(&script, 0.1);
     feed_until_final(&mut dec, &shared, 150, 1, |idx| {
@@ -977,7 +978,16 @@ fn sava_long_silence_fallback_cuts_short_phrase_and_resets_stream() {
     assert_eq!(finals[0].audio_start_pts_ns, Some(0));
     assert_eq!(finals[0].audio_end_pts_ns, Some(17 * FRAME_NS));
     assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 17 * INPUT_SAMPLES);
-    assert_eq!(resets.load(Relaxed), 1, "长静音兜底切句后应复位连续流");
+    assert_eq!(
+        resets.load(Relaxed),
+        0,
+        "0.96 s 静音兜底切句（< 2.0 s 复位门）应保持连续流不复位"
+    );
+    // 继续喂静音满 3.0 s 空闲阈值后触发复位。
+    for idx in 150..320 {
+        dec.feed(frame_amp(idx, 0.0)).unwrap();
+    }
+    assert!(resets.load(Relaxed) >= 1, "持续静音达空闲门限后应复位连续流");
 }
 
 #[test]
@@ -2025,4 +2035,71 @@ fn review_trims_whitespace_and_rejects_blank_only() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].refinement_status.as_deref(), Some(REVIEW_FAILED));
     assert_eq!(shared.status(0).review_failed, 1);
+}
+
+#[test]
+fn review_short_pcm_is_skipped_without_calling_recognizer() {
+    let (fake, started) = FakeOffline::new("はよ。", Duration::ZERO);
+    let (job_tx, job_rx) = mpsc::sync_channel::<ReviewJob>(2);
+    let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let worker_shared = shared.clone();
+    let handle = std::thread::spawn(move || {
+        review::run_with(job_rx, Ok(fake), tx, worker_shared, stop_flag())
+    });
+    job_tx
+        .send(ReviewJob {
+            final_event: final_event(1),
+            pcm: vec![0.1; review::MIN_REVIEW_SAMPLES - 1],
+        })
+        .unwrap();
+    drop(job_tx);
+    handle.join().unwrap();
+
+    assert_eq!(started.load(Relaxed), 0, "短于 0.5 s 不得调用离线复核识别器");
+    let events = events_now(&rx);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.kind, REFINED);
+    assert_eq!(event.refinement_status.as_deref(), Some(REVIEW_SKIPPED));
+    assert_eq!(event.refined_text, None);
+    assert_eq!(event.text, "在线1");
+    let status = shared.status(0);
+    assert_eq!(status.review_skipped, 1);
+    assert_eq!(status.review_failed, 0);
+}
+
+#[test]
+fn sava_soft_speech_with_vad_zero_does_not_reset_stream_between_short_turns() {
+    // 模拟带限/轻声语音期间前置 vad_flag=0 但 RMS 仍高于门限：feed_sava 不得凭 !vad_active 累加静音并复位流，
+    // 且 1.5 s（75 帧 < 100 帧）真实停顿后 cut 也不得抹掉连续流。
+    let script = [
+        (10, "好", 0.1),
+        (20, "的", 0.3),
+        (160, "明", 3.1),
+        (170, "白", 3.3),
+        (180, "收", 3.5),
+        (190, "到", 3.7),
+    ];
+    let (mut dec, shared, resets, _rx, _review_rx) = sava_decoder(&script, 1.0);
+    // 第 1 轮：0.25 语音，即使 vad_flag=0 且 RMS=0.12（高于 0.25*0.40=0.10），不应判静音。
+    for idx in 0..25 {
+        dec.feed(frame_amp_vad(idx, 0.25, 1)).unwrap();
+    }
+    for idx in 25..75 {
+        dec.feed(frame_amp_vad(idx, 0.12, 0)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0);
+    assert_eq!(resets.load(Relaxed), 0);
+
+    // 75 帧（1.5 s < 100 帧）真实静音切出第 1 句，流应保持不复位。
+    for idx in 75..150 {
+        dec.feed(frame_amp_vad(idx, 0.0, 0)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    assert_eq!(
+        resets.load(Relaxed),
+        0,
+        "1.5 s（75 帧 < SAVA_RESET_SILENCE_FRAMES=100）停顿切句后应保留连续流"
+    );
 }

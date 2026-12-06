@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// 复核队列容量（SPEC-05：2）。
 pub const QUEUE_CAPACITY: usize = 2;
+/// 最小复核音频长度（0.50 s × 16 kHz = 8000 样本）：极短尾音直接保留在线文本，避免 SenseVoice "auto" 误判或空返。
+pub const MIN_REVIEW_SAMPLES: usize = 8_000;
 /// SIGTERM 复核排空时限（SPEC-05：1 s）。取值依据：daemon 停机宽限 2 s，
 /// 解码收尾喂 0.3 s 静音切句、复核排空、输出补发须共同留在宽限内；复核取 1 s
 /// 给解码收尾与输出补发留余量，超时剩余标 skipped 而非无限等待。
@@ -95,13 +97,24 @@ fn skip(job: ReviewJob, events: &SyncSender<Event>, shared: &Shared) {
     deliver(events, event, shared);
 }
 
-/// 复核一句：成功发 completed，空文本、纯标点或错误发 failed。
+/// 复核一句：短于 0.50 s 直接跳过保留在线文本；成功发 completed，空文本、纯标点或错误发 failed。
 fn process(
     job: ReviewJob,
     recognizer: &Result<Box<dyn OfflineRecognizer>, String>,
     events: &SyncSender<Event>,
     shared: &Shared,
 ) {
+    if job.pcm.len() < MIN_REVIEW_SAMPLES {
+        shared.add_review_skipped(1);
+        let event = job.final_event.into_refined(
+            REVIEW_SKIPPED,
+            None,
+            Some("句音频过短，跳过复核并保留在线文本".to_string()),
+            0,
+        );
+        deliver(events, event, shared);
+        return;
+    }
     shared.set_reviewing(true);
     let began = Instant::now();
     let result = match recognizer {

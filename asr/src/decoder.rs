@@ -96,8 +96,8 @@ const SAVA_NOISE_MIN_STEP: f32 = 1e-3;
 const SAVA_NOISE_SPEECH_CAP: f32 = 0.65;
 /// SAVA 静音门限绝对下限。
 const SAVA_THRESHOLD_MIN: f32 = 1e-4;
-/// SAVA 连续流：连续静音达到 60 帧（1.2 s）且无未提交 token 时复位。
-const SAVA_RESET_SILENCE_FRAMES: usize = 60;
+/// SAVA 连续流：连续静音达到 100 帧（2.0 s）且无未提交 token 时复位。
+const SAVA_RESET_SILENCE_FRAMES: usize = 100;
 /// SAVA 连续流空闲静音复位门限（150 帧 = 3.0 s）：无未提交 token 且连续静音达此值时
 /// 主动复位流并清空前导静音缓冲，避免十几秒空白混进下一句送复核或提前拉满段长斜坡。
 const SAVA_IDLE_RESET_SILENCE_FRAMES: usize = 150;
@@ -822,7 +822,7 @@ impl Decoder {
             let threshold = (sava.speech_rms * SAVA_VALLEY_RATIO)
                 .max(noise_floor)
                 .max(SAVA_THRESHOLD_MIN);
-            let quiet = !vad_active || rms < threshold;
+            let quiet = rms < threshold;
             sava.trailing_silence = if quiet { sava.trailing_silence + 1 } else { 0 };
             (probability, rms, sava.trailing_silence, sava.speech_rms)
         };

@@ -48,14 +48,14 @@ const CONFIRM_WINDOW_FRAMES: u64 = 23;
 const PROOF_LAG_FRAMES: u64 = 22;
 /// 常规长静音兜底门限（秒）：持续静音超过此值且 token 静止时，越过短段、虚词否决
 /// 与 SAVA 概率门强行收句，避免短答或句尾虚词干等 20 s 硬上限。
-const SILENCE_FALLBACK_S: f32 = 1.25;
-/// 常规长静音兜底的 token 静默滞后（60 帧 = 1.20 s）：覆盖长词吐字滞后并防止突发响声
-/// 抬高参考 RMS 时在正常语流中误切；真实停顿 ≥ 1.25 s 时最后 token 已落后 ≥ 1.25 s，不增加延迟。
-const SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 60;
-/// 长段（500 帧 = 10 s）长静音兜底：段已较长时在明显停顿处收句，减少撞 20 s 硬上限。
-const LONG_SEGMENT_FRAMES: u64 = 500;
-const LONG_SILENCE_FALLBACK_S: f32 = 0.85;
-const LONG_SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 50;
+const SILENCE_FALLBACK_S: f32 = 0.95;
+/// 常规长静音兜底的 token 静默滞后（45 帧 = 0.90 s）：覆盖长词吐字滞后并防止突发响声
+/// 抬高参考 RMS 时在正常语流中误切；真实停顿 ≥ 0.95 s 时最后 token 已落后 ≥ 0.95 s，不增加延迟。
+const SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 45;
+/// 长段（400 帧 = 8 s）长静音兜底：段已较长时在明显停顿处收句，减少撞 20 s 硬上限。
+const LONG_SEGMENT_FRAMES: u64 = 400;
+const LONG_SILENCE_FALLBACK_S: f32 = 0.60;
+const LONG_SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 30;
 
 /// 切分归因（写入 `MOZART_ASR_TURN_TRACE`）。
 pub const REASON_PAUSE: &str = "sava_pause";
@@ -615,9 +615,9 @@ mod tests {
     fn fewer_than_four_tokens_are_merged_into_the_next_segment() {
         let mut seg = EarlySegmenter::new(0.85);
         let mut tokens = vec![tok("啊", 0.2), tok("这", 0.4), tok("个", 0.6)];
-        assert_eq!(run(&mut seg, 100..300, &tokens, 0, 1.0, 1.0), None);
+        assert_eq!(run(&mut seg, 100..300, &tokens, 0, 0.85, 1.0), None);
         tokens.push(tok("吗", 0.8));
-        let (frame, decision) = cut(run(&mut seg, 300..400, &tokens, 0, 1.0, 1.0));
+        let (frame, decision) = cut(run(&mut seg, 300..400, &tokens, 0, 0.85, 1.0));
         assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
         assert!(cut_parts(&decision).0 <= frame, "切点不得落在未来帧");
     }
@@ -681,9 +681,9 @@ mod tests {
             tok("就", 0.6),
             tok("在", 0.8),
         ];
-        assert_eq!(run(&mut seg, 90..113, &tokens, 0, 1.0, 1.0), None);
+        assert_eq!(run(&mut seg, 90..113, &tokens, 0, 0.60, 1.0), None);
         tokens.push(tok("明", 2.2));
-        let (_, decision) = cut(run(&mut seg, 113..200, &tokens, 0, 1.0, 1.0));
+        let (_, decision) = cut(run(&mut seg, 113..200, &tokens, 0, 0.60, 1.0));
         assert_eq!(cut_parts(&decision), (frame_of(2.24), 5, REASON_PAUSE));
     }
 
@@ -870,12 +870,12 @@ mod tests {
     fn long_silence_fallback_cuts_short_utterance_after_token_lag() {
         let mut seg = EarlySegmenter::new(0.85);
         let tokens = [tok("好", 0.2), tok("的", 0.4)];
-        // 短静音（1.0 s）与短 token 滞后均不触发兜底，保持短段合并语义。
-        assert_eq!(run(&mut seg, 25..79, &tokens, 0, 1.0, 0.1), None);
-        assert_eq!(run(&mut seg, 25..79, &tokens, 0, 1.30, 0.1), None);
-        // 持续静音 ≥ 1.25 s 且最后 token（0.4 s = 20 帧）滞后 ≥ 60 帧（帧 80）时兜底收句。
-        let (frame, decision) = cut(run(&mut seg, 79..90, &tokens, 0, 1.30, 0.1));
-        assert_eq!(frame, 80);
+        // 短静音（0.80 s）与短 token 滞后（< 45 帧，即帧 < 65）均不触发兜底，保持短段合并语义。
+        assert_eq!(run(&mut seg, 25..65, &tokens, 0, 0.80, 0.1), None);
+        assert_eq!(run(&mut seg, 25..65, &tokens, 0, 1.00, 0.1), None);
+        // 持续静音 ≥ 0.95 s 且最后 token（0.4 s = 20 帧）滞后 ≥ 45 帧（帧 65）时兜底收句。
+        let (frame, decision) = cut(run(&mut seg, 65..80, &tokens, 0, 1.00, 0.1));
+        assert_eq!(frame, 65);
         assert_eq!(cut_parts(&decision), (frame_of(0.44), 2, REASON_SILENCE));
     }
 
@@ -888,12 +888,12 @@ mod tests {
             tok("还", 0.6),
             tok("没", 0.8),
         ];
-        // 短停顿在悬挂虚词「没」处被否决，且 SAVA 低概率也不触发常规软切。
-        assert_eq!(run(&mut seg, 90..115, &tokens, 0, 1.0, 0.95), None);
-        assert_eq!(run(&mut seg, 115..130, &tokens, 0, 1.0, 0.15), None);
-        // 长静音（≥ 1.25 s）叠加 token 静默滞后越过否决与低概率直接收句。
-        let (frame, decision) = cut(run(&mut seg, 130..140, &tokens, 0, 1.30, 0.15));
-        assert_eq!(frame, 130);
+        // 短停顿（0.80 s < 0.95 s）在悬挂虚词「没」处被否决，且 SAVA 低概率也不触发常规软切。
+        assert_eq!(run(&mut seg, 90..115, &tokens, 0, 0.80, 0.95), None);
+        assert_eq!(run(&mut seg, 115..125, &tokens, 0, 0.80, 0.15), None);
+        // 长静音（≥ 0.95 s）叠加 token 静默滞后越过否决与低概率直接收句。
+        let (frame, decision) = cut(run(&mut seg, 125..140, &tokens, 0, 1.00, 0.15));
+        assert_eq!(frame, 125);
         assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_SILENCE));
     }
 
@@ -902,25 +902,25 @@ mod tests {
         let mut seg = EarlySegmenter::new(0.85);
         let tokens = [
             tok("这", 0.2),
-            tok("是", 4.0),
-            tok("长", 7.0),
-            tok("句", 8.8),
-            tok("的", 9.0),
+            tok("是", 3.5),
+            tok("长", 6.0),
+            tok("句", 7.2),
+            tok("的", 7.4),
         ];
-        // 未满 10 s（500 帧）时 0.86 s 静音不触发兜底；低 SAVA 也不触发常规软切。
-        assert_eq!(run(&mut seg, 490..500, &tokens, 0, 0.86, 0.20), None);
-        // 满 10 s（500 帧）后，最后 token 在 9.0 s（450 帧，滞后 50 ≥ 50 帧），0.86 s 静音即兜底收句。
-        let (frame, decision) = cut(run(&mut seg, 500..510, &tokens, 0, 0.86, 0.20));
-        assert_eq!(frame, 500);
-        assert_eq!(cut_parts(&decision), (frame_of(9.04), 5, REASON_SILENCE));
+        // 未满 8 s（400 帧）时 0.62 s 静音不触发兜底；低 SAVA 也不触发常规软切。
+        assert_eq!(run(&mut seg, 390..400, &tokens, 0, 0.62, 0.20), None);
+        // 满 8 s（400 帧）后，最后 token 在 7.4 s（370 帧，滞后 30 ≥ 30 帧），0.62 s 静音即兜底收句。
+        let (frame, decision) = cut(run(&mut seg, 400..410, &tokens, 0, 0.62, 0.20));
+        assert_eq!(frame, 400);
+        assert_eq!(cut_parts(&decision), (frame_of(7.44), 5, REASON_SILENCE));
     }
 
     #[test]
     fn long_silence_fallback_does_not_false_cut_active_speech_or_empty_tail() {
         let mut seg = EarlySegmenter::new(0.85);
         let tokens = [tok("正", 1.8), tok("在", 2.0)];
-        // 即使能量误判长静音（例如前级突发响声抬高参考 RMS），只要 token 仍在推进（滞后 < 60 帧）就不切。
-        assert_eq!(run(&mut seg, 105..155, &tokens, 0, 2.0, 0.10), None);
+        // 即使能量误判长静音（例如前级突发响声抬高参考 RMS），只要 token 仍在推进（滞后 < 45 帧）就不切。
+        assert_eq!(run(&mut seg, 105..145, &tokens, 0, 2.0, 0.10), None);
         // 无未提交 token 时长静音绝不切空段。
         assert_eq!(run(&mut seg, 200..260, &tokens, 2, 3.0, 0.10), None);
     }
