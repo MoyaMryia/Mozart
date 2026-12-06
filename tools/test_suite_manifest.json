@@ -1,0 +1,1447 @@
+{
+  "schema_version": 1,
+  "suite_name": "20261206_mozart_eval_suite",
+  "sample_rate_hz": 48000,
+  "channels": 2,
+  "sample_format": "S16_LE",
+  "leading_silence_ms": 1000,
+  "trailing_silence_ms": 2500,
+  "cases": [
+    {
+      "id": "norm_zh_01",
+      "category": "normal",
+      "subcategory": "multi_sentence_zh_entities_dates",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "norm_zh_01.wav",
+      "short_response": false,
+      "reference_text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。请问今天的测试流程没有取消吧？",
+      "chunks": [
+        {
+          "text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "请问今天的测试流程没有取消吧？",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "请问今天的测试流程没有取消吧？",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "norm_zh_02",
+      "category": "normal",
+      "subcategory": "multi_sentence_zh_technical_numbers",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "norm_zh_02.wav",
+      "short_response": false,
+      "reference_text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。如果发现延迟波动，请及时记录日志。",
+      "chunks": [
+        {
+          "text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "如果发现延迟波动，请及时记录日志。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "如果发现延迟波动，请及时记录日志。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "norm_en_01",
+      "category": "normal",
+      "subcategory": "multi_sentence_en_entities_dates",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "norm_en_01.wav",
+      "short_response": false,
+      "reference_text": "On December 6, 2026, Dr. Sarah Chen presented 450 test samples in Seattle, reducing packet loss by 12.5 percent. Did the backup server fail to respond during the drill?",
+      "chunks": [
+        {
+          "text": "On December 6, 2026, Dr. Sarah Chen presented 450 test samples in Seattle, reducing packet loss by 12.5 percent.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Did the backup server fail to respond during the drill?",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "On December 6, 2026, Dr. Sarah Chen presented 450 test samples in Seattle, reducing packet loss by 12.5 percent.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Did the backup server fail to respond during the drill?",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "norm_en_02",
+      "category": "normal",
+      "subcategory": "multi_sentence_en_briefing",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-GuyNeural",
+      "rate": "+0%",
+      "wav_filename": "norm_en_02.wav",
+      "short_response": false,
+      "reference_text": "The regional briefing starts at 9:15 AM, and the committee did not approve the 2400 dollar hardware upgrade yet. Can we confirm the shipping schedule before Friday?",
+      "chunks": [
+        {
+          "text": "The regional briefing starts at 9:15 AM, and the committee did not approve the 2400 dollar hardware upgrade yet.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Can we confirm the shipping schedule before Friday?",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "The regional briefing starts at 9:15 AM, and the committee did not approve the 2400 dollar hardware upgrade yet.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Can we confirm the shipping schedule before Friday?",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_runon_01",
+      "category": "extreme_segmentation",
+      "subcategory": "runon_monologue_zh",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_runon_01.wav",
+      "short_response": false,
+      "reference_text": "在今天下午的语音流水线联调过程中，我们先核对前端声学回声消除模块的参考信号延时，再检查流式识别与句末停顿检测之间的缓冲队列深度，确保连续发言二十秒以上时不会堆积到硬上限才被迫截断，同时保证译文播报清晰平稳。",
+      "chunks": [
+        {
+          "text": "在今天下午的语音流水线联调过程中，我们先核对前端声学回声消除模块的参考信号延时，",
+          "pause_after_ms": 220,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "再检查流式识别与句末停顿检测之间的缓冲队列深度，",
+          "pause_after_ms": 260,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "确保连续发言二十秒以上时不会堆积到硬上限才被迫截断，",
+          "pause_after_ms": 240,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "同时保证译文播报清晰平稳。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "在今天下午的语音流水线联调过程中，我们先核对前端声学回声消除模块的参考信号延时，再检查流式识别与句末停顿检测之间的缓冲队列深度，",
+          "boundary_type": "soft_clause"
+        },
+        {
+          "index": 1,
+          "text": "确保连续发言二十秒以上时不会堆积到硬上限才被迫截断，同时保证译文播报清晰平稳。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        4
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_runon_02",
+      "category": "extreme_segmentation",
+      "subcategory": "runon_monologue_en",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_runon_02.wav",
+      "short_response": false,
+      "reference_text": "During this continuous system walkthrough, we need to verify that the acoustic front end maintains stable frame timing across twenty seconds of nonstop narration without dropping packets or triggering memory spikes, while the segmentation module looks for natural breathing valleys rather than waiting for the hard twenty second cap to force a cut.",
+      "chunks": [
+        {
+          "text": "During this continuous system walkthrough, we need to verify that the acoustic front end maintains stable frame timing",
+          "pause_after_ms": 220,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "across twenty seconds of nonstop narration without dropping packets or triggering memory spikes,",
+          "pause_after_ms": 250,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "while the segmentation module looks for natural breathing valleys rather than waiting for the hard twenty second cap to force a cut.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "During this continuous system walkthrough, we need to verify that the acoustic front end maintains stable frame timing across twenty seconds of nonstop narration without dropping packets or triggering memory spikes,",
+          "boundary_type": "soft_clause"
+        },
+        {
+          "index": 1,
+          "text": "while the segmentation module looks for natural breathing valleys rather than waiting for the hard twenty second cap to force a cut.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        4
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": false,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_short_01",
+      "category": "extreme_segmentation",
+      "subcategory": "rapid_short_zh",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoyiNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_short_01.wav",
+      "short_response": true,
+      "reference_text": "好的。谢谢。明白。没问题。收到。",
+      "chunks": [
+        {
+          "text": "好的。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "谢谢。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "明白。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "没问题。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "收到。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "好的。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "谢谢。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 2,
+          "text": "明白。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 3,
+          "text": "没问题。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 4,
+          "text": "收到。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 5,
+      "expected_segment_range": [
+        4,
+        5
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_short_02",
+      "category": "extreme_segmentation",
+      "subcategory": "rapid_short_en",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-AndrewMultilingualNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_short_02.wav",
+      "short_response": true,
+      "reference_text": "Yes. Got it. Thank you. Sure. Sounds good.",
+      "chunks": [
+        {
+          "text": "Yes.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Got it.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Thank you.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Sure.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Sounds good.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "Yes.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Got it.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 2,
+          "text": "Thank you.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 3,
+          "text": "Sure.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 4,
+          "text": "Sounds good.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 5,
+      "expected_segment_range": [
+        4,
+        5
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": false,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_midpause_01",
+      "category": "extreme_segmentation",
+      "subcategory": "mid_clause_pause_zh",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_midpause_01.wav",
+      "short_response": false,
+      "reference_text": "因为今天测试环境有点吵，所以我们先检查一下麦克风输入，没有发现明显削波，可以继续下一轮验证。",
+      "chunks": [
+        {
+          "text": "因为",
+          "pause_after_ms": 650,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "今天测试环境有点吵，所以",
+          "pause_after_ms": 500,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "我们先检查一下麦克风输入，",
+          "pause_after_ms": 400,
+          "pause_type": "clause",
+          "should_split": false
+        },
+        {
+          "text": "没有",
+          "pause_after_ms": 450,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "发现明显削波，可以",
+          "pause_after_ms": 700,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "继续下一轮验证。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "因为今天测试环境有点吵，所以我们先检查一下麦克风输入，没有发现明显削波，可以继续下一轮验证。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_midpause_02",
+      "category": "extreme_segmentation",
+      "subcategory": "mid_clause_pause_en",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_midpause_02.wav",
+      "short_response": false,
+      "reference_text": "I think the acoustic pipeline should hold the sentence open because the speaker only paused briefly before finishing the entire request.",
+      "chunks": [
+        {
+          "text": "I think",
+          "pause_after_ms": 650,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "the acoustic pipeline should hold the sentence open because",
+          "pause_after_ms": 850,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "the speaker only paused briefly",
+          "pause_after_ms": 400,
+          "pause_type": "mid_clause",
+          "should_split": false
+        },
+        {
+          "text": "before finishing the entire request.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "I think the acoustic pipeline should hold the sentence open because the speaker only paused briefly before finishing the entire request.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": false,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_hangzh_01",
+      "category": "extreme_segmentation",
+      "subcategory": "hang_zh_true_sentence_ends",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_hangzh_01.wav",
+      "short_response": false,
+      "reference_text": "目前没有。这样就可以。其实不是。这就是我们。",
+      "chunks": [
+        {
+          "text": "目前没有。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "这样就可以。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "其实不是。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "这就是我们。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "目前没有。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "这样就可以。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 2,
+          "text": "其实不是。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 3,
+          "text": "这就是我们。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 4,
+      "expected_segment_range": [
+        4,
+        4
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": true
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_codeswitch_01",
+      "category": "extreme_segmentation",
+      "subcategory": "zh_en_code_switching",
+      "language": "mixed",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_codeswitch_01.wav",
+      "short_response": false,
+      "reference_text": "我们在Jetson Orin Nano上同时运行TensorRT和ONNX Runtime，并把broadcast模式下的CUDA kernel显存占用降到安全线以下。如果API token失效，系统会自动重试。",
+      "chunks": [
+        {
+          "text": "我们在Jetson Orin Nano上同时运行TensorRT和ONNX Runtime，并把broadcast模式下的CUDA kernel显存占用降到安全线以下。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "如果API token失效，系统会自动重试。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "我们在Jetson Orin Nano上同时运行TensorRT和ONNX Runtime，并把broadcast模式下的CUDA kernel显存占用降到安全线以下。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "如果API token失效，系统会自动重试。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": true,
+        "has_negation": false,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "ext_noise_01",
+      "category": "extreme_segmentation",
+      "subcategory": "transient_acoustic_interference",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "ext_noise_01.wav",
+      "short_response": false,
+      "reference_text": "即使周围偶尔出现桌面敲击声或者突发背景噪声，核心语音识别依然要保持完整连贯。请确认最后一段轻声说明没有丢失任何关键词。",
+      "chunks": [
+        {
+          "text": "即使周围偶尔出现桌面敲击声或者突发背景噪声，核心语音识别依然要保持完整连贯。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "请确认最后一段轻声说明没有丢失任何关键词。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "即使周围偶尔出现桌面敲击声或者突发背景噪声，核心语音识别依然要保持完整连贯。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "请确认最后一段轻声说明没有丢失任何关键词。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [
+        {
+          "type": "low_freq_bump",
+          "anchor": "chunk_end",
+          "chunk_index": 0,
+          "offset_ms": 600,
+          "duration_ms": 120,
+          "snr_db": 6.0,
+          "description": "120 ms low-frequency mic bump (+6 dB above speech RMS) in inter-turn silence before second clause"
+        },
+        {
+          "type": "broadband_burst",
+          "anchor": "chunk_start",
+          "chunk_index": 1,
+          "offset_ms": 500,
+          "duration_ms": 300,
+          "snr_db": 0.0,
+          "description": "300 ms broadband transient noise burst (0 dB SNR) during second clause"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "interfered",
+      "interference_type": "transient_impulsive"
+    },
+    {
+      "id": "nat_filler_01",
+      "category": "natural_phrasing",
+      "subcategory": "zh_fillers_and_self_correction",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "nat_filler_01.wav",
+      "short_response": false,
+      "reference_text": "呃，那个，就是说我们昨天，不对，是前天下午已经把旧配置文件备份好了。等会儿再看看新参数的效果怎么样。",
+      "chunks": [
+        {
+          "text": "呃，那个，",
+          "pause_after_ms": 250,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "就是说我们昨天，不对，是前天下午已经把旧配置文件备份好了。",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "等会儿再看看新参数的效果怎么样。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "呃，那个，就是说我们昨天，不对，是前天下午已经把旧配置文件备份好了。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "等会儿再看看新参数的效果怎么样。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "nat_filler_02",
+      "category": "natural_phrasing",
+      "subcategory": "en_fillers_and_self_correction",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "nat_filler_02.wav",
+      "short_response": false,
+      "reference_text": "Um, you know, I mean we planned to deploy the update on Tuesday, actually wait, no, Wednesday morning works much better. Let us double check the logs before we start.",
+      "chunks": [
+        {
+          "text": "Um, you know,",
+          "pause_after_ms": 250,
+          "pause_type": "micro",
+          "should_split": false
+        },
+        {
+          "text": "I mean we planned to deploy the update on Tuesday, actually wait, no, Wednesday morning works much better.",
+          "pause_after_ms": 1400,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Let us double check the logs before we start.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "Um, you know, I mean we planned to deploy the update on Tuesday, actually wait, no, Wednesday morning works much better.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Let us double check the logs before we start.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      },
+      "condition": "clean",
+      "interference_type": "none"
+    },
+    {
+      "id": "pert_noise_hum_zh_01",
+      "base_case_id": "norm_zh_01",
+      "category": "synthetic_interference",
+      "subcategory": "steady_pink_noise_50hz_100hz_hum_12db",
+      "condition": "interfered",
+      "interference_type": "steady_noise_hum",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_noise_hum_zh_01.wav",
+      "short_response": false,
+      "reference_text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。请问今天的测试流程没有取消吧？",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "请问今天的测试流程没有取消吧？",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "steady_noise_hum",
+          "noise_color": "pink",
+          "snr_db": 12.0,
+          "hum_freqs_hz": [
+            50,
+            100
+          ],
+          "hum_snr_db": 18.0,
+          "seed": 101,
+          "description": "Continuous pink noise (12 dB SNR) + 50/100 Hz mains hum (18 dB SNR)"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_noise_hum_en_01",
+      "base_case_id": "norm_en_01",
+      "category": "synthetic_interference",
+      "subcategory": "steady_white_noise_60hz_hum_10db",
+      "condition": "interfered",
+      "interference_type": "steady_noise_hum",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_noise_hum_en_01.wav",
+      "short_response": false,
+      "reference_text": "On December 6, 2026, Dr. Sarah Chen presented 450 test samples in Seattle, reducing packet loss by 12.5 percent. Did the backup server fail to respond during the drill?",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "On December 6, 2026, Dr. Sarah Chen presented 450 test samples in Seattle, reducing packet loss by 12.5 percent.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Did the backup server fail to respond during the drill?",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "steady_noise_hum",
+          "noise_color": "white",
+          "snr_db": 10.0,
+          "hum_freqs_hz": [
+            60,
+            120
+          ],
+          "hum_snr_db": 16.0,
+          "seed": 202,
+          "description": "Continuous white noise (10 dB SNR) + 60/120 Hz hum (16 dB SNR)"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_impulsive_zh_01",
+      "base_case_id": "norm_zh_02",
+      "category": "synthetic_interference",
+      "subcategory": "keyboard_knocks_clicks_pops",
+      "condition": "interfered",
+      "interference_type": "transient_impulsive",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_impulsive_zh_01.wav",
+      "short_response": false,
+      "reference_text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。如果发现延迟波动，请及时记录日志。",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "如果发现延迟波动，请及时记录日志。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [
+        {
+          "type": "keyboard_knocks",
+          "anchor": "chunk_start",
+          "chunk_index": 0,
+          "offset_ms": 900,
+          "duration_ms": 40,
+          "snr_db": 4.0,
+          "description": "Keyboard knock transient (+4 dB) during chunk 0"
+        },
+        {
+          "type": "click",
+          "anchor": "chunk_start",
+          "chunk_index": 0,
+          "offset_ms": 2800,
+          "duration_ms": 20,
+          "snr_db": 6.0,
+          "description": "Sharp impulsive click (+6 dB) during chunk 0"
+        },
+        {
+          "type": "sudden_pop",
+          "anchor": "chunk_end",
+          "chunk_index": 0,
+          "offset_ms": 550,
+          "duration_ms": 50,
+          "snr_db": 6.0,
+          "description": "Sudden mic pop (+6 dB) in inter-turn pause"
+        },
+        {
+          "type": "keyboard_knocks",
+          "anchor": "chunk_start",
+          "chunk_index": 1,
+          "offset_ms": 700,
+          "duration_ms": 40,
+          "snr_db": 3.0,
+          "description": "Keyboard knock transient (+3 dB) during chunk 1"
+        }
+      ],
+      "perturbations": [],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_reverb_echo_zh_01",
+      "base_case_id": "norm_zh_01",
+      "category": "synthetic_interference",
+      "subcategory": "room_reverb_early_reflections",
+      "condition": "interfered",
+      "interference_type": "reverb_echo",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_reverb_echo_zh_01.wav",
+      "short_response": false,
+      "reference_text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。请问今天的测试流程没有取消吧？",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "请问今天的测试流程没有取消吧？",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "reverb_echo",
+          "in_gain": 0.78,
+          "out_gain": 0.85,
+          "delays_ms": [
+            38,
+            74,
+            125
+          ],
+          "decays": [
+            0.42,
+            0.28,
+            0.16
+          ],
+          "description": "Simulated small-room reverb and early reflections (38/74/125 ms)"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_farfield_dynamics_en_01",
+      "base_case_id": "norm_en_02",
+      "category": "synthetic_interference",
+      "subcategory": "farfield_attenuation_dynamic_swing",
+      "condition": "interfered",
+      "interference_type": "farfield_dynamics",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-GuyNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_farfield_dynamics_en_01.wav",
+      "short_response": false,
+      "reference_text": "The regional briefing starts at 9:15 AM, and the committee did not approve the 2400 dollar hardware upgrade yet. Can we confirm the shipping schedule before Friday?",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "The regional briefing starts at 9:15 AM, and the committee did not approve the 2400 dollar hardware upgrade yet.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Can we confirm the shipping schedule before Friday?",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "farfield_dynamics",
+          "attenuation_db": -10.0,
+          "swing_db": 5.0,
+          "freq_hz": 0.25,
+          "description": "Far-field attenuation (-10 dB) with +-5 dB dynamic volume swing"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_clip_bandlimit_zh_01",
+      "base_case_id": "norm_zh_02",
+      "category": "synthetic_interference",
+      "subcategory": "bandlimit_280_3400_soft_hard_clip",
+      "condition": "interfered",
+      "interference_type": "clipping_bandlimit",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_clip_bandlimit_zh_01.wav",
+      "short_response": false,
+      "reference_text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。如果发现延迟波动，请及时记录日志。",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "目前板端可用内存大约是7546兆字节，预算涨幅没有超过百分之二十，单台维护费用控制在3500元以内。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "如果发现延迟波动，请及时记录日志。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "clipping_bandlimit",
+          "highpass_hz": 280,
+          "lowpass_hz": 3400,
+          "drive_db": 12.0,
+          "clip_threshold": 0.35,
+          "description": "280-3400 Hz channel band-limiting + 12 dB drive clipping"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_crosstalk_zh_01",
+      "base_case_id": "norm_zh_01",
+      "category": "synthetic_interference",
+      "subcategory": "competing_background_speech_9db",
+      "condition": "interfered",
+      "interference_type": "competing_speech",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_crosstalk_zh_01.wav",
+      "short_response": false,
+      "reference_text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。请问今天的测试流程没有取消吧？",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "张伟计划于2026年12月6日下午两点半，前往北京海淀区中关村交付第3批12000台设备。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "请问今天的测试流程没有取消吧？",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 2,
+      "expected_segment_range": [
+        2,
+        3
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "competing_speech",
+          "crosstalk_case_id": "norm_en_01",
+          "snr_db": 9.0,
+          "offset_ms": 500,
+          "description": "Competing English background speech mixed at 9 dB SNR"
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": true,
+        "has_dates": true,
+        "has_entities": true,
+        "has_negation": true,
+        "has_question": true,
+        "has_hang_zh_ending": false
+      }
+    },
+    {
+      "id": "pert_dropout_zh_01",
+      "base_case_id": "ext_midpause_01",
+      "category": "synthetic_interference",
+      "subcategory": "packet_dropout_90ms_zero_drops",
+      "condition": "interfered",
+      "interference_type": "packet_dropout",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "pert_dropout_zh_01.wav",
+      "short_response": false,
+      "reference_text": "因为今天测试环境有点吵，所以我们先检查一下麦克风输入，没有发现明显削波，可以继续下一轮验证。",
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "因为今天测试环境有点吵，所以我们先检查一下麦克风输入，没有发现明显削波，可以继续下一轮验证。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "perturbations": [
+        {
+          "type": "packet_dropout",
+          "dropouts": [
+            {
+              "anchor": "chunk_start",
+              "chunk_index": 1,
+              "offset_ms": 450,
+              "duration_ms": 90,
+              "description": "90 ms packet dropout in chunk 1"
+            },
+            {
+              "anchor": "chunk_start",
+              "chunk_index": 2,
+              "offset_ms": 600,
+              "duration_ms": 100,
+              "description": "100 ms packet dropout in chunk 2"
+            },
+            {
+              "anchor": "chunk_start",
+              "chunk_index": 5,
+              "offset_ms": 300,
+              "duration_ms": 80,
+              "description": "80 ms packet dropout in chunk 5"
+            }
+          ]
+        }
+      ],
+      "eval_tags": {
+        "has_numerals": false,
+        "has_dates": false,
+        "has_entities": false,
+        "has_negation": true,
+        "has_question": false,
+        "has_hang_zh_ending": false
+      }
+    }
+  ]
+}
