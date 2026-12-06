@@ -9,6 +9,7 @@ mod control;
 mod ffi;
 mod jobs;
 mod moss;
+mod moss_cuda;
 mod output;
 mod resample;
 mod state;

@@ -113,13 +113,16 @@
   - 中文样本 qc 拒绝偏高（12.9% vs 3.3%）由长句数字听写错误触发 en 向数字校验，归步骤 5.1/8 修复（a32ca3c 已实现，待板端复测）。
   - 未验证项：双语模型在 canonical 最坏并发口径（实时 RVC + 翻译播报同时运行）的稳定性。阻塞原因：内存增量实测超 `300 MB` 门限，且未逐进程实测 RSS；解除条件：板端 `900 s` 同口径压测记录峰值内存与零 OOM 结果。
   - 验收：英文样本实时链短碎句率 `≤ 15%`；中文样本短碎句率、finals 量级与复核失败率不退化；`jetson-e2e.sh --language` 通过。
-- [ ] PocketTTS 长句按子句标点拆句止血：`tts/src/synth.rs` 的 `precondition` 对规范长度超过 `60` 字符的英文单句，在满足左段 `≥ 28` 字符且句尾剩余 `≥ 20` 字符的安全 `, ` / `; ` / `: ` 处改写为句号（跳过域名/小数点、数字内逗号、日期年份与紧邻标点，跨开引号大写首字），使 PocketTTS 在单次 `synthesize` 调用内按小句借 `stream_callback` 提前吐出首段音频，经有界段通道（`SEG_BUFFER = 32`）与播放线程重叠合成后续小句。板端单句微测（Jetson Orin Nano 8 GB，直接调用 `libsherpa-onnx-c-api.so`，PocketTTS int8 CPU，`threads=2`、`num_steps=5`、`speed=1.0`，190 字符长句）：首回调 `4380 ms → 1151 ms`，总耗时 `5969 ms → 6018 ms`，音频时长 `9.04 s → 9.28 s`；主机单测已覆盖各类边界。未验证项：部署到板端后的真实同传 E2E `MT→首声` 延迟与连读听感（解除条件：全量部署并完成板端语言链路实测）。（`tts/src/synth.rs`）
+- [x] PocketTTS 长句按子句标点拆句止血：`tts/src/synth.rs` 的 `precondition` 对规范长度超过 `60` 字符的英文单句，在满足左段 `≥ 28` 字符且句尾剩余 `≥ 20` 字符的安全 `, ` / `; ` / `: ` 处改写为句号（跳过域名/小数点、数字内逗号、日期年份与紧邻标点，跨开引号大写首字），使 PocketTTS 在单次 `synthesize` 调用内按小句借 `stream_callback` 提前吐出首段音频，经有界段通道（`SEG_BUFFER = 32`）与播放线程重叠合成后续小句。板端部署后实测（Jetson Orin Nano 8 GB，停服独占启动运行位 `mozart-tts`，PocketTTS int8 CPU，`threads=2`，提交至收到首帧 48 kHz 音频）：190 字符长句首声 `4168 ms → 1134.6 ms`（464 帧 / 9.28 s 音频，最大帧间隔 `20.2 ms`，无 `>100 ms` 间隙）；113 字符含逗号句 `1624.5 ms`（无逗号同长句 `2754.3 ms`）；26/61 字符短中句保持 `1134.9 / 1661.7 ms` 未退化。未验证项：真实同传 E2E `MT→首声` 延迟与人工连读听感（阻塞原因：主线已转入 MOSS-TTS-Nano，本次仅做单进程运行位复验；解除条件：开播报跑 120 s 访谈录音并人工抽听）。（`tts/src/synth.rs`）
 - [ ] **同传改造步骤 7：TTS 引擎换型——MOSS-TTS-Nano**
   - 新目标 MOSS-TTS-Nano（0.1B、48 kHz 双声道、20 语种、原生流式、Apache 2.0、零样本克隆；权重已入设备 `tts/MOSS-TTS-Nano/`）：
     1. 官方 ONNX 导出适配——TTS 半边已导出成功（prefill/decode_step 流式三段式）；tokenizer 半边脚本与已发布 checkpoint 版本错位（`gpt2_config` 缺失），需按 MOSS 模型仓库的 modeling_moss_audio_tokenizer.py 实际结构适配导出脚本。
     2. ort 流式运行时压测（prefill/decode_step 口径）：目标 CPU RTF `≤ 0.5`、RSS `≤ 800 MB`、首包 `≤ 400 ms`（12.5 Hz token 流 + RVQ16）。
-    3. [x] 纯 Rust `tts/` 接入 ONNX Runtime、SentencePiece、紧凑 KV 与逐帧 codec；启动时编码参考 WAV，按 `[tts].engine` 切换引擎。（`tts/src/moss.rs`）
-       - [ ] 板端记录中文合成结果、耗时与 RSS；金标核对分词。
+    3. [x] 纯 Rust `tts/` 接入 ONNX Runtime、SentencePiece、紧凑 KV 与逐帧 codec；按 `[tts].engine` 切换引擎。（`tts/src/moss.rs`）
+    4. [x] 纯 Rust MOSS 升级 CUDA EP + 设备常驻紧凑 KV（`IoBinding` + 可选 CUDA Graph + 动态 `libcudart.so` + `UpdateCUDAProviderOptionsWithValue` 绑定阻塞流）、混合精度 FP16 KV、启动参考 WAV 一次性编码（`codec_encode.onnx` 用后即释）、补齐 `audio_end` 边界标记、修复 `codec_decode_step` `[1, C, N]` 下混，并实现静态 5 帧因果滑窗解码（`L=3, R=1` + 4 ms 交叉淡变，导出脚本 `tools/model/export_moss_codec_onnx.py --step-frames 5`）。板端实测（Jetson Orin Nano 8 GB，`moss-tts-fp16` + ORT 1.32.0 CUDA EP，`bria.wav` 25 帧参考音色）：
+       - 独占运行位 6 句中英（35.5 s 音频）：启动 `3.85 s`（含预热），首句 TTFA `93.0 ms`，稳态中文/英文 26–190 字符 TTFA **`60.9–70.2 ms`**（对比 PocketTTS 190 字符 `4168 ms` 降 59×），最大帧间隔 `20.1 ms`（零 `>40 ms` 卡顿），帧边界跳变由单帧 `0.0764 (13.9×)` 降至 `0.0078–0.0119 (0.58×–1.16×)`，峰值 `VmHWM = 1,972 MiB`（`1.93 GiB`）。
+       - 全栈隔离并存实测（9 进程全开，`mozart-tts` 切 `moss/cuda`）：`direct` 态 `MemAvailable = 1,710 MiB`、`broadcast` 播报态 `1,643 MiB`（连续中英 560 帧零失败）；切入 `rvc` 实时 TensorRT 变声流后 `mozart-rvc` 涨至 `2,426 MiB`，整机 `MemAvailable` 降至 **`159–161 MiB`**（Swap `427 MiB`，切回 `broadcast` 后 RVC 不释放仍余 `209 MiB`），未触发 OOM 但低于 `700 MiB` 安全红线。
+       - 未验证项：① 人工听感抽听与英文/中文可懂度验收（阻塞原因：无板端人工试听反馈；解除条件：用户试听已导出的中英 WAV 样本并确认自然度）；② `broadcast ↔ rvc` 切换时的显存安全余量（阻塞原因：当前 MOSS 与 RVC 均常驻显存，切换进 RVC 后仅余 `159 MiB`；解除条件：补齐模式切换时的 RVC/MOSS 按需卸载或进程级显存互斥并复测 `MemAvailable ≥ 700 MiB`）；③ 分词金标批量复核（阻塞原因：仅完成单句逐 id 对拍；解除条件：针对中英访谈语料跑 SentencePiece 与 Python 批量对拍）。（`tts/src/moss.rs`、`tts/src/moss_cuda.rs`、`tools/model/export_moss_codec_onnx.py`）
   - [ ] CUDA 核心独占探针：半精度权重与 KV 合计 ≤ 1 GB，按克隆文本分块长跑 ≥ 180 s 音频；采样峰值 RSS ≤ 2 GB、首块后波动 ≤ 10%、稳态 RTF ≤ 0.5。同 RNG 对照 fp32，记录帧分歧与 PCM 抽查结果。
   - 验收：板端 CPU 实时流式 + RSS 预算 + canonical 最坏并发零 OOM；听感对比 PocketTTS。
   - 实测依据：[cosyvoice-onnx-probe-20261129](../../reports/cosyvoice-onnx-probe-20261129/RESULTS.md) 第四轮。
