@@ -241,4 +241,29 @@ describe('命名 SSE', () => {
     vi.advanceTimersByTime(60000);
     expect(sources).toHaveLength(1);
   });
+  it('启用 tail 选项时首连与重连始终携带 tail=true，收到游标后一并接续', () => {
+    const sources: Source[] = [];
+    const stop = subscribeStream({
+      path: '/events/subtitles',
+      event: 'subtitle',
+      schema: subtitleSchema,
+      tail: true,
+      accept: vi.fn(),
+      state: vi.fn(),
+      error: vi.fn(),
+      reset: vi.fn(),
+    }, url => {
+      const source = new Source(url); sources.push(source); return source as unknown as EventSource;
+    });
+    expect(sources[0].url).toBe('/api/v1/events/subtitles?tail=true');
+    sources[0].emit('subtitle', subtitleFixture(), 'g1:256');
+    sources[0].onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources[1].url).toBe('/api/v1/events/subtitles?cursor=g1%3A256&tail=true');
+    sources[1].emit('reset', { generation: 'g2' });
+    sources[1].onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources[2].url).toBe('/api/v1/events/subtitles?tail=true');
+    stop();
+  });
 });

@@ -280,9 +280,9 @@ daemon 的受管源副本和结果归 daemon 清理，适配器不修改队列�
 ### 字幕流与恢复
 
 适配器用 inotify 监听字幕文件及父目录，按字节偏移读取完整 JSONL 行。
-inotify 只是唤醒信号。通知溢出、watch 重建或读取状态无法确认时，更新 generation 并从头回放。
+inotify 只是唤醒信号。通知溢出、watch 重建或读取状态无法确认时，更新 generation 并按当前模式重新回放。
 不能仅凭 inode 未变或文件大小不小于旧偏移，就认定没有发生截断。
-同 inode 更新继续旧游标前，使用流式摘要核验已读前缀；前缀改变则更新 generation 并从头回放。
+同 inode 更新继续旧游标前，使用定长首尾窗口摘要（文件头 `4 KiB` 与已读前缀末尾 `4 KiB` 的 SHA-256，文件不大于 `8 KiB` 时等价全量校验）核验已读前缀，避免大文件追加触发 `O(N)` 全量重算；前缀改变则更新 generation 并重新回放。
 核验或读取期间发现源被改写，放弃该批读取并重建恢复状态；核验在独立读取任务中完成。
 文件尚未创建时等待并发送心跳；其他打开、读取或 JSON 解析错误必须报告，不能跳过坏行。
 末尾未换行的数据先缓存，写完换行后才发布。
@@ -291,10 +291,10 @@ inotify 只是唤醒信号。通知溢出、watch 重建或读取状态无法确
 
 - `generation` 是适配器生成的不透明文件代号；实例启动、文件替换或截断时更新。
 - `next_offset` 是该完整行之后的字节位置，使用十进制文本。
-- 无恢复游标时先发 `reset`，然后从文件头流式回放，再接续追加内容。
+- 无恢复游标时先发 `reset`，默认从文件头流式回放，再接续追加内容；携带可选布尔参数 `tail=true`（默认 `false`，非法布尔值返回 `BadRequest`）时，无游标或代号变化重置改为从文件末尾最近 `128 KiB` 窗口内的首个完整行边界起推，避免超大存档拖垮首次连接与重启重连。
 - 恢复游标取 `Last-Event-ID`；首次重建页面可用查询参数 `cursor`，两者同时存在时以前者为准。
-- 同代号游标从给定行边界继续。非法格式、越界或落在行中间返回 `BadRequest`。
-- 代号变化时发 `reset`，再从新文件头回放，不把旧偏移用于新文件。
+- 同代号游标从给定行边界继续（优先于 `tail=true`，保证不断行）。非法格式、越界或落在行中间返回 `BadRequest`。
+- 代号变化时发 `reset`，按 `tail` 模式从新文件头或末尾窗口起推，不把旧偏移用于新文件。
 - 回放与实时追加的交接不得漏行；允许重传，客户端按记录身份和修订号去重。
 
 页面重建只有在游标与对应字幕读模型一并恢复时才携带 `cursor`。
@@ -342,6 +342,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - [x] 控制台三态互斥路由与条件播报卡片重构：前端路由切换接入 `PUT /api/v1/mode`（`direct`／`rvc`／`broadcast`），移除左侧独立「翻译播报」卡片并在路由卡片内底部提供独立「翻译」开关按钮（`PUT /api/v1/translate`）；仅当播报启用时在右侧路由卡片下方条件展开「播报设置」卡片并提供 `POST /api/v1/speech/clear`「清除播报队列」按钮（不展示未实现功能占位文案）。
 - [x] 前端写锁与 SSE 断连加固：拆分 `statusDataRevision` 与 `statusReadRevision` 解耦 HTTP 状态主动查询版本号与 SSE 推送版本号，消除 `statusReadFresh` 被 SSE 抢跑打断的竞态与刷新闪烁；幂等写操作在后续主动 HTTP 状态拉取成功后自动解除未知结果锁，仅不可幂等的文件提交与模型导入提交保留人工确认；前端 SSE 采用 `1 s` 起至上限 `10 s` 指数退避重连，连续持久数据错误单独降级提示。（`web/src/{streams,useConsole}.ts`、`web/src/components/PendingResult.vue`、`web/tests/{streams,console}.test.ts`）
 - [x] 适配器网络异常、字幕回放与上传额度回收加固：`transport.rs` 中 `accept()` 未覆盖错误码由 `panic!` 改为记错更新健康态并退避重试；`journal.rs` 单遍哈希增量核验加批量读行，配合 `streams.rs` 有界节流回放避免历史文件增大撑爆健康客户端的 `sse_buffer_bytes`；`uploads.rs` 通过 `reconcile()` 向同实例 daemon 查询文件任务列表做保守匹配，确认任务已入队读取后回收超时保留目录并释放上传并发额度，无法确认时继续保留。（`web-adapter/src/{transport,journal,streams,uploads,routes}.rs`、`web-adapter/tests/{http,stream_backpressure}.rs`）
+- [x] 大字幕存档 O(1) 校验与尾部窗口回放：`journal.rs` 改用头 `4 KiB` + 前缀尾 `4 KiB` 锚点 SHA-256 替代全文件重算，消除 `subtitles.jsonl` 增长后的 CPU 空转；`GET /api/v1/events/subtitles` 新增可选布尔参数 `tail=true|false`（默认 `false`），无游标或代号变化时从最近 `128 KiB` 完整行边界起推，前端字幕订阅启用 `tail=true` 并合并 `replayQueue` 落盘。（`web-adapter/src/{journal,streams,routes}.rs`、`web/src/{streams,useConsole}.ts`）
 - [x] 日志尾随接口：适配器提供 `GET /api/v1/logs?name=<服务>`，只读返回 `run/logs` 下该服务日志的末尾片段（白名单、定长）；前端在 INFO 面板内查看并每 2 秒刷新，不写文件、不新增 daemon 命令。（`web-adapter/src/routes.rs`、`web/src/api.ts`、`web/src/components/LogTail.vue`）
 - [x] 前端移动端适配、交互细节修复与错误提示美化：保持现有视觉风格不变，补齐移动端顶栏与四项资源展示、按操作优先级排布与底部快捷导航、触控目标与安全区适配；按控件归属分流错误提示并统一告警/悬浮通知视觉与可关闭/自动消隐体验；修复首屏系统暗色主题覆盖、参数失焦丢改与回改残脏、日志切服务乱序与强制回底、字幕视口缩放高度滞后与回底入口，以及 SSE 指数退避重连与克制动效。
 

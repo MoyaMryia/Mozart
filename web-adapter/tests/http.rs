@@ -42,6 +42,13 @@ async fn boundary_routes_and_static() {
     assert_eq!(router.clone().oneshot(oversized).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     let dup = router.clone().oneshot(request("GET", "/api/v1/devices?all=true&all=false", "localhost:8080", "")).await.unwrap();
     assert_eq!(dup.status(), StatusCode::BAD_REQUEST);
+    let bad_tail = router.clone().oneshot(request("GET", "/api/v1/events/subtitles?tail=yes", "localhost:8080", "")).await.unwrap();
+    assert_eq!(bad_tail.status(), StatusCode::BAD_REQUEST);
+    let ok_tail = router.clone().oneshot(request("GET", "/api/v1/events/subtitles?tail=true", "localhost:8080", "")).await.unwrap();
+    assert_eq!(ok_tail.status(), StatusCode::OK);
+    assert_eq!(ok_tail.headers()[header::CONTENT_TYPE], "text/event-stream");
+    drop(ok_tail);
+    app.streams.shutdown();
     let nav = Request::builder().uri("/some-page").header(header::HOST, "localhost:8080").header(header::ACCEPT, "text/html").body(Body::empty()).unwrap();
     let page = router.clone().oneshot(nav).await.unwrap();
     assert_eq!(&to_bytes(page.into_body(), 1024).await.unwrap()[..], b"page");

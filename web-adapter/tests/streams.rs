@@ -88,3 +88,87 @@ async fn cursor_rejected_before_stream_headers_and_missing_file_waits() {
     assert_eq!(streams.subtitles(Some("invalid".into())).await.unwrap_err().code, "BadRequest");
     streams.shutdown();
 }
+
+#[tokio::test]
+async fn tail_mode_skips_large_archive_and_preserves_live_append_and_matching_cursor() {
+    let tail_window = mozart_web_adapter::journal::TAIL_REPLAY_BYTES.get();
+    let (_dir, path, streams) = setup();
+    // Write > 2 * TAIL_REPLAY_BYTES so the trailing window strictly skips early records.
+    let pad = "p".repeat(400);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    for seq in 0..800 {
+        writeln!(file, "{}", serde_json::json!({"seq": seq, "pad": pad})).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    let file_len = std::fs::metadata(&path).unwrap().len();
+    assert!(file_len > tail_window * 2);
+
+    let mut body = streams.subtitles_with_options(None, true, None).await.unwrap().into_body();
+    assert!(business_frame(&mut body).await.contains("event: reset"));
+    let first = business_frame(&mut body).await;
+    let first_offset: u64 = id(&first).split(':').nth(1).unwrap().parse().unwrap();
+    assert!(first_offset >= file_len - tail_window, "first offset {first_offset} before tail window");
+    let first_data = first.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let first_seq = serde_json::from_str::<serde_json::Value>(first_data).unwrap()["seq"].as_u64().unwrap();
+    assert!(first_seq > 100, "expected tail replay to skip early archive, got seq={first_seq}");
+
+    // Drain up to seq 799 and capture its cursor.
+    let mut last_cursor = id(&first);
+    let mut last_seq = first_seq;
+    while last_seq < 799 {
+        let frame = business_frame(&mut body).await;
+        last_cursor = id(&frame);
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        last_seq = serde_json::from_str::<serde_json::Value>(data).unwrap()["seq"].as_u64().unwrap();
+    }
+    assert_eq!(last_seq, 799);
+
+    // Live append after tail replay arrives without reset.
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(writer, "{{\"seq\":800}}").unwrap();
+    writer.flush().unwrap();
+    let live = business_frame(&mut body).await;
+    assert!(live.contains("data: {\"seq\":800}"));
+
+    // Mid-connection rewrite with another > 2 * TAIL_REPLAY_BYTES file resets to the new tail window.
+    let mut rewritten = Vec::new();
+    for seq in 1000..1800 {
+        writeln!(rewritten, "{}", serde_json::json!({"seq": seq, "pad": pad})).unwrap();
+    }
+    assert!(rewritten.len() as u64 > tail_window * 2);
+    std::fs::write(&path, &rewritten).unwrap();
+    let reset_frame = business_frame(&mut body).await;
+    assert!(reset_frame.contains("event: reset"));
+    let after_reset = business_frame(&mut body).await;
+    let after_data = after_reset.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let after_seq = serde_json::from_str::<serde_json::Value>(after_data).unwrap()["seq"].as_u64().unwrap();
+    assert!(after_seq > 1100, "expected mid-stream reset to use tail window, got seq={after_seq}");
+    drop(body);
+
+    // Matching cursor from the earlier generation now mismatches and resets into the tail window.
+    let mut stale_resumed = streams.subtitles_with_options(Some(last_cursor), true, None).await.unwrap().into_body();
+    assert!(business_frame(&mut stale_resumed).await.contains("event: reset"));
+    let stale_first = business_frame(&mut stale_resumed).await;
+    let stale_data = stale_first.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let stale_seq = serde_json::from_str::<serde_json::Value>(stale_data).unwrap()["seq"].as_u64().unwrap();
+    assert!(stale_seq > 1100);
+    // Drain to 1799 and verify matching cursor resumes strictly without reset.
+    let mut cur_cursor = id(&stale_first);
+    let mut cur_seq = stale_seq;
+    while cur_seq < 1799 {
+        let frame = business_frame(&mut stale_resumed).await;
+        cur_cursor = id(&frame);
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        cur_seq = serde_json::from_str::<serde_json::Value>(data).unwrap()["seq"].as_u64().unwrap();
+    }
+    drop(stale_resumed);
+    let mut writer2 = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(writer2, "{{\"seq\":1800}}").unwrap();
+    writer2.flush().unwrap();
+    let mut resumed = streams.subtitles_with_options(Some(cur_cursor), true, None).await.unwrap().into_body();
+    let next = business_frame(&mut resumed).await;
+    assert!(!next.contains("event: reset"));
+    assert!(next.contains("data: {\"seq\":1800}"));
+    streams.shutdown();
+}

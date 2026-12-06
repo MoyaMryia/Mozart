@@ -94,6 +94,13 @@ fn query(q: Option<&str>, allowed: &[&str]) -> Result<std::collections::HashMap<
     }}
     Ok(out)
 }
+fn parse_bool_query(q: &std::collections::HashMap<String, String>, name: &str) -> Result<bool, ApiError> {
+    match q.get(name).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err(bad(format!("invalid {name} parameter"))),
+    }
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -172,7 +179,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     let keys: &[&str] = match p.as_slice() {
         ["devices"] => &["all"],
         ["config"] if m == Method::GET => &["key"],
-        ["events", "subtitles"] => &["cursor"],
+        ["events", "subtitles"] => &["cursor", "tail"],
         ["logs"] => &["name"],
         ["models", _, "avatar"] if m == Method::GET => &["v"],
         _ => &[],
@@ -186,7 +193,8 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         (Method::GET, ["events", "status"]) => s.streams.status_for(transport).await,
         (Method::GET, ["events", "subtitles"]) => {
             let id = req.headers().get("last-event-id").map(|h| h.to_str().map(str::to_owned).map_err(|_| bad("invalid Last-Event-ID"))).transpose()?.or_else(|| q.get("cursor").cloned());
-            s.streams.subtitles_for(id, transport).await
+            let tail = parse_bool_query(&q, "tail")?;
+            s.streams.subtitles_with_options(id, tail, transport).await
         }
         (Method::POST, ["files"]) => s.uploads.clone().handle(req).await,
         (Method::POST, ["models", "import"]) => s.uploads.clone().handle_model_import(req).await,
@@ -241,7 +249,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::PUT, ["mode"]) => (ctl::DAEMON_OUTPUT_MODE_SET, body::<schema::OutputModeSetRequest>(req).await?),
                 (Method::POST, ["preset", "save"]) => { body::<Empty>(req).await?; (ctl::DAEMON_PRESET_SAVE, json!({})) },
                 (Method::POST, ["preset", "use"]) => { body::<Empty>(req).await?; (ctl::DAEMON_PRESET_USE, json!({})) },
-                (Method::GET, ["devices"]) => { let all = match q.get("all").map(String::as_str) { None | Some("false") => false, Some("true") => true, _ => return Err(bad("invalid all parameter")) }; (ctl::DAEMON_DEVICE_LIST, json!({"all":all})) },
+                (Method::GET, ["devices"]) => { let all = parse_bool_query(&q, "all")?; (ctl::DAEMON_DEVICE_LIST, json!({"all":all})) },
                 (Method::GET, ["config"]) => (ctl::DAEMON_CONFIG_GET, match q.get("key") { Some(k) => json!({"key":k}), None => json!({}) }),
                 (Method::GET, ["files"]) => (ctl::DAEMON_FILE_LIST, json!({})),
                 (Method::GET, ["files", id]) => (ctl::DAEMON_FILE_STATUS, json!({"job_id":id})),

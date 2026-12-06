@@ -49,7 +49,7 @@ const snapshotSchema = z.object({ cursor: cursorSchema, records: z.array(subtitl
 const storageDenied = (error: unknown) => error instanceof DOMException && (error.name === 'SecurityError' || error.name === 'QuotaExceededError');
 
 /**
- * 读模型与游标作为同一快照存入 sessionStorage：页面重建时接续，新打开的标签页从头回放。
+ * 读模型与游标作为同一快照存入 sessionStorage：页面重建时接续，新打开的标签页按服务端回放策略起推。
  * 存储不可用时放弃持久化，由调用方按返回值提示。
  */
 export class SubtitleStore {
@@ -86,8 +86,10 @@ export interface StreamOptions<T> {
   path: '/events/status' | '/events/subtitles';
   event: 'status' | 'subtitle';
   schema: z.ZodType<T>;
-  /** 已保存的游标：有则从断点接续，没有则由服务端从头回放。 */
+  /** 已保存的游标：有则从断点接续，没有则由服务端按回放策略推送。 */
   cursor?: string;
+  /** 字幕流启用尾部窗口回放（无游标或代号重置时仅从末尾窗口起推）。 */
+  tail?: boolean;
   accept(value: T, cursor?: string): void;
   state(value: ConnectionState): void;
   error(reason: string): void;
@@ -95,7 +97,7 @@ export interface StreamOptions<T> {
   reset?(): void;
 }
 
-// 游标与读模型由 SubtitleStore 作为同一快照保存；没有可恢复的快照时，服务端从头回放。
+// 游标与读模型由 SubtitleStore 作为同一快照保存；没有可恢复的快照时，服务端按回放策略推送。
 export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: string) => new EventSource(url)) {
   let source: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -143,7 +145,10 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
   };
   const connect = () => {
     options.state('connecting');
-    const suffix = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    const params: string[] = [];
+    if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+    if (options.tail) params.push('tail=true');
+    const suffix = params.length ? `?${params.join('&')}` : '';
     const next = factory(`${API_ROOT}${options.path}${suffix}`);
     source = next;
     next.onopen = () => {

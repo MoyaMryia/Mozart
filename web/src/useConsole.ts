@@ -302,7 +302,17 @@ export function useConsole() {
       update(health, value);
       adapterOnline.value = true;
       errors.value.connection = '';
-      if (fresh && openedAt === undefined) { openedAt = deviceNow(); for (const queued of replayQueue.splice(0)) acceptSubtitle(...queued); }
+      if (fresh && openedAt === undefined) {
+        openedAt = deviceNow();
+        let lastCursor: string | undefined;
+        let flushed = false;
+        for (const [record, cursor] of replayQueue.splice(0)) {
+          flushed = true;
+          if (cursor) lastCursor = cursor;
+          ingestSubtitle(record);
+        }
+        if (flushed) persistSubtitles(lastCursor);
+      }
       return true;
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
@@ -828,16 +838,21 @@ export function useConsole() {
     // 推送每收到一条记录都会清空推送错误，存储提示单独保存。
     subtitleStorageError.value = subtitles.save(cursor, records.value) ? '' : '浏览器拒绝保存字幕进度；刷新后只显示新字幕。';
   }
-  function acceptSubtitle(value: SubtitleRecord, cursor?: string) {
-    if (fresh) {
-      // 设备时钟尚未探测到时先排队，探测后再判断新旧。
-      if (openedAt === undefined) { replayQueue.push([value, cursor]); return; }
+  function ingestSubtitle(value: SubtitleRecord) {
+    if (fresh && typeof openedAt === 'number') {
       // 存档回放只推进游标，不进入显示。
-      const archived = openedAt !== null && value.received_at < openedAt - LIVE_CONTEXT_S;
-      if (archived && openedAt! - value.received_at <= REVISION_WINDOW_S) archivedIds.add(value.utterance_id);
-      if (archived || archivedIds.has(value.utterance_id)) { persistSubtitles(cursor); return; }
+      const archived = value.received_at < openedAt - LIVE_CONTEXT_S;
+      if (archived && openedAt - value.received_at <= REVISION_WINDOW_S) archivedIds.add(value.utterance_id);
+      if (archived || archivedIds.has(value.utterance_id)) return;
     }
     records.value = subtitles.accept(value);
+  }
+  function acceptSubtitle(value: SubtitleRecord, cursor?: string) {
+    if (fresh && openedAt === undefined) {
+      replayQueue.push([value, cursor]);
+      return;
+    }
+    ingestSubtitle(value);
     persistSubtitles(cursor);
   }
 
@@ -860,7 +875,7 @@ export function useConsole() {
       degraded: reason => { statusStreamDegraded.value = reason; },
     });
     stopSubtitles = subscribeStream({
-      path: '/events/subtitles', event: 'subtitle', schema: subtitleSchema, cursor: subtitles.current,
+      path: '/events/subtitles', event: 'subtitle', schema: subtitleSchema, cursor: subtitles.current, tail: true,
       accept: acceptSubtitle,
       reset: () => { subtitles.clear(); records.value = []; replayQueue.length = 0; archivedIds.clear(); },
       state: state => { subtitleState.value = state; },

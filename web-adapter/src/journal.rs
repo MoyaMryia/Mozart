@@ -2,17 +2,32 @@ use crate::error::ApiError;
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BUFFER_SIZE: usize = 64 * 1024;
+/// Head/tail prefix verification window (4 KiB each; files <= 8 KiB are verified in full).
+const FINGERPRINT_WINDOW: u64 = 4 * 1024;
+/// Bounded replay window for `tail=true` connections without a matching cursor (128 KiB).
+pub const TAIL_REPLAY_BYTES: NonZeroU64 = NonZeroU64::new(128 * 1024).unwrap();
+const SCAN_BUFFER: usize = 8 * 1024;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 type Hash = [u8; 32];
 type Identity = (u64, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Fingerprint {
+    head: Hash,
+    tail: Hash,
+}
+
+fn empty_fingerprint() -> Fingerprint {
+    let digest: Hash = Sha256::digest([]).into();
+    Fingerprint { head: digest, tail: digest }
+}
 
 fn unavailable(reason: impl std::fmt::Display) -> ApiError {
     ApiError::code("SourceUnavailable", reason.to_string())
@@ -71,35 +86,89 @@ fn check_path(path: &Path, before: &Metadata, file: &File) -> Result<(), ApiErro
     Ok(())
 }
 
-fn feed_hash(file: &mut File, hasher: &mut Sha256, buf: &mut [u8], mut remaining: u64) -> Result<(), ApiError> {
-    while remaining > 0 {
-        let n = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..n]).map_err(read_error)?;
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
+fn hash_window(file: &mut File, start: u64, len: usize) -> Result<Hash, ApiError> {
+    debug_assert!(len <= FINGERPRINT_WINDOW as usize);
+    if len == 0 {
+        return Ok(Sha256::digest([]).into());
     }
-    Ok(())
+    file.seek(SeekFrom::Start(start)).map_err(unavailable)?;
+    let mut buf = [0_u8; FINGERPRINT_WINDOW as usize];
+    file.read_exact(&mut buf[..len]).map_err(read_error)?;
+    Ok(Sha256::digest(&buf[..len]).into())
 }
 
-// Hash `0..len` in a single pass with one SHA-256 state; when `prefix_len` is requested,
-// clone the state at that boundary instead of running a second parallel hasher.
-fn hashes(file: &mut File, len: u64, prefix_len: Option<u64>) -> Result<(Hash, Option<Hash>), ApiError> {
-    file.seek(SeekFrom::Start(0)).map_err(unavailable)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0_u8; BUFFER_SIZE];
-    let prefix = match prefix_len {
-        Some(prefix_len) => {
-            feed_hash(file, &mut hasher, &mut buf, prefix_len)?;
-            let digest: Hash = hasher.clone().finalize().into();
-            feed_hash(file, &mut hasher, &mut buf, len - prefix_len)?;
-            Some(digest)
-        }
-        None => {
-            feed_hash(file, &mut hasher, &mut buf, len)?;
-            None
-        }
+// Hash the first and last `FINGERPRINT_WINDOW` bytes of `0..len` in O(1) I/O.
+// Files <= 2 * FINGERPRINT_WINDOW are covered completely; larger append-only journals avoid
+// full-file SHA-256 rescans on every subtitle append while still catching same-inode rewrites.
+fn fingerprint(file: &mut File, len: u64) -> Result<Fingerprint, ApiError> {
+    let head = hash_window(file, 0, len.min(FINGERPRINT_WINDOW) as usize)?;
+    let tail = if len <= FINGERPRINT_WINDOW {
+        head
+    } else {
+        hash_window(file, len - FINGERPRINT_WINDOW, FINGERPRINT_WINDOW as usize)?
     };
-    Ok((hasher.finalize().into(), prefix))
+    Ok(Fingerprint { head, tail })
+}
+
+// Called only when `len > prev_len` on the same inode to verify that `0..prev_len` was preserved.
+fn prefix_preserved(
+    file: &mut File,
+    current: Fingerprint,
+    prev_len: u64,
+    prev: Fingerprint,
+) -> Result<bool, ApiError> {
+    if prev_len == 0 {
+        return Ok(true);
+    }
+    let head_matches = if prev_len >= FINGERPRINT_WINDOW {
+        current.head == prev.head
+    } else {
+        hash_window(file, 0, prev_len as usize)? == prev.head
+    };
+    if !head_matches {
+        return Ok(false);
+    }
+    if prev_len <= FINGERPRINT_WINDOW {
+        return Ok(true);
+    }
+    Ok(hash_window(file, prev_len - FINGERPRINT_WINDOW, FINGERPRINT_WINDOW as usize)? == prev.tail)
+}
+
+fn find_tail_line_boundary(file: &mut File, start: u64, len: u64, max_line_bytes: usize) -> Result<u64, ApiError> {
+    debug_assert!(start > 0 && start < len);
+    file.seek(SeekFrom::Start(start - 1)).map_err(unavailable)?;
+    let mut prev = [0_u8; 1];
+    file.read_exact(&mut prev).map_err(read_error)?;
+    if prev[0] == b'\n' {
+        return Ok(start);
+    }
+    let mut buf = [0_u8; SCAN_BUFFER];
+    let mut pos = start;
+    while pos < len {
+        let n = (len - pos).min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(read_error)?;
+        if let Some(rel) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Ok(pos + rel as u64 + 1);
+        }
+        pos += n as u64;
+    }
+    // No newline exists in `[start - 1 .. len]` (e.g., an incomplete or oversized trailing line).
+    // Scan backward at most `max_line_bytes + 1` bytes from `len` so the scan stays O(max_line_bytes):
+    // any valid partial line must have its preceding `\n` within this range; if none is found,
+    // returning `min_pos` lets `read_lines_batch` report the overlong line immediately.
+    let min_pos = len.saturating_sub(max_line_bytes as u64 + 1);
+    let mut end = start - 1;
+    while end > min_pos {
+        let chunk_start = end.saturating_sub(buf.len() as u64).max(min_pos);
+        let n = (end - chunk_start) as usize;
+        file.seek(SeekFrom::Start(chunk_start)).map_err(unavailable)?;
+        file.read_exact(&mut buf[..n]).map_err(read_error)?;
+        if let Some(rel) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            return Ok(chunk_start + rel as u64 + 1);
+        }
+        end = chunk_start;
+    }
+    Ok(min_pos)
 }
 
 pub struct Journal {
@@ -108,7 +177,7 @@ pub struct Journal {
     generation: String,
     identity: Option<Identity>,
     len: u64,
-    hash: Hash,
+    fingerprint: Fingerprint,
     captured: Option<Metadata>,
 }
 
@@ -124,12 +193,12 @@ pub struct Snapshot {
 
 impl Journal {
     pub fn new(path: PathBuf, max_line_bytes: usize) -> Self {
-        Self { path, max_line_bytes, generation: generation(), identity: None, len: 0, hash: Sha256::digest([]).into(), captured: None }
+        Self { path, max_line_bytes, generation: generation(), identity: None, len: 0, fingerprint: empty_fingerprint(), captured: None }
     }
 
     pub fn refresh(&mut self, force_reset: bool) -> Result<Snapshot, ApiError> {
-        let (id, len, hash, prefix_matches, captured) = match open(&self.path)? {
-            None => (None, 0, Sha256::digest([]).into(), self.identity.is_none(), None),
+        let (id, len, fp, prefix_matches, captured) = match open(&self.path)? {
+            None => (None, 0, empty_fingerprint(), self.identity.is_none(), None),
             Some(mut file) => {
                 let meta = file.metadata().map_err(unavailable)?;
                 let len = meta.len();
@@ -144,28 +213,38 @@ impl Journal {
                     }
                 } else { false };
                 if cached {
-                    (id, len, self.hash, true, Some(meta))
+                    (id, len, self.fingerprint, true, Some(meta))
                 } else {
-                    let check_prefix = (!force_reset && id == self.identity && len >= self.len)
-                        .then_some(self.len);
-                    let (hash, prefix) = hashes(&mut file, len, check_prefix)?;
+                    // Non-cached `len == self.len` is either a same-size rewrite (must reset)
+                    // or a concurrent-write race caught by `after`/`check_path` below.
+                    let check_prefix = !force_reset && id == self.identity && len > self.len;
+                    let fp = fingerprint(&mut file, len)?;
+                    let prefix_ok = if check_prefix {
+                        prefix_preserved(&mut file, fp, self.len, self.fingerprint)?
+                    } else {
+                        false
+                    };
                     let after = file.metadata().map_err(unavailable)?;
                     if identity(&after) != identity(&meta) || after.len() < len {
                         return Err(changed("subtitle source changed during scan"));
                     }
                     if !unchanged(&meta, &after) {
-                        let (confirm, _) = hashes(&mut file, len, None)?;
-                        if confirm != hash { return Err(changed("subtitle source prefix changed during scan")); }
+                        let confirm = fingerprint(&mut file, len)?;
+                        let confirm_prefix = if prefix_ok {
+                            prefix_preserved(&mut file, confirm, self.len, self.fingerprint)?
+                        } else {
+                            false
+                        };
+                        if confirm != fp || confirm_prefix != prefix_ok {
+                            return Err(changed("subtitle source prefix changed during scan"));
+                        }
                     }
                     let captured = file.metadata().map_err(unavailable)?;
                     if !unchanged(&after, &captured) {
                         return Err(changed("subtitle source changed during digest confirmation"));
                     }
                     check_path(&self.path, &captured, &file)?;
-                    let same_size_rewrite = self.captured.as_ref().is_some_and(|old| {
-                        id == self.identity && len == self.len && !unchanged(old, &meta)
-                    });
-                    (id, len, hash, prefix.is_some_and(|p| p == self.hash) && !same_size_rewrite, Some(captured))
+                    (id, len, fp, prefix_ok, Some(captured))
                 }
             }
         };
@@ -174,7 +253,7 @@ impl Journal {
         }
         self.identity = id;
         self.len = len;
-        self.hash = hash;
+        self.fingerprint = fp;
         self.captured = captured.clone();
         Ok(Snapshot { generation: self.generation.clone(), len, path: self.path.clone(), max_line_bytes: self.max_line_bytes, identity: id, captured })
     }
@@ -196,21 +275,46 @@ impl Snapshot {
         Ok(file)
     }
 
+    /// Return a line-boundary byte offset within the trailing `window_bytes` of the snapshot.
+    /// If no newline exists inside the window (e.g., an incomplete trailing line), scans backward
+    /// up to `max_line_bytes + 1` bytes from EOF to find the preceding newline without reading the
+    /// entire file.
+    pub fn tail_offset(&self, window_bytes: NonZeroU64) -> Result<u64, ApiError> {
+        let window = window_bytes.get();
+        if self.len <= window {
+            return Ok(0);
+        }
+        let mut file = self.verified_file()?.ok_or_else(|| changed("subtitle source disappeared"))?;
+        let offset = find_tail_line_boundary(&mut file, self.len - window, self.len, self.max_line_bytes)?;
+        self.verify(&file)?;
+        Ok(offset)
+    }
+
     pub fn cursor(&self, cursor: Option<&str>) -> Result<(u64, bool), ApiError> {
-        let Some(cursor) = cursor else { return Ok((0, true)); };
+        self.cursor_with_tail(cursor, None)
+    }
+
+    pub fn cursor_with_tail(&self, cursor: Option<&str>, tail_bytes: Option<NonZeroU64>) -> Result<(u64, bool), ApiError> {
+        let start_offset = || -> Result<u64, ApiError> {
+            match tail_bytes {
+                Some(window) => self.tail_offset(window),
+                None => Ok(0),
+            }
+        };
+        let Some(cursor) = cursor else { return Ok((start_offset()?, true)); };
         let (generation, digits) = cursor.split_once(':').ok_or_else(bad_cursor)?;
         if generation.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad_cursor());
         }
         let offset: u64 = digits.parse().map_err(|_| bad_cursor())?;
-        if generation != self.generation { return Ok((0, true)); }
+        if generation != self.generation { return Ok((start_offset()?, true)); }
         if offset > self.len { return Err(bad_cursor()); }
         if offset != 0 {
             let mut file = self.verified_file()?.ok_or_else(|| changed("subtitle source disappeared"))?;
             file.seek(SeekFrom::Start(offset - 1)).map_err(unavailable)?;
             let mut byte = [0];
             file.read_exact(&mut byte).map_err(read_error)?;
-            self.verify(&mut file)?;
+            self.verify(&file)?;
             if byte[0] != b'\n' { return Err(bad_cursor()); }
         }
         Ok((offset, false))
@@ -324,10 +428,11 @@ mod tests {
     fn idle_refresh_reuses_digest() {
         let (_dir, _, mut journal) = setup(b"{}\n");
         let first = journal.refresh(false).unwrap();
-        // A sentinel digest makes reuse observable without instrumentation.
-        journal.hash = [42; 32];
+        // A sentinel fingerprint makes reuse observable without instrumentation.
+        let sentinel = Fingerprint { head: [42; 32], tail: [99; 32] };
+        journal.fingerprint = sentinel;
         let second = journal.refresh(false).unwrap();
-        assert_eq!(journal.hash, [42; 32]);
+        assert_eq!(journal.fingerprint, sentinel);
         assert_eq!(first.generation, second.generation);
     }
 
@@ -438,5 +543,76 @@ mod tests {
         let batch2 = snap2.read_lines_batch(0, 4096, max_lines).unwrap();
         assert_eq!(batch2.len(), 1);
         assert!(snap2.read_lines_batch(batch2[0].1, 4096, max_lines).unwrap().is_empty());
+    }
+
+    #[test]
+    fn large_file_append_and_same_inode_rewrite_detection() {
+        let mut initial = Vec::new();
+        for i in 0..400 {
+            initial.extend_from_slice(format!("{{\"seq\":{i:04},\"pad\":\"{}\"}}\n", "x".repeat(40)).as_bytes());
+        }
+        assert!(initial.len() as u64 > FINGERPRINT_WINDOW * 2);
+        let (_dir, path, mut journal) = setup(&initial);
+        let snap1 = journal.refresh(false).unwrap();
+
+        // Pure append keeps generation intact.
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"seq\":400}\n").unwrap();
+        let snap2 = journal.refresh(false).unwrap();
+        assert_eq!(snap1.generation, snap2.generation);
+
+        // Same-inode rewrite with >= length changing head bytes resets generation.
+        let mut rewritten_head = initial.clone();
+        rewritten_head[2] = b'X';
+        rewritten_head.extend_from_slice(b"{\"seq\":400}\n{\"seq\":401}\n");
+        std::fs::write(&path, &rewritten_head).unwrap();
+        let snap3 = journal.refresh(false).unwrap();
+        assert_ne!(snap2.generation, snap3.generation);
+
+        // Same-inode rewrite keeping head identical but changing previous tail boundary resets generation.
+        let mut rewritten_tail = rewritten_head.clone();
+        let flip_at = rewritten_head.len() - 10;
+        rewritten_tail[flip_at] = if rewritten_tail[flip_at] == b'0' { b'9' } else { b'0' };
+        rewritten_tail.extend_from_slice(b"{\"seq\":402}\n");
+        std::fs::write(&path, &rewritten_tail).unwrap();
+        let snap4 = journal.refresh(false).unwrap();
+        assert_ne!(snap3.generation, snap4.generation);
+    }
+
+    #[test]
+    fn tail_offset_always_lands_on_line_boundary_and_preserves_matching_cursor() {
+        let w = |n| NonZeroU64::new(n).unwrap();
+        let content = b"{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n";
+        let (_dir, _, mut journal) = setup(content);
+        let snap = journal.refresh(false).unwrap();
+        // Window >= file size starts from 0.
+        assert_eq!(snap.tail_offset(w(64)).unwrap(), 0);
+        // Exact boundary (`start = 16`, preceded by `\n` at 15) returns 16.
+        assert_eq!(snap.tail_offset(w(8)).unwrap(), 16);
+        assert_eq!(snap.read_line(16).unwrap().unwrap().0, "{\"n\":3}");
+        // Mid-line `start` advances past next `\n`.
+        assert_eq!(snap.tail_offset(w(12)).unwrap(), 16);
+        // Matching cursor resumes at exact offset even when tail is requested.
+        assert_eq!(snap.cursor_with_tail(Some(&format!("{}:8", snap.generation)), Some(w(8))).unwrap(), (8, false));
+        // Missing cursor or mismatched generation uses tail offset + reset.
+        assert_eq!(snap.cursor_with_tail(None, Some(w(8))).unwrap(), (16, true));
+        assert_eq!(snap.cursor_with_tail(Some("stale:8"), Some(w(8))).unwrap(), (16, true));
+
+        // Trailing partial line with no newline inside window scans back to previous line boundary.
+        let (_dir2, _, mut journal2) = setup(b"{\"n\":1}\n{\"partial\":\"abcdefg");
+        let snap2 = journal2.refresh(false).unwrap();
+        assert_eq!(snap2.tail_offset(w(8)).unwrap(), 8);
+
+        // File without any newline falls back to 0 when within max_line_bytes.
+        let (_dir3, _, mut journal3) = setup(b"{\"partial\":\"abcdefghijklmnop");
+        let snap3 = journal3.refresh(false).unwrap();
+        assert_eq!(snap3.tail_offset(w(8)).unwrap(), 0);
+
+        // Oversized file without newlines caps backward scan to `max_line_bytes + 1` from EOF.
+        let oversized = vec![b'a'; 512];
+        let (_dir4, _, mut journal4) = setup(&oversized);
+        let snap4 = journal4.refresh(false).unwrap();
+        let offset4 = snap4.tail_offset(w(8)).unwrap();
+        assert_eq!(offset4, 512 - 129);
+        assert_eq!(snap4.read_line(offset4).unwrap_err().code, "SourceUnavailable");
     }
 }

@@ -5,7 +5,7 @@ use mozart_core::{config::WebAdapterConfig, ctl::DAEMON_GET_STATUS};
 use notify::{event::{AccessKind, AccessMode}, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Notify};
-use crate::{error::ApiError, journal::{Journal, Snapshot}, rpc::RpcClient, transport::Transport};
+use crate::{error::ApiError, journal::{Journal, Snapshot, TAIL_REPLAY_BYTES}, rpc::RpcClient, transport::Transport};
 
 /// Maximum wait for an active client to drain its SSE buffer during subtitle replay before
 /// treating the client as stalled and actively closing its transport.
@@ -294,13 +294,19 @@ impl Streams {
         });
         Ok(response)
     }
-    pub async fn subtitles(&self, cursor: Option<String>) -> Result<Response, ApiError> { self.subtitles_for(cursor, None).await }
+    pub async fn subtitles(&self, cursor: Option<String>) -> Result<Response, ApiError> {
+        self.subtitles_with_options(cursor, false, None).await
+    }
     pub async fn subtitles_for(&self, cursor: Option<String>, transport: Option<Transport>) -> Result<Response, ApiError> {
+        self.subtitles_with_options(cursor, false, transport).await
+    }
+    pub async fn subtitles_with_options(&self, cursor: Option<String>, tail: bool, transport: Option<Transport>) -> Result<Response, ApiError> {
         let mut receiver = self.journal_receiver()?; let mut stop = self.inner.stop.subscribe();
         let mut initial = first(&mut receiver, &mut stop, wake(&self.inner.journal_wake)).await?;
+        let tail_bytes = tail.then_some(TAIL_REPLAY_BYTES);
         let (offset, needs_reset) = loop {
             let copy = initial.clone(); let cursor = cursor.clone();
-            match tokio::task::spawn_blocking(move || copy.cursor(cursor.as_deref())).await.map_err(internal)? {
+            match tokio::task::spawn_blocking(move || copy.cursor_with_tail(cursor.as_deref(), tail_bytes)).await.map_err(internal)? {
                 Ok(position) => break position,
                 Err(error) if error.needs_refresh => { initial = first(&mut receiver, &mut stop, wake(&self.inner.journal_wake)).await?; },
                 Err(error) => return Err(error),
@@ -358,7 +364,27 @@ impl Streams {
                         let current = receiver.borrow_and_update().clone();
                         if let Some(publication) = current { match publication.result {
                             Ok(next) => {
-                                if next.generation != generation { generation = next.generation.clone(); offset = 0; pending_reset = Some(reset(&generation)); }
+                                if next.generation != generation {
+                                    let next_offset = if let Some(window) = tail_bytes {
+                                        let copy = next.clone();
+                                        match tokio::task::spawn_blocking(move || copy.tail_offset(window)).await {
+                                            Ok(Ok(pos)) => pos,
+                                            Ok(Err(error)) if error.needs_refresh => {
+                                                // Old snapshot is already superseded; skip re-reading it while waiting for refresh.
+                                                offset = snapshot.len;
+                                                wake(&signal);
+                                                continue 'connection;
+                                            }
+                                            Ok(Err(error)) => { client.fail(&error); break 'connection; }
+                                            Err(error) => { client.fail(&internal(error)); break 'connection; }
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    generation = next.generation.clone();
+                                    offset = next_offset;
+                                    pending_reset = Some(reset(&generation));
+                                }
                                 snapshot = next;
                             }
                             Err(error) => { client.fail(&error); break; },

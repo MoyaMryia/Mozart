@@ -255,7 +255,7 @@ describe('控制台', () => {
   it('新打开的页面只显示打开之后收到的字幕，存档回放不显示', async () => {
     const backend = mockBackend(); withDeviceClock(backend); const root = mount(); await flush();
     const now = Date.now() / 1000;
-    expect(subtitleStream().url).not.toContain('cursor=');
+    expect(subtitleStream().url).toBe('/api/v1/events/subtitles?tail=true');
     subtitleStream().dispatchEvent(new MessageEvent('reset', { data: JSON.stringify({ generation: 'g1' }) }));
     sendSubtitle('g1:100', { utterance_id: 'old:1', received_at: now - 3600, zh: '上次的句子', en: 'old', translation_status: 'completed' });
     sendSubtitle('g1:200', { utterance_id: 'old:2', seq: 2, received_at: now - 3600, zh: '上次的第二句', en: 'old 2', translation_status: 'completed' });
@@ -277,6 +277,31 @@ describe('控制台', () => {
     sendSubtitle('g1:600', { utterance_id: 'boot-b:2', seq: 2, received_at: now + 2, zh: '之后的句子', en: 'later', translation_status: 'completed' });
     await nextTick();
     expect(subtitlesOf(root)).not.toContain('打开前 20 秒'); expect(subtitlesOf(root)).toContain('之后的句子');
+  });
+  it('设备时钟就绪前积压的多条回放字幕在冲刷时只落盘一次 sessionStorage', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveHealth!: (response: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/health') {
+        return new Promise<Response>(resolve => { resolveHealth = resolve; });
+      }
+      return original(path, init);
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    mount();
+    await nextTick();
+    const now = Date.now() / 1000;
+    sendSubtitle('g1:100', { utterance_id: 'old:1', seq: 1, received_at: now - 3600, zh: '旧一', en: 'o1', translation_status: 'completed' });
+    sendSubtitle('g1:200', { utterance_id: 'old:2', seq: 2, received_at: now - 3500, zh: '旧二', en: 'o2', translation_status: 'completed' });
+    sendSubtitle('g1:300', { utterance_id: 'live:1', seq: 3, received_at: now, zh: '新句', en: 'live', translation_status: 'completed' });
+    expect(setItemSpy).not.toHaveBeenCalled();
+    resolveHealth(new Response(JSON.stringify(envelope(healthFixture)), { headers: { 'Content-Type': 'application/json', Date: new Date().toISOString() } }));
+    await flush();
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(sessionStorage.getItem('mozart-subtitles')!);
+    expect(saved.cursor).toBe('g1:300');
+    expect(saved.records).toHaveLength(1);
   });
   it('INFO 展开后尾随服务日志，收起后停止轮询', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
