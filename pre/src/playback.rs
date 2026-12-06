@@ -505,6 +505,7 @@ pub fn run(
     mut probe: Option<crate::aec_probe::Stream>,
     mut ref_tx: crate::aec::RefSender,
 ) -> Result<(), String> {
+    crate::enable_realtime_scheduling("playback", &shared);
     let mut stereo = [0i16; RAW_SAMPLES * 2];
     let mut router = Router::new(Route::Direct);
     let mut mute = Mute::new();

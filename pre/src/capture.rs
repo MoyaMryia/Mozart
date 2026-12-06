@@ -112,6 +112,7 @@ pub fn run(
     stop: &'static AtomicBool,
     mut probe: Option<crate::aec_probe::Stream>,
 ) -> Result<(), String> {
+    crate::enable_realtime_scheduling("capture", &shared);
     let mut stereo = [0i16; PERIOD_FRAMES * 2];
     let mut block = [0f32; RAW_SAMPLES];
     let mut filled = 0usize;

@@ -70,6 +70,32 @@ const SMART_TURN_FORCE_FRAMES: usize = 500;
 const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 /// SAVA 停顿门系数：帧 RMS 低于语音参考的 40% 视为停顿（与换气谷路径的 25% 分离）。
 const SAVA_VALLEY_RATIO: f32 = 0.40;
+/// SAVA 语音参考活跃帧衰减（半衰期约 3.5 s）。
+const SAVA_SPEECH_DECAY_ACTIVE: f32 = 0.996;
+/// SAVA 语音参考非活跃帧衰减（加快回落，避免长时间静音维持过高中值）。
+const SAVA_SPEECH_DECAY_IDLE: f32 = 0.990;
+/// SAVA 语音参考上行平滑系数（120 ms 级攻击时间）。
+const SAVA_SPEECH_ATTACK_ALPHA: f32 = 0.20;
+/// SAVA 单帧最大跃变倍率（防止单帧瞬态脉冲拉飞 speech_rms）。
+const SAVA_SPEECH_MAX_JUMP: f32 = 1.5;
+/// SAVA 起步上行种子下限：避免首帧瞬态脉冲从 0 直接跳到满幅，同时让 0.25 正常语音快速收敛。
+const SAVA_SPEECH_MIN_SEED: f32 = 0.15;
+/// SAVA 底噪余量系数：噪声底 × 1.35 作为静音门下限。
+const SAVA_NOISE_MARGIN: f32 = 1.35;
+/// SAVA 底噪初始与漂移上限。
+const SAVA_NOISE_INIT_CAP: f32 = 0.05;
+/// SAVA 底噪下行收敛步长（当前帧低于底噪时平滑跟降）。
+const SAVA_NOISE_ALPHA_DOWN: f32 = 0.15;
+/// SAVA 底噪上行跟踪步长（非活跃帧噪声略升时缓步跟踪）。
+const SAVA_NOISE_ALPHA_UP: f32 = 0.02;
+/// SAVA 底噪单步上浮倍率上限。
+const SAVA_NOISE_STEP_RATIO: f32 = 1.5;
+/// SAVA 底噪最小上浮步基。
+const SAVA_NOISE_MIN_STEP: f32 = 1e-3;
+/// SAVA 底噪占语音参考 RMS 的封顶比例（防止噪底压过轻声语音）。
+const SAVA_NOISE_SPEECH_CAP: f32 = 0.65;
+/// SAVA 静音门限绝对下限。
+const SAVA_THRESHOLD_MIN: f32 = 1e-4;
 /// SAVA 连续流：连续静音达到 60 帧（1.2 s）且无未提交 token 时复位。
 const SAVA_RESET_SILENCE_FRAMES: usize = 60;
 /// SAVA 连续流空闲静音复位门限（150 帧 = 3.0 s）：无未提交 token 且连续静音达此值时
@@ -194,23 +220,21 @@ const POP_POLL: Duration = Duration::from_millis(100);
 /// 一帧时长（ns），用于句尾 pts。
 pub(crate) const FRAME_NS: u64 = mozart_core::FRAME_MS as u64 * 1_000_000;
 
-/// 解码线程入口：加载在线识别器后进入循环。加载失败返回致命错误。
-pub fn run(
-    ring: Arc<Ring<Inbox>>,
+/// 装配解码器并加载在线模型/SAVA（绑定输入 socket 前调用，避免加载期间输入环溢出丢包）。
+pub(crate) fn prepare(
     config: &AsrConfig,
     turn: TurnBackend,
     valley: ValleyTuning,
     review: Option<SyncSender<ReviewJob>>,
     events: SyncSender<Event>,
     shared: Arc<Shared>,
-    stop: &'static AtomicBool,
-) -> Result<(), String> {
+) -> Result<Decoder, String> {
     let recognizer = ffi::load_online(&config.model_dir, config.threads)?;
-    let decoder = match turn {
+    match turn {
         TurnBackend::SmartTurn(tuning) => {
             let mut decoder = Decoder::with_valley(recognizer, review, events, shared, tuning, valley);
             enable_smart_turn(&mut decoder, &config.model_dir);
-            decoder
+            Ok(decoder)
         }
         TurnBackend::Sava {
             threshold,
@@ -219,10 +243,9 @@ pub fn run(
             let mut decoder =
                 Decoder::new(recognizer, review, events, shared, TurnTuning::default());
             enable_sava_backend(&mut decoder, &config.model_dir, threshold, explicit)?;
-            decoder
+            Ok(decoder)
         }
-    };
-    run_with(decoder, ring, stop)
+    }
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -359,6 +382,8 @@ struct SavaTurn {
     segmenter: EarlySegmenter,
     /// 语音参考 RMS（仅 SAVA 停顿门使用，与换气谷路径互不干扰）。
     speech_rms: f32,
+    /// 自适应环境底噪 RMS（仅在非语音活跃期学习）。
+    noise_rms: f32,
     /// 连续静音帧数（跨切句累计，切句不复位）。
     trailing_silence: usize,
 }
@@ -452,6 +477,8 @@ pub struct Decoder {
     frame_pts: VecDeque<u64>,
     /// SAVA 连续流：已提交 final 的 token 游标（相对当前流）。
     cut_tokens: usize,
+    /// SAVA 连续流：当前流的最近一次在线识别结果缓存（原始文本未变时复用 token 列表）。
+    cached_stream_result: Option<ffi::StreamResult>,
     turn_mailbox: Option<TurnMailbox>,
     turn_rx: Option<Receiver<(u64, f32)>>,
     /// 句代际：每次切句递增；通道结果按代际过滤，上一句残留概率不参与决策。
@@ -474,6 +501,14 @@ pub struct Decoder {
     last_partial: String,
     last_partial_emit: Instant,
     finals: u64,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if let Some(mailbox) = self.turn_mailbox.take() {
+            mailbox.1.store(true, Relaxed);
+        }
+    }
 }
 
 impl Decoder {
@@ -523,6 +558,7 @@ impl Decoder {
             pcm_origin_frame: 0,
             frame_pts: VecDeque::new(),
             cut_tokens: 0,
+            cached_stream_result: None,
             turn_mailbox: None,
             turn_rx: None,
             utterance_gen: 0,
@@ -549,6 +585,7 @@ impl Decoder {
             model,
             segmenter: EarlySegmenter::new(th_hi),
             speech_rms: 0.0,
+            noise_rms: 0.0,
             trailing_silence: 0,
         });
     }
@@ -599,10 +636,12 @@ impl Decoder {
     pub fn feed(&mut self, frame: InputFrame) -> Result<(), String> {
         // packed 字段按值读取，避免非对齐引用。
         let pts = frame.meta.pts_ns;
+        let vad_active = frame.meta.vad_flag != 0;
         let pcm = frame.pcm;
         if self.stream.is_none() {
             self.stream = Some(self.recognizer.create_stream());
             self.cut_chars = 0;
+            self.cached_stream_result = None;
             self.last_partial.clear();
             self.shared.set_decoding(true);
         }
@@ -625,7 +664,7 @@ impl Decoder {
             ));
         }
         if self.sava.is_some() {
-            return self.feed_sava(&pcm, pts);
+            return self.feed_sava(&pcm, pts, vad_active);
         }
         // 软切：句长超过起始帧后，等帧 RMS 跌入低谷（换气/停顿）即切出，
         // 避免上限硬切落在语流中间（SPEC-05 步骤 4）。硬上限仍兜底。
@@ -736,7 +775,12 @@ impl Decoder {
     }
 
     /// SAVA 连续流：推进 40 ms 概率与段能量，喂段选择器并按决策切句。
-    fn feed_sava(&mut self, pcm: &[f32; INPUT_SAMPLES], pts: u64) -> Result<(), String> {
+    fn feed_sava(
+        &mut self,
+        pcm: &[f32; INPUT_SAMPLES],
+        pts: u64,
+        vad_active: bool,
+    ) -> Result<(), String> {
         let frame = self.fed_frames;
         self.fed_frames += 1;
         self.stream_frames += 1;
@@ -745,12 +789,40 @@ impl Decoder {
             let sava = self.sava.as_mut().expect("调用方已判定 sava 模式");
             let probability = sava.model.push(pcm)?;
             let rms = frame_rms(pcm);
-            sava.speech_rms = if rms > sava.speech_rms {
-                rms
+            if !vad_active {
+                if sava.noise_rms == 0.0 {
+                    sava.noise_rms = rms.min(SAVA_NOISE_INIT_CAP);
+                } else if rms < sava.noise_rms {
+                    sava.noise_rms += SAVA_NOISE_ALPHA_DOWN * (rms - sava.noise_rms);
+                } else {
+                    let capped = rms
+                        .min((sava.noise_rms * SAVA_NOISE_STEP_RATIO).max(SAVA_NOISE_MIN_STEP))
+                        .min(SAVA_NOISE_INIT_CAP);
+                    sava.noise_rms += SAVA_NOISE_ALPHA_UP * (capped - sava.noise_rms);
+                }
+            } else if sava.noise_rms > 0.0 && rms < sava.noise_rms {
+                sava.noise_rms += SAVA_NOISE_ALPHA_DOWN * (rms - sava.noise_rms);
+            }
+
+            if vad_active && rms > sava.speech_rms {
+                let base = sava.speech_rms.max(SAVA_SPEECH_MIN_SEED);
+                let capped = rms.min(base * SAVA_SPEECH_MAX_JUMP);
+                sava.speech_rms += SAVA_SPEECH_ATTACK_ALPHA * (capped - sava.speech_rms);
             } else {
-                sava.speech_rms * SPEECH_RMS_DECAY
-            };
-            let quiet = rms < (sava.speech_rms * SAVA_VALLEY_RATIO).max(1e-4);
+                let decay = if vad_active {
+                    SAVA_SPEECH_DECAY_ACTIVE
+                } else {
+                    SAVA_SPEECH_DECAY_IDLE
+                };
+                sava.speech_rms *= decay;
+            }
+
+            let noise_floor =
+                (sava.noise_rms * SAVA_NOISE_MARGIN).min(sava.speech_rms * SAVA_NOISE_SPEECH_CAP);
+            let threshold = (sava.speech_rms * SAVA_VALLEY_RATIO)
+                .max(noise_floor)
+                .max(SAVA_THRESHOLD_MIN);
+            let quiet = !vad_active || rms < threshold;
             sava.trailing_silence = if quiet { sava.trailing_silence + 1 } else { 0 };
             (probability, rms, sava.trailing_silence, sava.speech_rms)
         };
@@ -761,13 +833,30 @@ impl Decoder {
                 trace.stats.observe_probability(p);
             }
         }
-        // 识别器不提供增量 token 接口，只能每帧重读；段落内 token 数有限。
-        let result = self
-            .stream
+        let cached = match self.cached_stream_result.take() {
+            Some(prev) => match self
+                .stream
+                .as_ref()
+                .expect("stream 存在")
+                .get_result_tokens_if_changed(&prev.text)
+            {
+                Some(fresh) => fresh,
+                None => prev,
+            },
+            None => self
+                .stream
+                .as_ref()
+                .expect("stream 存在")
+                .get_result_tokens(),
+        };
+        self.cached_stream_result = Some(cached);
+        let tokens_len = self
+            .cached_stream_result
             .as_ref()
-            .expect("stream 存在")
-            .get_result_tokens();
-        self.cut_tokens = self.cut_tokens.min(result.tokens.len());
+            .expect("cached")
+            .tokens
+            .len();
+        self.cut_tokens = self.cut_tokens.min(tokens_len);
         let decision = self
             .sava
             .as_mut()
@@ -775,7 +864,7 @@ impl Decoder {
             .segmenter
             .step(StepInput {
                 frame,
-                tokens: &result.tokens,
+                tokens: &self.cached_stream_result.as_ref().expect("cached").tokens,
                 committed_tokens: self.cut_tokens,
                 stream_origin_frame: self.stream_origin_frame,
                 silence_s: silence_frames as f32 * FRAME_S,
@@ -787,8 +876,12 @@ impl Decoder {
                 cut_token_idx,
                 reason,
             }) => {
-                self.emit_sava_cut(&result.tokens, end_frame, cut_token_idx, reason, speech_rms);
-                if self.maybe_reset_sava_stream(result.tokens.len()) {
+                let delta = sava_text(
+                    &self.cached_stream_result.as_ref().expect("cached").tokens
+                        [self.cut_tokens..cut_token_idx],
+                );
+                self.emit_sava_cut(&delta, end_frame, cut_token_idx, reason, speech_rms);
+                if self.maybe_reset_sava_stream(tokens_len) {
                     return Ok(());
                 }
             }
@@ -798,13 +891,15 @@ impl Decoder {
                 return Ok(());
             }
             None => {
-                if self.maybe_reset_idle_sava_stream(result.tokens.len()) {
+                if self.maybe_reset_idle_sava_stream(tokens_len) {
                     return Ok(());
                 }
             }
         }
-        self.cut_tokens = self.cut_tokens.min(result.tokens.len());
-        let delta = sava_text(&result.tokens[self.cut_tokens..]);
+        self.cut_tokens = self.cut_tokens.min(tokens_len);
+        let delta = sava_text(
+            &self.cached_stream_result.as_ref().expect("cached").tokens[self.cut_tokens..],
+        );
         self.show_partial_delta(delta);
         Ok(())
     }
@@ -812,17 +907,16 @@ impl Decoder {
     /// SAVA 软切：按 token 游标与时间戳切出本句文本与 PCM，保留前瞻尾帧继续解码。
     fn emit_sava_cut(
         &mut self,
-        tokens: &[TokenPiece],
+        delta: &str,
         end_frame: u64,
         cut_token_idx: usize,
         reason: &str,
         speech_rms: f32,
     ) {
-        let delta = sava_text(&tokens[self.cut_tokens..cut_token_idx]);
         self.cut_tokens = cut_token_idx;
         let (segment, frames) = self.drain_pcm(end_frame);
         eprintln!("mozart-asr: cut reason={reason} frames={frames}");
-        self.emit_final(reason, &delta, speech_rms, segment);
+        self.emit_final(reason, delta, speech_rms, segment);
     }
 
     /// 无未提交 token 的段到达上限：只写取证并前移段起点，不发空 final。
@@ -906,6 +1000,7 @@ impl Decoder {
         self.stream_origin_frame = origin;
         self.stream_frames = keep as u64;
         self.cut_tokens = 0;
+        self.cached_stream_result = None;
         self.start_pts = self.frame_pts.front().copied();
         self.last_partial.clear();
         if let Some(sava) = self.sava.as_mut() {
@@ -933,6 +1028,7 @@ impl Decoder {
         self.stream_frames = 0;
         self.stream_origin_frame = self.fed_frames;
         self.cut_tokens = 0;
+        self.cached_stream_result = None;
         self.start_pts = None;
         self.last_partial.clear();
         self.sava
@@ -995,6 +1091,7 @@ impl Decoder {
         let sava = self.sava.as_mut().expect("调用方已判定 sava 模式");
         sava.model.reset();
         sava.speech_rms = 0.0;
+        sava.noise_rms = 0.0;
         sava.trailing_silence = 0;
         self.reset_sava_state();
         self.stream = None;

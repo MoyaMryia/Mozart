@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 const REF_RING_CAPACITY: usize = 16;
 const REF_MAX_BACKLOG: usize = 2;
 const REF_TARGET_BACKLOG: usize = 1;
+/// 连续参考欠载达到 500 ms（25 帧 × 20 ms）才触发恢复重置；短暂抖动沿用上次延时不清空已收敛滤波器。
+const REF_UNDERRUN_RESET_FRAMES: u32 = 25;
 const DEFAULT_DELAY_MS: u16 = 45;
 const TELEMETRY_SYNC_INTERVAL: u32 = 25;
 pub const CLIP_THRESHOLD: f32 = 0.99;
@@ -641,7 +643,7 @@ impl AecProcessor {
                 } else {
                     self.telemetry.ref_underruns.fetch_add(1, Ordering::Relaxed);
                     self.consecutive_underruns = self.consecutive_underruns.saturating_add(1);
-                    if self.consecutive_underruns >= 3 {
+                    if self.consecutive_underruns >= REF_UNDERRUN_RESET_FRAMES {
                         self.need_reset_on_ref_resume = true;
                     }
                 }
@@ -1012,15 +1014,16 @@ mod tests {
         assert_eq!(telemetry.status(true).ref_dropped, 4);
         assert_eq!(resets.load(Ordering::Relaxed), 2);
 
-        // 短暂欠载 2 帧（应沿用上次配对延时 65 ms，且恢复后不重置）；连续欠载 3 帧后再来帧：重置。
-        proc.process_capture(&mut cap, meta, true, |_| {});
-        assert_eq!(delay.load(Ordering::Relaxed), 65);
-        proc.process_capture(&mut cap, meta, true, |_| {});
+        // 短暂欠载（< 25 帧）沿用上次配对延时 65 ms，且恢复后不重置；连续欠载 25 帧后再来帧：重置。
+        for _ in 0..(REF_UNDERRUN_RESET_FRAMES - 1) {
+            proc.process_capture(&mut cap, meta, true, |_| {});
+            assert_eq!(delay.load(Ordering::Relaxed), 65);
+        }
         tx.push_timed(&[0.1; RAW_SAMPLES], 20, 1_065_000_000);
         proc.process_capture(&mut cap, meta, true, |_| {});
         assert_eq!(resets.load(Ordering::Relaxed), 2);
 
-        for _ in 0..3 {
+        for _ in 0..REF_UNDERRUN_RESET_FRAMES {
             proc.process_capture(&mut cap, meta, true, |_| {});
         }
         tx.push_timed(&[0.1; RAW_SAMPLES], 20, 1_065_000_000);

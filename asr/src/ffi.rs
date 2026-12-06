@@ -41,6 +41,11 @@ pub trait Stream: Send {
             tokens: Vec::new(),
         }
     }
+    /// 当前累计文本与逐 token 时间戳；若原始文本与 `prev_text` 完全一致则返回 `None` 以避免重复拷贝。
+    fn get_result_tokens_if_changed(&self, prev_text: &str) -> Option<StreamResult> {
+        let result = self.get_result_tokens();
+        (result.text != prev_text).then_some(result)
+    }
     /// endpoint 后重置解码状态，保留识别器前端。
     fn reset(&mut self);
     /// 是否触发 endpoint。
@@ -78,11 +83,15 @@ pub fn load_online(model_dir: &Path, threads: u32) -> Result<Box<dyn Recognizer>
 }
 
 /// 加载离线复核识别器。失败返回 Err；复核线程据此对每句报 failed，不影响在线识别。
-pub fn load_offline(model_dir: &Path, threads: u32) -> Result<Box<dyn OfflineRecognizer>, String> {
+pub fn load_offline(
+    model_dir: &Path,
+    threads: u32,
+    language: &str,
+) -> Result<Box<dyn OfflineRecognizer>, String> {
     if stub_forced() {
-        return stub::load_offline(model_dir, threads);
+        return stub::load_offline(model_dir, threads, language);
     }
-    imp::load_offline(model_dir, threads)
+    imp::load_offline(model_dir, threads, language)
 }
 
 #[cfg(has_sherpa)]
@@ -535,7 +544,11 @@ mod real {
         Ok(Box::new(OnlineRecognizer { handle }))
     }
 
-    pub fn load_offline(model_dir: &Path, threads: u32) -> Result<Box<dyn OfflineRecognizer>, String> {
+    pub fn load_offline(
+        model_dir: &Path,
+        threads: u32,
+        language: &str,
+    ) -> Result<Box<dyn OfflineRecognizer>, String> {
         if model_dir.as_os_str().is_empty() {
             return Err("asr.review_model_dir 未配置".to_string());
         }
@@ -543,7 +556,7 @@ mod real {
         let tokens = cstring_path(&model_dir.join("tokens.txt"))?;
         let provider = CString::new("cpu").unwrap();
         let decoding = CString::new("greedy_search").unwrap();
-        let language = CString::new("zh").unwrap();
+        let language = CString::new(language).expect("entry validated review language");
 
         // SAFETY: 同上，全零位模式合法。
         let mut config: sys::SherpaOnnxOfflineRecognizerConfig = unsafe { mem::zeroed() };
@@ -604,6 +617,37 @@ mod real {
         }
     }
 
+    impl OnlineStream {
+        unsafe fn read_online_result(
+            result: *const sys::SherpaOnnxOnlineRecognizerResult,
+        ) -> StreamResult {
+            let text = if (*result).text.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr((*result).text)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let count = (*result).count.max(0) as usize;
+            let texts = (*result).tokens_arr;
+            let stamps = (*result).timestamps;
+            let mut tokens = Vec::with_capacity(count);
+            if !texts.is_null() && !stamps.is_null() {
+                for i in 0..count {
+                    let piece = *texts.add(i);
+                    if piece.is_null() {
+                        break;
+                    }
+                    tokens.push(TokenPiece {
+                        text: CStr::from_ptr(piece).to_string_lossy().into_owned(),
+                        timestamp_s: *stamps.add(i),
+                    });
+                }
+            }
+            StreamResult { text, tokens }
+        }
+    }
+
     impl Stream for OnlineStream {
         fn accept_waveform(&mut self, samples: &[f32]) {
             // SAFETY: stream 有效；samples 指向 len 个 f32。
@@ -646,36 +690,32 @@ mod real {
             unsafe {
                 let result = sys::SherpaOnnxGetOnlineStreamResult(self.recognizer, self.stream);
                 if result.is_null() {
-                    return StreamResult {
-                        text: String::new(),
-                        tokens: Vec::new(),
-                    };
+                    return StreamResult::default();
                 }
-                let text = if (*result).text.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr((*result).text)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                let count = (*result).count.max(0) as usize;
-                let texts = (*result).tokens_arr;
-                let stamps = (*result).timestamps;
-                let mut tokens = Vec::with_capacity(count);
-                if !texts.is_null() && !stamps.is_null() {
-                    for i in 0..count {
-                        let piece = *texts.add(i);
-                        if piece.is_null() {
-                            break;
-                        }
-                        tokens.push(TokenPiece {
-                            text: CStr::from_ptr(piece).to_string_lossy().into_owned(),
-                            timestamp_s: *stamps.add(i),
-                        });
-                    }
-                }
+                let parsed = Self::read_online_result(result);
                 sys::SherpaOnnxDestroyOnlineRecognizerResult(result);
-                StreamResult { text, tokens }
+                parsed
+            }
+        }
+        fn get_result_tokens_if_changed(&self, prev_text: &str) -> Option<StreamResult> {
+            // SAFETY: 句柄有效；先比对 C 原始文本字节，无变化则直接销毁结果跳过拷贝。
+            unsafe {
+                let result = sys::SherpaOnnxGetOnlineStreamResult(self.recognizer, self.stream);
+                if result.is_null() {
+                    return (!prev_text.is_empty()).then_some(StreamResult::default());
+                }
+                let raw_bytes = if (*result).text.is_null() {
+                    &[]
+                } else {
+                    CStr::from_ptr((*result).text).to_bytes()
+                };
+                if raw_bytes == prev_text.as_bytes() {
+                    sys::SherpaOnnxDestroyOnlineRecognizerResult(result);
+                    return None;
+                }
+                let parsed = Self::read_online_result(result);
+                sys::SherpaOnnxDestroyOnlineRecognizerResult(result);
+                Some(parsed)
             }
         }
         fn reset(&mut self) {
@@ -721,8 +761,19 @@ mod real {
                 );
                 sys::SherpaOnnxDecodeOfflineStream(self.handle, stream);
                 let result = sys::SherpaOnnxGetOfflineStreamResult(stream);
-                let text = CStr::from_ptr((*result).text).to_string_lossy().into_owned();
-                sys::SherpaOnnxDestroyOfflineRecognizerResult(result);
+                let text = if result.is_null() {
+                    String::new()
+                } else {
+                    let raw = if (*result).text.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr((*result).text)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    sys::SherpaOnnxDestroyOfflineRecognizerResult(result);
+                    raw
+                };
                 sys::SherpaOnnxDestroyOfflineStream(stream);
                 Ok(text)
             }
@@ -746,7 +797,11 @@ mod stub {
         Ok(Box::new(StubRecognizer { text }))
     }
 
-    pub fn load_offline(_model_dir: &Path, _threads: u32) -> Result<Box<dyn OfflineRecognizer>, String> {
+    pub fn load_offline(
+        _model_dir: &Path,
+        _threads: u32,
+        _language: &str,
+    ) -> Result<Box<dyn OfflineRecognizer>, String> {
         Ok(Box::new(StubOffline))
     }
 

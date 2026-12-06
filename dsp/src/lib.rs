@@ -48,8 +48,21 @@ fn rms(samples: &[f32]) -> f32 {
     (power / samples.len() as f32).sqrt()
 }
 
+/// 最小可闻门限（-60 dB RMS，单一来源供 `audible()` 与 `InputFrameAnalyzer` 共用）。
+const AUDIBLE_FLOOR_RMS: f32 = 1e-3;
+/// 自适应底噪信噪比门限（+6 dB）。
+const NOISE_SNR_RATIO: f32 = 2.0;
+/// 自适应底噪上漂上限（-36.5 dB），防止连续人声把底噪拖飞。
+const NOISE_FLOOR_MAX: f32 = 0.015;
+/// 底噪下行跟踪步长（信号低于当前底噪时快速收敛）。
+const NOISE_ALPHA_DOWN: f32 = 0.15;
+/// 底噪在门限内安静帧的缓步跟踪系数。
+const NOISE_ALPHA_UP_QUIET: f32 = 0.02;
+/// 底噪在门限外且不高于 `NOISE_FLOOR_MAX`（例如环境底噪阶跃升高）的缓步跟踪系数。
+const NOISE_ALPHA_UP_DRIFT: f32 = 0.008;
+
 fn audible(rms: f32) -> bool {
-    20.0 * (rms + 1e-12).log10() > -60.0
+    rms > AUDIBLE_FLOOR_RMS
 }
 
 /// 统一驱动状态滞回 VAD：有谱置信度时走门限候选，无光谱置信度时退回纯能量活动检测且 `conf` 写 0。
@@ -70,11 +83,15 @@ fn resolve_vad(vad: &mut Vad, conf: Option<f32>, is_audible: bool) -> (u8, u8, u
 /// 契约帧分析器：增强与旁路共用能量型 VAD，时间轴原样保留。
 pub struct InputFrameAnalyzer {
     vad: Vad,
+    noise_rms: f32,
 }
 
 impl Default for InputFrameAnalyzer {
     fn default() -> Self {
-        Self { vad: Vad::new() }
+        Self {
+            vad: Vad::new(),
+            noise_rms: 0.0,
+        }
     }
 }
 
@@ -86,7 +103,24 @@ impl InputFrameAnalyzer {
     pub fn analyze(&mut self, frame: &mut InputFrame) {
         let pcm = frame.pcm;
         let frame_rms = rms(&pcm);
-        let (vad_flag, conf, segment_id) = resolve_vad(&mut self.vad, None, audible(frame_rms));
+        // 先基于上一帧底噪判定当前帧是否活跃，再更新自适应底噪，确保首帧高响度语音直接点亮 vad_flag。
+        let threshold = (self.noise_rms * NOISE_SNR_RATIO).max(AUDIBLE_FLOOR_RMS);
+        let active = frame_rms > threshold;
+        if self.noise_rms == 0.0 {
+            self.noise_rms = if frame_rms <= NOISE_FLOOR_MAX {
+                frame_rms
+            } else {
+                AUDIBLE_FLOOR_RMS
+            };
+        } else if frame_rms < self.noise_rms {
+            self.noise_rms += NOISE_ALPHA_DOWN * (frame_rms - self.noise_rms);
+        } else if frame_rms < threshold {
+            self.noise_rms +=
+                NOISE_ALPHA_UP_QUIET * (frame_rms.min(NOISE_FLOOR_MAX) - self.noise_rms);
+        } else if frame_rms <= NOISE_FLOOR_MAX {
+            self.noise_rms += NOISE_ALPHA_UP_DRIFT * (frame_rms - self.noise_rms);
+        }
+        let (vad_flag, conf, segment_id) = resolve_vad(&mut self.vad, None, active);
         frame.meta.energy_db = energy_to_db(frame_rms);
         frame.meta.vad_flag = vad_flag;
         frame.meta.segment_id = segment_id;
@@ -546,5 +580,135 @@ mod tests {
             after.iter().all(|&v| v == 0.0),
             "钩子清零后，下游降噪只应看到全零"
         );
+    }
+
+    fn analyzer_frame(amp: f32) -> InputFrame {
+        InputFrame {
+            meta: FrameMeta {
+                pts_ns: 0,
+                frame_idx: 0,
+                vad_flag: 0,
+                energy_db: 0,
+                conf: 0,
+                segment_id: 0,
+            },
+            pcm: [amp; INPUT_SAMPLES],
+        }
+    }
+
+    #[test]
+    fn input_frame_analyzer_adapts_stationary_noise_and_detects_speech() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        // -45 dB 稳态底噪：首帧学习底噪后，后续帧被自适应门限压住，segment_id 保持 0。
+        for i in 0..50 {
+            let mut f = analyzer_frame(0.0056);
+            analyzer.analyze(&mut f);
+            let meta = f.meta;
+            assert_eq!(meta.segment_id, 0, "第 {i} 帧稳态噪声不应激活分段");
+            if i >= 1 {
+                assert_eq!(meta.vad_flag, 0, "第 {i} 帧稳态噪声不应触发 vad_flag");
+            }
+        }
+        // 随后进入 -25 dB 语音（持续 >= 3 帧触发 ENTER_FRAMES）：vad_flag=1 且 segment_id=1。
+        let mut last_seg = 0;
+        for _ in 0..10 {
+            let mut f = analyzer_frame(0.056);
+            analyzer.analyze(&mut f);
+            let meta = f.meta;
+            assert_eq!(meta.vad_flag, 1);
+            last_seg = meta.segment_id;
+        }
+        assert_eq!(last_seg, 1);
+    }
+
+    #[test]
+    fn input_frame_analyzer_adapts_when_noise_floor_steps_up() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        for _ in 0..20 {
+            let mut f = analyzer_frame(0.001);
+            analyzer.analyze(&mut f);
+        }
+        // 环境底噪阶跃抬升到 -45 dB：经过缓步上漂收敛后重新安静，随后 -25 dB 语音仍能检出。
+        let mut last_vad = 1;
+        for _ in 0..200 {
+            let mut f = analyzer_frame(0.0056);
+            analyzer.analyze(&mut f);
+            last_vad = f.meta.vad_flag;
+        }
+        assert_eq!(last_vad, 0, "抬升后的底噪收敛后应回落为 vad_flag=0");
+        let mut f = analyzer_frame(0.056);
+        analyzer.analyze(&mut f);
+        assert_eq!({ f.meta.vad_flag }, 1);
+    }
+
+    #[test]
+    fn input_frame_analyzer_first_loud_frame_sets_vad_flag() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        let mut f = analyzer_frame(0.1);
+        analyzer.analyze(&mut f);
+        assert_eq!({ f.meta.vad_flag }, 1);
+    }
+
+    #[test]
+    fn input_frame_analyzer_step_up_42db_settles_to_silence() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        for _ in 0..20 {
+            let mut f = analyzer_frame(0.001);
+            analyzer.analyze(&mut f);
+        }
+        let mut last_vad = 1;
+        for _ in 0..200 {
+            let mut f = analyzer_frame(0.0079);
+            analyzer.analyze(&mut f);
+            last_vad = f.meta.vad_flag;
+        }
+        assert_eq!(last_vad, 0, "-60 dB 阶跃到 -42 dB 后应回落为 vad_flag=0");
+    }
+
+    #[test]
+    fn input_frame_analyzer_frame0_loud_or_click_does_not_lock_out_quiet_speech() {
+        for first_amp in [0.05f32, 0.9f32] {
+            let mut analyzer = InputFrameAnalyzer::default();
+            let mut first = analyzer_frame(first_amp);
+            analyzer.analyze(&mut first);
+            assert_eq!({ first.meta.vad_flag }, 1, "首帧 {first_amp} 必须点亮 vad_flag");
+
+            // 紧随其后（0 帧静音）出现 -32 dB（0.025）轻声语音，必须持续保持 vad_flag=1。
+            for i in 0..60 {
+                let mut f = analyzer_frame(0.025);
+                analyzer.analyze(&mut f);
+                assert_eq!(
+                    { f.meta.vad_flag },
+                    1,
+                    "首帧 {first_amp} 后第 {i} 帧 0.025 轻声语音不得被底噪锁死"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn input_frame_analyzer_sustained_speech_does_not_lock_out_quiet_speech() {
+        for loud_amp in [0.05f32, 0.10f32] {
+            let mut analyzer = InputFrameAnalyzer::default();
+            for _ in 0..20 {
+                let mut f = analyzer_frame(0.0056);
+                analyzer.analyze(&mut f);
+            }
+            // 连续 300 帧（6 s）较响语音后，0 帧停顿直接转入 -32 dB（0.025）轻声语音。
+            for _ in 0..300 {
+                let mut f = analyzer_frame(loud_amp);
+                analyzer.analyze(&mut f);
+                assert_eq!({ f.meta.vad_flag }, 1);
+            }
+            for i in 0..60 {
+                let mut f = analyzer_frame(0.025);
+                analyzer.analyze(&mut f);
+                assert_eq!(
+                    { f.meta.vad_flag },
+                    1,
+                    "6 s {loud_amp} 语音后第 {i} 帧 0.025 轻声语音不得被底噪上漂锁死"
+                );
+            }
+        }
     }
 }
