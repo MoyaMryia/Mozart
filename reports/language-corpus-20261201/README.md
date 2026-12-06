@@ -10,12 +10,16 @@
 | [TRANSCRIPT-en.md](TRANSCRIPT-en.md) | 英文 8WM 0:00–15:00 参照转写，标出应切点 |
 | [BOUNDARIES-zh.md](BOUNDARIES-zh.md) | 中文 106 个应切点，含左右各 10 词的上下文 |
 | [BOUNDARIES-en.md](BOUNDARIES-en.md) | 英文 147 个应切点，同上 |
+| [FULL-liaoheng-zh.txt](FULL-liaoheng-zh.txt) | 中文访谈**全片** 4.6 h 转写，云 ASR，按 10 分钟分段 |
+| [FULL-8WMbEOFD9Rs-en.txt](FULL-8WMbEOFD9Rs-en.txt) | 英文 8WM **全片** 21 min 转写，云 ASR |
 
 转写用本机 Whisper small（INT8，词级时间戳）生成，标点是模型自动添加的，不代表说话人停顿。
 `‖` 是「推荐切」，`｜` 是「可切」，两者都算应提交的翻译边界，区别只在于是否依赖上文。
 
 标注由 8 个子代理分段完成，每个只读自己负责的区间加两侧重叠上下文，看不到模型分数、切分原因或停顿能量。
 主代理合并后统一校验：标签不重叠、ID 不超出区间、两段区间首尾相接覆盖全文。这是初标，不是多人复核的金标。
+
+全片转写来自云 ASR（SiliconFlow 的 XingChenASR），未逐句校对：中文全片末段有识别幻觉，英文全片夹有少量中文口头词。它们只用于查阅内容，不用作准确率基准。
 
 ## 音频在哪（都不在仓库内）
 
