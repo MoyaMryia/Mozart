@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import {
-  configEffectSchema, configSchema, deviceListSchema, envelopeSchema, fileListSchema,
+  configEffectSchema, configSchema, deviceListSchema, deviceUseDataSchema, envelopeSchema, fileListSchema,
   healthSchema, lifecycleSchema, modelImportCancelDataSchema, modelImportStatusSchema,
   modelImportSubmitDataSchema, modelListSchema, modelMetaDataSchema, modelReloadDataSchema,
   modelRemoveDataSchema, outputModeStatusSchema, rvcCalibrateDataSchema, statusSchema, submitSchema, paramsSchema,
-  type OutputMode, type Route, type Service, type VoiceHint,
+  type DeviceKind, type OutputMode, type Route, type Service, type VoiceHint,
 } from './contracts';
 
 export const API_ROOT = '/api/v1';
@@ -162,6 +162,7 @@ export const client = {
   speechClear: () => request('/speech/clear', objectSchema, json('POST', {})),
   restart: (service: Service) => request(`/services/${service}/restart`, objectSchema, json('POST', {})),
   setConfig: (key: string, value: string) => request('/config', configEffectSchema, json('PUT', { key, value })),
+  useDevice: (kind: DeviceKind, device: string) => request('/devices/use', deviceUseDataSchema, json('PUT', { kind, device })),
   setMicMixer: (payload: { volume_percent?: number; agc_enabled?: boolean }) =>
     request('/devices/capture-mixer', objectSchema, json('PUT', payload)),
   submit: (file: File, modelId?: string) => {

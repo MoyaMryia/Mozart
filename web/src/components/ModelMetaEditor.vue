@@ -25,7 +25,6 @@ const props = defineProps<{
   busy: boolean;
   error?: string;
   unknowns: string[];
-  ackReady: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -33,7 +32,6 @@ const emit = defineEmits<{
   saveMeta: [id: string, patch: ModelMetaPatch, done: (ok: boolean) => void];
   uploadAvatar: [id: string, file: File, done: (ok: boolean) => void];
   clearAvatar: [id: string, done: (ok: boolean) => void];
-  acknowledge: [];
   dismissError: [];
 }>();
 
@@ -266,7 +264,7 @@ function onSubmit() {
         </button>
       </div>
 
-      <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" @acknowledge="emit('acknowledge')" />
+      <PendingResult :messages="unknowns" :manual="false" />
       <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
       <AlertBanner :message="loadError" tone="warn" dismissible :auto-dismiss-ms="8000" @dismiss="loadError = ''" />
       <AlertBanner :message="localError" dismissible :auto-dismiss-ms="8000" @dismiss="localError = ''" />

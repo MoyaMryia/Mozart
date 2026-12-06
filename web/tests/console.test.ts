@@ -188,14 +188,22 @@ function mockBackend(manual = false, initialModels?: ModelEntry[]) {
         },
       });
     }
-    if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
+    if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }, { id: 'speaker-b', label: '扬声器 B', kind: 'playback' }] });
+    if (path === '/api/v1/devices/use' && method === 'PUT') {
+      const prev = body.kind === 'capture' ? snapshot.pre!.capture_device : snapshot.pre!.playback_device;
+      if (body.kind === 'capture') snapshot.pre!.capture_device = body.device;
+      else snapshot.pre!.playback_device = body.device;
+      return jsonResponse({ kind: body.kind, device: body.device, previous_device: prev });
+    }
     if (path === '/api/v1/config?key=pre.capture_device') return jsonResponse({ value: baseline.capture });
     if (path === '/api/v1/config?key=pre.playback_device') return jsonResponse({ value: baseline.playback });
     if (path === '/api/v1/config' && method === 'PUT') {
       if (body.key === 'pre.capture_device') { baseline.capture = body.value; snapshot.pending_restart = ['pre']; }
+      if (body.key === 'pre.playback_device') { baseline.playback = body.value; snapshot.pending_restart = ['pre']; }
       if (body.key === 'rvc.manual_params') snapshot.rvc_manual_params = body.value === 'true';
       else if (body.key.startsWith('rvc.')) { const params = snapshot.rvc_params! as unknown as Record<string, unknown>; params[body.key.slice(4)] = Number(body.value); }
-      return jsonResponse({ ...body, restart_required: body.key.startsWith('pre.'), affected: body.key.startsWith('pre.') ? ['pre'] : [] });
+      const restartRequired = body.key === 'pre.capture_device' || body.key === 'pre.playback_device';
+      return jsonResponse({ ...body, restart_required: restartRequired, affected: restartRequired ? ['pre'] : [] });
     }
     if (path === '/api/v1/files' && method === 'POST') {
       if (submitFailure) throw new TypeError('connection lost');
@@ -329,15 +337,18 @@ describe('控制台', () => {
     backend.fetcher.mockImplementation(original); iconButton(root, '刷新').click(); await flush();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
   });
-  it('未知结果刷新后仍需确认，边界拒绝重复写入且不自动重试', async () => {
+  it('幂等写入未知结果刷新前拒绝重复写入，主动 HTTP 拉回状态后自动解锁且不自动重试', async () => {
     mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const operation = vi.fn().mockRejectedValue(new ApiError('断开', 'Network', 0, true));
-    await ui.perform('system', operation); await ui.reload();
-    expect(ui.ready.value).toBe(true);
+    await ui.perform('system', operation);
+    expect(ui.unknowns.value.system).toHaveLength(1);
     await ui.perform('system', operation);
     expect(operation).toHaveBeenCalledTimes(1);
-    ui.acknowledge('system'); await ui.perform('system', operation);
+    await ui.reload();
+    expect(ui.ready.value).toBe(true);
+    expect(ui.unknowns.value.system).toHaveLength(0);
+    await ui.perform('system', operation);
     expect(operation).toHaveBeenCalledTimes(2);
   });
   it('未知结果使在途状态查询失效', async () => {
@@ -352,28 +363,46 @@ describe('控制台', () => {
     expect(ui.canAcknowledge('system')).toBe(false);
     ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(1);
   });
-  it('未知结果后 SSE 不能替代成功的 HTTP 状态查询', async () => {
+  it('未知结果后 SSE 不能替代 HTTP 查询，但 HTTP 在途遇较新 SSE 不丢弃确认且不倒灌旧快照', async () => {
     const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const stream = sources.find(item => item.url.endsWith('/events/status'))!;
-    const sendStatus = () => stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(statusFixture()) }));
-    sendStatus();
+    const sendStatus = (cpu = 12) => {
+      const next = statusFixture();
+      next.hw!.cpu_percent = cpu;
+      stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(next) }));
+    };
+    sendStatus(20);
+    // 1. 幂等写（system）与非幂等写（modelImport）分别进入未知结果态。
     await ui.perform('system', () => Promise.reject(new ApiError('断开', 'Network', 0, true)));
-    sendStatus();
+    await ui.perform('modelImport', () => Promise.reject(new ApiError('断开', 'Network', 0, true)), { manualConfirm: true });
+    // 仅收到 SSE 推送（未发起主动 HTTP 状态查询）：绝不能解锁，也不可人工确认。
+    sendStatus(30);
     expect(ui.ready.value).toBe(true);
+    expect(ui.unknowns.value.system).toHaveLength(1);
     expect(ui.canAcknowledge('system')).toBe(false);
+    expect(ui.canAcknowledge('modelImport')).toBe(false);
     ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(1);
+    ui.acknowledge('modelImport'); expect(ui.unknowns.value.modelImport).toHaveLength(1);
+
+    // 2. 发起主动 HTTP GET /status，在途期间 SSE 推送较新状态（cpu=88），随后较老 HTTP（cpu=44）返回：
+    //    - 状态保留较新 SSE 的 cpu=88，不被旧 HTTP 倒灌；
+    //    - HTTP 确认标记仍置位：幂等 system 自动解锁，非幂等 modelImport 变为可人工确认但不自动清零。
     const original = backend.fetcher.getMockImplementation()!; let complete!: (value: Response) => void;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/status'
       ? new Promise<Response>(resolve => { complete = resolve; }) : original(path, init));
     const reload = ui.reload(); await flush();
-        sendStatus(); complete(jsonResponse(statusFixture())); await reload;
-    expect(ui.canAcknowledge('system')).toBe(false);
-    backend.fetcher.mockImplementation(original); await ui.reload();
-    expect(ui.canAcknowledge('system')).toBe(true);
-    ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(0);
+    sendStatus(88);
+    const staleHttp = statusFixture();
+    staleHttp.hw!.cpu_percent = 44;
+    complete(jsonResponse(staleHttp)); await reload;
+    expect(ui.status.value?.hw?.cpu_percent).toBe(88);
+    expect(ui.unknowns.value.system).toHaveLength(0);
+    expect(ui.unknowns.value.modelImport).toHaveLength(1);
+    expect(ui.canAcknowledge('modelImport')).toBe(true);
+    ui.acknowledge('modelImport'); expect(ui.unknowns.value.modelImport).toHaveLength(0);
   });
-  it('设备未知结果后 SSE 和旧基线不能代替重新读取', async () => {
+  it('设备未知结果后 SSE 和旧基线不能代替重新读取，重新拉取后自动解锁', async () => {
     const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const original = backend.fetcher.getMockImplementation()!; let complete!: (value: Response) => void;
@@ -386,7 +415,7 @@ describe('控制台', () => {
     expect(ui.canAcknowledge('devices')).toBe(false);
     ui.acknowledge('devices'); expect(ui.unknowns.value.devices).toHaveLength(1);
     backend.fetcher.mockImplementation(original); await ui.reload();
-    expect(ui.canAcknowledge('devices')).toBe(true);
+    expect(ui.unknowns.value.devices).toHaveLength(0);
   });
   it('根据生效开关显示手动参数，不把开关计入预设差异', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
@@ -453,7 +482,7 @@ describe('控制台', () => {
     expect(panel.textContent).toContain('拒绝关闭');
     expect(writes()).toHaveLength(1);
   });
-  it('关闭应答丢失后先核对生效模式，不重发开关或已取消的旋钮写入', async () => {
+  it('关闭应答丢失后刷新拉回生效模式自动解锁，不重发开关或已取消的旋钮写入', async () => {
     const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     backend.fetcher.mockImplementation(async (path, init) => {
       if (path === '/api/v1/config' && JSON.parse(String(init?.body ?? '{}')).key === 'rvc.manual_params') {
@@ -470,14 +499,11 @@ describe('控制台', () => {
     manual.click(); await flush();
     expect(manual.disabled).toBe(true);
     expect(pitch.disabled).toBe(true);
-    const acknowledge = button(root, '已核对状态');
-    expect(acknowledge.disabled).toBe(true);
+    expect(root.textContent).toContain('执行结果未知');
+    expect([...root.querySelectorAll('button')].some(item => item.textContent?.trim() === '已核对状态')).toBe(false);
     iconButton(root, '刷新').click(); await flush();
     expect(manual.getAttribute('aria-checked')).toBe('false');
     expect(panel.querySelector('input')).toBeNull();
-    expect(manual.disabled).toBe(true);
-    expect(acknowledge.disabled).toBe(false);
-    acknowledge.click(); await flush();
     expect(manual.disabled).toBe(false);
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(1);
@@ -580,7 +606,7 @@ describe('控制台', () => {
   it('写入只锁本控件：设备设置进行中，其他控件的写入照常可用', async () => {
     const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     let finish!: () => void;
-    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
+    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/devices/use' && init?.method === 'PUT'
       ? new Promise<Response>(resolve => { finish = () => resolve(original(path, init)); }) : original(path, init));
     const root = mount(); await flush();
     const select = root.querySelector<HTMLSelectElement>('#device-capture')!;
@@ -600,7 +626,7 @@ describe('控制台', () => {
     finish(); await flush();
     expect(devButtons.map(item => item.disabled)).toEqual([false, false, false, false]);
   });
-  it('其他控件的写入结果未知时，重新发起本控件的确认读取', async () => {
+  it('其他控件的写入结果未知时，重新发起本控件的确认读取并在新状态拉回后自动解锁幂等锁', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
     let holdStatus = false; let finish!: (value: Response) => void;
     backend.fetcher.mockImplementation((path, init) => {
@@ -613,9 +639,11 @@ describe('控制台', () => {
     select.value = 'mic-b'; select.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     iconButton(section(root, '设备'), '设置输入设备').click(); await flush();
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
-    finish(jsonResponse(statusFixture())); await flush();
-    expect(backend.fetcher.mock.calls.filter(([path]) => path === '/api/v1/status')).toHaveLength(2);
     expect(root.textContent).toContain('执行结果未知');
+    finish(jsonResponse(statusFixture())); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(backend.fetcher.mock.calls.filter(([path]) => path === '/api/v1/status')).toHaveLength(2);
+    expect(root.textContent).not.toContain('执行结果未知');
   });
   it('内容相同的状态推送不改动 DOM，数值变化只改对应文本', async () => {
     mockBackend(); const root = mount(); await flush();
@@ -753,14 +781,32 @@ describe('控制台', () => {
     await vi.advanceTimersByTimeAsync(150); await flush();
     expect(backend.snapshot.rvc_params!.index_rate).toBe(0.9);
   });
-  it('设备写入后自动重启 pre，并显示基线与实际差异', async () => {
+  it('设备切换默认走热切换 PUT /devices/use，与基线不同时显示「设为默认」并可写回基线', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
+    const panel = section(root, '设备');
+    expect([...panel.querySelectorAll('button')].some(item => item.textContent?.trim() === '设为默认')).toBe(false);
+    backend.fetcher.mockClear();
     const select = root.querySelector<HTMLSelectElement>('#device-capture')!;
     select.value = 'mic-b'; select.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
-    iconButton(section(root, '设备'), '设置输入设备').click(); await flush();
-    expect(section(root, '设备').textContent).toContain('实际：mic-a · 基线：mic-b');
-    expect(section(root, '设备').textContent).toContain('待重启');
+    iconButton(panel, '设置输入设备').click(); await flush();
+    // 1. 热切换调用 PUT /api/v1/devices/use，不重启 pre、不重拉设备/模型/基线列表，立即生效并提示。
+    expect(backend.fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/v1/devices/use', '/api/v1/health', '/api/v1/status']);
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(false);
+    expect(root.textContent).toContain('已热切当前输入声卡：mic-b');
+    expect(panel.textContent).toContain('实际：mic-b · 基线：mic-a');
+    // 2. 与已保存基线不同，显示「设为默认」按钮；点击后写 PUT /api/v1/config 保存基线并按 restart_required 重启 pre。
+    const saveDefault = button(panel, '设为默认');
+    backend.fetcher.mockClear();
+    saveDefault.click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([path, init]) =>
+      path === '/api/v1/config' && init?.method === 'PUT'
+      && init.body === JSON.stringify({ key: 'pre.capture_device', value: 'mic-b' }),
+    )).toBe(true);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(true);
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/devices' || path === '/api/v1/models')).toBe(false);
+    expect(panel.textContent).toContain('实际：mic-b · 基线：mic-b');
+    expect(panel.textContent).toContain('待重启');
+    expect([...panel.querySelectorAll('button')].some(item => item.textContent?.trim() === '设为默认')).toBe(false);
   });
   it('状态推送中断立即禁止业务写入，保留查询错误', async () => {
     mockBackend(); const root = mount(); await flush();
@@ -1929,7 +1975,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(section(root, '变声音色').textContent).toContain('切换 / 管理');
   });
 
-  it('独立模型页切模遇 resultUnknown 时原地展示系统未知结果提示条，刷新后可原地核对解锁', async () => {
+  it('独立模型页切模遇 resultUnknown 时原地展示系统未知结果提示条，刷新拉回状态后自动解锁', async () => {
     const backend = mockBackend();
     const original = backend.fetcher.getMockImplementation()!;
     let failModelUse = true;
@@ -1947,11 +1993,9 @@ describe('模型管理、导入与定制训练演示', () => {
     iconButton(page, '切换模型 model-b').click(); await flush();
     expect(page.textContent).toContain('执行结果未知');
     expect(iconButton(page, '切换模型 model-b').disabled).toBe(true);
-    expect(button(page, '已核对状态').disabled).toBe(true);
+    expect([...page.querySelectorAll('button')].some(item => item.textContent?.trim() === '已核对状态')).toBe(false);
 
     iconButton(root, '刷新').click(); await flush();
-    expect(button(page, '已核对状态').disabled).toBe(false);
-    button(page, '已核对状态').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
     expect(page.textContent).not.toContain('执行结果未知');
     expect(iconButton(page, '切换模型 model-b').disabled).toBe(false);
@@ -2120,7 +2164,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(onSet).toHaveBeenCalledWith('rvc.protect', '0.15');
   });
 
-  it('参数写入 504 结果未知后刷新并点击「已核对参数」，绝不自动重试已提交写入且同步为已确认状态', async () => {
+  it('参数写入 504 结果未知后刷新拉回状态自动解锁，绝不自动重试已提交写入且同步为已确认状态', async () => {
     const backend = mockBackend(true);
     const original = backend.fetcher.getMockImplementation()!;
     let timeoutProtect = true;
@@ -2143,13 +2187,9 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(configPuts()).toHaveLength(1);
     expect(JSON.parse(String(configPuts()[0][1]!.body))).toEqual({ key: 'rvc.protect', value: '0.15' });
     expect(root.textContent).toContain('执行结果未知');
-    const acknowledge = button(root, '已核对状态');
-    expect(acknowledge.disabled).toBe(true);
     expect(protect.disabled).toBe(true);
 
     iconButton(root, '刷新').click(); await flush();
-    expect(acknowledge.disabled).toBe(false);
-    acknowledge.click(); await flush();
 
     await vi.advanceTimersByTimeAsync(500); await flush();
     expect(configPuts()).toHaveLength(1);
@@ -2443,7 +2483,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(button(panelA, '一键试音校准').disabled).toBe(false);
     expect(button(panelA, '手动调参（备用）').disabled).toBe(false);
 
-    // Case B: 校准 504 resultUnknown -> 锁定，需刷新后点击「已核对状态」解锁
+    // Case B: 校准 504 resultUnknown -> 锁定，刷新拉回最新状态后自动解锁
     const backendB = mockBackend(false);
     const origB = backendB.fetcher.getMockImplementation()!;
     let failCal = true;
@@ -2460,10 +2500,9 @@ describe('模型管理、导入与定制训练演示', () => {
     button(panelB, '一键试音校准').click(); await flush();
     expect(voiceCardB.textContent).toContain('执行结果未知');
     expect(button(panelB, '一键试音校准').disabled).toBe(true);
-    expect(button(voiceCardB, '已核对状态').disabled).toBe(true);
     iconButton(rootB, '刷新').click(); await flush();
-    expect(button(voiceCardB, '已核对状态').disabled).toBe(false);
-    button(voiceCardB, '已核对状态').click(); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(voiceCardB.textContent).not.toContain('执行结果未知');
     expect(button(panelB, '一键试音校准').disabled).toBe(false);
 
     // Case C: 串行应用第 3 步 (rvc.protect) 400 错误 -> 中止 4-5 步、保留预览卡、可重试成功
@@ -2497,7 +2536,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(panelC.textContent).not.toContain('InvalidArgument');
     expect(backendC.snapshot.rvc_manual_params).toBe(true);
 
-    // Case D: 串行应用第 3 步 504 resultUnknown -> 立即中止、禁止自动重试、锁定直至刷新核对
+    // Case D: 串行应用第 3 步 504 resultUnknown -> 立即中止、禁止自动重试、锁定直至刷新拉回状态自动解锁
     const backendD = mockBackend(false);
     const origD = backendD.fetcher.getMockImplementation()!;
     let timeoutProtect = true;
@@ -2523,10 +2562,9 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(putsD).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
     expect(voiceCardD.textContent).toContain('执行结果未知');
     expect(button(panelD, '应用推荐参数').disabled).toBe(true);
-    expect(button(voiceCardD, '已核对状态').disabled).toBe(true);
     iconButton(rootD, '刷新').click(); await flush();
-    expect(button(voiceCardD, '已核对状态').disabled).toBe(false);
-    button(voiceCardD, '已核对状态').click(); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(voiceCardD.textContent).not.toContain('执行结果未知');
     expect(button(panelD, '应用推荐参数').disabled).toBe(false);
   });
 
@@ -2780,5 +2818,250 @@ describe('模型管理、导入与定制训练演示', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('按需刷新：普通写入与局部刷新绝不误拉设备与模型列表，系统拉起与断线恢复才全量补拉', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.output_mode = { requested: 'broadcast', applied: 'broadcast', phase: 'applied', last_error: null };
+    backend.snapshot.bridge!.speech_enabled = true;
+    (backend.snapshot.pre as NonNullable<typeof backend.snapshot.pre> & Record<string, unknown>).aec = {
+      enabled: false, backend: 'webrtc-aec3', active: false, delay_ms: null, erle_db: null,
+      ref_dropped: 0, ref_underruns: 0, resets: 0, capture_clips: 0, last_error: null,
+    };
+    (backend.snapshot.pre as NonNullable<typeof backend.snapshot.pre> & Record<string, unknown>).dsp = {
+      denoise: true, gate: false, agc: false, limiter: false,
+    };
+    const root = mount(); await flush();
+    const paths = () => backend.fetcher.mock.calls.map(([path]) => String(path));
+
+    // 1. 切路由、切翻译、清播报、开 AEC、调软件增益、停服：只拉 /health + /status，不拉 /devices、/models、/preset、/config?key=pre.*
+    backend.fetcher.mockClear();
+    button(section(root, '播报设置'), '清除播报队列').click(); await flush();
+    section(root, '路由').querySelector<HTMLButtonElement>('.translate-toggle')!.click(); await flush();
+    const route = root.querySelector<HTMLSelectElement>('#system-route')!;
+    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
+    const aecBtn = [...section(root, '设备').querySelectorAll('button')].find(el => el.textContent?.includes('回声消除 (AEC)'))!;
+    aecBtn.click(); await flush();
+    iconButton(section(root, '设备'), '提高软件增益').click(); await flush();
+    expect(paths().some(p => p === '/api/v1/devices' || p === '/api/v1/models' || p === '/api/v1/preset' || p.startsWith('/api/v1/config?key=pre.'))).toBe(false);
+
+    // 2. 保存/恢复预设只拉 /preset，不拉 /models 或 /devices
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    backend.fetcher.mockClear();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/preset/save', '/api/v1/health', '/api/v1/status', '/api/v1/preset']);
+
+    // 3. 文件转换局部「刷新」只拉 /health + /status + /files，不拉 /devices 或 /models
+    backend.fetcher.mockClear();
+    iconButton(section(root, '文件转换'), '刷新').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/health', '/api/v1/status', '/api/v1/files']);
+
+    // 4. 停止系统不拉 /models、/preset、/devices；启动系统按全量拉起补齐全部资源
+    backend.fetcher.mockClear();
+    button(root, '停止系统').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/system/down', '/api/v1/health', '/api/v1/status']);
+
+    backend.fetcher.mockClear();
+    button(root, '启动系统').click(); await flush();
+    expect(paths()).toContain('/api/v1/devices');
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+    expect(paths()).toContain('/api/v1/config?key=pre.capture_device');
+    expect(paths()).toContain('/api/v1/config?key=pre.playback_device');
+
+    // 5. 适配器短暂离线后在定时轮询中恢复：自动全量补拉设备与模型列表
+    const original = backend.fetcher.getMockImplementation()!;
+    let offline = true;
+    backend.fetcher.mockImplementation((path, init) => offline && path === '/api/v1/health'
+      ? Promise.reject(new TypeError('offline')) : original(path, init));
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    expect(root.textContent).toContain('HTTP 适配器未连接');
+    offline = false;
+    backend.fetcher.mockClear();
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    expect(paths()).toContain('/api/v1/devices');
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+  });
+
+  it('SSE 在线时幂等写入 504 由定时 HTTP 轮询自动解锁；文件暂停自动解锁而文件提交保留人工确认', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let failMute = true;
+    let failPause = true;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/mute' && failMute) {
+        failMute = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
+      }
+      if (path === '/api/v1/files/pause' && failPause) {
+        failPause = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    statusStream.onopen?.(new Event('open'));
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+
+    // 1. 静音（幂等）504 后，即使 SSE 立即推送状态也不会提前解锁；3 s 定时轮询主动发 HTTP GET /status 后自动解锁。
+    section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
+    expect(section(root, '路由').parentElement!.textContent).toContain('执行结果未知');
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+    expect(section(root, '路由').parentElement!.textContent).toContain('执行结果未知');
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(section(root, '路由').parentElement!.textContent).not.toContain('执行结果未知');
+
+    // 2. 文件暂停（幂等）504 不展示人工按钮，轮询拉回队列后自动解锁；文件提交（不可幂等）仍保留「已核对队列」人工按钮。
+    const files = section(root, '文件转换');
+    iconButton(files, '暂停队列').click(); await flush();
+    expect(files.textContent).toContain('执行结果未知');
+    expect([...files.querySelectorAll('button')].some(el => el.textContent?.trim() === '已核对队列')).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(files.textContent).not.toContain('执行结果未知');
+
+    backend.failSubmit();
+    pickFile(files, 'sample.wav'); await flush();
+    expect(button(files, '已核对队列').disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    expect(files.textContent).toContain('执行结果未知');
+    expect(button(files, '已核对队列').disabled).toBe(false);
+  });
+
+  it('手动刷新在途不闪烁为未知状态，热切输出声卡设为默认支持无重启保存', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let releaseStatus: ((res: Response) => void) | undefined;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/status' && releaseStatus === undefined && backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/status').length >= 2) {
+        return new Promise<Response>(resolve => { releaseStatus = resolve; });
+      }
+      if (path === '/api/v1/config' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        if (body.key === 'pre.playback_device') {
+          return original(path, init).then(async () => jsonResponse({ ...body, restart_required: false, affected: [] }));
+        }
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+
+    // 手动刷新期间，页面保持在线与当前状态，不闪成未知。
+    iconButton(root, '刷新').click(); await flush();
+    expect(root.querySelector<HTMLSelectElement>('#system-route')!.disabled).toBe(false);
+    expect(section(root, '变声音色').textContent).not.toContain('状态未知');
+    releaseStatus?.(jsonResponse(backend.snapshot));
+    await flush();
+
+    // 热切输出声卡到 speaker-b 后，设为默认（restart_required=false）不重启 pre 并清除差异按钮。
+    const panel = section(root, '设备');
+    const playback = root.querySelector<HTMLSelectElement>('#device-playback')!;
+    playback.value = 'speaker-b'; playback.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    iconButton(panel, '设置输出设备').click(); await flush();
+    expect(root.textContent).toContain('已热切当前输出声卡：speaker-b');
+    expect(panel.textContent).toContain('实际：speaker-b · 基线：speaker-a');
+
+    backend.fetcher.mockClear();
+    button(panel, '设为默认').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/services/pre/restart')).toBe(false);
+    expect(root.textContent).toContain('已将输出设备设为默认：speaker-b');
+    expect(panel.textContent).toContain('实际：speaker-b · 基线：speaker-b');
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+  });
+
+  it('字幕流持久数据错误在主界面展示单独降级提示，恢复正常数据后自动清除', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    const emitSubError = () => {
+      const stream = sources.filter(item => item.url.includes('/events/subtitles')).at(-1)!;
+      stream.onerror?.(new MessageEvent('error', { data: JSON.stringify({ status: 'error', code: 'SourceUnavailable', reason: '字幕损坏', data: null }) }));
+    };
+    emitSubError(); await nextTick();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+    await vi.advanceTimersByTimeAsync(1000);
+    emitSubError(); await nextTick();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+    await vi.advanceTimersByTimeAsync(2000);
+    emitSubError(); await nextTick();
+    expect(root.textContent).toContain('字幕推送异常：SourceUnavailable：字幕损坏（持续异常，已降级为低频重试）');
+
+    await vi.advanceTimersByTimeAsync(10000);
+    sendSubtitle('g1:10', { zh: '恢复', en: 'ok', translation_status: 'completed' });
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+  });
+
+  it('业务服务停止（status.pre=null）时禁用热切但保留「设为默认」入口以修改持久化声卡基线', async () => {
+    const backend = mockBackend();
+    backend.snapshot.pre = null;
+    backend.snapshot.processes.pre.state = 'stopped';
+    const root = mount(); await flush();
+    const panel = section(root, '设备');
+
+    // pre 未运行时热切按钮禁用，基线未改时不显示「设为默认」。
+    expect(iconButton(panel, '设置输入设备').disabled).toBe(true);
+    expect(iconButton(panel, '设置输出设备').disabled).toBe(true);
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+
+    // 切换输入下拉到 mic-b：显示「设为默认」，点击后经 PUT /api/v1/config 保存基线，不调用 /devices/use。
+    const capture = root.querySelector<HTMLSelectElement>('#device-capture')!;
+    capture.value = 'mic-b'; capture.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    expect(iconButton(panel, '设置输入设备').disabled).toBe(true);
+    backend.fetcher.mockClear();
+    button(panel, '设为默认').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/devices/use')).toBe(false);
+    expect(backend.fetcher.mock.calls.some(([p, init]) =>
+      p === '/api/v1/config' && init?.method === 'PUT'
+      && init.body === JSON.stringify({ key: 'pre.capture_device', value: 'mic-b' }),
+    )).toBe(true);
+    expect(panel.textContent).toContain('实际：未知 · 基线：mic-b');
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+  });
+
+  it('HTTP 状态查询在途遇 SSE 先推高版本号后断连，HTTP 返回后仍恢复 ready=true', async () => {
+    const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
+    mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveStatus!: (res: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/status'
+      ? new Promise<Response>(resolve => { resolveStatus = resolve; }) : original(path, init));
+
+    const reload = ui.reload(); await flush();
+    // 在途期间 SSE 先推一次新快照，随后立刻断连把 statusFresh 置 false。
+    const pushed = statusFixture();
+    pushed.hw!.cpu_percent = 77;
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(pushed) }));
+    stream.onerror?.(new Event('error'));
+    expect(ui.ready.value).toBe(false);
+
+    // HTTP 状态查询成功返回后，必须恢复 ready=true，不卡死在未就绪。
+    const httpSnap = statusFixture();
+    httpSnap.hw!.cpu_percent = 55;
+    resolveStatus(jsonResponse(httpSnap));
+    await reload;
+    expect(ui.ready.value).toBe(true);
+    expect(ui.status.value?.hw?.cpu_percent).toBe(55);
+  });
+
+  it('重启 rvc 同步重拉 models 与 preset（不拉 devices），重启 pre 不拉 models 与 preset', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const paths = () => backend.fetcher.mock.calls.map(([p]) => String(p));
+
+    backend.fetcher.mockClear();
+    iconButton(section(root, '服务'), '重启 rvc').click(); await flush();
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+    expect(paths()).not.toContain('/api/v1/devices');
+
+    backend.fetcher.mockClear();
+    iconButton(section(root, '服务'), '重启 pre').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/services/pre/restart', '/api/v1/health', '/api/v1/status']);
   });
 });

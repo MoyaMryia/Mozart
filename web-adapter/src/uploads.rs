@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, os::fd::AsRawFd, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::{HashMap, VecDeque}, fs::{self, File, OpenOptions}, io::Write, os::fd::AsRawFd, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 use axum::{extract::{multipart::Field, FromRequest, Multipart, Request}, http::{header, HeaderValue, StatusCode}, response::{IntoResponse, Response}, Json};
 use mozart_core::{config::WebAdapterConfig, ctl::{self, schema, MAX_BODY_BYTES}, model_meta::{VoiceHint, MODEL_AVATAR_MAX_BYTES}};
@@ -8,6 +8,11 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{error::{control, ApiError}, rpc::RpcClient};
 
+const MAX_ACKNOWLEDGED_JOBS: usize = 512;
+const PASSIVE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const ACK_JOBS_FILE: &str = ".mozart-acknowledged-jobs.json";
+const ACK_JOBS_TMP: &str = ".mozart-acknowledged-jobs.tmp";
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Peer {
     boot_id: String,
@@ -16,10 +21,128 @@ struct Peer {
     source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_job_ids: Vec<String>,
 }
-struct Retained { peer: Option<Peer>, reason: String, initializing: Option<((u64, u64), bool)>, identity_missing: bool }
+
+impl Peer {
+    fn same_instance(&self, other: &Peer) -> bool {
+        self.boot_id == other.boot_id && self.pid == other.pid && self.starttime == other.starttime
+    }
+
+    fn is_reconcilable_file_submit(&self) -> bool {
+        self.command == Some(ctl::DAEMON_FILE_SUBMIT)
+            && self.submitted_unix_ms.is_some()
+            && self.source_file_name().is_some()
+    }
+
+    fn source_file_name(&self) -> Option<&str> {
+        Path::new(&self.source).file_name().and_then(|n| n.to_str())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct AcknowledgedStore {
+    #[serde(default)]
+    jobs: VecDeque<String>,
+    #[serde(default)]
+    last_submitted_unix_ms: u64,
+}
+
+fn load_acknowledged_store(dir: &Path) -> Result<AcknowledgedStore, String> {
+    let path = dir.join(ACK_JOBS_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(AcknowledgedStore::default()),
+        Err(err) => {
+            eprintln!("failed to read {}: {err}", path.display());
+            return Err(format!("读取已确认任务记录失败（{:?}）", err.kind()));
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|err| {
+        eprintln!("failed to parse {}: {err}", path.display());
+        "解析已确认任务记录失败".to_string()
+    })
+}
+
+fn save_acknowledged_store(dir: &Path, store: &AcknowledgedStore) -> std::io::Result<()> {
+    let tmp = dir.join(ACK_JOBS_TMP);
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    serde_json::to_writer(&mut file, store).map_err(std::io::Error::other)?;
+    file.flush()?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(ACK_JOBS_FILE))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn retained_reason(command: Option<u16>) -> String {
+    if command == Some(ctl::DAEMON_FILE_SUBMIT) {
+        "提交结果未知，等待确认任务状态或原 daemon 实例退出".into()
+    } else {
+        "提交结果未知，等待原 daemon 实例退出".into()
+    }
+}
+
+struct Retained {
+    peer: Option<Peer>,
+    reason: String,
+    initializing: Option<((u64, u64), bool)>,
+    identity_missing: bool,
+    reclaiming: bool,
+}
+
+impl Retained {
+    fn is_reconcilable_file_submit(&self) -> bool {
+        !self.reclaiming
+            && self.initializing.is_none()
+            && !self.identity_missing
+            && self.peer.as_ref().is_some_and(Peer::is_reconcilable_file_submit)
+    }
+}
+
 #[derive(Default)]
-struct State { active: usize, retained: HashMap<PathBuf, Retained> }
+struct State {
+    active: usize,
+    retained: HashMap<PathBuf, Retained>,
+    acknowledged_file_jobs: VecDeque<String>,
+    last_submitted_unix_ms: u64,
+    ack_store_degraded: Option<String>,
+}
+
+impl State {
+    fn record_acknowledged_job(&mut self, job_id: String) -> AcknowledgedStore {
+        if !self.acknowledged_file_jobs.iter().any(|existing| existing == &job_id) {
+            if self.acknowledged_file_jobs.len() >= MAX_ACKNOWLEDGED_JOBS {
+                self.acknowledged_file_jobs.pop_front();
+            }
+            self.acknowledged_file_jobs.push_back(job_id);
+        }
+        AcknowledgedStore {
+            jobs: self.acknowledged_file_jobs.clone(),
+            last_submitted_unix_ms: self.last_submitted_unix_ms,
+        }
+    }
+
+    fn next_submit_timestamp(&mut self) -> u64 {
+        let ts = now_unix_ms().max(self.last_submitted_unix_ms);
+        self.last_submitted_unix_ms = ts;
+        ts
+    }
+}
 
 pub struct UploadStore {
     dir: PathBuf,
@@ -28,6 +151,8 @@ pub struct UploadStore {
     timeout: Duration,
     rpc: RpcClient,
     state: Mutex<State>,
+    reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    last_passive_reconcile: Mutex<Option<Instant>>,
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError { ApiError::code("Internal", format!("上传存储失败：{e}")) }
@@ -128,7 +253,7 @@ fn initialize(store: &UploadStore, dir: tempfile::TempDir) -> Result<PathBuf, Ap
         Err(error) => {
             let path = dir.keep();
             store.state.lock().unwrap().retained.insert(path.clone(), Retained {
-                peer: None, initializing: None, identity_missing: true,
+                peer: None, initializing: None, identity_missing: true, reclaiming: false,
                 reason: format!("读取初始化目录身份失败：{error}；尚未接收源文件，请检查并移除该空目录后重试：{}", path.display()),
             });
             return Err(internal(error));
@@ -152,7 +277,7 @@ fn initialize(store: &UploadStore, dir: tempfile::TempDir) -> Result<PathBuf, Ap
         Err(error) => {
             if let Err(cleanup_error) = cleanup_initializing(&path, identity, marker_created) {
                 store.state.lock().unwrap().retained.insert(path, Retained {
-                    peer: None, initializing: Some((identity, marker_created)), identity_missing: false,
+                    peer: None, initializing: Some((identity, marker_created)), identity_missing: false, reclaiming: false,
                     reason: format!("初始化上传目录失败：{error}；清理上传目录失败：{cleanup_error}"),
                 });
             }
@@ -173,7 +298,17 @@ fn peer_for(fd: i32) -> std::io::Result<Peer> {
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: cred and len are writable buffers of the declared size.
     if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) } != 0 { return Err(std::io::Error::last_os_error()); }
-    Ok(Peer { boot_id: read_boot()?, pid: cred.pid, starttime: starttime(cred.pid)?, source: String::new(), extra_sources: Vec::new() })
+    Ok(Peer {
+        boot_id: read_boot()?,
+        pid: cred.pid,
+        starttime: starttime(cred.pid)?,
+        source: String::new(),
+        extra_sources: Vec::new(),
+        command: None,
+        model_id: None,
+        submitted_unix_ms: None,
+        excluded_job_ids: Vec::new(),
+    })
 }
 fn exited(peer: &Peer) -> std::io::Result<bool> {
     if read_boot()? != peer.boot_id { return Ok(true); }
@@ -244,7 +379,27 @@ impl UploadStore {
         let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(dir.join(".lock")).map_err(internal)?;
         // SAFETY: lock owns a valid descriptor during this call.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(internal("上传目录已由其他实例占用")); }
-        let store = Arc::new(Self { dir, _lock: lock, max: config.web.max_concurrent_uploads, timeout: Duration::from_millis(config.web.upload_timeout_ms), rpc, state: Mutex::new(State::default()) });
+        let (ack_store, ack_store_degraded) = match load_acknowledged_store(&dir) {
+            Ok(loaded) => (loaded, None),
+            Err(reason) => (AcknowledgedStore::default(), Some(reason)),
+        };
+        let initial_state = State {
+            active: 0,
+            retained: HashMap::new(),
+            acknowledged_file_jobs: ack_store.jobs,
+            last_submitted_unix_ms: ack_store.last_submitted_unix_ms,
+            ack_store_degraded,
+        };
+        let store = Arc::new(Self {
+            dir,
+            _lock: lock,
+            max: config.web.max_concurrent_uploads,
+            timeout: Duration::from_millis(config.web.upload_timeout_ms),
+            rpc,
+            state: Mutex::new(initial_state),
+            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_passive_reconcile: Mutex::new(None),
+        });
         for entry in fs::read_dir(&store.dir).map_err(internal)? {
             let entry = entry.map_err(internal)?;
             if !entry.file_type().map_err(internal)?.is_dir() { continue; }
@@ -254,10 +409,11 @@ impl UploadStore {
             match fs::read(&manifest) {
                 Ok(bytes) => {
                     let peer = serde_json::from_slice::<Peer>(&bytes).map_err(|e| internal(format!("解析上传记录 {} 失败：{e}", manifest.display())))?;
-                    store.state.lock().unwrap().retained.insert(path, Retained { peer: Some(peer), reason: "提交结果未知，等待原 daemon 实例退出".into(), initializing: None, identity_missing: false });
+                    let reason = retained_reason(peer.command);
+                    store.state.lock().unwrap().retained.insert(path, Retained { peer: Some(peer), reason, initializing: None, identity_missing: false, reclaiming: false });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Err(e) = cleanup(&path) { store.state.lock().unwrap().retained.insert(path, Retained { peer: None, reason: format!("清理上传目录失败：{e}"), initializing: None, identity_missing: false }); }
+                    if let Err(e) = cleanup(&path) { store.state.lock().unwrap().retained.insert(path, Retained { peer: None, reason: format!("清理上传目录失败：{e}"), initializing: None, identity_missing: false, reclaiming: false }); }
                 }
                 Err(e) => return Err(internal(format!("读取上传记录 {} 失败：{e}", manifest.display()))),
             }
@@ -270,6 +426,9 @@ impl UploadStore {
         let mut state = self.state.lock().unwrap();
         let mut paths = Vec::new();
         for (path, retained) in &mut state.retained {
+            if retained.reclaiming {
+                continue;
+            }
             if retained.identity_missing {
                 match fs::symlink_metadata(path) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => paths.push(path.clone()),
@@ -307,6 +466,225 @@ impl UploadStore {
         json!({"active":state.active,"retained":state.retained.len(),"reasons":state.retained.values().map(|r| r.reason.clone()).collect::<Vec<_>>()})
     }
 
+    fn has_reconcilable_retained(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.retained.values().any(Retained::is_reconcilable_file_submit)
+    }
+
+    /// Non-blocking, single-flight, rate-limited background trigger used by `/api/v1/health`
+    /// so health checks never stall on `daemon.sock` or disk cleanup.
+    pub fn trigger_reconcile(self: &Arc<Self>) {
+        if !self.has_reconcilable_retained() {
+            return;
+        }
+        let Ok(permit) = self.reconcile_lock.clone().try_lock_owned() else {
+            return;
+        };
+        {
+            let mut last = self.last_passive_reconcile.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < PASSIVE_RECONCILE_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let store = self.clone();
+        tokio::spawn(async move {
+            store.reconcile_locked(permit).await;
+        });
+    }
+
+    /// Single-flight reconciliation for retained `DAEMON_FILE_SUBMIT` entries.
+    /// Reclaims exited peers locally first, then probes `daemon` (`DAEMON_FILE_LIST`)
+    /// when safe to confirm without waiting for `daemon` to exit.
+    pub async fn reconcile(&self) {
+        self.reap();
+        if !self.has_reconcilable_retained() {
+            return;
+        }
+        let permit = self.reconcile_lock.clone().lock_owned().await;
+        self.reconcile_locked(permit).await;
+    }
+
+    async fn reconcile_locked(&self, _permit: tokio::sync::OwnedMutexGuard<()>) {
+        self.reap();
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.retained.values().any(Retained::is_reconcilable_file_submit) {
+                return;
+            }
+            if let Some(reason) = state.ack_store_degraded.clone() {
+                for retained in state.retained.values_mut() {
+                    if retained.is_reconcilable_file_submit() {
+                        retained.reason = format!("提交结果未知，{reason}，保守等待原 daemon 实例退出");
+                    }
+                }
+                return;
+            }
+            // Skip probing while any upload is actively in flight to avoid racing with an
+            // unrecorded concurrent `DAEMON_FILE_SUBMIT` that has not yet returned its `job_id`.
+            if state.active > 0 {
+                return;
+            }
+        }
+
+        let rpc = self.rpc.clone();
+        let probe = tokio::task::spawn_blocking(
+            move || -> Result<(Peer, Vec<schema::FileJob>), (String, String)> {
+                let mut session = rpc
+                    .connect(ctl::DAEMON_FILE_LIST)
+                    .map_err(|e| (format!("connect: {e}"), format!("连接 daemon 失败（{}）", e.code)))?;
+                let live_peer = peer_for(session.conn.as_raw_fd()).map_err(|e| {
+                    (format!("peercred: {e}"), format!("读取 daemon 进程身份失败（{:?}）", e.kind()))
+                })?;
+                let response = session
+                    .call(ctl::DAEMON_FILE_LIST, json!({}))
+                    .map_err(|(e, _)| (format!("call: {e}"), format!("查询文件任务列表失败（{}）", e.code)))?;
+                if response.status != "ok" {
+                    return Err((
+                        format!("remote {}: {}", response.code, response.reason),
+                        format!("daemon 拒绝任务列表查询（{}）", response.code),
+                    ));
+                }
+                let jobs_val = response.data.get("jobs").cloned().ok_or_else(|| {
+                    ("missing jobs array".to_string(), "任务列表响应缺少 jobs 字段".to_string())
+                })?;
+                let jobs: Vec<schema::FileJob> = serde_json::from_value(jobs_val)
+                    .map_err(|e| (format!("parse jobs: {e}"), "任务列表响应结构无效".to_string()))?;
+                Ok((live_peer, jobs))
+            },
+        )
+        .await;
+
+        let (live_peer, jobs) = match probe {
+            Ok(Ok(result)) => result,
+            Ok(Err((log_detail, summary))) => {
+                eprintln!("retained upload reconcile probe failed: {log_detail}");
+                self.set_reconcilable_reason(format!("提交结果未知，{summary}，等待确认任务状态或原 daemon 实例退出"));
+                return;
+            }
+            Err(join_err) => {
+                eprintln!("retained upload reconcile task failed: {join_err}");
+                let summary = if join_err.is_cancelled() {
+                    "任务列表探测被取消"
+                } else {
+                    "任务列表探测任务异常终止"
+                };
+                self.set_reconcilable_reason(format!("提交结果未知，{summary}，等待确认任务状态或原 daemon 实例退出"));
+                return;
+            }
+        };
+
+        let (to_clean, ack_snapshot) = {
+            let mut state = self.state.lock().unwrap();
+            // Re-check after awaiting the probe: if a concurrent upload started or exclusion
+            // persistence degraded in the meantime, defer cleanup to the next quiescent round.
+            if state.active > 0 || state.ack_store_degraded.is_some() {
+                return;
+            }
+            let candidates: Vec<ReconcileCandidate> = state
+                .retained
+                .iter_mut()
+                .filter_map(|(path, retained)| {
+                    if !retained.is_reconcilable_file_submit() {
+                        return None;
+                    }
+                    let peer = retained.peer.as_ref()?;
+                    if !peer.same_instance(&live_peer) {
+                        return None;
+                    }
+                    retained.reason = retained_reason(peer.command);
+                    Some(ReconcileCandidate {
+                        path: path.clone(),
+                        file_name: peer.source_file_name()?.to_owned(),
+                        model_id: peer.model_id.clone(),
+                        submitted_unix_ms: peer.submitted_unix_ms?,
+                        excluded_job_ids: peer.excluded_job_ids.clone(),
+                    })
+                })
+                .collect();
+            let confirmed = match_retained_file_submits(&candidates, &jobs, &state.acknowledged_file_jobs);
+            if confirmed.is_empty() {
+                return;
+            }
+            let mut paths = Vec::with_capacity(confirmed.len());
+            let mut snapshot = None;
+            for (path, job_id) in confirmed {
+                if let Some(retained) = state.retained.get_mut(&path) {
+                    retained.reclaiming = true;
+                }
+                snapshot = Some(state.record_acknowledged_job(job_id));
+                paths.push(path);
+            }
+            (paths, snapshot)
+        };
+
+        // Run disk persistence and directory cleanup off the Tokio worker and outside `state` mutex.
+        let dir = self.dir.clone();
+        let paths_for_task = to_clean.clone();
+        let cleanup_task = tokio::task::spawn_blocking(move || {
+            let save_err = ack_snapshot
+                .as_ref()
+                .and_then(|snap| save_acknowledged_store(&dir, snap).err());
+            let results: Vec<(PathBuf, std::io::Result<()>)> = paths_for_task
+                .into_iter()
+                .map(|path| {
+                    let res = cleanup(&path);
+                    (path, res)
+                })
+                .collect();
+            (save_err, results)
+        })
+        .await;
+
+        let mut state = self.state.lock().unwrap();
+        match cleanup_task {
+            Ok((save_err, results)) => {
+                if let Some(err) = save_err {
+                    eprintln!("failed to persist acknowledged jobs: {err}");
+                    state.ack_store_degraded = Some(format!("写入已确认任务记录失败（{:?}）", err.kind()));
+                }
+                for (path, result) in results {
+                    match result {
+                        Ok(()) => {
+                            state.retained.remove(&path);
+                        }
+                        Err(err) => {
+                            if let Some(retained) = state.retained.get_mut(&path) {
+                                retained.reclaiming = false;
+                                retained.peer = None;
+                                retained.reason = format!("清理上传目录失败：{err}");
+                            }
+                        }
+                    }
+                }
+            }
+            Err(join_err) => {
+                eprintln!("retained upload cleanup task failed: {join_err}");
+                let reason = if join_err.is_cancelled() {
+                    "清理上传目录任务被取消"
+                } else {
+                    "清理上传目录任务异常终止"
+                };
+                for path in to_clean {
+                    if let Some(retained) = state.retained.get_mut(&path) {
+                        retained.reclaiming = false;
+                        retained.peer = None;
+                        retained.reason = reason.into();
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_reconcilable_reason(&self, reason: String) {
+        let mut state = self.state.lock().unwrap();
+        for retained in state.retained.values_mut() {
+            if retained.is_reconcilable_file_submit() {
+                retained.reason = reason.clone();
+            }
+        }
+    }
+
     fn acquire_slot(self: &Arc<Self>) -> Result<UploadGuard, ApiError> {
         self.reap();
         {
@@ -317,6 +695,17 @@ impl UploadStore {
             state.active += 1;
         }
         Ok(UploadGuard { store: self.clone(), path: None, retain: None })
+    }
+
+    async fn acquire_slot_async(self: &Arc<Self>) -> Result<UploadGuard, ApiError> {
+        match self.acquire_slot() {
+            Ok(guard) => Ok(guard),
+            Err(err) if err.code == "UploadBusy" && self.has_reconcilable_retained() => {
+                self.reconcile().await;
+                self.acquire_slot()
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn ensure_dir(&self, guard: &mut UploadGuard) -> Result<PathBuf, ApiError> {
@@ -378,7 +767,7 @@ impl UploadStore {
 
     pub async fn handle(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
         ensure_multipart_header(&request)?;
-        let mut guard = self.acquire_slot()?;
+        let mut guard = self.acquire_slot_async().await?;
         let receive = async {
             let status = self.rpc.data(ctl::DAEMON_GET_STATUS, json!({})).await?;
             let limit = status.get("file_limits").and_then(|v| v.get("max_upload_bytes")).and_then(Value::as_u64)
@@ -405,14 +794,21 @@ impl UploadStore {
         };
         let (file, model) = tokio::time::timeout(self.timeout, receive).await.map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
         let mut body = json!({"path": file});
-        if let Some(model) = model { body["model_id"] = json!(model); }
+        if let Some(model_ref) = &model { body["model_id"] = json!(model_ref); }
+        let store = self.clone();
         // Move the entire guard into the blocking task, independent of HTTP cancellation.
         tokio::task::spawn_blocking(move || {
-            guard.commit(ctl::DAEMON_FILE_SUBMIT, body, file, Vec::new(), |response| {
+            guard.commit(ctl::DAEMON_FILE_SUBMIT, model, body, file, Vec::new(), |response| {
                 let invalid = || ApiError::code("BadGateway", "受理响应结构无效；提交结果未知，请查询状态");
                 let job = response.data.get("job_id").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
                 response.data.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
                 response.data.get("queue_position").and_then(Value::as_u64).ok_or_else(invalid)?;
+                let ack_snapshot = store.state.lock().unwrap().record_acknowledged_job(job.to_owned());
+                if let Err(err) = save_acknowledged_store(&store.dir, &ack_snapshot) {
+                    eprintln!("failed to persist acknowledged jobs: {err}");
+                    store.state.lock().unwrap().ack_store_degraded =
+                        Some(format!("写入已确认任务记录失败（{:?}）", err.kind()));
+                }
                 let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
                 let location = HeaderValue::from_str(&format!("/api/v1/files/{encoded}")).map_err(internal)?;
                 Ok((StatusCode::ACCEPTED, [(header::LOCATION, location)], Json(response)).into_response())
@@ -423,7 +819,7 @@ impl UploadStore {
 
     pub async fn handle_model_import(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
         ensure_multipart_header(&request)?;
-        let mut guard = self.acquire_slot()?;
+        let mut guard = self.acquire_slot_async().await?;
         let receive = async {
             let status = self.rpc.data(ctl::DAEMON_GET_STATUS, json!({})).await?;
             let limit = status
@@ -534,7 +930,7 @@ impl UploadStore {
             .await
             .map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
         tokio::task::spawn_blocking(move || {
-            guard.commit(ctl::DAEMON_MODEL_IMPORT_SUBMIT, body, primary, extras, |response| {
+            guard.commit(ctl::DAEMON_MODEL_IMPORT_SUBMIT, None, body, primary, extras, |response| {
                 let invalid = || ApiError::code("BadGateway", "受理响应结构无效；提交结果未知，请查询状态");
                 let data: schema::ModelImportSubmitData = serde_json::from_value(response.data.clone()).map_err(|_| invalid())?;
                 if data.job_id.is_empty() || data.model_id.is_empty() {
@@ -548,7 +944,7 @@ impl UploadStore {
 
     pub async fn handle_avatar_upload(self: Arc<Self>, model_id: String, request: Request) -> Result<Response, ApiError> {
         ensure_multipart_header(&request)?;
-        let mut guard = self.acquire_slot()?;
+        let mut guard = self.acquire_slot_async().await?;
         let receive = async {
             let mut multipart = extract_multipart(request).await?;
             let mut avatar_path: Option<PathBuf> = None;
@@ -580,7 +976,7 @@ impl UploadStore {
             .await
             .map_err(|_| ApiError::code("UploadTimeout", "接收上传超时"))??;
         tokio::task::spawn_blocking(move || {
-            guard.commit(ctl::DAEMON_MODEL_META_SET, body, avatar_path, Vec::new(), |response| {
+            guard.commit(ctl::DAEMON_MODEL_META_SET, None, body, avatar_path, Vec::new(), |response| {
                 let invalid = || ApiError::code("BadGateway", "头像更新响应结构无效；执行结果未知，请查询状态");
                 let data: schema::ModelMetaData = serde_json::from_value(response.data.clone()).map_err(|_| invalid())?;
                 if data.model_id.is_empty() {
@@ -591,6 +987,105 @@ impl UploadStore {
         })
         .await.map_err(|e| ApiError::code("Internal", format!("上传提交任务失败：{e}")))?
     }
+}
+
+struct ReconcileCandidate {
+    path: PathBuf,
+    file_name: String,
+    model_id: Option<String>,
+    submitted_unix_ms: u64,
+    excluded_job_ids: Vec<String>,
+}
+
+/// Conservatively match retained `DAEMON_FILE_SUBMIT` entries against `DAEMON_FILE_LIST`.
+///
+/// Strategy boundary (without extending the `daemon` control protocol):
+/// - `daemon` holds `submit_lock` across `storage.copy_in` and `queue.submit`, so a `FileJob`
+///   appearing in `DAEMON_FILE_LIST` proves `copy_in` already finished and the adapter's temp
+///   source path is no longer referenced.
+/// - Because `FileJob` exposes `(job_id, name, model_id, created_unix_ms)` rather than the
+///   original temp path, confirmation requires: same `daemon` instance (`SO_PEERCRED`), zero
+///   concurrent active uploads (`state.active == 0`), intact persistent `acknowledged_file_jobs`,
+///   `created_unix_ms >= submitted_unix_ms`, non-excluded `job_id`, matching optional `model_id`,
+///   and a complete `N`-to-`N` bijection within each filename group (if fewer than `N` distinct
+///   matching jobs exist, none in that group are reclaimed).
+/// - Boundary: an external bypass client (e.g. `mozart-ctl file submit`) submitting the same
+///   filename and model at/after `submitted_unix_ms` cannot be distinguished once `submit_lock`
+///   is released; while `submit_lock` is still held by the timed-out submit, no external submit
+///   can enter `DAEMON_FILE_LIST`, preserving the SPEC-06 timeout source retention invariant.
+fn match_retained_file_submits(
+    entries: &[ReconcileCandidate],
+    jobs: &[schema::FileJob],
+    acknowledged: &VecDeque<String>,
+) -> Vec<(PathBuf, String)> {
+    let mut by_name: HashMap<&str, Vec<&ReconcileCandidate>> = HashMap::new();
+    for entry in entries {
+        by_name.entry(entry.file_name.as_str()).or_default().push(entry);
+    }
+    let mut confirmed = Vec::new();
+    for (file_name, mut group) in by_name {
+        // Constrain more specific entries first (explicit model_id, then newest timestamp).
+        group.sort_by(|a, b| {
+            b.model_id
+                .is_some()
+                .cmp(&a.model_id.is_some())
+                .then_with(|| b.submitted_unix_ms.cmp(&a.submitted_unix_ms))
+        });
+        let eligible: Vec<&schema::FileJob> = jobs
+            .iter()
+            .filter(|job| {
+                job.name == file_name
+                    && !acknowledged.iter().any(|known| known == &job.job_id)
+            })
+            .collect();
+        if eligible.len() < group.len() {
+            continue;
+        }
+        let mut used = vec![false; eligible.len()];
+        let mut assignment = Vec::with_capacity(group.len());
+        if find_complete_matching(&group, &eligible, 0, &mut used, &mut assignment) {
+            for (idx, job_idx) in assignment.into_iter().enumerate() {
+                confirmed.push((group[idx].path.clone(), eligible[job_idx].job_id.clone()));
+            }
+        }
+    }
+    confirmed
+}
+
+fn job_matches_candidate(candidate: &ReconcileCandidate, job: &schema::FileJob) -> bool {
+    if job.created_unix_ms < candidate.submitted_unix_ms {
+        return false;
+    }
+    if candidate.excluded_job_ids.iter().any(|excluded| excluded == &job.job_id) {
+        return false;
+    }
+    candidate.model_id.as_deref().is_none_or(|m| job.model_id == m)
+}
+
+fn find_complete_matching(
+    group: &[&ReconcileCandidate],
+    eligible: &[&schema::FileJob],
+    index: usize,
+    used: &mut [bool],
+    assignment: &mut Vec<usize>,
+) -> bool {
+    if index == group.len() {
+        return true;
+    }
+    let candidate = group[index];
+    for (job_idx, job) in eligible.iter().enumerate() {
+        if used[job_idx] || !job_matches_candidate(candidate, job) {
+            continue;
+        }
+        used[job_idx] = true;
+        assignment.push(job_idx);
+        if find_complete_matching(group, eligible, index + 1, used, assignment) {
+            return true;
+        }
+        assignment.pop();
+        used[job_idx] = false;
+    }
+    false
 }
 
 fn ensure_multipart_header(request: &Request) -> Result<(), ApiError> {
@@ -642,6 +1137,7 @@ impl UploadGuard {
     fn commit<F>(
         mut self,
         command: u16,
+        model_id: Option<String>,
         body: Value,
         primary: PathBuf,
         extras: Vec<PathBuf>,
@@ -658,6 +1154,15 @@ impl UploadGuard {
             .iter()
             .map(|p| p.strip_prefix(dir).map(|rel| rel.to_string_lossy().into_owned()).map_err(internal))
             .collect::<Result<Vec<_>, _>>()?;
+        peer.command = Some(command);
+        peer.model_id = model_id;
+        {
+            let mut state = self.store.state.lock().unwrap();
+            peer.submitted_unix_ms = Some(state.next_submit_timestamp());
+            if command == ctl::DAEMON_FILE_SUBMIT {
+                peer.excluded_job_ids = state.acknowledged_file_jobs.iter().cloned().collect();
+            }
+        }
         let temporary = dir.join("manifest.tmp");
         let mut manifest = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary).map_err(internal)?;
         serde_json::to_writer(&mut manifest, &peer).map_err(internal)?;
@@ -665,7 +1170,7 @@ impl UploadGuard {
         manifest.sync_all().map_err(internal)?;
         fs::rename(temporary, dir.join("manifest.json")).map_err(internal)?;
         File::open(dir).and_then(|f| f.sync_all()).map_err(internal)?;
-        self.retain = Some(Retained { peer: Some(peer), reason: "提交结果未知，等待原 daemon 实例退出".into(), initializing: None, identity_missing: false });
+        self.retain = Some(Retained { peer: Some(peer), reason: retained_reason(Some(command)), initializing: None, identity_missing: false, reclaiming: false });
         let response = match session.call(command, body) {
             Ok(response) => response,
             Err((error, unknown)) => { if !unknown { self.retain = None; } return Err(error); }
@@ -683,7 +1188,7 @@ impl Drop for UploadGuard {
         if let Some(path) = self.path.take() {
             let retained = self.retain.take().or_else(|| match cleanup(&path) {
                 Ok(()) => None,
-                Err(e) => Some(Retained { peer: None, reason: format!("清理上传目录失败：{e}"), initializing: None, identity_missing: false }),
+                Err(e) => Some(Retained { peer: None, reason: format!("清理上传目录失败：{e}"), initializing: None, identity_missing: false, reclaiming: false }),
             });
             if let Some(retained) = retained { state.retained.insert(path, retained); }
         }
@@ -710,18 +1215,18 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let mut config = WebAdapterConfig::load_from(None).unwrap();
         config.web.upload_dir = link.clone();
-        let link_err = UploadStore::new(&config, RpcClient::new(None, config.clone())).err().unwrap();
+        let link_err = UploadStore::new(&config, RpcClient::new(config.clone())).err().unwrap();
         assert!(link_err.reason.contains(&link.display().to_string()), "{}", link_err.reason);
         config.web.upload_dir = target.clone();
-        let mode_err = UploadStore::new(&config, RpcClient::new(None, config.clone())).err().unwrap();
+        let mode_err = UploadStore::new(&config, RpcClient::new(config.clone())).err().unwrap();
         assert!(mode_err.reason.contains(&target.display().to_string()), "{}", mode_err.reason);
         assert!(mode_err.reason.contains("0755"), "{}", mode_err.reason);
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
         config.web.upload_dir = link;
-        assert!(UploadStore::new(&config, RpcClient::new(None, config.clone())).is_err());
+        assert!(UploadStore::new(&config, RpcClient::new(config.clone())).is_err());
         config.web.upload_dir = target;
-        assert!(UploadStore::new(&config, RpcClient::new(None, config.clone())).is_ok());
+        assert!(UploadStore::new(&config, RpcClient::new(config.clone())).is_ok());
     }
 
     #[test]
@@ -730,7 +1235,7 @@ mod tests {
         let upload_dir = root.path().join("nested/state/web-uploads");
         let mut config = WebAdapterConfig::load_from(None).unwrap();
         config.web.upload_dir = upload_dir.clone();
-        assert!(UploadStore::new(&config, RpcClient::new(None, config.clone())).is_ok());
+        assert!(UploadStore::new(&config, RpcClient::new(config.clone())).is_ok());
         let meta = fs::symlink_metadata(&upload_dir).unwrap();
         assert!(meta.file_type().is_dir());
         assert_eq!(meta.mode() & 0o7777, 0o700);
@@ -763,8 +1268,17 @@ mod tests {
                         fs::write(temp.path(), serde_json::to_vec(&body).unwrap()).unwrap();
                         temp.persist(&notice).unwrap();
                         if mode == "hold" { std::thread::sleep(Duration::from_secs(60)); return; }
+                        if mode == "drop_until_jobs" && !notice.with_extension("jobs").exists() { return; }
                         if mode == "invalid" { json!({"job_id":"job"}) }
                         else { json!({"job_id":"job", "state":"queued", "queue_position":1}) }
+                    }
+                    ctl::DAEMON_FILE_LIST => {
+                        let jobs_path = notice.with_extension("jobs");
+                        let jobs: Value = fs::read(&jobs_path)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                            .unwrap_or_else(|| json!([]));
+                        json!({"jobs": jobs, "paused": false})
                     }
                     ctl::DAEMON_MODEL_IMPORT_SUBMIT => {
                         let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -816,7 +1330,7 @@ mod tests {
             fixture
         }
         fn store(&self) -> Arc<UploadStore> {
-            UploadStore::new(&self.config, RpcClient::new(None, self.config.clone())).unwrap()
+            UploadStore::new(&self.config, RpcClient::new(self.config.clone())).unwrap()
         }
         fn stop(&mut self) { self.child.kill().unwrap(); self.child.wait().unwrap(); }
         async fn submitted(&self) -> Value {
@@ -1017,7 +1531,7 @@ mod tests {
         let manifest = source.parent().unwrap().parent().unwrap().join("manifest.json");
         drop(store);
         fs::write(&manifest, b"not json").unwrap();
-        let result = UploadStore::new(&fixture.config, RpcClient::new(None, fixture.config.clone()));
+        let result = UploadStore::new(&fixture.config, RpcClient::new(fixture.config.clone()));
         assert!(result.is_err());
         assert!(manifest.exists());
         assert!(source.exists());
@@ -1107,5 +1621,257 @@ mod tests {
         assert_eq!(store.health()["retained"], 0);
         assert!(!fixture.notice.exists());
         assert_eq!(fs::read_dir(&fixture.config.web.upload_dir).unwrap().count(), 1);
+    }
+
+    fn sample_candidate(path: &str, name: &str, model_id: Option<&str>, submitted_unix_ms: u64, excluded: &[&str]) -> ReconcileCandidate {
+        ReconcileCandidate {
+            path: PathBuf::from(path),
+            file_name: name.into(),
+            model_id: model_id.map(str::to_owned),
+            submitted_unix_ms,
+            excluded_job_ids: excluded.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn sample_job(job_id: &str, name: &str, model_id: &str, state: schema::FileJobState, created_unix_ms: u64) -> schema::FileJob {
+        schema::FileJob {
+            job_id: job_id.into(),
+            name: name.into(),
+            model_id: model_id.into(),
+            state,
+            progress: schema::FileProgress {
+                stage: "decode".into(),
+                percent: 0,
+                blocks_done: None,
+                blocks_total: None,
+            },
+            error: None,
+            result_ready: false,
+            created_unix_ms,
+        }
+    }
+
+    #[test]
+    fn retained_file_matching_is_conservative_against_old_excluded_and_ambiguous_jobs() {
+        let acknowledged = VecDeque::from(["job-ack".to_string()]);
+        let make_c1 = || sample_candidate("/tmp/u1", "voice.wav", Some("m1"), 1000, &["job-old"]);
+        let make_c2 = || sample_candidate("/tmp/u2", "voice.wav", Some("m1"), 1002, &[]);
+
+        // Old timestamp, excluded job, already acknowledged job, and wrong model_id must never confirm.
+        let rejected_jobs = vec![
+            sample_job("job-early", "voice.wav", "m1", schema::FileJobState::Completed, 999),
+            sample_job("job-old", "voice.wav", "m1", schema::FileJobState::Completed, 1000),
+            sample_job("job-ack", "voice.wav", "m1", schema::FileJobState::Completed, 1005),
+            sample_job("job-wrong-model", "voice.wav", "m2", schema::FileJobState::Queued, 1010),
+        ];
+        assert!(match_retained_file_submits(&[make_c1()], &rejected_jobs, &acknowledged).is_empty());
+
+        // Two retained uploads with the same filename and only one new job are ambiguous -> confirm neither.
+        let one_job = vec![sample_job("job-new-1", "voice.wav", "m1", schema::FileJobState::Queued, 1005)];
+        assert!(match_retained_file_submits(&[make_c1(), make_c2()], &one_job, &acknowledged).is_empty());
+
+        // Once both jobs appear, both retained uploads are confirmed with distinct job IDs.
+        let two_jobs = vec![
+            sample_job("job-new-1", "voice.wav", "m1", schema::FileJobState::Completed, 1001),
+            sample_job("job-new-2", "voice.wav", "m1", schema::FileJobState::Queued, 1006),
+        ];
+        let matched = match_retained_file_submits(&[make_c1(), make_c2()], &two_jobs, &acknowledged);
+        assert_eq!(matched.len(), 2);
+        assert_ne!(matched[0].1, matched[1].1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_reclaims_confirmed_file_submit_and_frees_slot_without_peer_exit() {
+        let mut fixture = Fixture::new("drop_until_jobs");
+        fixture.config.web.max_concurrent_uploads = 1;
+        let jobs_file = fixture.notice.with_extension("jobs");
+        let store = fixture.store();
+
+        // 1. Submit disconnects after send -> unknown result, retained, occupies the single slot.
+        let err = store
+            .clone()
+            .handle(request(vec![file(b"audio-1".to_vec()), model()]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "BadGateway");
+        let submitted = fixture.submitted().await;
+        let retained_source = PathBuf::from(submitted["path"].as_str().unwrap());
+        assert!(retained_source.exists());
+        assert_eq!(store.health()["retained"], 1);
+
+        // 2. While daemon has not enqueued the job, reconcile MUST keep the source file intact
+        //    and keep the slot occupied (SPEC-06 提交超时源文件保留约束).
+        store.reconcile().await;
+        assert_eq!(store.health()["retained"], 1);
+        assert!(retained_source.exists());
+        assert_eq!(
+            store.clone().handle(request(vec![file(b"blocked".to_vec())])).await.unwrap_err().code,
+            "UploadBusy"
+        );
+
+        // 3. Even across an adapter restart, empty or stale-timestamp file list must NOT delete source.
+        drop(store);
+        let store = fixture.store();
+        fs::write(
+            &jobs_file,
+            serde_json::to_vec(&vec![sample_job("job-stale", "voice.wav", "voice", schema::FileJobState::Completed, 1)]).unwrap(),
+        )
+        .unwrap();
+        store.reconcile().await;
+        assert_eq!(store.health()["retained"], 1);
+        assert!(retained_source.exists());
+
+        // 4. Once daemon finishes copy_in and lists the newly created FileJob (peer STILL ALIVE!),
+        //    a new upload triggers acquire_slot_async -> reconcile, reclaims the old retained dir,
+        //    frees the concurrency slot, and succeeds with 202 Accepted.
+        let confirmed_job = sample_job(
+            "job-confirmed-1",
+            "voice.wav",
+            "voice",
+            schema::FileJobState::Completed,
+            now_unix_ms(),
+        );
+        fs::write(&jobs_file, serde_json::to_vec(&vec![confirmed_job]).unwrap()).unwrap();
+        fs::remove_file(&fixture.notice).unwrap();
+
+        let accepted = store
+            .clone()
+            .handle(request(vec![file(b"audio-2".to_vec()), model()]))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert!(!retained_source.exists(), "confirmed retained source must be cleaned up");
+        assert_eq!(store.health()["active"], 0);
+        assert_eq!(store.health()["retained"], 0);
+        let remaining_dirs = fs::read_dir(&fixture.config.web.upload_dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(remaining_dirs, 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_while_active_upload_in_flight_and_surfaces_sanitized_probe_error() {
+        let mut fixture = Fixture::new("drop_until_jobs");
+        fixture.config.web.max_concurrent_uploads = 2;
+        let jobs_file = fixture.notice.with_extension("jobs");
+        let store = fixture.store();
+
+        let err = store
+            .clone()
+            .handle(request(vec![file(b"audio-1".to_vec()), model()]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "BadGateway");
+        let submitted = fixture.submitted().await;
+        let retained_source = PathBuf::from(submitted["path"].as_str().unwrap());
+        let confirmed_job = sample_job(
+            "job-confirmed-active-test",
+            "voice.wav",
+            "voice",
+            schema::FileJobState::Queued,
+            now_unix_ms(),
+        );
+        fs::write(&jobs_file, serde_json::to_vec(&vec![confirmed_job]).unwrap()).unwrap();
+
+        // While another upload is active, reconcile must defer cleanup to avoid racing its job_id.
+        store.state.lock().unwrap().active = 1;
+        store.reconcile().await;
+        assert_eq!(store.health()["retained"], 1);
+        assert!(retained_source.exists());
+
+        // Once active drops to 0, non-blocking trigger_reconcile reclaims in the background.
+        store.state.lock().unwrap().active = 0;
+        store.trigger_reconcile();
+        let start = Instant::now();
+        while store.health()["retained"] != 0 {
+            assert!(start.elapsed() < Duration::from_secs(3), "background trigger_reconcile did not reclaim");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!retained_source.exists());
+
+        // When daemon socket is unreachable, reconcile records sanitized error without local paths.
+        let offline_dir = tempfile::tempdir().unwrap();
+        let mut offline_cfg = WebAdapterConfig::load_from(None).unwrap();
+        offline_cfg.daemon.run_dir = offline_dir.path().to_owned();
+        offline_cfg.daemon.socket = "missing.sock".into();
+        offline_cfg.web.upload_dir = offline_dir.path().join("uploads");
+        let offline_store = UploadStore::new(&offline_cfg, RpcClient::new(offline_cfg.clone())).unwrap();
+        let fake_retained = offline_cfg.web.upload_dir.join("upload-offline");
+        fs::create_dir(&fake_retained).unwrap();
+        fs::write(fake_retained.join(OWNER_FILE), OWNER_MARKER).unwrap();
+        let current_pid = std::process::id() as i32;
+        offline_store.state.lock().unwrap().retained.insert(
+            fake_retained,
+            Retained {
+                peer: Some(Peer {
+                    boot_id: read_boot().unwrap(),
+                    pid: current_pid,
+                    starttime: starttime(current_pid).unwrap(),
+                    source: "source/voice.wav".into(),
+                    extra_sources: Vec::new(),
+                    command: Some(ctl::DAEMON_FILE_SUBMIT),
+                    model_id: None,
+                    submitted_unix_ms: Some(now_unix_ms()),
+                    excluded_job_ids: Vec::new(),
+                }),
+                reason: retained_reason(Some(ctl::DAEMON_FILE_SUBMIT)),
+                initializing: None,
+                identity_missing: false,
+                reclaiming: false,
+            },
+        );
+        offline_store.reconcile().await;
+        let health = offline_store.health();
+        assert_eq!(health["retained"], 1);
+        let reason = health["reasons"][0].as_str().unwrap();
+        assert!(reason.contains("UpstreamUnavailable"), "reason={reason}");
+        assert!(
+            !reason.contains(offline_dir.path().to_str().unwrap()),
+            "probe error leaked local path: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledged_jobs_persist_across_restart_and_prevent_false_reclaim() {
+        let mut fixture = Fixture::new("drop_until_jobs");
+        fixture.config.web.max_concurrent_uploads = 1;
+        let jobs_file = fixture.notice.with_extension("jobs");
+
+        // Pre-create jobs file so first submit succeeds normally and records job_id = "job".
+        fs::write(&jobs_file, b"[]").unwrap();
+        let store = fixture.store();
+        let ok_resp = store
+            .clone()
+            .handle(request(vec![file(b"first".to_vec()), model()]))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+        assert!(fixture.config.web.upload_dir.join(ACK_JOBS_FILE).is_file());
+
+        // Restart UploadStore and force next submit to disconnect and become retained.
+        drop(store);
+        fs::remove_file(&jobs_file).unwrap();
+        fs::remove_file(&fixture.notice).unwrap();
+        let store = fixture.store();
+        let err = store
+            .clone()
+            .handle(request(vec![file(b"second".to_vec()), model()]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "BadGateway");
+        let submitted = fixture.submitted().await;
+        let retained_source = PathBuf::from(submitted["path"].as_str().unwrap());
+
+        // Even if DAEMON_FILE_LIST shows the previously acknowledged job_id "job" with a fresh timestamp,
+        // persisted acknowledged_file_jobs must prevent falsely confirming the retained upload.
+        fs::write(
+            &jobs_file,
+            serde_json::to_vec(&vec![sample_job("job", "voice.wav", "voice", schema::FileJobState::Completed, now_unix_ms() + 1000)]).unwrap(),
+        )
+        .unwrap();
+        store.reconcile().await;
+        assert_eq!(store.health()["retained"], 1);
+        assert!(retained_source.exists());
     }
 }

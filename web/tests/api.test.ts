@@ -53,6 +53,25 @@ describe('HTTP 契约', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('lost')));
     await expect(client.status()).rejects.toMatchObject({ resultUnknown: false });
   });
+  it('热切声卡调用 PUT /api/v1/devices/use 并校验返回结构与未知结果语义', async () => {
+    const reply = { kind: 'capture', device: 'mic-b', previous_device: 'mic-a' };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(reply));
+    vi.stubGlobal('fetch', fetcher);
+    const result = await client.useDevice('capture', 'mic-b');
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/devices/use');
+    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: '{"kind":"capture","device":"mic-b"}' });
+    expect(result).toEqual(reply);
+
+    const fBad = vi.fn().mockResolvedValue(jsonResponse({ kind: 'capture', device: 'mic-b' }));
+    vi.stubGlobal('fetch', fBad);
+    await expect(client.useDevice('capture', 'mic-b')).rejects.toMatchObject({ code: 'InvalidResponse', resultUnknown: true });
+
+    const fTimeout = vi.fn().mockResolvedValue(errorResponse('GatewayTimeout', '控制请求超时，执行结果未知', 504));
+    vi.stubGlobal('fetch', fTimeout);
+    await expect(client.useDevice('playback', 'speaker-b')).rejects.toMatchObject({ code: 'GatewayTimeout', resultUnknown: true });
+    expect(fTimeout).toHaveBeenCalledOnce();
+  });
   it('配置值使用字符串，保留待重启契约', async () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ key: 'pre.capture_device', value: 'mic-b', restart_required: true, affected: ['pre'] }));
     vi.stubGlobal('fetch', fetcher);

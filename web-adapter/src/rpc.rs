@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::{Duration, Instant}};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use mozart_core::{config::WebAdapterConfig, ctl::{self, schema::Response, Seqpacket}};
 use serde_json::{json, Value};
@@ -7,8 +7,7 @@ use crate::error::ApiError;
 
 #[derive(Clone)]
 pub struct RpcClient {
-    config_path: Option<PathBuf>,
-    config: WebAdapterConfig,
+    config: Arc<WebAdapterConfig>,
 }
 
 pub(crate) struct Session {
@@ -28,13 +27,12 @@ fn remaining(deadline: Instant, sent: bool) -> Result<Duration, ApiError> {
 }
 
 impl RpcClient {
-    pub fn new(config_path: Option<PathBuf>, config: WebAdapterConfig) -> Self { Self { config_path, config } }
+    pub fn new(config: WebAdapterConfig) -> Self {
+        Self { config: Arc::new(config) }
+    }
 
     pub(crate) fn connect(&self, command: u16) -> Result<Session, ApiError> {
-        let config = match &self.config_path {
-            Some(path) => WebAdapterConfig::load_from(Some(path)).map_err(|e| ApiError::code("Internal", format!("读取配置失败：{e}")))?,
-            None => self.config.clone(),
-        };
+        let config = &self.config;
         let budget = Duration::from_millis(ctl::request_timeout_ms(config.daemon.rpc_timeout_ms, command));
         let deadline = Instant::now().checked_add(budget).ok_or_else(|| ApiError::code("InvalidArgument", "控制请求超时配置超出系统时钟范围"))?;
         let conn = Seqpacket::connect_timeout(&config.daemon_socket(), Some(remaining(deadline, false)?))
@@ -125,7 +123,7 @@ mod tests {
             let request = conn.recv(Some(Duration::from_secs(2))).unwrap();
             conn.send(request.header.type_, request.header.request_id, reply).unwrap();
         });
-        (dir, RpcClient::new(None, config), thread)
+        (dir, RpcClient::new(config), thread)
     }
 
     #[tokio::test]
@@ -162,7 +160,7 @@ mod tests {
                 conn.send(request.header.type_, request.header.request_id, &serde_json::to_vec(&reply).unwrap()).unwrap();
             }
         });
-        let result = RpcClient::new(None, config).fetch_result("job".into()).await.unwrap();
+        let result = RpcClient::new(config).fetch_result("job".into()).await.unwrap();
         assert_eq!(result["path"], "result");
         thread.join().unwrap();
     }
@@ -171,6 +169,44 @@ mod tests {
     async fn fetch_requires_capability() {
         let (_dir, client, thread) = server(br#"{"status":"ok","code":"Ok","reason":"","data":{}}"#);
         assert_eq!(client.fetch_result("job".into()).await.unwrap_err().code, "Unsupported");
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_reuses_cached_config_without_rereading_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[daemon]\nrun_dir = {:?}\nsocket = \"test.sock\"\n",
+                dir.path().to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = WebAdapterConfig::load_from(Some(&config_path)).unwrap();
+        let listener = Seqpacket::bind(&config.daemon_socket()).unwrap();
+        listener.listen(2).unwrap();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let conn = listener.accept().unwrap();
+                let request = conn.recv(Some(Duration::from_secs(2))).unwrap();
+                conn.send(
+                    request.header.type_,
+                    request.header.request_id,
+                    br#"{"status":"ok","code":"Ok","reason":"","data":{"cached":true}}"#,
+                )
+                .unwrap();
+            }
+        });
+        let client = RpcClient::new(config);
+        // Corrupt and then delete the TOML file on disk; RPCs must still use the cached config.
+        std::fs::write(&config_path, "not valid toml = [[[").unwrap();
+        let first = client.data(ctl::DAEMON_GET_STATUS, json!({})).await.unwrap();
+        assert_eq!(first["cached"], true);
+        std::fs::remove_file(&config_path).unwrap();
+        let second = client.data(ctl::DAEMON_GET_STATUS, json!({})).await.unwrap();
+        assert_eq!(second["cached"], true);
         thread.join().unwrap();
     }
 }

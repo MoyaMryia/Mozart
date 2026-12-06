@@ -209,6 +209,13 @@ async function handleApi(req, res) {
     assert.match(raw, /name="file"/); assert.doesNotMatch(raw, /name="audio_file"/);
     jobs = [jobFixture({ job_id: 'job-new' })]; return response(res, { job_id: 'job-new', state: 'queued', queue_position: 1 }, 202);
   }
+  if (path === '/devices/use' && method === 'PUT') {
+    const prev = body.kind === 'capture' ? snapshot.pre.capture_device : snapshot.pre.playback_device;
+    if (body.kind === 'capture') snapshot.pre.capture_device = body.device;
+    else snapshot.pre.playback_device = body.device;
+    broadcastStatus();
+    return response(res, { kind: body.kind, device: body.device, previous_device: prev });
+  }
   if (path === '/config') {
     if (body.key === 'rvc.pitch_shift' && body.value === '-12') return failure(res, 'InvalidArgument', '音高超出范围', 400);
     const restart = body.key.startsWith('pre.');
@@ -344,7 +351,11 @@ try {
   await manual.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
-  await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
+  await page.getByText('实际：mic-b · 基线：mic-a', { exact: true }).waitFor();
+  assert.equal(writes.some(item => item.path === '/devices/use'), true);
+  assert.equal(writes.some(item => item.path === '/services/pre/restart'), false);
+  await card('设备').getByRole('button', { name: '设为默认', exact: true }).click();
+  await page.getByText('实际：mic-b · 基线：mic-b', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
 
   // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型（大头像、无标签徽章）且实时字幕完整落在首屏视口内。

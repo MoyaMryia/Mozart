@@ -254,8 +254,16 @@ export const modelReloadDataSchema = z.object({
   count: z.number(),
 }).passthrough();
 export type ModelReloadData = z.infer<typeof modelReloadDataSchema>;
-export const deviceSchema = z.object({ id: z.string(), label: z.string(), kind: z.enum(['capture', 'playback']) }).passthrough();
+export const deviceKindSchema = z.enum(['capture', 'playback']);
+export type DeviceKind = z.infer<typeof deviceKindSchema>;
+export const deviceSchema = z.object({ id: z.string(), label: z.string(), kind: deviceKindSchema }).passthrough();
 export type DeviceEntry = z.infer<typeof deviceSchema>;
+export const deviceUseDataSchema = z.object({
+  kind: deviceKindSchema,
+  device: z.string(),
+  previous_device: z.string(),
+}).passthrough();
+export type DeviceUseData = z.infer<typeof deviceUseDataSchema>;
 export const fileJobSchema = z.object({
   job_id: z.string(), name: z.string(), model_id: z.string(),
   state: z.enum(['queued', 'processing', 'cancelling', 'completed', 'failed', 'cancelled']),

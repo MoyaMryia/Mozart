@@ -20,16 +20,14 @@ const props = defineProps<{
   modelsFresh: boolean;
   error: string;
   unknowns: string[];
-  ackReady: boolean;
-  busyOps: boolean;
   importUnknowns: string[];
   ackImportReady: boolean;
+  manualImportAck?: boolean;
   busyImport: boolean;
 }>();
 
 const emit = defineEmits<{
   openModels: [tab: ModelWorkspaceTab];
-  acknowledge: [];
   acknowledgeImport: [];
   dismissError: [];
 }>();
@@ -126,7 +124,7 @@ const activeImportStageText = computed(() => activeImportStageLabel(props.modelI
     </div>
 
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busyOps" @acknowledge="emit('acknowledge')" />
-    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" @acknowledge="emit('acknowledgeImport')" />
+    <PendingResult :messages="unknowns" :manual="false" />
+    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" :manual="manualImportAck ?? true" @acknowledge="emit('acknowledgeImport')" />
   </section>
 </template>

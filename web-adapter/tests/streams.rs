@@ -10,7 +10,7 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf, Streams) {
     let mut config = WebAdapterConfig::load_from(None).unwrap();
     config.subtitles_path = path.clone();
     config.web.sse_heartbeat_ms = 20;
-    let rpc = RpcClient::new(None, config.clone());
+    let rpc = RpcClient::new(config.clone());
     (dir, path, Streams::new(rpc, config))
 }
 async fn business_frame(body: &mut Body) -> String {

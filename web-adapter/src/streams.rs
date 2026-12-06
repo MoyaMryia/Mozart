@@ -1,11 +1,18 @@
-use std::{convert::Infallible, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
+use std::{convert::Infallible, num::NonZeroUsize, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
 use async_stream::stream;
 use axum::{body::{Body, Bytes}, http::header, response::Response};
 use mozart_core::{config::WebAdapterConfig, ctl::DAEMON_GET_STATUS};
 use notify::{event::{AccessKind, AccessMode}, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use crate::{error::ApiError, journal::{Journal, Snapshot}, rpc::RpcClient, transport::Transport};
+
+/// Maximum wait for an active client to drain its SSE buffer during subtitle replay before
+/// treating the client as stalled and actively closing its transport.
+const REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const REPLAY_BATCH_LINES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+const REPLAY_BATCH_MIN_BYTES: usize = 4 * 1024;
+const REPLAY_BATCH_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct Publication<T> { epoch: u64, result: Result<T, ApiError> }
@@ -47,40 +54,97 @@ async fn first<T: Clone>(receiver: &mut Latest<T>, stop: &mut watch::Receiver<bo
 }
 
 // Count encoded frames, including the frame currently handed to the HTTP writer.
-// Producers never await a slow socket. Overflow cancels the body and closes its TCP connection.
-struct Queued { bytes: Bytes, pending: Arc<AtomicUsize>, weight: usize }
-impl Drop for Queued { fn drop(&mut self) { self.pending.fetch_sub(self.weight, Ordering::AcqRel); } }
+// Producers never await a slow socket indefinitely. Overflow cancels the body and closes its TCP connection.
+struct Queued { bytes: Bytes, pending: Arc<AtomicUsize>, drained: Arc<Notify>, weight: usize }
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.weight, Ordering::AcqRel);
+        self.drained.notify_one();
+    }
+}
 struct CancelOnDrop(watch::Sender<bool>);
 impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.send_replace(true); } }
 struct Client {
-    sender: mpsc::UnboundedSender<Queued>, pending: Arc<AtomicUsize>, limit: usize,
+    sender: mpsc::UnboundedSender<Queued>, pending: Arc<AtomicUsize>, drained: Arc<Notify>, limit: usize,
     cancel: watch::Sender<bool>, stopped: watch::Receiver<bool>, transport: Option<Transport>,
 }
 impl Client {
-    fn send(&self, bytes: Bytes) -> bool {
-        if *self.stopped.borrow() { return false; }
-        let weight = bytes.len();
+    fn try_reserve(&self, weight: usize) -> bool {
         let mut pending = self.pending.load(Ordering::Acquire);
         loop {
             let Some(next) = pending.checked_add(weight).filter(|sum| *sum <= self.limit) else {
-                eprintln!("SSE client buffer exceeded (limit={} bytes)", self.limit);
-                self.cancel.send_replace(true);
-                if let Some(transport) = &self.transport { transport.close(); }
                 return false;
             };
             match self.pending.compare_exchange_weak(pending, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
+                Ok(_) => return true,
                 Err(current) => pending = current,
             }
         }
-        self.sender.send(Queued { bytes, pending: self.pending.clone(), weight }).is_ok()
+    }
+    fn abort_overflow(&self) {
+        eprintln!("SSE client buffer exceeded (limit={} bytes)", self.limit);
+        self.cancel.send_replace(true);
+        if let Some(transport) = &self.transport { transport.close(); }
+    }
+    fn enqueue_reserved(&self, bytes: Bytes, weight: usize) -> bool {
+        self.sender.send(Queued { bytes, pending: self.pending.clone(), drained: self.drained.clone(), weight }).is_ok()
+    }
+    fn send(&self, bytes: Bytes) -> bool {
+        if *self.stopped.borrow() { return false; }
+        let weight = bytes.len();
+        if !self.try_reserve(weight) {
+            self.abort_overflow();
+            return false;
+        }
+        self.enqueue_reserved(bytes, weight)
+    }
+    async fn send_paced(&mut self, bytes: Bytes, stop: &mut watch::Receiver<bool>, timeout: Duration) -> bool {
+        if *stop.borrow() || *self.stopped.borrow() { return false; }
+        let weight = bytes.len();
+        if weight > self.limit {
+            self.abort_overflow();
+            return false;
+        }
+        if self.try_reserve(weight) {
+            return self.enqueue_reserved(bytes, weight);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if *stop.borrow() || *self.stopped.borrow() { return false; }
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_reserve(weight) {
+                return self.enqueue_reserved(bytes, weight);
+            }
+            tokio::select! {
+                _ = stop.changed() => return false,
+                _ = self.stopped.changed() => return false,
+                _ = &mut notified => {},
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.try_reserve(weight) {
+                        return self.enqueue_reserved(bytes, weight);
+                    }
+                    self.abort_overflow();
+                    return false;
+                }
+            }
+        }
     }
     fn fail(&self, error: &ApiError) { eprintln!("SSE source: {error}"); self.send(error_frame(error)); }
 }
 fn channel(limit: usize, transport: Option<Transport>, mut stop: watch::Receiver<bool>) -> (Client, Response) {
     let (sender, mut receiver) = mpsc::unbounded_channel::<Queued>();
     let (cancel, mut cancelled) = watch::channel(false);
-    let client = Client { sender, pending: Arc::new(AtomicUsize::new(0)), limit, cancel: cancel.clone(), stopped: cancel.subscribe(), transport };
+    let client = Client {
+        sender,
+        pending: Arc::new(AtomicUsize::new(0)),
+        drained: Arc::new(Notify::new()),
+        limit,
+        cancel: cancel.clone(),
+        stopped: cancel.subscribe(),
+        transport,
+    };
     let guard = CancelOnDrop(cancel);
     let frames = stream! {
         let _guard = guard;
@@ -252,20 +316,35 @@ impl Streams {
             let mut snapshot = initial; let mut offset = offset; let mut generation = snapshot.generation.clone();
             let mut pending_reset = initial_reset;
             let mut timer = tokio::time::interval(heartbeat); timer.tick().await;
+            let batch_bytes = limit.clamp(REPLAY_BATCH_MIN_BYTES, REPLAY_BATCH_MAX_BYTES);
             'connection: loop {
                 if *stop.borrow() || *client.stopped.borrow() { break; }
-                if let Some(frame) = pending_reset.take() { if !client.send(frame) { break; } }
+                if let Some(frame) = pending_reset.take() {
+                    if !client.send_paced(frame, &mut stop, REPLAY_DRAIN_TIMEOUT).await { break; }
+                }
                 while offset < snapshot.len {
                     if *stop.borrow() || *client.stopped.borrow() { break 'connection; }
                     if receiver.has_changed().unwrap_or(true) { break; }
                     let copy = snapshot.clone();
-                    let result = tokio::task::spawn_blocking(move || copy.read_line(offset)).await;
+                    let result = tokio::task::spawn_blocking(move || {
+                        copy.read_lines_batch(offset, batch_bytes, REPLAY_BATCH_LINES)
+                    }).await;
                     match result {
-                        Ok(Ok(Some((line, next)))) => {
-                            if !client.send(event("subtitle", &line, Some(&format!("{generation}:{next}")))) { break 'connection; }
-                            offset = next;
+                        Ok(Ok(batch)) if batch.is_empty() => break,
+                        Ok(Ok(batch)) => {
+                            for (line, next) in batch {
+                                if *stop.borrow() || *client.stopped.borrow() { break 'connection; }
+                                if !client.send_paced(
+                                    event("subtitle", &line, Some(&format!("{generation}:{next}"))),
+                                    &mut stop,
+                                    REPLAY_DRAIN_TIMEOUT,
+                                ).await {
+                                    break 'connection;
+                                }
+                                offset = next;
+                                if receiver.has_changed().unwrap_or(true) { break; }
+                            }
                         }
-                        Ok(Ok(None)) => break,
                         Ok(Err(error)) if error.needs_refresh => { wake(&signal); break; },
                         Ok(Err(error)) => { client.fail(&error); break 'connection; },
                         Err(error) => { client.fail(&internal(error)); break 'connection; },

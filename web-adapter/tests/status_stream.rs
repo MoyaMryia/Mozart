@@ -24,7 +24,7 @@ async fn each_status_client_gets_a_fresh_snapshot() {
             conn.send(command, id, &serde_json::to_vec(&reply).unwrap()).unwrap();
         }
     });
-    let streams = Streams::new(RpcClient::new(None, config.clone()), config);
+    let streams = Streams::new(RpcClient::new(config.clone()), config);
     let mut first = tokio::time::timeout(Duration::from_secs(3), streams.status()).await.unwrap().unwrap().into_body();
     let frame = first.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(String::from_utf8_lossy(&frame).contains("\"marker\":1"));

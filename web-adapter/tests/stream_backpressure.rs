@@ -24,7 +24,7 @@ async fn slow_tcp_client_is_actively_closed() {
     let mut config = WebAdapterConfig::load_from(None).unwrap();
     config.subtitles_path = path;
     config.web.sse_buffer_bytes = 4096;
-    let streams = Streams::new(RpcClient::new(None, config.clone()), config);
+    let streams = Streams::new(RpcClient::new(config.clone()), config);
     let app = Router::new().route("/", get(subtitles)).with_state(streams.clone());
     let listener = mozart_web_adapter::transport::Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -54,7 +54,7 @@ async fn concurrent_append_during_replay_preserves_all_sequences() {
     config.subtitles_path = path;
     config.web.sse_buffer_bytes = 1024 * 1024;
     config.web.sse_heartbeat_ms = 20;
-    let streams = Streams::new(RpcClient::new(None, config.clone()), config);
+    let streams = Streams::new(RpcClient::new(config.clone()), config);
     let mut body = streams.subtitles(None).await.unwrap().into_body();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let writer_task = tokio::spawn(async move {
@@ -86,5 +86,51 @@ async fn concurrent_append_during_replay_preserves_all_sequences() {
     assert_eq!(seen, (0..1200).collect());
     drop(tx);
     let _writer = writer_task.await.unwrap();
+    streams.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_history_replay_paces_active_client_within_small_buffer() {
+    use http_body_util::BodyExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("subtitles.jsonl");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    let payload = "a".repeat(256);
+    for seq in 0..400 {
+        writeln!(file, "{}", serde_json::json!({"seq":seq,"text":payload})).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > 100 * 1024, "expected >100 KiB history, got {size}");
+
+    let mut config = WebAdapterConfig::load_from(None).unwrap();
+    config.subtitles_path = path;
+    // Buffer is >25x smaller than the history file; without paced replay this overflows immediately.
+    config.web.sse_buffer_bytes = 4096;
+    config.web.sse_heartbeat_ms = 200;
+    let streams = Streams::new(RpcClient::new(config.clone()), config);
+    let mut body = streams.subtitles(None).await.unwrap().into_body();
+    let mut seen = Vec::with_capacity(400);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen.len() < 400 {
+            let frame = body.frame().await.expect("healthy client stream unexpectedly ended").unwrap().into_data().unwrap();
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(!text.contains("event: error"), "{text}");
+            if text.contains("event: reset") {
+                seen.clear();
+                continue;
+            }
+            if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data: ")) {
+                let value: serde_json::Value = serde_json::from_str(data).unwrap();
+                seen.push(value["seq"].as_u64().unwrap() as usize);
+                // Simulate realistic network/UI consumption pace.
+                if seen.len() % 20 == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+    }).await.expect("paced replay stalled");
+    assert_eq!(seen, (0..400).collect::<Vec<_>>());
     streams.shutdown();
 }

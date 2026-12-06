@@ -6,7 +6,7 @@ import PendingResult from './PendingResult.vue';
 import RefreshIcon from './RefreshIcon.vue';
 
 // 文件任务与实时共用右侧选择并已加载的模型；不带 model_id 时后端使用当前模型。
-const props = defineProps<{ jobs: FileJob[]; paused: boolean; ready: boolean; busy: boolean; reloading?: boolean; downloadSupported: boolean; error: string; unknowns: string[]; refreshBlocked?: boolean; ackReady: boolean }>();
+const props = defineProps<{ jobs: FileJob[]; paused: boolean; ready: boolean; busy: boolean; reloading?: boolean; downloadSupported: boolean; error: string; unknowns: string[]; refreshBlocked?: boolean; ackReady: boolean; manualAck?: boolean }>();
 const emit = defineEmits<{ submit: [file: File, modelId: string | undefined]; cancel: [jobId: string]; pause: [paused: boolean]; refresh: []; download: [jobId: string]; acknowledge: []; dismissError: [] }>();
 const dropped = ref('');
 const dragging = ref(false);
@@ -46,7 +46,7 @@ function onDrop(event: DragEvent) {
       </div>
     </div>
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" label="已核对队列" @acknowledge="emit('acknowledge')" />
+    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" :manual="manualAck ?? true" label="已核对队列" @acknowledge="emit('acknowledge')" />
     <label
       class="dropzone relative py-8 px-5 md:p-6 flex flex-col items-center justify-center cursor-pointer"
       :class="{ 'opacity-50 cursor-not-allowed': uploadDisabled, 'is-dragging': dragging }"

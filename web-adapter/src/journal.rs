@@ -2,12 +2,13 @@ use crate::error::ApiError;
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BUFFER_SIZE: usize = 16 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 type Hash = [u8; 32];
@@ -70,22 +71,35 @@ fn check_path(path: &Path, before: &Metadata, file: &File) -> Result<(), ApiErro
     Ok(())
 }
 
-// Hash exactly len bytes, also hashing the first prefix_len bytes separately.
-fn hashes(file: &mut File, len: u64, prefix_len: u64) -> Result<(Hash, Hash), ApiError> {
-    file.seek(SeekFrom::Start(0)).map_err(unavailable)?;
-    let mut full = Sha256::new();
-    let mut prefix = Sha256::new();
-    let mut pos = 0_u64;
-    let mut buf = [0_u8; BUFFER_SIZE];
-    while pos < len {
-        let n = ((len - pos).min(BUFFER_SIZE as u64)) as usize;
+fn feed_hash(file: &mut File, hasher: &mut Sha256, buf: &mut [u8], mut remaining: u64) -> Result<(), ApiError> {
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n]).map_err(read_error)?;
-        full.update(&buf[..n]);
-        let p = prefix_len.saturating_sub(pos).min(n as u64) as usize;
-        prefix.update(&buf[..p]);
-        pos += n as u64;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
     }
-    Ok((full.finalize().into(), prefix.finalize().into()))
+    Ok(())
+}
+
+// Hash `0..len` in a single pass with one SHA-256 state; when `prefix_len` is requested,
+// clone the state at that boundary instead of running a second parallel hasher.
+fn hashes(file: &mut File, len: u64, prefix_len: Option<u64>) -> Result<(Hash, Option<Hash>), ApiError> {
+    file.seek(SeekFrom::Start(0)).map_err(unavailable)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; BUFFER_SIZE];
+    let prefix = match prefix_len {
+        Some(prefix_len) => {
+            feed_hash(file, &mut hasher, &mut buf, prefix_len)?;
+            let digest: Hash = hasher.clone().finalize().into();
+            feed_hash(file, &mut hasher, &mut buf, len - prefix_len)?;
+            Some(digest)
+        }
+        None => {
+            feed_hash(file, &mut hasher, &mut buf, len)?;
+            None
+        }
+    };
+    Ok((hasher.finalize().into(), prefix))
 }
 
 pub struct Journal {
@@ -132,13 +146,15 @@ impl Journal {
                 if cached {
                     (id, len, self.hash, true, Some(meta))
                 } else {
-                    let (hash, prefix) = hashes(&mut file, len, self.len.min(len))?;
+                    let check_prefix = (!force_reset && id == self.identity && len >= self.len)
+                        .then_some(self.len);
+                    let (hash, prefix) = hashes(&mut file, len, check_prefix)?;
                     let after = file.metadata().map_err(unavailable)?;
                     if identity(&after) != identity(&meta) || after.len() < len {
                         return Err(changed("subtitle source changed during scan"));
                     }
                     if !unchanged(&meta, &after) {
-                        let (confirm, _) = hashes(&mut file, len, 0)?;
+                        let (confirm, _) = hashes(&mut file, len, None)?;
                         if confirm != hash { return Err(changed("subtitle source prefix changed during scan")); }
                     }
                     let captured = file.metadata().map_err(unavailable)?;
@@ -149,7 +165,7 @@ impl Journal {
                     let same_size_rewrite = self.captured.as_ref().is_some_and(|old| {
                         id == self.identity && len == self.len && !unchanged(old, &meta)
                     });
-                    (id, len, hash, id == self.identity && len >= self.len && prefix == self.hash && !same_size_rewrite, Some(captured))
+                    (id, len, hash, prefix.is_some_and(|p| p == self.hash) && !same_size_rewrite, Some(captured))
                 }
             }
         };
@@ -201,34 +217,81 @@ impl Snapshot {
     }
 
     pub fn read_line(&self, offset: u64) -> Result<Option<(String, u64)>, ApiError> {
-        let Some(mut file) = self.verified_file()? else { return Ok(None); };
+        Ok(self.read_lines_batch(offset, self.max_line_bytes, NonZeroUsize::MIN)?.pop())
+    }
+
+    /// Read up to `max_lines` complete JSONL records (bounded by `max_bytes` after the first line)
+    /// using a single open + before/after snapshot verification pass.
+    pub fn read_lines_batch(
+        &self,
+        offset: u64,
+        max_bytes: usize,
+        max_lines: NonZeroUsize,
+    ) -> Result<Vec<(String, u64)>, ApiError> {
+        let Some(mut file) = self.verified_file()? else { return Ok(Vec::new()); };
         file.seek(SeekFrom::Start(offset)).map_err(unavailable)?;
-        let mut reader = BufReader::new((&mut file).take(self.len - offset));
-        let mut line = Vec::new();
-        let mut complete = false;
-        loop {
-            let buf = reader.fill_buf().map_err(unavailable)?;
-            if buf.is_empty() { break; }
-            let end = buf.iter().position(|&b| b == b'\n');
-            let count = end.unwrap_or(buf.len());
-            if count > self.max_line_bytes.saturating_sub(line.len()) {
-                drop(reader);
-                self.verify(&file)?;
-                return Err(unavailable("subtitle line exceeds maximum length"));
+        let mut reader = BufReader::new((&mut file).take(self.len.saturating_sub(offset)));
+        let mut batch = Vec::new();
+        let mut cursor = offset;
+        let mut batch_bytes = 0usize;
+        let mut first_error: Option<ApiError> = None;
+        let limit_lines = max_lines.get();
+
+        while batch.len() < limit_lines && (batch.is_empty() || batch_bytes < max_bytes) {
+            let mut line = Vec::new();
+            let mut complete = false;
+            let mut overlong = false;
+            loop {
+                let buf = reader.fill_buf().map_err(unavailable)?;
+                if buf.is_empty() { break; }
+                let end = buf.iter().position(|&b| b == b'\n');
+                let count = end.unwrap_or(buf.len());
+                if count > self.max_line_bytes.saturating_sub(line.len()) {
+                    overlong = true;
+                    break;
+                }
+                line.extend_from_slice(&buf[..count]);
+                reader.consume(count + usize::from(end.is_some()));
+                if end.is_some() { complete = true; break; }
             }
-            line.extend_from_slice(&buf[..count]);
-            reader.consume(count + usize::from(end.is_some()));
-            if end.is_some() { complete = true; break; }
+            if overlong {
+                if batch.is_empty() {
+                    first_error = Some(unavailable("subtitle line exceeds maximum length"));
+                }
+                break;
+            }
+            if !complete { break; }
+            let parsed = String::from_utf8(line)
+                .map_err(unavailable)
+                .and_then(|raw| {
+                    let raw_len = raw.len();
+                    let value: serde_json::Value = serde_json::from_str(&raw).map_err(unavailable)?;
+                    if !value.is_object() {
+                        return Err(unavailable("subtitle line is not a JSON object"));
+                    }
+                    // JSON 仅解析一次；规范化编码避免 JSON 空白中的 CR 破坏 SSE 分行。
+                    Ok((value.to_string(), raw_len))
+                });
+            match parsed {
+                Ok((normalized, raw_len)) => {
+                    cursor += raw_len as u64 + 1;
+                    batch_bytes = batch_bytes.saturating_add(normalized.len());
+                    batch.push((normalized, cursor));
+                }
+                Err(err) => {
+                    if batch.is_empty() {
+                        first_error = Some(err);
+                    }
+                    break;
+                }
+            }
         }
         drop(reader);
-        self.verify(&mut file)?;
-        if !complete { return Ok(None); }
-        let line = String::from_utf8(line).map_err(unavailable)?;
-        let value: serde_json::Value = serde_json::from_str(&line).map_err(unavailable)?;
-        if !value.is_object() { return Err(unavailable("subtitle line is not a JSON object")); }
-        let next = offset + line.len() as u64 + 1;
-        // JSON 仅解析一次；规范化编码避免 JSON 空白中的 CR 破坏 SSE 分行。
-        Ok(Some((value.to_string(), next)))
+        self.verify(&file)?;
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(batch)
     }
 }
 
@@ -355,5 +418,25 @@ mod tests {
         std::fs::write(path, b"{}\n").unwrap();
         assert_eq!(a.read_line(0).unwrap_err().code, "SourceUnavailable");
         assert_ne!(a.generation, journal.refresh(false).unwrap().generation);
+    }
+
+    #[test]
+    fn batch_read_delivers_valid_prefix_before_bad_line_and_stops_at_partial() {
+        let max_lines = NonZeroUsize::new(16).unwrap();
+        let (_dir, _, mut journal) = setup(b"{\"a\":1}\n{\"b\":2}\nnot-json\n");
+        let snap = journal.refresh(false).unwrap();
+        let batch = snap.read_lines_batch(0, 4096, max_lines).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0, "{\"a\":1}");
+        assert_eq!(batch[1].0, "{\"b\":2}");
+        let err = snap.read_lines_batch(batch[1].1, 4096, max_lines).unwrap_err();
+        assert_eq!(err.code, "SourceUnavailable");
+        assert!(!err.needs_refresh);
+
+        let (_dir2, _, mut journal2) = setup(b"{\"a\":1}\n{\"b\":");
+        let snap2 = journal2.refresh(false).unwrap();
+        let batch2 = snap2.read_lines_batch(0, 4096, max_lines).unwrap();
+        assert_eq!(batch2.len(), 1);
+        assert!(snap2.read_lines_batch(batch2[0].1, 4096, max_lines).unwrap().is_empty());
     }
 }

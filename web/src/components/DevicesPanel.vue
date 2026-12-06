@@ -1,25 +1,39 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { requestCheckbox } from '../inputs';
-import type { DeviceEntry, Status } from '../contracts';
+import type { DeviceEntry, DeviceKind, Status } from '../contracts';
 import { buildDenoiseOptions, isEnhanceIpcStage } from '../denoise';
 import AlertBanner from './AlertBanner.vue';
 
-const props = defineProps<{ devices: DeviceEntry[]; status: Status | null; ready: boolean; busy: boolean; muted?: boolean; muteBlocked?: boolean; error?: string; baselines: Partial<Record<'capture' | 'playback', string>> }>();
-const emit = defineEmits<{ set: [key: string, value: string]; mixer: [payload: { volume_percent?: number; agc_enabled?: boolean }]; mute: [value: boolean]; dismissError: [] }>();
+const props = defineProps<{ devices: DeviceEntry[]; status: Status | null; ready: boolean; busy: boolean; muted?: boolean; muteBlocked?: boolean; error?: string; baselines: Partial<Record<DeviceKind, string>> }>();
+const emit = defineEmits<{ use: [kind: DeviceKind, device: string]; set: [key: string, value: string]; mixer: [payload: { volume_percent?: number; agc_enabled?: boolean }]; mute: [value: boolean]; dismissError: [] }>();
 const kinds = ['capture', 'playback'] as const;
-type Kind = typeof kinds[number];
-const draft = reactive<Record<Kind, string>>({ capture: '', playback: '' });
-const dirty = reactive<Record<Kind, boolean>>({ capture: false, playback: false });
+const draft = reactive<Record<DeviceKind, string>>({ capture: '', playback: '' });
+const dirty = reactive<Record<DeviceKind, boolean>>({ capture: false, playback: false });
 const actual = computed(() => ({ capture: props.status?.pre?.capture_device ?? '', playback: props.status?.pre?.playback_device ?? '' }));
+function defaultTarget(kind: DeviceKind) {
+  return actual.value[kind] || draft[kind];
+}
+function differsFromBaseline(kind: DeviceKind) {
+  const live = actual.value[kind];
+  const saved = props.baselines[kind];
+  return Boolean(live && saved !== undefined && live !== saved);
+}
+function canSaveDefault(kind: DeviceKind) {
+  const target = defaultTarget(kind);
+  const saved = props.baselines[kind];
+  if (!target) return false;
+  if (!actual.value[kind]) return saved === undefined || target !== saved;
+  return !dirty[kind] && saved !== undefined && target !== saved;
+}
 watch(() => [actual.value, props.baselines, props.ready] as const, () => {
   if (!props.ready) return;
   for (const kind of kinds) {
-    const next = props.baselines[kind] ?? actual.value[kind];
+    const next = actual.value[kind] || props.baselines[kind] || '';
     if (!dirty[kind] || draft[kind] === next) { draft[kind] = next; dirty[kind] = false; }
   }
 }, { immediate: true, deep: true });
-function change(kind: Kind, event: Event) { draft[kind] = (event.target as HTMLSelectElement).value; dirty[kind] = true; }
+function change(kind: DeviceKind, event: Event) { draft[kind] = (event.target as HTMLSelectElement).value; dirty[kind] = true; }
 const aec = computed(() => props.status?.pre?.aec ?? null);
 const aecAvailable = computed(() => !!aec.value && aec.value.backend !== 'unavailable');
 const aecEnabled = computed(() => !!aec.value?.enabled);
@@ -227,7 +241,7 @@ function nudgeSwGain(delta: number) {
       </div>
     </div>
     <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
-    <div v-for="kind in kinds" :key="kind" class="mb-4 md:mb-3 last:mb-0">
+    <div v-for="kind in kinds" :key="kind" :data-device-kind="kind" class="mb-4 md:mb-3 last:mb-0">
       <label :for="'device-' + kind" class="block text-xs md:text-micro font-bold tracking-wide text-ink-3 mb-1.5 md:mb-1">{{ kind === 'capture' ? '输入' : '输出' }}</label>
       <div class="flex items-stretch gap-2.5 md:gap-2">
         <select :id="'device-' + kind" class="field w-full min-w-0 flex-1 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="draft[kind]" :disabled="busy || !ready" @change="change(kind, $event)">
@@ -235,13 +249,23 @@ function nudgeSwGain(delta: number) {
           <option v-if="draft[kind] && !devices.some(d => d.kind === kind && d.id === draft[kind])" :value="draft[kind]">{{ draft[kind] }}</option>
           <option v-for="device in devices.filter(d => d.kind === kind)" :key="device.id" :value="device.id">{{ device.label }}</option>
         </select>
-        <button type="button" class="icon-button icon-button-stretch min-w-[46px] md:min-w-0 self-stretch shrink-0" :aria-label="kind === 'capture' ? '设置输入设备' : '设置输出设备'" :title="kind === 'capture' ? '设置输入设备' : '设置输出设备'" :disabled="busy || !ready || !draft[kind]" @click="emit('set', 'pre.' + kind + '_device', draft[kind])">
+        <button type="button" class="icon-button icon-button-stretch min-w-[46px] md:min-w-0 self-stretch shrink-0" :aria-label="kind === 'capture' ? '设置输入设备' : '设置输出设备'" :title="actual[kind] ? (kind === 'capture' ? '热切输入设备（立即生效）' : '热切输出设备（立即生效）') : '前处理服务未运行，请点击下方「设为默认」保存基线'" :disabled="busy || !ready || !draft[kind] || !actual[kind]" @click="emit('use', kind, draft[kind])">
           <svg class="w-5 h-5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
-      <div class="flex items-center justify-between gap-2 mt-1.5 md:mt-1">
-        <small class="text-micro text-ink-3 min-w-0 truncate">实际：{{ actual[kind] || '未知' }} · 基线：{{ baselines[kind] ?? '未读取' }}</small>
-        <small v-if="dirty[kind]" class="chip chip-warn shrink-0">未应用</small>
+      <div class="flex items-center justify-between gap-2 mt-1.5 md:mt-1 min-w-0">
+        <small class="text-micro min-w-0 truncate" :class="differsFromBaseline(kind) ? 'text-ink-2' : 'text-ink-3'" :title="`实际：${actual[kind] || '未知'} · 基线：${baselines[kind] ?? '未读取'}`">实际：{{ actual[kind] || '未知' }} · 基线：{{ baselines[kind] ?? '未读取' }}</small>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <small v-if="dirty[kind]" class="chip chip-warn shrink-0">未应用</small>
+          <button
+            v-if="canSaveDefault(kind)"
+            type="button"
+            class="px-2 py-1 md:px-1.5 md:py-0.5 rounded border border-edge bg-surface text-micro font-bold text-ink hover:bg-subtle disabled:opacity-40 shrink-0"
+            :title="`将 ${defaultTarget(kind)} 保存为默认基线`"
+            :disabled="busy || !ready"
+            @click="emit('set', 'pre.' + kind + '_device', defaultTarget(kind))"
+          >设为默认</button>
+        </div>
       </div>
     </div>
     <div v-if="aec" class="mt-4 md:mt-3 pt-3 md:pt-2.5 border-t border-edge">

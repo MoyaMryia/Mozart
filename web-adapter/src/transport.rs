@@ -46,6 +46,51 @@ impl Connection {
     }
 }
 impl Drop for Connection { fn drop(&mut self) { self.set_abort_linger(); } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptAction {
+    Continue,
+    Backoff,
+    Fatal,
+}
+
+fn handle_accept_error(error: &io::Error) -> AcceptAction {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    ) {
+        eprintln!("TCP accept interrupted: {error}");
+        return AcceptAction::Continue;
+    }
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+    ) {
+        {
+            let mut health = ACCEPT_HEALTH.lock().expect("accept health lock poisoned");
+            health.retrying = false;
+            health.last_error = Some(error.to_string());
+        }
+        eprintln!("TCP accept listener fd permanently invalid, terminating for supervisor restart: {error}");
+        return AcceptAction::Fatal;
+    }
+    {
+        let mut health = ACCEPT_HEALTH.lock().expect("accept health lock poisoned");
+        health.retrying = true;
+        health.last_error = Some(error.to_string());
+    }
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    ) {
+        eprintln!("TCP accept temporarily exhausted resources: {error}");
+    } else {
+        eprintln!("TCP accept unexpected error, backing off: {error}");
+    }
+    AcceptAction::Backoff
+}
+
 impl axum::serve::Listener for Listener {
     type Io = Connection;
     type Addr = SocketAddr;
@@ -54,18 +99,23 @@ impl axum::serve::Listener for Listener {
             match self.inner.accept().await {
                 Ok((inner, address)) => {
                     ACCEPT_HEALTH.lock().expect("accept health lock poisoned").retrying = false;
-                    return (Connection { inner, transport: Transport(Arc::new(Control { aborted: AtomicBool::new(false), waker: AtomicWaker::new() })), abort_linger: false }, address);
+                    return (
+                        Connection {
+                            inner,
+                            transport: Transport(Arc::new(Control {
+                                aborted: AtomicBool::new(false),
+                                waker: AtomicWaker::new(),
+                            })),
+                            abort_linger: false,
+                        },
+                        address,
+                    );
+                }
+                Err(error) => match handle_accept_error(&error) {
+                    AcceptAction::Continue => {}
+                    AcceptAction::Backoff => tokio::time::sleep(ACCEPT_BACKOFF).await,
+                    AcceptAction::Fatal => std::process::exit(1),
                 },
-                Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => eprintln!("TCP accept interrupted: {error}"),
-                Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)) => {
-                    {
-                        let mut health = ACCEPT_HEALTH.lock().expect("accept health lock poisoned");
-                        health.retrying = true; health.last_error = Some(error.to_string());
-                    }
-                    eprintln!("TCP accept temporarily exhausted resources: {error}");
-                    tokio::time::sleep(ACCEPT_BACKOFF).await;
-                },
-                Err(error) => panic!("TCP accept failed: {error}"),
             }
         }
     }
@@ -92,5 +142,65 @@ impl AsyncWrite for Connection {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Err(error) = self.ready(cx) { return Poll::Ready(Err(error)); }
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::serve::Listener as AxumListener;
+
+    #[tokio::test]
+    async fn accept_error_handling_never_panics_and_tracks_health() {
+        {
+            let mut guard = ACCEPT_HEALTH.lock().unwrap();
+            guard.retrying = false;
+            guard.last_error = None;
+        }
+        // Transient connection error continues immediately without marking retrying.
+        let transient = io::Error::new(io::ErrorKind::ConnectionAborted, "aborted before accept");
+        assert_eq!(handle_accept_error(&transient), AcceptAction::Continue);
+        assert_eq!(health()["retrying"], false);
+        assert!(health()["last_error"].is_null());
+
+        // Resource exhaustion backs off and records health.
+        let emfile = io::Error::from_raw_os_error(libc::EMFILE);
+        assert_eq!(handle_accept_error(&emfile), AcceptAction::Backoff);
+        let h = health();
+        assert_eq!(h["retrying"], true);
+        assert!(h["last_error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Uncovered recoverable OS errors back off and record health instead of panicking.
+        for code in [libc::EPROTO, libc::ENETDOWN] {
+            let unexpected = io::Error::from_raw_os_error(code);
+            let expected_msg = unexpected.to_string();
+            assert_eq!(handle_accept_error(&unexpected), AcceptAction::Backoff);
+            let h = health();
+            assert_eq!(h["retrying"], true);
+            assert_eq!(h["last_error"], expected_msg);
+        }
+
+        // Permanent listener fd invalidation errors are classified as Fatal so supervisor restarts adapter.
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            let fatal = io::Error::from_raw_os_error(code);
+            let expected_msg = fatal.to_string();
+            assert_eq!(handle_accept_error(&fatal), AcceptAction::Fatal);
+            let h = health();
+            assert_eq!(h["retrying"], false);
+            assert_eq!(h["last_error"], expected_msg);
+        }
+
+        // Subsequent successful accept clears retrying while keeping last_error observable.
+        let recoverable = io::Error::from_raw_os_error(libc::EPROTO);
+        let expected_msg = recoverable.to_string();
+        assert_eq!(handle_accept_error(&recoverable), AcceptAction::Backoff);
+        let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connector = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (_conn, _peer) = listener.accept().await;
+        connector.await.unwrap();
+        let recovered = health();
+        assert_eq!(recovered["retrying"], false);
+        assert_eq!(recovered["last_error"], expected_msg);
     }
 }

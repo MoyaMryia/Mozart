@@ -161,7 +161,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         | ["files", _, "result"]
         | ["files", _] => "GET",
         ["route" | "mute" | "translate" | "speech" | "model" | "mode"]
-        | ["devices", "capture-mixer"] => "PUT",
+        | ["devices", "capture-mixer" | "use"] => "PUT",
         ["config"] | ["models", _, "meta"] => "GET, PUT",
         ["files"] | ["models", "import"] => "GET, POST",
         ["models", _, "avatar"] => "GET, PUT, DELETE",
@@ -179,7 +179,10 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     };
     let q = query(req.uri().query(), keys)?;
     match (m, p.as_slice()) {
-        (Method::GET, ["health"]) => Ok(ok(json!({"adapter":"running", "uploads":s.uploads.health(), "transport":crate::transport::health()}))),
+        (Method::GET, ["health"]) => {
+            s.uploads.trigger_reconcile();
+            Ok(ok(json!({"adapter":"running", "uploads":s.uploads.health(), "transport":crate::transport::health()})))
+        }
         (Method::GET, ["events", "status"]) => s.streams.status_for(transport).await,
         (Method::GET, ["events", "subtitles"]) => {
             let id = req.headers().get("last-event-id").map(|h| h.to_str().map(str::to_owned).map_err(|_| bad("invalid Last-Event-ID"))).transpose()?.or_else(|| q.get("cursor").cloned());
@@ -245,6 +248,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::PUT, ["route"]) => (ctl::DAEMON_ROUTE_SET, body::<schema::RouteSetRequest>(req).await?),
                 (Method::PUT, ["mute"]) => (ctl::DAEMON_MUTE_SET, body::<schema::MuteSetRequest>(req).await?),
                 (Method::PUT, ["devices", "capture-mixer"]) => (ctl::DAEMON_MIC_MIXER_SET, body::<schema::MicMixerSetRequest>(req).await?),
+                (Method::PUT, ["devices", "use"]) => (ctl::DAEMON_DEVICE_USE, body::<schema::DeviceUseRequest>(req).await?),
                 (Method::PUT, ["translate"]) => (ctl::DAEMON_TRANSLATE_SET, body::<schema::SwitchSetRequest>(req).await?),
                 (Method::PUT, ["speech"]) => (ctl::DAEMON_SPEECH_SET, body::<schema::SwitchSetRequest>(req).await?),
                 (Method::PUT, ["config"]) => (ctl::DAEMON_CONFIG_SET, body::<schema::ConfigSetRequest>(req).await?),

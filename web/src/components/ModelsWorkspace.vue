@@ -36,12 +36,10 @@ const props = defineProps<{
   importError: string;
   manageError: string;
   unknowns: string[];
-  ackReady: boolean;
   importUnknowns: string[];
   ackImportReady: boolean;
+  manualImportAck?: boolean;
   systemUnknowns: string[];
-  ackSystemReady: boolean;
-  busySystem: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -55,9 +53,7 @@ const emit = defineEmits<{
   cancelImport: [jobId?: string];
   removeModel: [id: string, done: (ok: boolean) => void];
   reloadModels: [];
-  acknowledge: [];
   acknowledgeImport: [];
-  acknowledgeSystem: [];
   dismissSwitchError: [];
   dismissMetaError: [];
   dismissImportError: [];
@@ -220,22 +216,13 @@ onUnmounted(() => {
       <button type="button" class="btn btn-outline btn-sm shrink-0" @click="setTab('import')">查看进度</button>
     </div>
 
-    <PendingResult
-      :messages="systemUnknowns"
-      :enabled="ackSystemReady"
-      :busy="busySystem"
-      @acknowledge="emit('acknowledgeSystem')"
-    />
-    <PendingResult
-      :messages="unknowns"
-      :enabled="ackReady"
-      :busy="busyMeta || busyManage"
-      @acknowledge="emit('acknowledge')"
-    />
+    <PendingResult :messages="systemUnknowns" :manual="false" />
+    <PendingResult :messages="unknowns" :manual="false" />
     <PendingResult
       :messages="importUnknowns"
       :enabled="ackImportReady"
       :busy="busyImport"
+      :manual="manualImportAck ?? true"
       @acknowledge="emit('acknowledgeImport')"
     />
 
@@ -403,12 +390,10 @@ onUnmounted(() => {
       :busy="busyMeta"
       :error="metaError"
       :unknowns="unknowns"
-      :ack-ready="ackReady"
       @close="editingModelId = null"
       @save-meta="(id, patch, done) => emit('saveMeta', id, patch, done)"
       @upload-avatar="(id, file, done) => emit('uploadAvatar', id, file, done)"
       @clear-avatar="(id, done) => emit('clearAvatar', id, done)"
-      @acknowledge="emit('acknowledge')"
       @dismiss-error="emit('dismissMetaError')"
     />
 
@@ -427,7 +412,7 @@ onUnmounted(() => {
               位于受管模型目录的资产文件会一并删除；指向外部自定义目录的模型仅摘除注册记录。
             </p>
           </div>
-          <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busyManage" @acknowledge="emit('acknowledge')" />
+          <PendingResult :messages="unknowns" :manual="false" />
           <AlertBanner :message="manageError" dismissible @dismiss="emit('dismissManageError')" />
           <div class="flex items-center justify-end gap-2">
             <button type="button" class="btn btn-outline btn-md" :disabled="busyManage" @click="removingModel = null">取消</button>

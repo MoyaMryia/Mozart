@@ -45,7 +45,7 @@ const ERROR_GROUPS = {
 
 const ui = useConsole();
 const { status, health, ready, adapterOnline, busy, writing, reloading, notice, errors, models, preset, devices, jobs, paused,
-  records, subtitleState, subtitleError, subtitleStorageError, statusStreamState, statusStreamError, downloadSupported,
+  records, subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
   uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
   calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
   modelImport, modelImportActive } = ui;
@@ -103,6 +103,8 @@ const toasts = computed<ToastItem[]>(() => {
   if (errors.value.lifecycle) list.push({ id: 'lifecycle', tone: 'error', message: errors.value.lifecycle, dismissible: true });
   if (errors.value.theme) list.push({ id: 'theme', tone: 'warn', message: errors.value.theme, dismissible: true });
   if (!adapterOnline.value) list.push({ id: 'offline', tone: 'warn', message: 'HTTP 适配器未连接。当前页面不使用模拟运行状态。' });
+  if (statusStreamDegraded.value) list.push({ id: 'status-degraded', tone: 'warn', message: `状态推送异常：${statusStreamDegraded.value}` });
+  if (subtitleStreamDegraded.value) list.push({ id: 'subtitle-degraded', tone: 'warn', message: `字幕推送异常：${subtitleStreamDegraded.value}` });
   if (health.value?.uploads.retained) list.push({ id: 'retained', tone: 'warn', message: `保留上传 ${health.value.uploads.retained} 项：${health.value.uploads.reasons.join('；')}` });
   if (notice.value) list.push({ id: 'notice', tone: 'info', message: notice.value, dismissible: true });
   return list;
@@ -274,11 +276,11 @@ onUnmounted(() => {
     </div>
 
     <div class="col-span-3 md:col-span-1 md:order-2 transport-control transport-control-2 transport-compact shrink-0" role="group" aria-label="系统运行控制">
-      <button type="button" data-state="running" class="transport-button" aria-label="启动系统" title="启动业务服务组" :aria-pressed="activity.running" :class="{ 'is-active': activity.running }" :disabled="busy.lifecycle || !!unknowns.system.length || modelImportActive" @click="ui.perform('lifecycle', client.up)">
+      <button type="button" data-state="running" class="transport-button" aria-label="启动系统" title="启动业务服务组" :aria-pressed="activity.running" :class="{ 'is-active': activity.running }" :disabled="busy.lifecycle || !!unknowns.system.length || modelImportActive" @click="ui.systemUp()">
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7L8 5Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">启动系统</span>
       </button>
-      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" title="停止业务服务组；daemon 与页面保持在线" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status || modelImportActive" @click="ui.perform('lifecycle', client.down)">
+      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" title="停止业务服务组；daemon 与页面保持在线" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status || modelImportActive" @click="ui.systemDown()">
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M6 6h12v12H6V6Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">停止系统</span>
       </button>
@@ -316,15 +318,13 @@ onUnmounted(() => {
       :import-error="voiceImportError"
       :manage-error="errors.modelManage"
       :unknowns="unknowns.modelOps"
-      :ack-ready="ui.canAcknowledge('modelOps')"
       :import-unknowns="unknowns.modelImport"
       :ack-import-ready="ui.canAcknowledge('modelImport')"
+      :manual-import-ack="ui.needsManualAck('modelImport')"
       :system-unknowns="unknowns.system"
-      :ack-system-ready="ui.canAcknowledge('system')"
-      :busy-system="busy.system || busy.model || busy.lifecycle"
       @update:active-tab="setModelTab"
       @back="closeModels"
-      @use-model="id => ui.perform('model', () => client.useModel(id), { context: '切换模型' })"
+      @use-model="ui.useModel"
       @save-meta="(id, patch, done) => void ui.saveModelMeta(id, patch).then(done)"
       @upload-avatar="(id, file, done) => void ui.uploadModelAvatar(id, file).then(done)"
       @clear-avatar="(id, done) => void ui.clearModelAvatar(id).then(done)"
@@ -332,9 +332,7 @@ onUnmounted(() => {
       @cancel-import="jobId => void ui.cancelModelImport(jobId)"
       @remove-model="(id, done) => void ui.removeModel(id).then(done)"
       @reload-models="() => void ui.reloadModels()"
-      @acknowledge="ui.acknowledge('modelOps')"
       @acknowledge-import="ui.acknowledge('modelImport')"
-      @acknowledge-system="ui.acknowledge('system')"
       @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
       @dismiss-meta-error="ui.dismissError('modelMeta')"
       @dismiss-import-error="dismissErrorGroup('voiceImport')"
@@ -356,22 +354,20 @@ onUnmounted(() => {
         :models-fresh="modelsFresh"
         :error="activeCardError"
         :unknowns="unknowns.modelOps"
-        :ack-ready="ui.canAcknowledge('modelOps')"
-        :busy-ops="busy.modelMeta || busy.modelManage"
         :import-unknowns="unknowns.modelImport"
         :ack-import-ready="ui.canAcknowledge('modelImport')"
+        :manual-import-ack="ui.needsManualAck('modelImport')"
         :busy-import="busy.modelImport"
         @open-models="openModels"
-        @acknowledge="ui.acknowledge('modelOps')"
         @acknowledge-import="ui.acknowledge('modelImport')"
         @dismiss-error="dismissErrorGroup('activeCard')"
       />
       <SubtitlesPanel class="order-2 md:order-none" :records="records" :state="subtitleState" />
       <div id="sec-files" class="order-5 md:order-none scroll-mt-4">
         <FilesPanel :key="uploadGeneration" :jobs="jobs" :paused="paused" :ready="ready && filesFresh && !modelImportActive" :busy="busy.files" :reloading="reloading" :refresh-blocked="writing"
-          :ack-ready="ui.canAcknowledge('files')" :download-supported="downloadSupported" :error="filesError" :unknowns="unknowns.files" @acknowledge="ui.acknowledge('files')"
+          :ack-ready="ui.canAcknowledge('files')" :manual-ack="ui.needsManualAck('files')" :download-supported="downloadSupported" :error="filesError" :unknowns="unknowns.files" @acknowledge="ui.acknowledge('files')"
           @submit="ui.submit" @cancel="jobId => ui.perform('files', () => client.cancel(jobId))"
-          @pause="value => ui.perform('files', () => client.pause(value))" @refresh="ui.reload()" @download="ui.download"
+          @pause="value => ui.perform('files', () => client.pause(value))" @refresh="ui.reloadFiles()" @download="ui.download"
           @dismiss-error="dismissErrorGroup('files')" />
       </div>
       <ConnectionLog class="order-7 md:order-none" :status="status" :ready="ready" :status-stream-state="statusStreamState" :status-stream-error="statusStreamError" :subtitle-state="subtitleState" :subtitle-error="subtitleProblem" />
@@ -379,7 +375,7 @@ onUnmounted(() => {
 
     <aside class="right-sidebar contents md:flex md:flex-col md:gap-5 md:p-4 md:border-l md:border-edge-soft bg-app md:overflow-y-auto md:h-full" aria-label="控制与设备">
       <div id="sec-live" class="order-1 md:order-none scroll-mt-4">
-        <PendingResult class="mb-3" :messages="unknowns.system" :enabled="ui.canAcknowledge('system')" :busy="busy.system" @acknowledge="ui.acknowledge('system')" />
+        <PendingResult class="mb-3" :messages="unknowns.system" :manual="false" />
         <!-- 路由切换与独立翻译开关 -->
         <section class="card p-5 md:p-3" aria-label="路由切换">
           <div class="flex items-center justify-between gap-2 mb-3 md:mb-2 min-w-0">
@@ -406,7 +402,7 @@ onUnmounted(() => {
             <span class="translate-toggle-state">{{ ready && status?.bridge ? (translateEnabled ? '已开启' : '已关闭') : '未知' }}</span>
           </button>
         </section>
-        <PendingResult class="mt-3" :messages="unknowns.speech" :enabled="ui.canAcknowledge('speech')" :busy="busy.speech || busy.translate" @acknowledge="ui.acknowledge('speech')" />
+        <PendingResult class="mt-3" :messages="unknowns.speech" :manual="false" />
         <Transition name="card-reveal">
           <div v-if="broadcastVisible" class="card-reveal-wrap">
             <div class="card-reveal-inner pt-5">
@@ -424,10 +420,11 @@ onUnmounted(() => {
       </div>
 
       <div class="order-4 md:order-none space-y-3">
-        <PendingResult :messages="unknowns.devices" :enabled="ui.canAcknowledge('devices')" :busy="busy.devices" @acknowledge="ui.acknowledge('devices')" />
+        <PendingResult :messages="unknowns.devices" :manual="false" />
         <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length || modelImportActive"
           :error="devicesError"
           :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length || modelImportActive"
+          @use="ui.useDevice"
           @set="(key, value) => ui.setConfig(key, value, 'devices')"
           @mixer="ui.setMicMixer"
           @mute="value => ui.perform('mute', () => client.mute(value))"
@@ -441,7 +438,7 @@ onUnmounted(() => {
           <span class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[55%] truncate ml-auto shrink-0" :title="activeModelBadge">{{ activeModelBadge }}</span>
         </div>
         <AlertBanner :message="errors.preset" dismissible class="mt-3 md:mt-2.5" @dismiss="ui.dismissError('preset')" />
-        <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :enabled="ui.canAcknowledge('params')" :busy="busy.params" @acknowledge="ui.acknowledge('params')" />
+        <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :manual="false" />
         <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy" :error="errors.params"
           :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
           :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || calibrationBusy || !!unknowns.system.length || !!unknowns.params.length"

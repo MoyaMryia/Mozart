@@ -4,6 +4,7 @@ import { envelopeSchema, subtitleSchema, type ConnectionState, type SubtitleReco
 
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
+const PERSISTENT_DATA_ERROR_THRESHOLD = 3;
 export const SUBTITLE_HISTORY_LIMIT = 50;
 const resetSchema = z.object({ generation: z.string().min(1) });
 const cursorSchema = z.string().regex(/^[^:\s]+:\d+$/);
@@ -90,6 +91,7 @@ export interface StreamOptions<T> {
   accept(value: T, cursor?: string): void;
   state(value: ConnectionState): void;
   error(reason: string): void;
+  degraded?(reason: string): void;
   reset?(): void;
 }
 
@@ -99,7 +101,9 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cursor = options.cursor;
   let dataError: string | undefined;
+  let consecutiveDataErrors = 0;
   let reconnectDelay = RECONNECT_MIN_MS;
+  let closed = false;
 
   const disconnect = () => {
     if (source) {
@@ -108,10 +112,22 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
     }
   };
   const fail = (message: string, fromData = false) => {
-    if (fromData) dataError = message;
+    if (fromData) {
+      dataError = message;
+      consecutiveDataErrors += 1;
+    } else if (!dataError) {
+      consecutiveDataErrors = 0;
+    }
     disconnect();
     options.state('offline');
-    options.error(dataError ?? message);
+    const persistent = consecutiveDataErrors >= PERSISTENT_DATA_ERROR_THRESHOLD;
+    const display = persistent && dataError ? `${dataError}（持续异常，已降级为低频重试）` : (dataError ?? message);
+    options.error(display);
+    if (persistent) {
+      options.degraded?.(display);
+      reconnectDelay = RECONNECT_MAX_MS;
+    }
+    if (closed) return;
     const delay = reconnectDelay;
     reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
     timer = setTimeout(connect, delay);
@@ -153,8 +169,10 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
       }
       options.accept(value, nextCursor);
       dataError = undefined;
+      consecutiveDataErrors = 0;
       reconnectDelay = RECONNECT_MIN_MS;
       cursor = nextCursor;
+      options.degraded?.('');
       options.error('');
       options.state('online');
     });
@@ -167,7 +185,13 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
         return;
       }
       cursor = undefined;
+      dataError = undefined;
+      consecutiveDataErrors = 0;
+      reconnectDelay = RECONNECT_MIN_MS;
       options.reset?.();
+      options.degraded?.('');
+      options.error('');
+      options.state('online');
     });
     next.onerror = event => {
       if (source !== next) return;
@@ -189,7 +213,9 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
   };
   connect();
   return () => {
+    closed = true;
     clearTimeout(timer);
+    timer = undefined;
     disconnect();
   };
 }

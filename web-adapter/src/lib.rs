@@ -41,7 +41,7 @@ mod tests {
 
 pub async fn build(config: WebAdapterConfig, config_path: Option<PathBuf>) -> Result<Application, ApiError> {
     let logs_dir = config_path.as_ref().and_then(|path| path.parent()).map(|root| root.join("run/logs"));
-    let rpc = rpc::RpcClient::new(config_path, config.clone());
+    let rpc = rpc::RpcClient::new(config.clone());
     let streams = Streams::new(rpc.clone(), config.clone());
     let origins = routes::origins(&config.web.allowed_origins)?;
     let uploads = UploadStore::new(&config, rpc.clone())?;
