@@ -8,7 +8,7 @@
 
 use crate::alsa_stream::{self, Op, StreamError};
 use crate::route::{FadeIn, Mute, Router, FADE_SAMPLES};
-use crate::state::{Shared, Speaker};
+use crate::state::{Shared, Speaker, StandbyRetry};
 use alsa::Direction;
 use mozart_core::ctl::schema::{PlayoutPolicy, PlayoutSetRequest, Route};
 use mozart_core::ring::Ring;
@@ -470,8 +470,30 @@ fn runtime_render_delay_ms(pcm: &alsa::pcm::PCM, fallback_ms: u16) -> u16 {
         .unwrap_or(fallback_ms)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn install_playback_pcm(
+    pcm: &mut Option<alsa::pcm::PCM>,
+    probe: &mut Option<crate::aec_probe::Stream>,
+    playback_delay_ms: &mut u16,
+    ref_tx: &mut crate::aec::RefSender,
+    fade_in: &mut FadeIn,
+    shared: &Shared,
+    new_pcm: alsa::pcm::PCM,
+) {
+    if let Some(probe) = probe.as_mut() {
+        probe.discontinuity();
+    }
+    *playback_delay_ms = buffer_delay_ms(&new_pcm);
+    *pcm = Some(new_pcm);
+    shared.set_playback_active(true);
+    ref_tx.discontinuity();
+    fade_in.trigger();
+    shared.clear_startup_open_error_if_ready();
+}
+
 /// 播放线程主体。启动阶段若指定播放设备未就绪（`pcm == None`），按 20 ms 节拍继续排空
-/// 音频环并响应路线/静音确认与 `PRE_SET_DEVICE` 热切接入；运行中遇致命流错误仍返回 `Err`。
+/// 音频环、响应路线/静音确认与 `PRE_SET_DEVICE` 热切，并按指数退避自动重连当前设备；
+/// 运行中遇致命流错误仍返回 `Err`。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     mut pcm: Option<alsa::pcm::PCM>,
@@ -494,6 +516,7 @@ pub fn run(
     let mut playback_delay_ms = pcm.as_ref().map(buffer_delay_ms).unwrap_or(0);
     let mut underruns = 0u64;
     let mut reported = 0u64;
+    let mut retry = StandbyRetry::new();
     shared.set_playback_active(pcm.is_some());
     loop {
         let frame_start = Instant::now();
@@ -511,15 +534,15 @@ pub fn run(
                     )
                 },
                 |_, new_pcm| {
-                    if let Some(probe) = &mut probe {
-                        probe.discontinuity();
-                    }
-                    playback_delay_ms = buffer_delay_ms(&new_pcm);
-                    pcm = Some(new_pcm);
-                    shared.set_playback_active(true);
-                    ref_tx.discontinuity();
-                    fade_in.trigger();
-                    shared.clear_startup_open_error_if_ready();
+                    install_playback_pcm(
+                        &mut pcm,
+                        &mut probe,
+                        &mut playback_delay_ms,
+                        &mut ref_tx,
+                        &mut fade_in,
+                        &shared,
+                        new_pcm,
+                    );
                 },
             );
         }
@@ -558,11 +581,42 @@ pub fn run(
             let _ = trunk.pop(Some(Duration::ZERO));
             drain_rvc_skipped(&rvc, &shared);
             rvc_resampler.reset();
-            if let Some(remaining) = REALTIME_FRAME_WAIT.checked_sub(frame_start.elapsed()) {
-                std::thread::sleep(remaining);
-            }
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if !shared.playback_switch.has_pending() && retry.is_due(Instant::now()) {
+                let timestamp = probe.is_some();
+                if shared.playback_switch.try_reconnect_standby(
+                    |target| {
+                        alsa_stream::open_and_verify_io(
+                            "playback",
+                            target,
+                            Direction::Playback,
+                            timestamp,
+                        )
+                    },
+                    |_, new_pcm| {
+                        install_playback_pcm(
+                            &mut pcm,
+                            &mut probe,
+                            &mut playback_delay_ms,
+                            &mut ref_tx,
+                            &mut fade_in,
+                            &shared,
+                            new_pcm,
+                        );
+                    },
+                    |target, err| {
+                        retry.record_failure(Instant::now());
+                        shared.record_standby_open_error("playback", target, err);
+                    },
+                ) || shared.playback_switch.has_pending()
+                {
+                    continue;
+                }
+            }
+            if let Some(remaining) = REALTIME_FRAME_WAIT.checked_sub(frame_start.elapsed()) {
+                std::thread::sleep(remaining);
             }
             continue;
         };

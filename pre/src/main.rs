@@ -14,7 +14,7 @@
 //! 发送侧惰性建链，pre 启动不依赖消费者生命周期。
 //! DSP 级开关运行时经 SetDsp 生效：控制线程写目标原子，处理线程逐帧应用。
 //! 停止：SIGTERM/SIGINT 置停止标志，各线程在时限内退出；启动阶段 ALSA 设备打开失败
-//! 记录 last_error 并进入待机，保留控制面在线；运行中支持经 `PRE_SET_DEVICE` 热替换 ALSA 句柄（失败保留旧设备），物理拔线等致命错误退出由 daemon 退避重启。
+//! 记录 last_error 并进入待机（按指数退避自动重连当前设备），保留控制面在线；运行中支持经 `PRE_SET_DEVICE` 热替换 ALSA 句柄（失败保留旧设备），物理拔线等致命错误退出由 daemon 退避重启。
 
 mod aec;
 mod aec_probe;

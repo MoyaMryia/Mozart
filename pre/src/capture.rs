@@ -2,13 +2,13 @@
 //! 取 FL 不做双声道均值（旧 main.c:717；均值会引入梳状滤波）。
 
 use crate::alsa_stream::{self, Op, StreamError, PERIOD_FRAMES};
-use crate::state::Shared;
+use crate::state::{Shared, StandbyRetry};
 use alsa::Direction;
 use mozart_core::ring::Ring;
 use mozart_core::{FrameMeta, RawFrame, FRAME_MS, RAW_SAMPLES, RAW_SAMPLE_RATE};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 单调时钟时间戳（纳秒），填 `meta.pts_ns`（frame.h 语义）。
 pub fn now_ns() -> u64 {
@@ -84,9 +84,27 @@ pub fn fl_to_mono(stereo: &[i16], out: &mut [f32]) {
     }
 }
 
+fn install_capture_pcm(
+    pcm: &mut Option<alsa::pcm::PCM>,
+    probe: &mut Option<crate::aec_probe::Stream>,
+    filled: &mut usize,
+    shared: &Shared,
+    target: &str,
+    new_pcm: alsa::pcm::PCM,
+) {
+    if let Some(probe) = probe.as_mut() {
+        probe.discontinuity();
+    }
+    *pcm = Some(new_pcm);
+    *filled = 0;
+    shared.bump_capture_epoch();
+    shared.clear_startup_open_error_if_ready();
+    shared.refresh_capture_mixer(pcm.as_ref(), target);
+}
+
 /// 采集线程主体：攒满 960 样本即组装 RawFrame 入队。
-/// 启动阶段若指定采集设备未就绪（`pcm == None`），以待机节拍等待 `PRE_SET_DEVICE` 热切接入；
-/// 运行中遇致命流错误仍返回 `Err`，交 daemon 退避重启。
+/// 启动阶段若指定采集设备未就绪（`pcm == None`），以待机节拍按指数退避自动重连当前设备，
+/// 同时响应 `PRE_SET_DEVICE` 热切接入；运行中遇致命流错误仍返回 `Err`，交 daemon 退避重启。
 pub fn run(
     mut pcm: Option<alsa::pcm::PCM>,
     ring: Arc<Ring<CapturedFrame>>,
@@ -100,6 +118,7 @@ pub fn run(
     let mut frame_idx: u32 = 0;
     let mut overruns = 0u64;
     let mut reported = 0u64;
+    let mut retry = StandbyRetry::new();
     let standby_poll = Duration::from_millis(FRAME_MS as u64);
     loop {
         if shared.capture_switch.has_pending() {
@@ -114,20 +133,50 @@ pub fn run(
                     )
                 },
                 |target, new_pcm| {
-                    if let Some(probe) = &mut probe {
-                        probe.discontinuity();
-                    }
-                    pcm = Some(new_pcm);
-                    filled = 0;
-                    shared.bump_capture_epoch();
-                    shared.clear_startup_open_error_if_ready();
-                    shared.refresh_capture_mixer(pcm.as_ref(), target);
+                    install_capture_pcm(
+                        &mut pcm,
+                        &mut probe,
+                        &mut filled,
+                        &shared,
+                        target,
+                        new_pcm,
+                    );
                 },
             );
         }
         let Some(active_pcm) = pcm.as_ref() else {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if !shared.capture_switch.has_pending() && retry.is_due(Instant::now()) {
+                let timestamp = probe.is_some();
+                if shared.capture_switch.try_reconnect_standby(
+                    |target| {
+                        alsa_stream::open_and_verify_io(
+                            "capture",
+                            target,
+                            Direction::Capture,
+                            timestamp,
+                        )
+                    },
+                    |target, new_pcm| {
+                        install_capture_pcm(
+                            &mut pcm,
+                            &mut probe,
+                            &mut filled,
+                            &shared,
+                            target,
+                            new_pcm,
+                        );
+                    },
+                    |target, err| {
+                        retry.record_failure(Instant::now());
+                        shared.record_standby_open_error("capture", target, err);
+                    },
+                ) || shared.capture_switch.has_pending()
+                {
+                    continue;
+                }
             }
             std::thread::sleep(standby_poll);
             continue;

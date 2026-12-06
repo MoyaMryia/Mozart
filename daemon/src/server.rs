@@ -604,6 +604,25 @@ fn services_start_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
     if let Err(reply) = ensure_no_active_model_import(ctx) {
         return reply;
     }
+    if !ctx.services_active.load(Ordering::Acquire) {
+        if let Some(path) = ctx.config_path.as_deref() {
+            match Config::load_from(Some(path)) {
+                Ok(fresh) => {
+                    let mut live = (*ctx.config.snapshot()).clone();
+                    live.pre.capture_device = fresh.pre.capture_device;
+                    live.pre.playback_device = fresh.pre.playback_device;
+                    live.pre.capture_file = fresh.pre.capture_file;
+                    ctx.services.reset_device_policy(&live, None);
+                    ctx.config.replace(live);
+                }
+                Err(err) => {
+                    return schema::error_body(ctl::CODE_INVALID_ARGUMENT, &err.to_string());
+                }
+            }
+        } else {
+            ctx.services.reset_device_observation();
+        }
+    }
     let label = match start_business_services_locked(
         &ctx.config,
         &ctx.state,
@@ -751,14 +770,20 @@ fn restart_service(ctx: &Ctx, service: &str) -> Vec<u8> {
     let coupled = matches!(role, Role::Pre | Role::Enhance) && config.enhance.is_some();
     if matches!(role, Role::Pre) || coupled {
         let mut live = (*active).clone();
-        // 显式 restart pre 清空 device use 临时设备，回到 TOML 基线。
+        // 显式 restart pre 清空 device use 与自动降级临时设备，回到 TOML 基线。
         live.pre.capture_device = config.pre.capture_device.clone();
         live.pre.playback_device = config.pre.playback_device.clone();
+        live.pre.capture_file = config.pre.capture_file.clone();
         if coupled {
             ctx.services.refresh_enhance(&config);
             live.enhance = config.enhance.clone();
             live.process.enhance_bin = config.process.enhance_bin.clone();
         }
+        let old_pre_startup_id = lock_state(&ctx.state)
+            .status()
+            .pre
+            .map(|pre| pre.startup_id);
+        ctx.services.reset_device_policy(&live, old_pre_startup_id);
         ctx.config.replace(live);
     }
     let config = Arc::new(config);
@@ -829,6 +854,8 @@ fn device_use_reply(ctx: &Ctx, request: &DeviceUseRequest) -> Vec<u8> {
                 DeviceKind::Playback => live.pre.playback_device = request.device.clone(),
             }
             ctx.config.replace(live);
+            ctx.services
+                .record_manual_device_switch(request.kind, request.device.clone());
             schema::ok_body(data)
         }
         Err((code, reason)) => schema::error_body(&code, &reason),

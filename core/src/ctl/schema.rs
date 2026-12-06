@@ -252,6 +252,12 @@ pub struct PreStatus {
     pub mute: bool,
     pub capture_device: String,
     pub playback_device: String,
+    /// 采集设备当前是否已打开并活跃（false 表示缺设备待机）。旧快照缺此字段按 true 还原。
+    #[serde(default = "default_true")]
+    pub capture_active: bool,
+    /// 播放设备当前是否已打开并活跃（false 表示缺设备待机）。旧快照缺此字段按 true 还原。
+    #[serde(default = "default_true")]
+    pub playback_active: bool,
     pub frames_captured: u64,
     pub frames_played: u64,
     pub frames_dropped: u64,
@@ -284,6 +290,10 @@ pub struct PreStatus {
     pub startup_id: String,
     pub last_error: Option<String>,
     pub version: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

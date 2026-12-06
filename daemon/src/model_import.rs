@@ -953,6 +953,7 @@ impl ModelImportManager {
                 &self.bridge_restore,
                 &self.services_active,
             );
+            self.services.reset_device_observation();
         }
 
         // 等业务服务（pre/rvc）拉起且 rvc 轮询就绪，确保导入完成立即可用 `DAEMON_MODEL_LIST`。

@@ -5,9 +5,10 @@
 //! `tegra-ape` 只保留 mixer 路由接通的 ADMAIF 通道，jack 为 off 的设备隐藏。
 //! 标签取 ALSA 描述首行，不带别名类型后缀。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use alsa::ctl::ElemIface;
 use alsa::device_name::HintIter;
@@ -15,11 +16,19 @@ use alsa::hctl::HCtl;
 use alsa::mixer::{Mixer, Selem, SelemChannelId};
 use alsa::Direction;
 use mozart_core::ctl;
-use mozart_core::ctl::schema::{self, DeviceEntry};
+use mozart_core::ctl::schema::{self, DeviceEntry, DeviceKind, PreStatus};
 use serde_json::json;
 
 /// 板内音频总线的 ALSA 驱动名：APE 的 ADMAIF 通道按 mixer 路由判断是否接入。
 const INTERNAL_DRIVERS: &[&str] = &["tegra-ape"];
+/// Linux `snd-usb-audio` 在 `/proc/asound/cards` 中的驱动标识。
+const USB_AUDIO_DRIVER: &str = "USB-Audio";
+/// 待机超过该时长且原设备未回连时，daemon 自动降级切换到其他在线 USB 声卡。
+const AUTO_FALLBACK_WAIT: Duration = Duration::from_secs(5);
+/// 自动切换某目标设备失败后的冷却期，避免每轮轮询反复死磕不可用设备。
+const AUTO_SWITCH_COOLDOWN: Duration = Duration::from_secs(10);
+/// 新插 USB 设备首次打开失败（常见于 udev 权限初始化竞态）后的单次重试延迟。
+const HOTPLUG_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// APE 的 ADMAIF 通道数：PCM 设备号 = ADMAIF 编号 - 1。
 const ADMAIF_CHANNELS: u32 = 20;
 const CARDS_PATH: &str = "/proc/asound/cards";
@@ -418,6 +427,579 @@ fn strip_subdevice(id: &str) -> &str {
     }
 }
 
+/// 在线实际可用的 USB 声卡（`plughw:CARD=...,DEV=...`），按 `id` 汇总采集与播放能力。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbAudioDevice {
+    pub id: String,
+    pub has_capture: bool,
+    pub has_playback: bool,
+}
+
+impl UsbAudioDevice {
+    fn supports(&self, kind: DeviceKind) -> bool {
+        match kind {
+            DeviceKind::Capture => self.has_capture,
+            DeviceKind::Playback => self.has_playback,
+        }
+    }
+
+    fn is_dedicated_mic(&self) -> bool {
+        self.has_capture && !self.has_playback
+    }
+}
+
+/// 枚举当前实际在线的 USB 音频设备（仅 `plughw:` 且驱动为 `USB-Audio`、未被 jack 标 off）。
+/// 先查 `/proc/asound/cards`：无 USB 声卡时直接返回空清单，避免每轮轮询触发 ALSA 全量探测。
+pub fn list_usb_audio() -> Result<Vec<UsbAudioDevice>, (String, String)> {
+    let drivers = match std::fs::read_to_string(CARDS_PATH) {
+        Ok(text) => parse_card_drivers(&text),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err((
+                ctl::CODE_INTERNAL.to_string(),
+                format!("read {CARDS_PATH}: {err}"),
+            ));
+        }
+    };
+    if !drivers.values().any(|driver| driver == USB_AUDIO_DRIVER) {
+        return Ok(Vec::new());
+    }
+    let mut jacks = HashMap::new();
+    for (card, driver) in &drivers {
+        if driver == USB_AUDIO_DRIVER {
+            if let Some(map) = read_jacks(card) {
+                if !map.is_empty() {
+                    jacks.insert(card.clone(), map);
+                }
+            }
+        }
+    }
+    let devices = list()?;
+    Ok(collect_usb_audio(&devices, &drivers, &jacks))
+}
+
+fn collect_usb_audio(
+    devices: &[DeviceEntry],
+    drivers: &HashMap<String, String>,
+    jacks: &HashMap<String, HashMap<u32, bool>>,
+) -> Vec<UsbAudioDevice> {
+    let mut merged: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for device in devices {
+        if !device.id.starts_with("plughw:") {
+            continue;
+        }
+        let Some((card, dev)) = parse_card_alias(&device.id) else {
+            continue;
+        };
+        if drivers.get(card).map(String::as_str) != Some(USB_AUDIO_DRIVER) {
+            continue;
+        }
+        if matches!(
+            dev.and_then(|d| jacks.get(card).and_then(|m| m.get(&d))),
+            Some(false)
+        ) {
+            continue;
+        }
+        let entry = merged.entry(device.id.clone()).or_insert((false, false));
+        match device.kind.as_str() {
+            "capture" => entry.0 = true,
+            "playback" => entry.1 = true,
+            _ => {}
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(id, (has_capture, has_playback))| UsbAudioDevice {
+            id,
+            has_capture,
+            has_playback,
+        })
+        .collect()
+}
+
+/// 去掉 ALSA 卡名尾部 `_<纯数字>` 重插编号后缀（如 `MIC_1` → `MIC`）。
+fn card_family_base(card: &str) -> &str {
+    match card.rsplit_once('_') {
+        Some((base, suffix))
+            if !base.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => card,
+    }
+}
+
+/// 判断两个设备是否属于同一 USB 声卡家族（同 PCM 设备号，卡名去 `_<数字>` 后主干一致）。
+/// `candidate` 来自 `UsbAudioDevice.id`，不含 `,SUBDEV=`。
+fn is_same_card_family(preferred: &str, candidate: &str) -> bool {
+    let Some((pref_card, pref_dev)) = parse_card_alias(strip_subdevice(preferred)) else {
+        return false;
+    };
+    let Some((cand_card, cand_dev)) = parse_card_alias(candidate) else {
+        return false;
+    };
+    pref_dev == cand_dev && card_family_base(pref_card) == card_family_base(cand_card)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchMode {
+    /// 切回原期望主设备，清除降级标记。
+    RestorePreferred,
+    /// 采纳新插入的真实 USB 设备为新的期望主设备（非降级）。
+    AdoptNew,
+    /// 原主设备缺席，临时降级切至备用 USB 设备（保留原期望主设备以便插回自动切回）。
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSwitch {
+    pub kind: DeviceKind,
+    pub target: String,
+    pub mode: SwitchMode,
+}
+
+struct ChannelTracker {
+    preferred: String,
+    degraded_to: Option<String>,
+    standby_since: Option<Instant>,
+    /// 冷却表：键统一经 `strip_subdevice` 归一化。
+    cooldowns: HashMap<String, Instant>,
+    /// 新插设备首次打开失败后的单次短延迟重试（覆盖 udev 节点初始化竞态，不无限重撞）。
+    hotplug_retry: Option<(PlannedSwitch, Instant)>,
+    /// 最近一次自动切换失败的可查询原因（避免冷却期或热插失败后在 `degraded` 中瞬间消失）。
+    last_switch_error: Option<String>,
+}
+
+impl ChannelTracker {
+    fn new(preferred: String) -> Self {
+        Self {
+            preferred,
+            degraded_to: None,
+            standby_since: None,
+            cooldowns: HashMap::new(),
+            hotplug_retry: None,
+            last_switch_error: None,
+        }
+    }
+
+    fn reset(&mut self, preferred: String) {
+        self.preferred = preferred;
+        self.degraded_to = None;
+        self.standby_since = None;
+        self.cooldowns.clear();
+        self.hotplug_retry = None;
+        self.last_switch_error = None;
+    }
+
+    fn on_manual_switch(&mut self, device: String) {
+        self.preferred = device.clone();
+        self.degraded_to = None;
+        self.standby_since = None;
+        self.cooldowns.remove(strip_subdevice(&device));
+        self.hotplug_retry = None;
+        self.last_switch_error = None;
+    }
+
+    fn is_cooling(&self, id: &str) -> bool {
+        self.cooldowns.contains_key(strip_subdevice(id))
+    }
+
+    fn preferred_matches(&self, candidate_id: &str) -> bool {
+        strip_subdevice(&self.preferred) == candidate_id
+    }
+
+    fn is_current_backup(&self, candidate_id: &str) -> bool {
+        self.degraded_to.as_deref() == Some(candidate_id)
+    }
+
+    fn plan(
+        &mut self,
+        kind: DeviceKind,
+        current: &str,
+        active: bool,
+        usb_devices: &[UsbAudioDevice],
+        newly_plugged: &[&UsbAudioDevice],
+        now: Instant,
+    ) -> Option<PlannedSwitch> {
+        self.cooldowns.retain(|_, until| *until > now);
+        let current_norm = strip_subdevice(current);
+        if active {
+            self.standby_since = None;
+            if self.preferred_matches(current_norm) {
+                self.degraded_to = None;
+                self.last_switch_error = None;
+            }
+        } else {
+            self.standby_since.get_or_insert(now);
+        }
+
+        // 1. 运行中新插入的真实 USB 设备（调用方已按方向过滤）：
+        // 若当前侧待机，同名重插也立刻触发热切，免等 pre 的 5 s 退避。
+        let fresh: Vec<&UsbAudioDevice> = newly_plugged
+            .iter()
+            .copied()
+            .filter(|d| (!active || d.id != current_norm) && !self.is_cooling(&d.id))
+            .collect();
+        if !fresh.is_empty() {
+            if fresh.iter().any(|d| self.preferred_matches(&d.id)) {
+                self.hotplug_retry = None;
+                return Some(PlannedSwitch {
+                    kind,
+                    target: self.preferred.clone(),
+                    mode: SwitchMode::RestorePreferred,
+                });
+            }
+            if let Some(dev) = fresh
+                .iter()
+                .copied()
+                .find(|d| is_same_card_family(&self.preferred, &d.id))
+            {
+                let mode = if self.degraded_to.is_some() || !active {
+                    SwitchMode::Fallback
+                } else {
+                    SwitchMode::AdoptNew
+                };
+                self.hotplug_retry = None;
+                return Some(PlannedSwitch {
+                    kind,
+                    target: dev.id.clone(),
+                    mode,
+                });
+            }
+            match kind {
+                DeviceKind::Playback => {
+                    let dev = fresh[0];
+                    let mode = if self.is_current_backup(&dev.id) {
+                        SwitchMode::Fallback
+                    } else {
+                        SwitchMode::AdoptNew
+                    };
+                    self.hotplug_retry = None;
+                    return Some(PlannedSwitch {
+                        kind,
+                        target: dev.id.clone(),
+                        mode,
+                    });
+                }
+                DeviceKind::Capture => {
+                    if let Some(mic) = fresh.iter().copied().find(|d| d.is_dedicated_mic()) {
+                        let mode = if self.is_current_backup(&mic.id) {
+                            SwitchMode::Fallback
+                        } else {
+                            SwitchMode::AdoptNew
+                        };
+                        self.hotplug_retry = None;
+                        return Some(PlannedSwitch {
+                            kind,
+                            target: mic.id.clone(),
+                            mode,
+                        });
+                    }
+                    // 新插的是二合一 USB 声卡（带输出）：仅在当前待机或已降级时接管输入，不抢占正常独立麦。
+                    if !active || self.degraded_to.is_some() {
+                        self.hotplug_retry = None;
+                        return Some(PlannedSwitch {
+                            kind,
+                            target: fresh[0].id.clone(),
+                            mode: SwitchMode::Fallback,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. 新插设备首次打开失败后的单次短延迟重试（仅当目标仍在线且未切过去）。
+        if let Some((pending, due)) = &self.hotplug_retry {
+            let target_norm = strip_subdevice(&pending.target);
+            let still_present = usb_devices
+                .iter()
+                .any(|d| d.supports(kind) && d.id == target_norm);
+            if !still_present || (active && current_norm == target_norm) {
+                self.hotplug_retry = None;
+            } else if now >= *due {
+                let (plan, _) = self.hotplug_retry.take().unwrap();
+                return Some(plan);
+            }
+        }
+
+        // 3. 当前设备缺席待机满 5 s：
+        // 若原期望设备已在线且未冷却，先尝试直接恢复它，避免先降级再切回的双切抖动；
+        // 否则按「同名后缀 → 纯 USB 麦(仅采集) → 其他在线 USB」降级切换。
+        let waited_enough = self
+            .standby_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= AUTO_FALLBACK_WAIT);
+        if !active && waited_enough {
+            if !self.is_cooling(&self.preferred)
+                && usb_devices
+                    .iter()
+                    .any(|d| d.supports(kind) && self.preferred_matches(&d.id))
+            {
+                return Some(PlannedSwitch {
+                    kind,
+                    target: self.preferred.clone(),
+                    mode: SwitchMode::RestorePreferred,
+                });
+            }
+            let candidates: Vec<&UsbAudioDevice> = usb_devices
+                .iter()
+                .filter(|d| d.supports(kind) && d.id != current_norm && !self.is_cooling(&d.id))
+                .collect();
+            if let Some(same_family) = candidates
+                .iter()
+                .copied()
+                .find(|d| is_same_card_family(&self.preferred, &d.id))
+            {
+                return Some(PlannedSwitch {
+                    kind,
+                    target: same_family.id.clone(),
+                    mode: SwitchMode::Fallback,
+                });
+            }
+            if kind == DeviceKind::Capture {
+                if let Some(mic) = candidates.iter().copied().find(|d| d.is_dedicated_mic()) {
+                    return Some(PlannedSwitch {
+                        kind,
+                        target: mic.id.clone(),
+                        mode: SwitchMode::Fallback,
+                    });
+                }
+            }
+            if let Some(other) = candidates.first() {
+                return Some(PlannedSwitch {
+                    kind,
+                    target: other.id.clone(),
+                    mode: SwitchMode::Fallback,
+                });
+            }
+        }
+
+        None
+    }
+
+    fn record_result(&mut self, plan: &PlannedSwitch, result: Result<(), &str>, now: Instant) {
+        let key = strip_subdevice(&plan.target).to_string();
+        match result {
+            Ok(()) => {
+                self.cooldowns.remove(&key);
+                self.hotplug_retry = None;
+                self.last_switch_error = None;
+                self.standby_since = None;
+                match plan.mode {
+                    SwitchMode::RestorePreferred => {
+                        self.degraded_to = None;
+                    }
+                    SwitchMode::AdoptNew => {
+                        self.preferred = plan.target.clone();
+                        self.degraded_to = None;
+                    }
+                    SwitchMode::Fallback => {
+                        self.degraded_to = Some(plan.target.clone());
+                    }
+                }
+            }
+            Err(err) => {
+                // 新插设备首次打开失败给 1 次短延迟重试（覆盖 udev 权限窗口）；再次失败则进 10 s 冷却。
+                if matches!(plan.mode, SwitchMode::AdoptNew | SwitchMode::RestorePreferred)
+                    && !self.is_cooling(&key)
+                    && self.hotplug_retry.is_none()
+                    && self.last_switch_error.is_none()
+                {
+                    self.hotplug_retry = Some((plan.clone(), now + HOTPLUG_RETRY_DELAY));
+                } else {
+                    self.hotplug_retry = None;
+                }
+                self.cooldowns.insert(key, now + AUTO_SWITCH_COOLDOWN);
+                self.last_switch_error = Some(format!(
+                    "pre {} auto-switch ({}): {err}",
+                    plan.kind.as_str(),
+                    plan.target
+                ));
+            }
+        }
+    }
+
+    fn degraded_reasons(&self, kind: DeviceKind, current: &str, active: bool) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let role = kind.as_str();
+        if !active {
+            reasons.push(format!("pre {role} standby: {current}"));
+        } else if let Some(backup) = &self.degraded_to {
+            if strip_subdevice(current) == backup {
+                reasons.push(format!(
+                    "pre {role} fallback: {backup} (preferred {})",
+                    self.preferred
+                ));
+            }
+        }
+        if let Some(err) = &self.last_switch_error {
+            reasons.push(err.clone());
+        }
+        reasons
+    }
+}
+
+/// 真实 USB 音频设备热插拔与待机降级策略（采播两条路径独立追踪）。
+pub struct AutoDevicePolicy {
+    capture: ChannelTracker,
+    playback: ChannelTracker,
+    /// 上一轮观测到的在线 USB 采集/播放设备 ID 快照；`None` 表示首轮（仅建立基线，不触发新插切换）。
+    known_usb_capture: Option<HashSet<String>>,
+    known_usb_playback: Option<HashSet<String>>,
+    /// 每次控制面改动设备基线或手动切设备时递增，用于丢弃锁外采集的过期 `PreStatus` 快照。
+    epoch: u64,
+    /// `restart pre` 异步停旧进程过渡期忽略旧 `startup_id`，避免把 `pre is shutting down` 误计入冷却。
+    ignore_startup_id: Option<String>,
+}
+
+impl AutoDevicePolicy {
+    pub fn new(capture_preferred: String, playback_preferred: String) -> Self {
+        Self {
+            capture: ChannelTracker::new(capture_preferred),
+            playback: ChannelTracker::new(playback_preferred),
+            known_usb_capture: None,
+            known_usb_playback: None,
+            epoch: 0,
+            ignore_startup_id: None,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn reset_from_config(
+        &mut self,
+        capture: String,
+        playback: String,
+        ignore_startup_id: Option<String>,
+    ) {
+        self.capture.reset(capture);
+        self.playback.reset(playback);
+        self.known_usb_capture = None;
+        self.known_usb_playback = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.ignore_startup_id = ignore_startup_id.filter(|id| !id.is_empty());
+    }
+
+    /// 停服恢复（非主动重载 TOML，例如模型导入后恢复服务）时清空热插拔基线与待机计时，保留期望主设备。
+    pub fn reset_observation(&mut self) {
+        self.known_usb_capture = None;
+        self.known_usb_playback = None;
+        self.capture.standby_since = None;
+        self.playback.standby_since = None;
+        self.capture.hotplug_retry = None;
+        self.playback.hotplug_retry = None;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub fn on_manual_switch(&mut self, kind: DeviceKind, device: String) {
+        match kind {
+            DeviceKind::Capture => self.capture.on_manual_switch(device),
+            DeviceKind::Playback => self.playback.on_manual_switch(device),
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub fn plan_switches(
+        &mut self,
+        pre: &PreStatus,
+        capture_file_active: bool,
+        usb_devices: &[UsbAudioDevice],
+        now: Instant,
+    ) -> Vec<PlannedSwitch> {
+        if let Some(old_id) = &self.ignore_startup_id {
+            if pre.startup_id == *old_id {
+                return Vec::new();
+            }
+            self.ignore_startup_id = None;
+        }
+        let mut current_capture = HashSet::new();
+        let mut current_playback = HashSet::new();
+        for dev in usb_devices {
+            if dev.has_capture {
+                current_capture.insert(dev.id.clone());
+            }
+            if dev.has_playback {
+                current_playback.insert(dev.id.clone());
+            }
+        }
+        let fresh_capture: Vec<&UsbAudioDevice> = match &self.known_usb_capture {
+            None => Vec::new(),
+            Some(prev) => usb_devices
+                .iter()
+                .filter(|d| d.has_capture && !prev.contains(&d.id))
+                .collect(),
+        };
+        let fresh_playback: Vec<&UsbAudioDevice> = match &self.known_usb_playback {
+            None => Vec::new(),
+            Some(prev) => usb_devices
+                .iter()
+                .filter(|d| d.has_playback && !prev.contains(&d.id))
+                .collect(),
+        };
+        self.known_usb_capture = Some(current_capture);
+        self.known_usb_playback = Some(current_playback);
+
+        let mut plans = Vec::new();
+        if !capture_file_active {
+            if let Some(plan) = self.capture.plan(
+                DeviceKind::Capture,
+                &pre.capture_device,
+                pre.capture_active,
+                usb_devices,
+                &fresh_capture,
+                now,
+            ) {
+                plans.push(plan);
+            }
+        }
+        if let Some(plan) = self.playback.plan(
+            DeviceKind::Playback,
+            &pre.playback_device,
+            pre.playback_active,
+            usb_devices,
+            &fresh_playback,
+            now,
+        ) {
+            plans.push(plan);
+        }
+        plans
+    }
+
+    pub fn record_result(&mut self, plan: &PlannedSwitch, result: Result<(), &str>, now: Instant) {
+        match plan.kind {
+            DeviceKind::Capture => self.capture.record_result(plan, result, now),
+            DeviceKind::Playback => self.playback.record_result(plan, result, now),
+        }
+    }
+
+    pub fn degraded_reasons(
+        &self,
+        capture_device: &str,
+        capture_active: bool,
+        capture_file_active: bool,
+        playback_device: &str,
+        playback_active: bool,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !capture_file_active {
+            reasons.extend(self.capture.degraded_reasons(
+                DeviceKind::Capture,
+                capture_device,
+                capture_active,
+            ));
+        }
+        reasons.extend(self.playback.degraded_reasons(
+            DeviceKind::Playback,
+            playback_device,
+            playback_active,
+        ));
+        reasons
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +1228,424 @@ mod tests {
             strip_subdevice("plughw:CARD=X,DEV=0,SUBDEV=abc"),
             "plughw:CARD=X,DEV=0,SUBDEV=abc"
         );
+    }
+
+    fn usb(id: &str, has_capture: bool, has_playback: bool) -> UsbAudioDevice {
+        UsbAudioDevice {
+            id: id.to_string(),
+            has_capture,
+            has_playback,
+        }
+    }
+
+    fn pre_snapshot(
+        capture_device: &str,
+        capture_active: bool,
+        playback_device: &str,
+        playback_active: bool,
+    ) -> PreStatus {
+        serde_json::from_value(json!({
+            "state": "running",
+            "route": "direct",
+            "mute": false,
+            "capture_device": capture_device,
+            "playback_device": playback_device,
+            "capture_active": capture_active,
+            "playback_active": playback_active,
+            "frames_captured": 0,
+            "frames_played": 0,
+            "frames_dropped": 0,
+            "queue_depth": 0,
+            "consumer_drops": {},
+            "last_error": null,
+            "version": "0.1.0"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn collect_usb_audio_keeps_only_usb_plughw_and_merges_directions() {
+        let cards = "\
+ 0 [MIC            ]: USB-Audio - HK MIC\n\
+ 1 [Device         ]: USB-Audio - USB PnP Sound Device\n\
+ 2 [Loopback       ]: Loopback - Loopback\n\
+ 3 [HDA            ]: tegra-hda - NVIDIA Jetson Orin Nano HDA\n\
+ 4 [APE            ]: tegra-ape - NVIDIA Jetson Orin Nano APE\n";
+        let drivers = parse_card_drivers(cards);
+        let devices = vec![
+            entry("default", "Default", "capture"),
+            entry("hw:CARD=MIC,DEV=0", "HK MIC", "capture"),
+            entry("plughw:CARD=MIC,DEV=0", "HK MIC", "capture"),
+            entry("plughw:CARD=Device,DEV=0", "USB PnP", "capture"),
+            entry("plughw:CARD=Device,DEV=0", "USB PnP", "playback"),
+            entry("plughw:CARD=Loopback,DEV=0", "Loopback", "capture"),
+            entry("plughw:CARD=HDA,DEV=3", "HDMI", "playback"),
+            entry("plughw:CARD=APE,DEV=0", "APE", "playback"),
+        ];
+        let usb_list = collect_usb_audio(&devices, &drivers, &HashMap::new());
+        assert_eq!(
+            usb_list,
+            vec![
+                usb("plughw:CARD=Device,DEV=0", true, true),
+                usb("plughw:CARD=MIC,DEV=0", true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn card_family_matches_numeric_replug_suffix_only() {
+        assert!(is_same_card_family(
+            "plughw:CARD=MIC,DEV=0",
+            "plughw:CARD=MIC_1,DEV=0"
+        ));
+        assert!(is_same_card_family(
+            "plughw:CARD=MIC_1,DEV=0",
+            "plughw:CARD=MIC_2,DEV=0"
+        ));
+        assert!(!is_same_card_family(
+            "plughw:CARD=MIC,DEV=0",
+            "plughw:CARD=MIC_1,DEV=1"
+        ));
+        assert!(!is_same_card_family(
+            "plughw:CARD=MIC,DEV=0",
+            "plughw:CARD=MIC_pro,DEV=0"
+        ));
+        assert!(!is_same_card_family("default", "plughw:CARD=MIC,DEV=0"));
+    }
+
+    #[test]
+    fn auto_policy_waits_5s_falls_back_by_priority_and_restores_preferred() {
+        let t0 = Instant::now();
+        let mic = "plughw:CARD=MIC,DEV=0";
+        let mic1 = "plughw:CARD=MIC_1,DEV=0";
+        let dongle = "plughw:CARD=Device,DEV=0";
+        let mut policy = AutoDevicePolicy::new(mic.to_string(), dongle.to_string());
+
+        // 首轮：仅建立基线；MIC 缺失进入待机，但未满 5 s 不降级。
+        let only_dongle = vec![usb(dongle, true, true)];
+        let standby = pre_snapshot(mic, false, dongle, true);
+        assert!(policy
+            .plan_switches(&standby, false, &only_dongle, t0)
+            .is_empty());
+        assert!(policy
+            .plan_switches(
+                &standby,
+                false,
+                &only_dongle,
+                t0 + Duration::from_secs(4)
+            )
+            .is_empty());
+        assert_eq!(
+            policy.degraded_reasons(mic, false, false, dongle, true),
+            vec![format!("pre capture standby: {mic}")]
+        );
+
+        // 满 5 s 且存在 MIC_1 与二合一小尾巴：优先切同名家族 MIC_1（降级态保留 preferred=MIC）。
+        let with_mic1 = vec![usb(dongle, true, true), usb(mic1, true, false)];
+        let plans = policy.plan_switches(
+            &pre_snapshot(mic, false, dongle, true),
+            false,
+            &with_mic1,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            plans,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: mic1.to_string(),
+                mode: SwitchMode::Fallback,
+            }]
+        );
+        policy.record_result(&plans[0], Ok(()), t0 + Duration::from_secs(5));
+        assert_eq!(
+            policy.degraded_reasons(mic1, true, false, dongle, true),
+            vec![format!("pre capture fallback: {mic1} (preferred {mic})")]
+        );
+
+        // 降级态下备用设备自己闪断重插：保持 Fallback，不覆盖原 preferred=MIC。
+        let without_mic1 = vec![usb(dongle, true, true)];
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(mic1, false, dongle, true),
+                false,
+                &without_mic1,
+                t0 + Duration::from_secs(6),
+            )
+            .is_empty());
+        let replug_backup = policy.plan_switches(
+            &pre_snapshot(mic1, false, dongle, true),
+            false,
+            &with_mic1,
+            t0 + Duration::from_secs(7),
+        );
+        assert_eq!(
+            replug_backup,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: mic1.to_string(),
+                mode: SwitchMode::Fallback,
+            }]
+        );
+        policy.record_result(&replug_backup[0], Ok(()), t0 + Duration::from_secs(7));
+        assert_eq!(
+            policy.degraded_reasons(mic1, true, false, dongle, true),
+            vec![format!("pre capture fallback: {mic1} (preferred {mic})")]
+        );
+
+        // 原主麦 MIC 插回：自动切回 MIC 并清除降级。
+        let restored_list = vec![
+            usb(dongle, true, true),
+            usb(mic, true, false),
+            usb(mic1, true, false),
+        ];
+        let back = policy.plan_switches(
+            &pre_snapshot(mic1, true, dongle, true),
+            false,
+            &restored_list,
+            t0 + Duration::from_secs(8),
+        );
+        assert_eq!(
+            back,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: mic.to_string(),
+                mode: SwitchMode::RestorePreferred,
+            }]
+        );
+        policy.record_result(&back[0], Ok(()), t0 + Duration::from_secs(8));
+        assert!(policy
+            .degraded_reasons(mic, true, false, dongle, true)
+            .is_empty());
+    }
+
+    #[test]
+    fn auto_policy_hotplug_adopts_new_mic_and_does_not_steal_mic_on_dongle_replug() {
+        let t0 = Instant::now();
+        let mic = "plughw:CARD=MIC,DEV=0";
+        let yeti = "plughw:CARD=Yeti,DEV=0";
+        let dongle = "plughw:CARD=Device,DEV=0";
+        let spk2 = "plughw:CARD=Spk2,DEV=0";
+        let mut policy = AutoDevicePolicy::new(mic.to_string(), dongle.to_string());
+
+        // 首轮基线：HK MIC 与小尾巴都在。
+        let both = vec![usb(dongle, true, true), usb(mic, true, false)];
+        assert!(policy
+            .plan_switches(&pre_snapshot(mic, true, dongle, true), false, &both, t0)
+            .is_empty());
+
+        // 拔掉再插回二合一音箱小尾巴（或插新二合一音箱 Spk2）：只切播放输出，不抢正常工作的独立麦 HK MIC。
+        let with_spk2 = vec![
+            usb(dongle, true, true),
+            usb(mic, true, false),
+            usb(spk2, true, true),
+        ];
+        let plans = policy.plan_switches(
+            &pre_snapshot(mic, true, dongle, true),
+            false,
+            &with_spk2,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            plans,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Playback,
+                target: spk2.to_string(),
+                mode: SwitchMode::AdoptNew,
+            }]
+        );
+        policy.record_result(&plans[0], Ok(()), t0 + Duration::from_secs(2));
+
+        // 插一支新的纯 USB 麦 Yeti：直接切输入并采纳为新主麦（不会下一秒被 HK MIC 抢回）。
+        let with_yeti = vec![
+            usb(dongle, true, true),
+            usb(mic, true, false),
+            usb(spk2, true, true),
+            usb(yeti, true, false),
+        ];
+        let mic_plans = policy.plan_switches(
+            &pre_snapshot(mic, true, spk2, true),
+            false,
+            &with_yeti,
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(
+            mic_plans,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: yeti.to_string(),
+                mode: SwitchMode::AdoptNew,
+            }]
+        );
+        policy.record_result(&mic_plans[0], Ok(()), t0 + Duration::from_secs(4));
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(yeti, true, spk2, true),
+                false,
+                &with_yeti,
+                t0 + Duration::from_secs(5),
+            )
+            .is_empty());
+        assert!(policy
+            .degraded_reasons(yeti, true, false, spk2, true)
+            .is_empty());
+    }
+
+    #[test]
+    fn auto_policy_handles_cooldown_hotplug_retry_subdev_and_restart_guard() {
+        let t0 = Instant::now();
+        let mic = "plughw:CARD=MIC,DEV=0";
+        let mic_subdev = "plughw:CARD=MIC,DEV=0,SUBDEV=0";
+        let yeti = "plughw:CARD=Yeti,DEV=0";
+        let dongle = "plughw:CARD=Device,DEV=0";
+        let mut policy = AutoDevicePolicy::new(mic_subdev.to_string(), dongle.to_string());
+
+        // capture_file 激活时采集侧跳过自动切换与待机告警。
+        let only_dongle = vec![usb(dongle, true, true)];
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot("test.wav", false, dongle, true),
+                true,
+                &only_dongle,
+                t0
+            )
+            .is_empty());
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot("test.wav", false, dongle, true),
+                true,
+                &only_dongle,
+                t0 + Duration::from_secs(6)
+            )
+            .is_empty());
+        assert!(policy
+            .degraded_reasons("test.wav", false, true, dongle, true)
+            .is_empty());
+
+        // 自动降级目标失败进入 10 s 冷却并保留可查询原因，冷却期满才重试。
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(mic_subdev, false, dongle, true),
+                false,
+                &only_dongle,
+                t0 + Duration::from_secs(6)
+            )
+            .is_empty());
+        let fail_plan = policy.plan_switches(
+            &pre_snapshot(mic_subdev, false, dongle, true),
+            false,
+            &only_dongle,
+            t0 + Duration::from_secs(11),
+        );
+        assert_eq!(fail_plan.len(), 1);
+        policy.record_result(&fail_plan[0], Err("EBUSY"), t0 + Duration::from_secs(11));
+        assert!(policy
+            .degraded_reasons(mic_subdev, false, false, dongle, true)
+            .iter()
+            .any(|r| r.contains("EBUSY")));
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(mic_subdev, false, dongle, true),
+                false,
+                &only_dongle,
+                t0 + Duration::from_secs(20),
+            )
+            .is_empty());
+        let retry_plan = policy.plan_switches(
+            &pre_snapshot(mic_subdev, false, dongle, true),
+            false,
+            &only_dongle,
+            t0 + Duration::from_secs(21),
+        );
+        assert_eq!(retry_plan.len(), 1);
+
+        // 带 SUBDEV 的原主麦插回：首次打开失败（udev 竞态）后 2 s 单次重试，再次失败按归一化键冷却不再死撞。
+        let both = vec![usb(dongle, true, true), usb(mic, true, false)];
+        let wake_plan = policy.plan_switches(
+            &pre_snapshot(mic_subdev, false, dongle, true),
+            false,
+            &both,
+            t0 + Duration::from_secs(22),
+        );
+        assert_eq!(
+            wake_plan,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: mic_subdev.to_string(),
+                mode: SwitchMode::RestorePreferred,
+            }]
+        );
+        policy.record_result(&wake_plan[0], Ok(()), t0 + Duration::from_secs(22));
+
+        // 新插纯 USB 麦首次打开失败（udev 权限竞态）：2 s 后自动重试 1 次成功。
+        let with_yeti = vec![
+            usb(dongle, true, true),
+            usb(mic, true, false),
+            usb(yeti, true, false),
+        ];
+        let hotplug = policy.plan_switches(
+            &pre_snapshot(mic_subdev, true, dongle, true),
+            false,
+            &with_yeti,
+            t0 + Duration::from_secs(23),
+        );
+        assert_eq!(
+            hotplug,
+            vec![PlannedSwitch {
+                kind: DeviceKind::Capture,
+                target: yeti.to_string(),
+                mode: SwitchMode::AdoptNew,
+            }]
+        );
+        policy.record_result(&hotplug[0], Err("EACCES"), t0 + Duration::from_secs(23));
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(mic_subdev, true, dongle, true),
+                false,
+                &with_yeti,
+                t0 + Duration::from_secs(24),
+            )
+            .is_empty());
+        let hotplug_retry = policy.plan_switches(
+            &pre_snapshot(mic_subdev, true, dongle, true),
+            false,
+            &with_yeti,
+            t0 + Duration::from_secs(25),
+        );
+        assert_eq!(hotplug_retry, hotplug);
+        policy.record_result(&hotplug_retry[0], Ok(()), t0 + Duration::from_secs(25));
+        assert!(policy
+            .degraded_reasons(yeti, true, false, dongle, true)
+            .is_empty());
+
+        // 用户手动切换到 dongle 后尊重用户选择：早已在线的 MIC/Yeti 不会强行抢回。
+        policy.on_manual_switch(DeviceKind::Capture, dongle.to_string());
+        assert!(policy
+            .plan_switches(
+                &pre_snapshot(dongle, true, dongle, true),
+                false,
+                &with_yeti,
+                t0 + Duration::from_secs(26),
+            )
+            .is_empty());
+
+        // restart pre 异步退出过渡期忽略旧 startup_id，新 startup_id 上线后才建立基线。
+        policy.reset_from_config(
+            mic.to_string(),
+            dongle.to_string(),
+            Some("old-boot".to_string()),
+        );
+        let mut old_pre = pre_snapshot(mic, false, dongle, true);
+        old_pre.startup_id = "old-boot".to_string();
+        assert!(policy
+            .plan_switches(&old_pre, false, &only_dongle, t0 + Duration::from_secs(27))
+            .is_empty());
+        assert!(policy.known_usb_capture.is_none());
+
+        let mut new_pre = pre_snapshot(mic, false, dongle, true);
+        new_pre.startup_id = "new-boot".to_string();
+        assert!(policy
+            .plan_switches(&new_pre, false, &only_dongle, t0 + Duration::from_secs(28))
+            .is_empty());
+        assert!(policy.known_usb_capture.is_some());
     }
 }

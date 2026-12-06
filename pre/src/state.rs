@@ -13,6 +13,9 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const SWITCH_POLL: Duration = Duration::from_millis(20);
+/// 待机设备自动重连退避：覆盖 USB 音频闪断/重枚举窗口，长期缺外设时回落到低频探测。
+const STANDBY_RETRY_INITIAL: Duration = Duration::from_millis(500);
+const STANDBY_RETRY_MAX: Duration = Duration::from_secs(5);
 const DSP_SWITCH_MASK: u64 = 0xF;
 const DENOISE_BACKEND_SHIFT: u32 = 4;
 const DENOISE_BACKEND_MASK: u64 = 0xFF << DENOISE_BACKEND_SHIFT;
@@ -211,6 +214,85 @@ impl DeviceSwitchSlot {
                 let _ = req.reply.send(Err(err));
             }
         }
+    }
+
+    /// 待机态自动重试打开当前设备；锁外执行 ALSA open，若期间收到显式 `PRE_SET_DEVICE`
+    /// 则放弃本次自动句柄并让位，避免与控制面热切竞态。
+    pub fn try_reconnect_standby<S>(
+        &self,
+        opener: impl FnOnce(&str) -> Result<S, String>,
+        on_success: impl FnOnce(&str, S),
+        on_error: impl FnOnce(&str, &str),
+    ) -> bool {
+        let target = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.request.is_some() {
+                return false;
+            }
+            inner.current.clone()
+        };
+        let stream = match opener(&target) {
+            Ok(stream) => stream,
+            Err(err) => {
+                on_error(&target, &err);
+                return false;
+            }
+        };
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.request.is_some() {
+                drop(inner);
+                drop(stream);
+                return false;
+            }
+            inner.active = true;
+        }
+        on_success(&target, stream);
+        true
+    }
+}
+
+/// 音频线程本地持有的待机重试节拍器：按指数退避触发，时间经参数注入以便单测。
+pub struct StandbyRetry {
+    delay: Duration,
+    next_attempt: Option<Instant>,
+}
+
+impl Default for StandbyRetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StandbyRetry {
+    pub fn new() -> Self {
+        Self {
+            delay: STANDBY_RETRY_INITIAL,
+            next_attempt: None,
+        }
+    }
+
+    /// 首次进入待机按初值排队，到期返回 `true`；不在此处推进退避，避免打开阻塞或让位时误算。
+    pub fn is_due(&mut self, now: Instant) -> bool {
+        match self.next_attempt {
+            None => {
+                self.next_attempt = Some(now + self.delay);
+                false
+            }
+            Some(deadline) => now >= deadline,
+        }
+    }
+
+    /// 本次打开失败后调用：从结束时刻起按加倍间隔（封顶上限）安排下次重试。
+    pub fn record_failure(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).min(STANDBY_RETRY_MAX);
+        self.next_attempt = Some(now + self.delay);
     }
 }
 
@@ -896,6 +978,21 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.to_string());
     }
 
+    /// 记录待机自动重连失败原因：相同报错保留既有 `last_error`（不冲掉双侧启动告警也不刷屏），
+    /// 仅在错误原因变化或原告警已被其他事件覆盖时刷新 `last_error` 并输出一条日志。
+    pub fn record_standby_open_error(&self, role: &str, target: &str, err: &str) {
+        let formatted = format!("{role} open ({target}): {err}");
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_deref().is_some_and(|cur| cur.contains(&formatted)) {
+            return;
+        }
+        eprintln!("mozart-pre: {formatted}");
+        *slot = Some(formatted);
+    }
+
     /// 采集与播放双侧均已活跃时，清理启动阶段留下的 `playback/capture open (...)` 待机告警。
     pub fn clear_startup_open_error_if_ready(&self) {
         if !(self.capture_switch.is_active() && self.playback_switch.is_active()) {
@@ -963,6 +1060,8 @@ impl Shared {
             mute: self.mute_target(),
             capture_device: self.capture_switch.current(),
             playback_device: self.playback_switch.current(),
+            capture_active: self.capture_switch.is_active(),
+            playback_active: self.playback_switch.is_active(),
             frames_captured: self.frames_captured.load(Ordering::Relaxed),
             frames_played: self.frames_played.load(Ordering::Relaxed),
             frames_dropped: queue.dropped,
@@ -1348,5 +1447,129 @@ mod tests {
         assert_eq!(shared.aec_gain_epoch(), 1);
         shared.finish_capture_mixer_apply(1, make(60, true));
         assert_eq!(shared.aec_gain_epoch(), 2);
+    }
+
+    #[test]
+    fn standby_retry_backs_off_exponentially_from_failure_time() {
+        let mut retry = StandbyRetry::new();
+        let t0 = Instant::now();
+        assert!(!retry.is_due(t0));
+        assert!(!retry.is_due(t0 + Duration::from_millis(499)));
+        assert!(retry.is_due(t0 + Duration::from_millis(500)));
+
+        // 模拟打开耗时 200 ms 后在 t0 + 700 ms 失败：下次间隔 1000 ms（t0 + 1700 ms）
+        retry.record_failure(t0 + Duration::from_millis(700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(1699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(1700)));
+
+        // 第 2 次失败：下次间隔 2000 ms（t0 + 3700 ms）
+        retry.record_failure(t0 + Duration::from_millis(1700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(3699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(3700)));
+
+        // 第 3 次失败：下次间隔 4000 ms（t0 + 7700 ms）
+        retry.record_failure(t0 + Duration::from_millis(3700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(7699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(7700)));
+
+        // 达到上限 5000 ms 后保持封顶（t0 + 12700 ms、t0 + 17700 ms）
+        retry.record_failure(t0 + Duration::from_millis(7700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(12699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(12700)));
+        retry.record_failure(t0 + Duration::from_millis(12700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(17699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(17700)));
+    }
+
+    #[test]
+    fn standby_reconnect_recovers_reports_error_and_yields_to_explicit_switch() {
+        let slot = std::sync::Arc::new(DeviceSwitchSlot::new("dev-a".to_string()));
+        slot.mark_standby();
+
+        // 打开失败保持待机并通过 on_error 上报错误原因。
+        let mut observed_err = None;
+        assert!(!slot.try_reconnect_standby(
+            |_| Err::<String, _>("No such device".to_string()),
+            |_, _| panic!("should not succeed"),
+            |target, err| observed_err = Some((target.to_string(), err.to_string())),
+        ));
+        assert!(!slot.is_active());
+        assert_eq!(
+            observed_err,
+            Some(("dev-a".to_string(), "No such device".to_string()))
+        );
+
+        // 自动重连打开期间收到显式热切：自动重连放弃句柄让位给热切。
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reconnect_slot = slot.clone();
+        let reconnect_thread = std::thread::spawn(move || {
+            reconnect_slot.try_reconnect_standby(
+                |target| {
+                    assert_eq!(target, "dev-a");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok("auto-handle".to_string())
+                },
+                |_, _| panic!("must yield when explicit switch is pending"),
+                |_, _| panic!("should not report error on yield"),
+            )
+        });
+        entered_rx.recv().unwrap();
+
+        let switch_slot = slot.clone();
+        let switch_thread = std::thread::spawn(move || {
+            let stop_local = AtomicBool::new(false);
+            switch_slot.request_switch("dev-b", Duration::from_secs(2), &stop_local)
+        });
+        while !slot.has_pending() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release_tx.send(()).unwrap();
+        assert!(!reconnect_thread.join().unwrap());
+        assert!(!slot.is_active());
+
+        slot.apply_pending(
+            |target| Ok(format!("switched:{target}")),
+            |target, handle| {
+                assert_eq!(target, "dev-b");
+                assert_eq!(handle, "switched:dev-b");
+            },
+        );
+        assert_eq!(switch_thread.join().unwrap().unwrap(), "dev-a");
+        assert!(slot.is_active());
+        assert_eq!(slot.current(), "dev-b");
+
+        // 正常待机态自动重连成功，激活槽位并回调。
+        let fresh = DeviceSwitchSlot::new("dev-c".to_string());
+        fresh.mark_standby();
+        let mut installed = None;
+        assert!(fresh.try_reconnect_standby(
+            |target| Ok(format!("auto:{target}")),
+            |target, handle| installed = Some((target.to_string(), handle)),
+            |_, _| panic!("should not report error on success"),
+        ));
+        assert!(fresh.is_active());
+        assert_eq!(installed, Some(("dev-c".to_string(), "auto:dev-c".to_string())));
+
+        // 待机重试错误记录：相同错误保留双侧联合报错，原因变化或被覆盖时刷新。
+        let shared = test_shared("cap-a", "play-a", "id");
+        shared.set_last_error("playback open (play-a): ENODEV; capture open (cap-a): ENODEV");
+        shared.record_standby_open_error("capture", "cap-a", "ENODEV");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("playback open (play-a): ENODEV; capture open (cap-a): ENODEV")
+        );
+        shared.record_standby_open_error("capture", "cap-a", "EBUSY");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("capture open (cap-a): EBUSY")
+        );
+        shared.set_last_error("playback underrun recovered (total 1)");
+        shared.record_standby_open_error("capture", "cap-a", "EBUSY");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("capture open (cap-a): EBUSY")
+        );
     }
 }
