@@ -1,6 +1,6 @@
 # core：契约与传输
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-04。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
 
 ## 职责
 
@@ -26,7 +26,7 @@
 - [x] 帧契约以 C 头文件为单一来源；Rust 用 `#[repr(C)]` 镜像，加编译期大小与偏移断言。（`core/src/lib.rs:119-139@72f2655`）
 - [x] 帧契约偏移断言：`offset_of!` 逐字段钉住元数据、输入帧、输出帧与 RAW 帧；控制头同口径。（`core/src/lib.rs:126-139@72f2655`、`core/src/ctl.rs:250-254@f2f6be2`）
 - [x] 新旧进程混跑守卫：数据面无版本协商。接收长度不等于契约线包长即丢帧，热路径只加原子计数（Rust `recv_size_mismatch`、C++ `recv_size_mismatch_`）。控制线程首次出现时记可查询原因，文案要求同代重建 pre/rvc/tts/daemon。结果是全部丢帧，不会错帧。（`core/src/dgram.rs:145-147,391-397@72f2655`、`rvc/transport/unix_dgram_stream.cpp:230-236,330-338@d8ef383`、`rvc/control/stream_session.cpp`、`pre/src/control.rs:75-91@4518efb`）
-- [x] 双方用同一组字节夹具对拍：`tests/fixtures/frame/` 放共享二进制夹具（InputFrame、OutputFrame、控制信封各一条），两侧测试读同一文件比对字节；原硬编码字节断言保留为额外校验。`output.bin` 为 3868 B、`sample_rate` 48000、`valid_samples` 960。（`core/examples/gen_frame_fixture.rs`、`core/tests/frame_fixture.rs:82-91@72f2655`、`tests/test_rvc_transport.cpp:389-437@cfd6c26`、`tests/test_control_contract.cpp:58-84@cfd6c26`）
+- [x] 双方用同一组字节夹具对拍：`tests/fixtures/frame/` 放共享二进制夹具（InputFrame、OutputFrame、控制信封各一条），两侧测试读同一文件比对字节；原硬编码字节断言保留为额外校验。`output.bin` 为 3868 B、`sample_rate` 48000、`valid_samples` 960。（`core/examples/gen_frame_fixture.rs`、`core/tests/frame_fixture.rs:82-91@72f2655`、`tests/test_rvc_transport.cpp:389-437@cfd6c26`、`tests/test_control_contract.cpp:80-108@cfd6c26`）
 - [x] 环形队列用于进程内（采集 → DSP）；Unix 数据报用于进程间（音频 ↔ 推理）。
 - [x] （文档）RAW 48 kHz 帧已回写本规格「已确认」节，属一致扩展。
 

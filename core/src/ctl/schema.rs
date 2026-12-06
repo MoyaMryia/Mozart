@@ -912,6 +912,28 @@ pub enum ModelImportStage {
     RestoringServices,
 }
 
+/// 模型导入结构化失败归因（SPEC-14）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelImportFailureClass {
+    IncompatibleWeight,
+    ResourceOrTimeout,
+    ToolchainUnavailable,
+}
+
+/// 顺序批编译队列单项结果摘要（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportBatchItemResult {
+    pub model_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub state: ModelImportState,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub failure_class: Option<ModelImportFailureClass>,
+}
+
 /// 模型导入可用性与当前/最近任务快照（DAEMON_MODEL_IMPORT_STATUS / Status.model_import）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelImportStatus {
@@ -933,10 +955,20 @@ pub struct ModelImportStatus {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub failure_class: Option<ModelImportFailureClass>,
+    #[serde(default)]
     pub max_upload_bytes: u64,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub batch_index: Option<u32>,
+    #[serde(default)]
+    pub batch_total: Option<u32>,
+    #[serde(default)]
+    pub batch_results: Vec<ModelImportBatchItemResult>,
 }
 
-/// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13）。
+/// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13 / SPEC-14）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelImportSubmitRequest {
@@ -949,6 +981,8 @@ pub struct ModelImportSubmitRequest {
     pub meta: Option<ModelMetaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     pub confirm_stop_services: bool,
 }
 
@@ -958,6 +992,28 @@ pub struct ModelImportSubmitData {
     pub job_id: String,
     pub model_id: String,
     pub state: ModelImportState,
+}
+
+/// DAEMON_MODEL_IMPORT_BATCH_SUBMIT 请求体（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelImportBatchSubmitRequest {
+    pub items: Vec<ModelImportSubmitRequest>,
+    pub confirm_stop_services: bool,
+}
+
+/// DAEMON_MODEL_IMPORT_BATCH_SUBMIT 成功 data（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportBatchSubmitData {
+    pub batch_id: String,
+    pub jobs: Vec<ModelImportSubmitData>,
+}
+
+/// DAEMON_FINDER_WAKE 成功 data（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonFinderWakeData {
+    pub socket_path: String,
+    pub state: String,
 }
 
 /// DAEMON_MODEL_IMPORT_CANCEL 请求体（SPEC-13）。
@@ -1894,7 +1950,12 @@ mod tests {
             stage: Some(ModelImportStage::CompilingRealtime),
             percent: 45,
             error: None,
+            failure_class: None,
             max_upload_bytes: 536_870_912,
+            batch_id: None,
+            batch_index: None,
+            batch_total: None,
+            batch_results: Vec::new(),
         };
         round_trip(&import_status);
 

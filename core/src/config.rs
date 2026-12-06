@@ -23,6 +23,7 @@ pub struct Config {
     pub bridge: BridgeConfig,
     pub file: FileConfig,
     pub model_import: Option<ModelImportConfig>,
+    pub finder: Option<FinderConfig>,
     pub models: Vec<ModelEntry>,
 }
 
@@ -140,6 +141,8 @@ pub struct WebAdapterConfig {
     pub web: WebConfig,
     pub web_configured: bool,
     pub subtitles_path: PathBuf,
+    pub finder_enabled: bool,
+    pub finder_socket: PathBuf,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,6 +151,7 @@ struct AdapterDocument {
     daemon: DaemonConfig,
     web: Option<WebConfig>,
     bridge: AdapterBridge,
+    finder: Option<FinderConfig>,
 }
 
 #[derive(Deserialize)]
@@ -185,11 +189,16 @@ impl WebAdapterConfig {
         let mut web = doc.web.unwrap_or_default();
         web.prepare(path, home.as_deref())?;
         web.validate()?;
+        let finder = doc.finder.unwrap_or_default();
+        validate_socket_name(&finder.socket, "finder.socket")?;
+        let finder_socket = doc.daemon.run_dir.join(&finder.socket);
         Ok(Self {
             daemon: doc.daemon,
             web,
             web_configured,
             subtitles_path: expand_tilde(&doc.bridge.subtitles_path, home.as_deref()),
+            finder_enabled: finder.enabled,
+            finder_socket,
         })
     }
     pub fn daemon_socket(&self) -> PathBuf {
@@ -208,6 +217,7 @@ pub struct ProcessConfig {
     pub bridge_bin: PathBuf,
     pub llama_bin: PathBuf,
     pub web_bin: PathBuf,
+    pub finder_bin: PathBuf,
     pub env: HashMap<String, String>,
 }
 
@@ -501,6 +511,7 @@ impl Default for ProcessConfig {
             bridge_bin: PathBuf::from("mozart-bridge"),
             llama_bin: PathBuf::from("llama-server"),
             web_bin: PathBuf::from("mozart-web-adapter"),
+            finder_bin: PathBuf::from("mozart-finder"),
             env: HashMap::new(),
         }
     }
@@ -896,6 +907,105 @@ impl ModelImportConfig {
     }
 }
 
+/// `[finder]` 非敏感运行配置（SPEC-14）；敏感凭据独立存放在 `secrets_path`（权限 0600）。
+pub const FINDER_MAX_STAGING_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
+pub const FINDER_IDLE_TIMEOUT_SECS_DEFAULT: u64 = 300;
+pub const FINDER_MAX_TOOL_STEPS_DEFAULT: u32 = 12;
+pub const FINDER_MAX_SESSIONS_DEFAULT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FinderConfig {
+    pub enabled: bool,
+    pub socket: String,
+    pub idle_timeout_secs: u64,
+    pub builtin_skills_dir: PathBuf,
+    pub user_skills_dir: PathBuf,
+    pub staging_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    pub secrets_path: PathBuf,
+    pub max_staging_bytes: u64,
+    pub max_tool_steps: u32,
+    pub max_sessions: usize,
+    pub llm_base_url: String,
+    pub llm_model: String,
+    #[serde(default)]
+    pub enabled_sources: Option<Vec<String>>,
+}
+
+impl Default for FinderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: "finder.sock".to_string(),
+            idle_timeout_secs: FINDER_IDLE_TIMEOUT_SECS_DEFAULT,
+            builtin_skills_dir: PathBuf::from("~/Mozart/finder/skills"),
+            user_skills_dir: PathBuf::from("~/mozart-assets/finder/skills"),
+            staging_dir: PathBuf::from("~/mozart-assets/finder/staging"),
+            sessions_dir: PathBuf::from("~/.local/state/mozart/finder/sessions"),
+            secrets_path: PathBuf::from("~/.local/state/mozart/finder-secrets.json"),
+            max_staging_bytes: FINDER_MAX_STAGING_BYTES_DEFAULT,
+            max_tool_steps: FINDER_MAX_TOOL_STEPS_DEFAULT,
+            max_sessions: FINDER_MAX_SESSIONS_DEFAULT,
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            enabled_sources: None,
+        }
+    }
+}
+
+impl FinderConfig {
+    fn prepare(&mut self, path: Option<&Path>, home: Option<&Path>) -> Result<(), ConfigError> {
+        let base = resolve_config_base(path)?;
+        let resolve = |p: &Path| {
+            if p.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                base.join(expand_tilde(p, home))
+            }
+        };
+        self.builtin_skills_dir = resolve(&self.builtin_skills_dir);
+        self.user_skills_dir = resolve(&self.user_skills_dir);
+        self.staging_dir = resolve(&self.staging_dir);
+        self.sessions_dir = resolve(&self.sessions_dir);
+        self.secrets_path = resolve(&self.secrets_path);
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        validate_socket_name(&self.socket, "finder.socket")?;
+        for (name, path) in [
+            ("builtin_skills_dir", &self.builtin_skills_dir),
+            ("user_skills_dir", &self.user_skills_dir),
+            ("staging_dir", &self.staging_dir),
+            ("sessions_dir", &self.sessions_dir),
+            ("secrets_path", &self.secrets_path),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "finder.{name} must not be empty"
+                )));
+            }
+        }
+        if self.max_staging_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "finder.max_staging_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.max_tool_steps == 0 || self.max_tool_steps > 32 {
+            return Err(ConfigError::Invalid(
+                "finder.max_tool_steps must be within 1..=32".into(),
+            ));
+        }
+        if self.max_sessions == 0 || self.max_sessions > 200 {
+            return Err(ConfigError::Invalid(
+                "finder.max_sessions must be within 1..=200".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -910,6 +1020,7 @@ impl Default for Config {
             bridge: BridgeConfig::default(),
             file: FileConfig::default(),
             model_import: None,
+            finder: None,
             models: Vec::new(),
         }
     }
@@ -1055,6 +1166,9 @@ impl Config {
         if let Some(model_import) = &mut config.model_import {
             model_import.prepare(path, home.as_deref())?;
         }
+        if let Some(finder) = &mut config.finder {
+            finder.prepare(path, home.as_deref())?;
+        }
         config.validate()?;
         if let Some(enhance) = &mut config.enhance {
             if enhance.model.is_relative() {
@@ -1196,6 +1310,25 @@ impl Config {
         cfg
     }
 
+    /// 生效的 `[finder]` 配置视图（省略时展开默认路径）。
+    pub fn effective_finder(&self) -> FinderConfig {
+        if let Some(cfg) = &self.finder {
+            return cfg.clone();
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut cfg = FinderConfig::default();
+        cfg.builtin_skills_dir = expand_tilde(&cfg.builtin_skills_dir, home.as_deref());
+        cfg.user_skills_dir = expand_tilde(&cfg.user_skills_dir, home.as_deref());
+        cfg.staging_dir = expand_tilde(&cfg.staging_dir, home.as_deref());
+        cfg.sessions_dir = expand_tilde(&cfg.sessions_dir, home.as_deref());
+        cfg.secrets_path = expand_tilde(&cfg.secrets_path, home.as_deref());
+        cfg
+    }
+
+    pub fn finder_socket(&self) -> PathBuf {
+        self.daemon.run_dir.join(self.effective_finder().socket)
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         self.daemon.run_dir.join("logs")
     }
@@ -1211,6 +1344,7 @@ impl Config {
             ("MOZART_BRIDGE_BIN", &mut self.process.bridge_bin),
             ("MOZART_LLAMA_BIN", &mut self.process.llama_bin),
             ("MOZART_WEB_BIN", &mut self.process.web_bin),
+            ("MOZART_FINDER_BIN", &mut self.process.finder_bin),
         ] {
             if let Some(bin) = std::env::var_os(var) {
                 *slot = PathBuf::from(bin);
@@ -1226,6 +1360,9 @@ impl Config {
         }
         if let Some(model_import) = &self.model_import {
             model_import.validate()?;
+        }
+        if let Some(finder) = &self.finder {
+            finder.validate()?;
         }
         validate_socket_name(&self.pre.socket, "pre.socket")?;
         validate_device_name(&self.pre.capture_device, "pre.capture_device")?;
@@ -1427,6 +1564,7 @@ impl Config {
             (&self.process.llama_bin, "process.llama_bin"),
             (&self.process.enhance_bin, "process.enhance_bin"),
             (&self.process.web_bin, "process.web_bin"),
+            (&self.process.finder_bin, "process.finder_bin"),
         ] {
             if bin.as_os_str().is_empty() {
                 return Err(ConfigError::Invalid(format!("{field} must not be empty")));

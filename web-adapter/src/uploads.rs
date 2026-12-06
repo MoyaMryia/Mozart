@@ -918,6 +918,7 @@ impl UploadStore {
                 model_id,
                 meta: (!meta.is_empty()).then_some(meta),
                 avatar_path: avatar_path.as_deref().map(path_to_utf8_string).transpose()?,
+                tier: None,
                 confirm_stop_services,
             };
             let body = serde_json::to_value(payload).map_err(internal)?;

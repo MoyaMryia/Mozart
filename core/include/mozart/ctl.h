@@ -87,6 +87,9 @@ enum {
     MOZART_CTL_DAEMON_MODEL_RELOAD        = 0x012C, // 体 {}（空），data {"count":u32}
     MOZART_CTL_DAEMON_MODEL_AVATAR_FETCH  = 0x012D, // 体 {"model_id"}，data {"model_id","avatar_path","mime","sha256"}
     MOZART_CTL_DAEMON_RVC_CALIBRATE       = 0x012E, // 体 {}（空），data RvcCalibrateData；5 s 闭环试音校准（SPEC-04）
+    // AI 权重检索与批编译扩展（SPEC-14）
+    MOZART_CTL_DAEMON_FINDER_WAKE               = 0x012F, // 体 {}（空），按需唤醒 mozart-finder 子进程，data {"socket_path","state"}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_BATCH_SUBMIT = 0x0130, // 体 {"items":[ModelImportSubmitRequest],"confirm_stop_services":bool}，data {"batch_id","jobs":[...]}
 
     MOZART_CTL_PRE_HELLO      = 0x0201,
     MOZART_CTL_PRE_SET_ROUTE  = 0x0202,
