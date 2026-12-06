@@ -696,7 +696,15 @@ fn arabic_quantity_counts(text: &str) -> Counter {
 
 /// 英译中核对源文中的阿拉伯数字；按完整数值和次数比对，不做子串查找。
 pub fn missing_numbers_in_chinese(source: &str, translation: &str) -> Vec<String> {
-    let required = arabic_quantity_counts(source);
+    // 兼容 ASR 逆文本归一化输出的无冒号钟点（如 "915 am" / "1030 p.m."），先还原为 "9:15" 再拆时分核对。
+    cached_re!(
+        compact_clock_source,
+        r"(?i)\b([1-9]|1[0-2])([0-5]\d)\s*(?=[ap]\.?m\.?\b)"
+    );
+    let normalized_source = sub(compact_clock_source(), source, |caps| {
+        format!("{}:{}", &caps[1], &caps[2])
+    });
+    let required = arabic_quantity_counts(&normalized_source);
     if required.entries.is_empty() {
         return Vec::new();
     }
@@ -704,7 +712,7 @@ pub fn missing_numbers_in_chinese(source: &str, translation: &str) -> Vec<String
     cached_re!(clock_source, r"[0-9]:[0-9]");
     cached_re!(clock_minutes, &format!(r"点([{NUMERALS}0-9]+)分"));
     let signed = translation.replace("零下", "-").replace('负', "-");
-    let clock = if is_match(clock_source(), source) {
+    let clock = if is_match(clock_source(), &normalized_source) {
         sub(clock_minutes(), &signed, |caps| format!(":{}分", &caps[1]))
     } else {
         signed
@@ -1579,5 +1587,29 @@ mod tests {
             "The result is a loss.",
             &context
         ));
+    }
+
+    #[test]
+    fn compact_ampm_clock_time_normalizes_for_chinese_check() {
+        assert_eq!(
+            missing_numbers_in_chinese(
+                "The regional briefing starts at 915 am, and the committee did not approve the $2,400 hardware upgrade yet.",
+                "区域简报于上午9点15分开始，委员会尚未批准2400美元的硬件升级。"
+            ),
+            empty()
+        );
+        assert_eq!(
+            missing_numbers_in_chinese("Meet at 1030 p.m.", "晚上十点三十分见。"),
+            empty()
+        );
+        assert_eq!(
+            missing_numbers_in_chinese("The briefing starts at 915 am.", "简报在上午9点20分开始。"),
+            ["15"]
+        );
+        // 含类似前缀但非 AM/PM 钟点（如 "915 amber"）不得误拆。
+        assert_eq!(
+            missing_numbers_in_chinese("Check 915 amber items.", "检查9点15分"),
+            ["915"]
+        );
     }
 }

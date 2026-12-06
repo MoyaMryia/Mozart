@@ -127,7 +127,7 @@
   - 验收：板端 CPU 实时流式 + RSS 预算 + canonical 最坏并发零 OOM；听感对比 PocketTTS。
   - 实测依据：[cosyvoice-onnx-probe-20261129](../../reports/cosyvoice-onnx-probe-20261129/RESULTS.md) 第四轮。
 - [ ] **同传改造步骤 8：双向质检与术语表增强**
-  - [x] 质检按目标语分派与双语字幕兼容字段：英文规则不变；中文译文至少含一个汉字，沿用有效字符长度比上限，拦截复读、截断与源文阿拉伯数字缺失（数字核对接受等值汉字数字），允许源文含叠词时的肯定/感叹词最多连续 3 次及代码混排汉字直通；`target_language == "zh"` 时在保留 `zh`/`en` 兼容字段基础上附带 `source_text`/`translated_text`/`target_language`。（`bridge/src/quality.rs`、`bridge/src/checks.rs`、`bridge/src/translate.rs`、`bridge/src/subtitles.rs`）
+  - [x] 质检按目标语分派与双语字幕兼容字段：英文规则不变；中文译文至少含一个汉字，沿用有效字符长度比上限，拦截复读、截断与源文阿拉伯数字缺失（数字核对接受等值汉字数字，并先将无冒号 AM/PM 钟点如 `915 am` 归一为 `9:15` 再拆时分核对），允许源文含叠词时的肯定/感叹词最多连续 3 次及代码混排汉字直通；`target_language == "zh"` 时对全大写英文回声（`translation identical to source`）自动转小写重试一次，并在保留 `zh`/`en` 兼容字段基础上附带 `source_text`/`translated_text`/`target_language`。（`bridge/src/quality.rs`、`bridge/src/checks.rs`、`bridge/src/translate.rs`、`bridge/src/subtitles.rs`）
   - [ ] 术语表双向注入（访谈场景“昇腾/海思/鲲鹏”等领域词）；ASR 听写错误（夕洋→夕阳）靠复核 + 术语表兜底，不改质检。
   - 验收：访谈样本 qc 误杀 `≤ 2%`（20261129 实测中→英 2%、英→中 100%）；领域词译名正确率抽查 ≥ 95%。
 

@@ -444,12 +444,24 @@ fn process_job(
         context.make_contiguous(),
     );
     if let Err(first_reason) = qc_result {
-        if retries < retry_max && client.qc_retry_has_effect(context.make_contiguous()) {
+        let retry_lowercase = target == TargetLanguage::Zh
+            && first_reason == "translation identical to source"
+            && text.chars().any(|c| c.is_ascii_alphabetic())
+            && !text.chars().any(|c| c.is_ascii_lowercase());
+        if retries < retry_max
+            && (retry_lowercase || client.qc_retry_has_effect(context.make_contiguous()))
+        {
             stats.add_retry();
-            // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常。
+            let retry_text = if retry_lowercase {
+                text.to_ascii_lowercase()
+            } else {
+                text.clone()
+            };
+            // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常；
+            // 英译中全大写英文回声（如 Zipformer 兜底词 "YET"）改用小写文本重试。
             let retry_request = TranslateRequest {
                 target,
-                text: &text,
+                text: &retry_text,
                 context: &[],
                 glossary: &matched_glossary,
                 continuation: None,
@@ -551,14 +563,19 @@ mod tests {
 
     impl Fixture {
         fn new(tag: &str) -> Self {
+            Self::for_target(tag, TargetLanguage::default())
+        }
+
+        fn for_target(tag: &str, target_language: TargetLanguage) -> Self {
             let dir = temp_dir(tag);
             let path = dir.join("subtitles.jsonl");
-            let shared = Arc::new(Shared::new(
+            let shared = Arc::new(Shared::for_target(
                 Switches {
                     translate_enabled: true,
                     speech_enabled: true,
                 },
                 path.clone(),
+                target_language,
             ));
             let store = Arc::new(SubtitleStore::new(
                 JsonlWriter::open(&path).unwrap(),
@@ -1531,5 +1548,53 @@ mod tests {
             assert!(last.is_none());
             let _ = std::fs::remove_dir_all(&fixture.dir);
         }
+    }
+
+    #[test]
+    fn zh_uppercase_echo_retries_in_lowercase_even_without_context() {
+        let fixture = Fixture::for_target("tr-zh-upper-retry", TargetLanguage::Zh);
+        let socket = fixture.dir.join("llama.sock");
+        let mock = MockLlama::bind(&socket);
+        // 确定性模型且 context 为空：首次原样回显 "YET" 触发质检拒绝，转为小写 "yet" 重试并恢复。
+        let server = mock.spawn(vec![llama_ok("YET"), llama_ok("然而")]);
+        fixture.final_record("s:1", "YET");
+        let job = TranslateJob {
+            utterance_id: "s:1".to_string(),
+            text: "YET".to_string(),
+            speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
+        };
+        let client = LlamaClient::new(socket);
+        let mut context = VecDeque::new();
+        process_job(
+            &job,
+            &fixture.queues,
+            &fixture.shared,
+            &fixture.store,
+            &client,
+            2,
+            &Glossary::empty(),
+            &mut context,
+            &mut None,
+            &fixture.stop,
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = String::from_utf8(requests[0].clone()).unwrap();
+        let second = String::from_utf8(requests[1].clone()).unwrap();
+        assert!(first.contains("YET"), "首次请求应含原文：{first}");
+        assert!(second.contains("yet") && !second.contains("YET"), "重试请求应转为小写：{second}");
+
+        let status = fixture.shared.status(&fixture.queues);
+        assert_eq!(status.qc_rejected, 0);
+        assert_eq!(status.translate_retried, 1);
+        assert_eq!(status.translated, 1);
+        assert_eq!(fixture.queues.speech_depth(), 1);
+        let lines = fixture.lines();
+        assert_eq!(lines[1]["translation_status"], "completed");
+        assert_eq!(lines[1]["translated_text"], "然而");
+        let _ = std::fs::remove_dir_all(&fixture.dir);
     }
 }
