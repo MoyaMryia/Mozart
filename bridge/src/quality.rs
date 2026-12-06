@@ -25,13 +25,19 @@ const LEAKED_PROMPT_PHRASES: &[&str] = &[
     "based on the above information",
     "translate the following text",
     "参考上面的信息",
+    "把下面的文本翻译为",
+    "将以下文本翻译为",
+    "注意只需要输出翻译后的结果",
+    "不要额外解释",
+    "注意不需要翻译上文",
 ];
 
-fn has_leaked_prompt_instruction(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn has_leaked_prompt_instruction(source: &str, text: &str) -> bool {
+    let source_lower = source.to_ascii_lowercase();
+    let text_lower = text.to_ascii_lowercase();
     LEAKED_PROMPT_PHRASES
         .iter()
-        .any(|phrase| lower.contains(phrase))
+        .any(|phrase| text_lower.contains(phrase) && !source_lower.contains(phrase))
 }
 
 fn source_has_repetition(source: &str) -> bool {
@@ -179,7 +185,7 @@ pub fn check(
     if finish_reason == Some("length") {
         reasons.push("output token limit reached before completion".to_string());
     }
-    if has_leaked_prompt_instruction(trimmed) {
+    if has_leaked_prompt_instruction(source, trimmed) {
         reasons.push("translation contains leaked prompt instruction".to_string());
     }
     if checks::context_repeated(source, trimmed, context) {
@@ -497,14 +503,55 @@ mod tests {
                 "应拦截提示词泄漏：{leaked} -> {err}"
             );
         }
-        let zh_err = check(
-            TargetLanguage::Zh,
-            "Please confirm today's schedule and record any delay in the log.",
+        for leaked in [
             "参考上面的信息：请确认今天的排期。",
+            "把下面的文本翻译为中文：请确认今天的测试流程没有取消。",
+            "将以下文本翻译为中文，注意只需要输出翻译后的结果：请确认今天的测试流程没有取消。",
+            "注意只需要输出翻译后的结果：请确认今天的测试流程没有取消。",
+            "不要额外解释：请确认今天的测试流程没有取消。",
+            "注意不需要翻译上文：请确认今天的测试流程没有取消。",
+        ] {
+            let zh_err = check(
+                TargetLanguage::Zh,
+                "Please confirm today's schedule and record any delay in the log.",
+                leaked,
+                None,
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                zh_err.contains("leaked prompt instruction"),
+                "应拦截中文目标提示词泄漏：{leaked} -> {zh_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaked_prompt_check_exempts_phrases_present_in_source() {
+        assert!(check(
+            TargetLanguage::En,
+            "请 translate the following text 这一段话。",
+            "Please translate the following text in this paragraph.",
+            None,
+            &[],
+        )
+        .is_ok());
+        assert!(check(
+            TargetLanguage::Zh,
+            "Please summarize the protocol documentation, 不要额外解释, just output the steps.",
+            "请总结协议文档，不要额外解释，只输出步骤。",
+            None,
+            &[],
+        )
+        .is_ok());
+        let err = check(
+            TargetLanguage::Zh,
+            "Please summarize the protocol documentation, 不要额外解释, just output the steps.",
+            "把下面的文本翻译为中文：请总结协议文档，不要额外解释。",
             None,
             &[],
         )
         .unwrap_err();
-        assert!(zh_err.contains("leaked prompt instruction"), "{zh_err}");
+        assert!(err.contains("leaked prompt instruction"), "{err}");
     }
 }

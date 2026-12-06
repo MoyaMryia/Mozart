@@ -52,12 +52,24 @@ fn rms(samples: &[f32]) -> f32 {
 const AUDIBLE_FLOOR_RMS: f32 = 1e-3;
 /// 自适应底噪信噪比门限（+3.5 dB）。
 const NOISE_SNR_RATIO: f32 = 1.5;
-/// 自适应底噪上漂上限（-46 dB），防止连续人声把底噪拖飞。
-const NOISE_FLOOR_MAX: f32 = 0.005;
+/// 自适应底噪上漂上限（-36.5 dB），允许高本底稳态噪声在冷启动与长稳态后收敛。
+const NOISE_FLOOR_MAX: f32 = 0.015;
+/// 低电平稳态平台上限（-46 dB），低于此值不与 0.006..0.012 轻声语音重叠，可快速收敛。
+const LOW_NOISE_PLATEAU_MAX: f32 = 0.005;
 /// 底噪下行跟踪步长（信号低于当前底噪时快速收敛）。
 const NOISE_ALPHA_DOWN: f32 = 0.15;
 /// 底噪在门限内安静帧的缓步跟踪系数。
 const NOISE_ALPHA_UP_QUIET: f32 = 0.02;
+/// 稳态平台确认后的上漂步长。
+const NOISE_ALPHA_UP_DRIFT: f32 = 0.05;
+/// 稳态平台判定容差带（相对参考中心的上下限倍率，容纳白噪声帧间涨落）。
+const PLATEAU_BAND_LOW: f32 = 0.75;
+const PLATEAU_BAND_HIGH: f32 = 1.35;
+const PLATEAU_REF_ALPHA: f32 = 0.05;
+/// 低电平噪声（<= 0.005）稳态保持帧数（0.5 s）。
+const PLATEAU_HOLD_LOW: u32 = 25;
+/// 轻声区（0.005..0.015）稳态保持帧数（3.5 s），保护 4 s 连续轻声不被底噪拖熄，同时收敛长时稳态噪。
+const PLATEAU_HOLD_HIGH: u32 = 175;
 
 fn audible(rms: f32) -> bool {
     rms > AUDIBLE_FLOOR_RMS
@@ -82,6 +94,8 @@ fn resolve_vad(vad: &mut Vad, conf: Option<f32>, is_audible: bool) -> (u8, u8, u
 pub struct InputFrameAnalyzer {
     vad: Vad,
     noise_rms: f32,
+    steady_ref: f32,
+    steady_frames: u32,
 }
 
 impl Default for InputFrameAnalyzer {
@@ -89,6 +103,8 @@ impl Default for InputFrameAnalyzer {
         Self {
             vad: Vad::new(),
             noise_rms: 0.0,
+            steady_ref: 0.0,
+            steady_frames: 0,
         }
     }
 }
@@ -111,12 +127,36 @@ impl InputFrameAnalyzer {
                 AUDIBLE_FLOOR_RMS
             };
         } else if !active {
+            self.steady_ref = 0.0;
+            self.steady_frames = 0;
             if frame_rms < self.noise_rms {
                 self.noise_rms += NOISE_ALPHA_DOWN * (frame_rms - self.noise_rms);
             } else {
                 self.noise_rms +=
                     NOISE_ALPHA_UP_QUIET * (frame_rms.min(NOISE_FLOOR_MAX) - self.noise_rms);
             }
+        } else if frame_rms <= NOISE_FLOOR_MAX {
+            let in_band = self.steady_ref > 0.0
+                && frame_rms >= self.steady_ref * PLATEAU_BAND_LOW
+                && frame_rms <= self.steady_ref * PLATEAU_BAND_HIGH;
+            if in_band {
+                self.steady_frames = self.steady_frames.saturating_add(1);
+                self.steady_ref += PLATEAU_REF_ALPHA * (frame_rms - self.steady_ref);
+            } else {
+                self.steady_ref = frame_rms;
+                self.steady_frames = 1;
+            }
+            let hold = if frame_rms <= LOW_NOISE_PLATEAU_MAX {
+                PLATEAU_HOLD_LOW
+            } else {
+                PLATEAU_HOLD_HIGH
+            };
+            if self.steady_frames >= hold {
+                self.noise_rms += NOISE_ALPHA_UP_DRIFT * (frame_rms - self.noise_rms);
+            }
+        } else {
+            self.steady_ref = 0.0;
+            self.steady_frames = 0;
         }
         let (vad_flag, conf, segment_id) = resolve_vad(&mut self.vad, None, active);
         frame.meta.energy_db = energy_to_db(frame_rms);
@@ -713,5 +753,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn input_frame_analyzer_cold_high_stationary_noise_settles_immediately() {
+        for noise_amp in [0.0051f32, 0.0075, 0.010] {
+            let mut analyzer = InputFrameAnalyzer::default();
+            for i in 0..500 {
+                let mut f = analyzer_frame(noise_amp);
+                analyzer.analyze(&mut f);
+                let meta = f.meta;
+                assert_eq!(meta.segment_id, 0, "冷启动高稳态底噪 {noise_amp} 第 {i} 帧不应分段");
+                if i >= 1 {
+                    assert_eq!(
+                        meta.vad_flag, 0,
+                        "冷启动高稳态底噪 {noise_amp} 第 {i} 帧应保持 vad_flag=0"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_frame_analyzer_low_noise_step_up_settles_to_silence() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        for _ in 0..50 {
+            let mut f = analyzer_frame(0.002);
+            analyzer.analyze(&mut f);
+        }
+        let mut last_vad = 1;
+        for _ in 0..100 {
+            let mut f = analyzer_frame(0.0035);
+            analyzer.analyze(&mut f);
+            last_vad = f.meta.vad_flag;
+        }
+        assert_eq!(last_vad, 0, "0.002 -> 0.0035 低电平台阶跃应收敛为 vad_flag=0");
+        let mut f = analyzer_frame(0.056);
+        analyzer.analyze(&mut f);
+        assert_eq!({ f.meta.vad_flag }, 1, "收敛后真实语音仍应触发 vad_flag=1");
+    }
+
+    #[test]
+    fn input_frame_analyzer_speech_first_cold_start_settles_on_subsequent_noise() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        for _ in 0..50 {
+            let mut f = analyzer_frame(0.02);
+            analyzer.analyze(&mut f);
+            assert_eq!({ f.meta.vad_flag }, 1);
+        }
+        let mut last_vad = 1;
+        for _ in 0..120 {
+            let mut f = analyzer_frame(0.003);
+            analyzer.analyze(&mut f);
+            last_vad = f.meta.vad_flag;
+        }
+        assert_eq!(last_vad, 0, "0.02 语音冷启动后落入 0.003 稳态底噪应收敛为 vad_flag=0");
+    }
+
+    #[test]
+    fn input_frame_analyzer_step_up_42db_settles_to_silence() {
+        let mut analyzer = InputFrameAnalyzer::default();
+        for _ in 0..20 {
+            let mut f = analyzer_frame(0.001);
+            analyzer.analyze(&mut f);
+        }
+        let mut last_vad = 1;
+        for _ in 0..300 {
+            let mut f = analyzer_frame(0.0079);
+            analyzer.analyze(&mut f);
+            last_vad = f.meta.vad_flag;
+        }
+        assert_eq!(last_vad, 0, "-60 dB 阶跃到 -42 dB（0.0079）稳态平台后应回落为 vad_flag=0");
     }
 }

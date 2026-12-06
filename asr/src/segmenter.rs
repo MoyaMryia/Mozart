@@ -195,7 +195,7 @@ impl EarlySegmenter {
     }
 
     /// 长静音兜底：持续静音与 token 静止同时满足时，越过短段、虚词否决与 SAVA 概率门收句。
-    /// 长段（≥ 10 s）使用更短的静音门限，减少拖到 20 s 硬上限。
+    /// 长段（≥ 8 s）使用更短的静音门限，减少拖到 20 s 硬上限。
     fn silence_fallback(
         &mut self,
         input: &StepInput<'_>,

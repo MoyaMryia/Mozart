@@ -2103,3 +2103,159 @@ fn sava_soft_speech_with_vad_zero_does_not_reset_stream_between_short_turns() {
         "1.5 s（75 帧 < SAVA_RESET_SILENCE_FRAMES=100）停顿切句后应保留连续流"
     );
 }
+
+#[test]
+fn sava_cold_noise_triggers_idle_reset() {
+    let (mut dec, shared, resets, _rx, _review_rx) = sava_decoder(&[], 1.0);
+    // 冷启动阶段 speech_rms == 0.0 且 vad_flag=0：0.003 底噪必须被判定为 quiet 并在 150 帧时触发空闲复位。
+    for idx in 0..200 {
+        dec.feed(frame_amp_vad(idx, 0.003, 0)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 0, "纯底噪不得误触发 final");
+    assert!(
+        resets.load(Relaxed) >= 1,
+        "冷启动 0.003 底噪在 speech_rms=0 时仍应触发空闲流复位"
+    );
+}
+
+#[test]
+fn sava_post_speech_noise_triggers_double_idle_reset() {
+    struct AmpGatedRecognizer {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+    }
+    struct AmpGatedStream {
+        script: Arc<Vec<(usize, String, f32)>>,
+        resets: Arc<AtomicU64>,
+        speech_started: bool,
+        speech_fed: usize,
+        released: usize,
+    }
+    impl Recognizer for AmpGatedRecognizer {
+        fn create_stream(&self) -> Box<dyn Stream> {
+            Box::new(AmpGatedStream {
+                script: self.script.clone(),
+                resets: self.resets.clone(),
+                speech_started: false,
+                speech_fed: 0,
+                released: 0,
+            })
+        }
+    }
+    impl Stream for AmpGatedStream {
+        fn accept_waveform(&mut self, samples: &[f32]) {
+            if samples.iter().any(|&s| s.abs() > 0.02) {
+                self.speech_started = true;
+            }
+            if self.speech_started {
+                self.speech_fed += 1;
+                while self.released < self.script.len()
+                    && self.script[self.released].0 <= self.speech_fed
+                {
+                    self.released += 1;
+                }
+            }
+        }
+        fn decode(&mut self) {}
+        fn get_result(&self) -> String {
+            self.get_result_tokens().text
+        }
+        fn get_result_tokens(&self) -> crate::ffi::StreamResult {
+            let tokens: Vec<TokenPiece> = self.script[..self.released]
+                .iter()
+                .map(|(_, text, ts)| TokenPiece {
+                    text: text.clone(),
+                    timestamp_s: *ts,
+                })
+                .collect();
+            let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+            crate::ffi::StreamResult { text, tokens }
+        }
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Relaxed);
+            self.speech_started = false;
+            self.speech_fed = 0;
+            self.released = 0;
+        }
+        fn is_endpoint(&self) -> bool {
+            false
+        }
+        fn input_finished(&mut self) {}
+    }
+
+    let resets = Arc::new(AtomicU64::new(0));
+    let script = Arc::new(vec![
+        (10, "你".to_string(), 0.2),
+        (20, "好".to_string(), 0.4),
+        (30, "世".to_string(), 0.6),
+        (40, "界".to_string(), 0.8),
+    ]);
+    let recognizer: Box<dyn Recognizer> = Box::new(AmpGatedRecognizer {
+        script,
+        resets: resets.clone(),
+    });
+    let (review_tx, _review_rx) = mpsc::sync_channel::<ReviewJob>(4);
+    let (tx, _rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new("teststart".to_string()));
+    let mut dec = Decoder::new(
+        recognizer,
+        Some(review_tx),
+        tx,
+        shared.clone(),
+        TurnTuning::default(),
+    );
+    dec.enable_sava(
+        Box::new(ScriptedTurn {
+            probability: 1.0,
+            pushes: 0,
+        }),
+        0.85,
+    );
+    for idx in 0..60 {
+        dec.feed(frame_amp_vad(idx, 0.05, 1)).unwrap();
+    }
+    // 话后连续 400 帧（8.0 s）0.003 稳态底噪：首次空闲复位衰减 speech_rms 后，仍应保持 quiet 并触发第二次空闲复位。
+    for idx in 60..460 {
+        dec.feed(frame_amp_vad(idx, 0.003, 0)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 1, "语音结束进入稳态底噪应正常切句");
+    assert!(
+        resets.load(Relaxed) >= 2,
+        "400 帧话后 0.003 稳态底噪应触发至少 2 次空闲流复位，实际 {}",
+        resets.load(Relaxed)
+    );
+}
+
+#[test]
+fn sava_active_soft_speech_in_noise_is_not_falsely_silenced() {
+    let script = [
+        (30, "你", 0.5),
+        (40, "好", 0.7),
+        (50, "世", 0.9),
+        (60, "界", 1.1),
+    ];
+    let (mut dec, shared, _resets, rx, _review_rx) = sava_decoder(&script, 1.0);
+    // 先用 0.003 建立环境噪底。
+    for idx in 0..20 {
+        dec.feed(frame_amp_vad(idx, 0.003, 0)).unwrap();
+    }
+    // 随后 0.004 活跃轻声（vad_flag=1）略高于 0.003 底噪，不应被 SAVA_NOISE_MARGIN=1.35 判为静音而过早切句。
+    for idx in 20..120 {
+        dec.feed(frame_amp_vad(idx, 0.004, 1)).unwrap();
+    }
+    assert_eq!(
+        shared.status(0).finals,
+        0,
+        "0.004 活跃轻声（vad_flag=1）在 0.003 底噪中不得被误判为静音切句"
+    );
+    // 真正回到 0.003 非活跃底噪后应干净切句。
+    for idx in 120..220 {
+        dec.feed(frame_amp_vad(idx, 0.003, 0)).unwrap();
+        if shared.status(0).finals >= 1 {
+            break;
+        }
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    let events = events_now(&rx);
+    assert!(events.iter().any(|e| e.kind == FINAL && e.text == "你好世界"));
+}

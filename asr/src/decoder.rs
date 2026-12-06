@@ -817,8 +817,12 @@ impl Decoder {
                 sava.speech_rms *= decay;
             }
 
-            let noise_floor =
-                (sava.noise_rms * SAVA_NOISE_MARGIN).min(sava.speech_rms * SAVA_NOISE_SPEECH_CAP);
+            let raw_noise_floor = sava.noise_rms * SAVA_NOISE_MARGIN;
+            let noise_floor = if vad_active && sava.speech_rms > 0.0 {
+                raw_noise_floor.min(sava.speech_rms * SAVA_NOISE_SPEECH_CAP)
+            } else {
+                raw_noise_floor
+            };
             let threshold = (sava.speech_rms * SAVA_VALLEY_RATIO)
                 .max(noise_floor)
                 .max(SAVA_THRESHOLD_MIN);
