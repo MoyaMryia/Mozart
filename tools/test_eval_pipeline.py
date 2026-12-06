@@ -132,36 +132,69 @@ run_dir = "must_not_change"
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_verify_vram_stress_steps_pass_and_fail(self) -> None:
+        def make_status(mode: str, *, applied: str | None = None, phase: str = "applied", rvc_state: str | None = None, rvc_model_id: str | None = None, tts_loaded: bool | None = None) -> dict:
+            if rvc_state is None:
+                rvc_state = "streaming" if mode == "rvc" else "idle"
+            if rvc_model_id is None and mode == "rvc":
+                rvc_model_id = "dio-brando-v2-40k"
+            if tts_loaded is None:
+                tts_loaded = mode == "broadcast"
+            return {
+                "services_active": True,
+                "output_mode": {"applied": applied or mode, "phase": phase, "last_error": None},
+                "rvc": {"state": rvc_state, "model_id": rvc_model_id},
+                "tts": {"model_loaded": tts_loaded},
+                "mem_available_mib": 1200.0 if mode != "rvc" else 900.0,
+                "swap_mib": 250.0 if mode != "rvc" else 700.0,
+                "processes": {"rvc": {"restarts": 0}, "asr": {"restarts": 0}},
+            }
+
         ok_records = [
-            (
-                idx,
-                m,
-                {
-                    "services_active": True,
-                    "output_mode": {"applied": m, "phase": "applied", "last_error": None},
-                    "processes": {"rvc": {"restarts": 0}, "asr": {"restarts": 0}},
-                },
-            )
+            (idx, m, make_status(m))
             for idx, m in enumerate(eval_pipeline.VRAM_STRESS_MODES, 1)
         ]
         res_ok = eval_pipeline.verify_vram_stress_steps(ok_records)
         self.assertTrue(res_ok["passed"])
         self.assertEqual(res_ok["step_count"], 6)
         self.assertTrue(all(s["services_active"] is True and s["restarts_total"] == 0 for s in res_ok["steps"]))
+        self.assertEqual(res_ok["steps"][0]["rvc_state"], "idle")
+        self.assertIs(res_ok["steps"][0]["tts_model_loaded"], False)
+        self.assertEqual(res_ok["steps"][1]["rvc_state"], "streaming")
+        self.assertEqual(res_ok["steps"][1]["rvc_model_id"], "dio-brando-v2-40k")
+        self.assertIs(res_ok["steps"][2]["tts_model_loaded"], True)
+        self.assertEqual(res_ok["steps"][1]["mem_available_mib"], 900.0)
+        self.assertEqual(res_ok["steps"][1]["swap_mib"], 700.0)
 
         bad_records = list(ok_records)
         bad_records[2] = (
             3,
             "broadcast",
-            {
-                "services_active": True,
-                "output_mode": {"applied": "rvc", "phase": "opening_speech", "last_error": None},
-                "processes": {"rvc": {"restarts": 0}},
-            },
+            make_status("broadcast", applied="rvc", phase="opening_speech"),
         )
         res_bad = eval_pipeline.verify_vram_stress_steps(bad_records)
         self.assertFalse(res_bad["passed"])
         self.assertFalse(res_bad["steps"][2]["passed"])
+
+        # Fails when rvc stays streaming off-rvc or tts remains loaded off-broadcast
+        leaked_rvc = list(ok_records)
+        leaked_rvc[3] = (
+            4,
+            "direct",
+            make_status("direct", rvc_state="streaming", rvc_model_id="dio-brando-v2-40k"),
+        )
+        res_leaked_rvc = eval_pipeline.verify_vram_stress_steps(leaked_rvc)
+        self.assertFalse(res_leaked_rvc["passed"])
+        self.assertFalse(res_leaked_rvc["steps"][3]["passed"])
+
+        leaked_tts = list(ok_records)
+        leaked_tts[4] = (
+            5,
+            "rvc",
+            make_status("rvc", tts_loaded=True),
+        )
+        res_leaked_tts = eval_pipeline.verify_vram_stress_steps(leaked_tts)
+        self.assertFalse(res_leaked_tts["passed"])
+        self.assertFalse(res_leaked_tts["steps"][4]["passed"])
 
     def test_verify_vram_stress_steps_fails_on_restarts_inactive_or_incomplete(self) -> None:
         def make_ok(idx: int, mode: str) -> tuple[int, str, dict]:
@@ -171,6 +204,11 @@ run_dir = "must_not_change"
                 {
                     "services_active": True,
                     "output_mode": {"applied": mode, "phase": "applied", "last_error": None},
+                    "rvc": {
+                        "state": "streaming" if mode == "rvc" else "idle",
+                        "model_id": "dio-brando-v2-40k" if mode == "rvc" else None,
+                    },
+                    "tts": {"model_loaded": mode == "broadcast"},
                     "processes": {"rvc": {"restarts": 0}},
                 },
             )
@@ -182,6 +220,8 @@ run_dir = "must_not_change"
             {
                 "services_active": True,
                 "output_mode": {"applied": "rvc", "phase": "applied", "last_error": None},
+                "rvc": {"state": "streaming", "model_id": "dio-brando-v2-40k"},
+                "tts": {"model_loaded": False},
                 "processes": {"rvc": {"restarts": 3}},
             },
         )
@@ -197,6 +237,8 @@ run_dir = "must_not_change"
             {
                 "services_active": False,
                 "output_mode": {"applied": "direct", "phase": "applied", "last_error": None},
+                "rvc": {"state": "idle", "model_id": None},
+                "tts": {"model_loaded": False},
                 "processes": {"rvc": {"restarts": 0}},
             },
         )
@@ -450,6 +492,11 @@ class TestHelpersAndOfflineRecompute(unittest.TestCase):
                         {
                             "services_active": True,
                             "output_mode": {"applied": m, "phase": "applied", "last_error": None},
+                            "rvc": {
+                                "state": "streaming" if m == "rvc" else "idle",
+                                "model_id": "dio-brando-v2-40k" if m == "rvc" else None,
+                            },
+                            "tts": {"model_loaded": m == "broadcast"},
                             "processes": {"rvc": {"restarts": 0}},
                         }
                     ),
@@ -478,6 +525,14 @@ class TestHelpersAndOfflineRecompute(unittest.TestCase):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "make_interference_wav")
         arg_names = [a.arg for a in fn.args.args]
         self.assertIn("rel_db", arg_names)
+
+    def test_is_unfinished_tail_allows_complete_zh_endings_and_flags_true_tails(self) -> None:
+        for complete in ("目前没有。", "这样就可以。", "其实不是。", "备份好了。", "是真的。", "这就是我们。"):
+            self.assertFalse(eval_pipeline.is_unfinished_tail(complete, "zh"), complete)
+        for unfinished in ("因为", "但是，", "所以", "如果", "虽然", "一个很大的", "好的，"):
+            self.assertTrue(eval_pipeline.is_unfinished_tail(unfinished, "zh"), unfinished)
+        self.assertTrue(eval_pipeline.is_unfinished_tail("...open because.", "en"))
+        self.assertFalse(eval_pipeline.is_unfinished_tail("Before Friday.", "en"))
 
     def test_eval_pipeline_has_no_broad_except_exception_or_verify_or_true(self) -> None:
         src = (TOOLS_DIR / "eval_pipeline.py").read_text(encoding="utf-8")

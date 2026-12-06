@@ -26,12 +26,11 @@ const CMD_POLL: Duration = Duration::from_millis(20);
 /// 再等播放槽切换，同时仍把峰值缓冲限制在有界范围内。
 const SEG_BUFFER: usize = 32;
 
-/// 每句时长上限（沿用旧 speech_service.py:520，中文按字符）：
-/// min(45, max(4, 字符数 × 0.35 + 2)) 秒。超限拒绝计 failed。
+/// 每句时长上限（min(45, max(8, 字符数 × 0.35 + 3)) 秒，留足 MOSS 短句波动余量）：超限拒绝计 failed。
 const DURATION_CAP_MAX_MS: usize = 45_000;
-const DURATION_CAP_MIN_MS: usize = 4_000;
+const DURATION_CAP_MIN_MS: usize = 8_000;
 const DURATION_PER_CHAR_MS: usize = 350;
-const DURATION_BASE_MS: usize = 2_000;
+const DURATION_BASE_MS: usize = 3_000;
 /// 引擎幅度安全上限（沿用旧 clone_worker.py:201-203）：peak > 4 拒绝。
 const PEAK_LIMIT: f32 = 4.0;
 /// 归一化目标峰值（沿用旧 clone_worker.py:204）：gain = min(1, 0.98 / peak)。
@@ -422,9 +421,21 @@ fn synthesize_utterance(
     let mut running_gain = 1.0f32;
     let mut total_samples = 0usize;
     let mut stream_err: Option<String> = None;
+    let mut truncated_at_cap = false;
     let mut resampler = Upsample2::default();
     let result = {
         let mut submit = |mut pcm: Vec<f32>| -> Result<(), String> {
+            if total_samples > 0
+                && !pcm.is_empty()
+                && pcm.iter().all(|v| v.is_finite())
+                && pcm.len() > remaining_samples
+            {
+                let peak = pcm.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                if peak <= PEAK_LIMIT {
+                    truncated_at_cap = true;
+                    return Err(String::new());
+                }
+            }
             sanitize_segment(&mut pcm, OUTPUT_SAMPLE_RATE, &mut remaining_samples, &mut running_gain)?;
             total_samples += pcm.len();
             seg_tx.send(pcm).map_err(|_| "播报输出已停止".to_string())
@@ -453,9 +464,16 @@ fn synthesize_utterance(
     // 显式关闭通道（drop 按值接管的 seg_tx），让播放端按正常收尾发完末帧。
     drop(seg_tx);
 
-    if let Some(reason) = stream_err {
+    if let Err(reason) = result {
         SynthOutcome::Failed(reason)
-    } else if let Err(reason) = result {
+    } else if truncated_at_cap {
+        eprintln!(
+            "mozart-tts: utterance {} reached duration cap ({:.3}s played), stopping stream gracefully",
+            job.utterance_id,
+            total_samples as f64 / OUTPUT_SAMPLE_RATE as f64
+        );
+        SynthOutcome::Finished(total_samples)
+    } else if let Some(reason) = stream_err {
         SynthOutcome::Failed(reason)
     } else {
         SynthOutcome::Finished(total_samples)
@@ -480,16 +498,21 @@ fn playback_loop(slot: &PrefetchSlot<'_>, writer: &mut FrameWriter, shared: &Sha
         }
         match outcome {
             Ok(SynthOutcome::Failed(reason)) => {
+                eprintln!("mozart-tts: failed {}: {reason}", item.utterance_id);
                 shared.set_last_error(&format!("{}: {reason}", item.utterance_id));
                 shared.add_failed(1);
             }
             Ok(SynthOutcome::Finished(0)) => {
-                shared.set_last_error(&format!("{}: 引擎返回空音频", item.utterance_id));
+                let reason = "引擎返回空音频";
+                eprintln!("mozart-tts: failed {}: {reason}", item.utterance_id);
+                shared.set_last_error(&format!("{}: {reason}", item.utterance_id));
                 shared.add_failed(1);
             }
             Ok(SynthOutcome::Finished(_)) => shared.add_synthesized(1),
             Err(_) => {
-                shared.set_last_error(&format!("{}: 合成通道意外关闭", item.utterance_id));
+                let reason = "合成通道意外关闭";
+                eprintln!("mozart-tts: failed {}: {reason}", item.utterance_id);
+                shared.set_last_error(&format!("{}: {reason}", item.utterance_id));
                 shared.add_failed(1);
             }
         }
@@ -822,9 +845,12 @@ mod tests {
 
     #[test]
     fn duration_cap_clamps_to_bounds() {
-        assert_eq!(duration_cap_samples(0), 192_000);
-        assert_eq!(duration_cap_samples(10), 264_000);
-        assert_eq!(duration_cap_samples(100), 1_776_000);
+        assert_eq!(duration_cap_samples(0), 384_000);
+        assert_eq!(duration_cap_samples("It.".chars().count()), 384_000);
+        assert_eq!(duration_cap_samples("12月6日。".chars().count()), 384_000);
+        assert_eq!(duration_cap_samples("明白了，谢谢。".chars().count()), 384_000);
+        assert_eq!(duration_cap_samples(10), 384_000);
+        assert_eq!(duration_cap_samples(100), 1_824_000);
         assert_eq!(duration_cap_samples(200), 2_160_000);
     }
 
@@ -1082,19 +1108,77 @@ mod tests {
 
     #[test]
     fn worker_rejects_over_duration_cap() {
-        // 文本 1 字符 → 上限 4 s；引擎返回 5 s @ 24 kHz（重采样后仍 5 s）。
+        // 文本 1 字符 → 上限 8 s；引擎单块返回 9 s @ 24 kHz（total_samples == 0 时超限拒绝）。
         let (path, mut writer, shared, _rx) = writer_fixture("long");
         let (tx, rx) = mpsc::sync_channel(4);
         let stop = AtomicBool::new(false);
-        let engine = FakeEngine { rate: TTS_NATIVE_SAMPLE_RATE, outcome: Ok(vec![0.1; 120000]), hook: None };
+        let engine = FakeEngine { rate: TTS_NATIVE_SAMPLE_RATE, outcome: Ok(vec![0.1; 216_000]), hook: None };
         tx.send(Job { issued_ns: mozart_core::speech::monotonic_ns(), text: "x".to_string(), utterance_id: "a:1".to_string() }).unwrap();
         shared.queue_push();
         drop(tx);
         run_with(rx, &engine, None, &mut writer, &shared, &stop);
         let status = shared.status();
         assert_eq!(status.failed, 1);
+        assert_eq!(status.synthesized, 0);
         assert_eq!(status.frames_out, 0);
         assert!(status.last_error.unwrap().contains("超上限"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn streaming_over_cap_truncates_gracefully_without_failing() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct OverCapStreamEngine {
+            delivered_segments: Arc<AtomicUsize>,
+        }
+        impl Synthesizer for OverCapStreamEngine {
+            fn sample_rate(&self) -> u32 {
+                OUTPUT_SAMPLE_RATE
+            }
+            fn synthesize(
+                &self,
+                _text: &str,
+                _reference: &[f32],
+                _ref_rate: u32,
+                _abort: &Abort<'_>,
+                sink: &mut dyn FnMut(&[f32]) -> bool,
+            ) -> Result<(), String> {
+                // 10 段 × 1.0 s = 10.0 s；短句预算 8.0 s，第 9 段触发上限并优雅停止。
+                for _ in 0..10 {
+                    if !sink(&vec![0.1; OUTPUT_SAMPLE_RATE as usize]) {
+                        break;
+                    }
+                    self.delivered_segments
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let (path, mut writer, shared, _rx) = writer_fixture("stream-cap");
+        let stop = AtomicBool::new(false);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let engine = OverCapStreamEngine {
+            delivered_segments: delivered.clone(),
+        };
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(Job {
+            issued_ns: mozart_core::speech::monotonic_ns(),
+            text: "It.".to_string(),
+            utterance_id: "cap:1".to_string(),
+        })
+        .unwrap();
+        shared.queue_push();
+        drop(tx);
+        run_with(rx, &engine, None, &mut writer, &shared, &stop);
+
+        let status = shared.status();
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert_eq!(status.synthesized, 1);
+        assert_eq!(status.failed, 0);
+        assert_eq!(status.frames_out, 400);
+        assert_eq!(status.last_error, None);
         cleanup(&path);
     }
 

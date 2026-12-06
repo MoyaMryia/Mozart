@@ -848,11 +848,12 @@ fn sava_soft_cut_keeps_the_stream_and_slices_pcm_by_token_timestamp() {
     let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0].text, "你好世界");
-    // 切点 0.74 s → 0..36 帧归本句。
+    // 切点 0.7 s + TOKEN_TAIL_FRAMES → 0..40 帧归本句。
+    let expect_frames = 35 + crate::segmenter::TOKEN_TAIL_FRAMES;
     assert_eq!(finals[0].audio_start_pts_ns, Some(0));
-    assert_eq!(finals[0].audio_end_pts_ns, Some(37 * FRAME_NS));
+    assert_eq!(finals[0].audio_end_pts_ns, Some(expect_frames * FRAME_NS));
     let job = review_rx.try_recv().unwrap();
-    assert_eq!(job.pcm.len(), 37 * INPUT_SAMPLES);
+    assert_eq!(job.pcm.len(), expect_frames as usize * INPUT_SAMPLES);
     // 软切不立即复位连续流：识别器上下文与 SAVA 状态都保留。
     assert_eq!(resets.load(Relaxed), 0);
 
@@ -897,9 +898,13 @@ fn sava_cut_defers_to_the_word_end_when_a_fragment_arrives() {
     let events = events_now(&rx);
     let final_event = events.iter().find(|e| e.kind == FINAL).expect("应有 final");
     assert_eq!(final_event.text, "I PULLED THE MOTHERBOARD");
-    // 切点顺延到 2.10 s → 第 105 帧，不落在 MOTHER 之后（第 102 帧）。
-    assert_eq!(final_event.audio_end_pts_ns, Some(105 * FRAME_NS));
-    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 105 * INPUT_SAMPLES);
+    // 切点顺延到 2.06 s + TOKEN_TAIL_FRAMES，不落在 MOTHER 之后。
+    let expect_frames = 103 + crate::segmenter::TOKEN_TAIL_FRAMES;
+    assert_eq!(final_event.audio_end_pts_ns, Some(expect_frames * FRAME_NS));
+    assert_eq!(
+        review_rx.try_recv().unwrap().pcm.len(),
+        expect_frames as usize * INPUT_SAMPLES
+    );
     assert_eq!(resets.load(Relaxed), 0);
 }
 
@@ -975,13 +980,17 @@ fn sava_long_silence_fallback_cuts_short_phrase_and_preserves_stream_until_idle_
     let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0].text, "好的");
+    let expect_frames = 15 + crate::segmenter::TOKEN_TAIL_FRAMES;
     assert_eq!(finals[0].audio_start_pts_ns, Some(0));
-    assert_eq!(finals[0].audio_end_pts_ns, Some(17 * FRAME_NS));
-    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 17 * INPUT_SAMPLES);
+    assert_eq!(finals[0].audio_end_pts_ns, Some(expect_frames * FRAME_NS));
+    assert_eq!(
+        review_rx.try_recv().unwrap().pcm.len(),
+        expect_frames as usize * INPUT_SAMPLES
+    );
     assert_eq!(
         resets.load(Relaxed),
         0,
-        "0.96 s 静音兜底切句（< 2.0 s 复位门）应保持连续流不复位"
+        "1.20 s 静音兜底切句（< 2.0 s 复位门）应保持连续流不复位"
     );
     // 继续喂静音满 3.0 s 空闲阈值后触发复位。
     for idx in 150..320 {
@@ -1141,8 +1150,12 @@ fn sava_long_segment_silence_fallback_keeps_stream_when_pause_below_reset_thresh
     let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0].text, "这是长句的");
-    assert_eq!(finals[0].audio_end_pts_ns, Some(452 * FRAME_NS));
-    assert_eq!(review_rx.try_recv().unwrap().pcm.len(), 452 * INPUT_SAMPLES);
+    let expect_frames = 450 + crate::segmenter::TOKEN_TAIL_FRAMES;
+    assert_eq!(finals[0].audio_end_pts_ns, Some(expect_frames * FRAME_NS));
+    assert_eq!(
+        review_rx.try_recv().unwrap().pcm.len(),
+        expect_frames as usize * INPUT_SAMPLES
+    );
     assert_eq!(resets.load(Relaxed), 0, "静音未满 1.2 s 应保持连续流不复位");
 }
 
@@ -1975,7 +1988,8 @@ fn sava_token_cache_matches_uncached_tokens_and_invalidates_on_reset() {
     let events = events_now(&rx);
     let final_event = events.iter().find(|e| e.kind == FINAL).expect("应有 final");
     assert_eq!(final_event.text, "I PULLED THE MOTHERBOARD");
-    assert_eq!(final_event.audio_end_pts_ns, Some(105 * FRAME_NS));
+    let expect_frames = 103 + crate::segmenter::TOKEN_TAIL_FRAMES;
+    assert_eq!(final_event.audio_end_pts_ns, Some(expect_frames * FRAME_NS));
     assert!(
         full_reads.load(Relaxed) <= 15,
         "文本未变化时应命中缓存，实际全量读取 {} 次",
@@ -2258,4 +2272,128 @@ fn sava_active_soft_speech_in_noise_is_not_falsely_silenced() {
     assert_eq!(shared.status(0).finals, 1);
     let events = events_now(&rx);
     assert!(events.iter().any(|e| e.kind == FINAL && e.text == "你好世界"));
+}
+
+#[test]
+fn sava_silent_lag_token_is_dropped() {
+    let _env = TRACE_ENV_LOCK.lock().unwrap();
+    let trace = temp_dir("silent-tail").join("turn_trace.jsonl");
+    std::env::set_var("MOZART_ASR_TURN_TRACE", &trace);
+    // 前 45 帧（0.9 s）正常说话并于第 113 帧切出第 1 句（0..46 帧）；随后 0.0001 纯静音期间
+    // Zipformer 滞后吐出幻觉词 "啦"（第 120 帧），活跃语音帧 < 3 且峰值 RMS < 0.015，
+    // emit_sava_cut 应丢弃并记 sava_silent_tail，不发第 2 个 Final。
+    let script = [
+        (10, "今", 0.2),
+        (20, "天", 0.4),
+        (30, "很", 0.6),
+        (40, "好", 0.8),
+        (120, "啦", 2.3),
+    ];
+    let (mut dec, shared, _, rx, review_rx) = sava_decoder(&script, 1.0);
+    for idx in 0..45 {
+        dec.feed(frame_amp_vad(idx, 0.15, 1)).unwrap();
+    }
+    for idx in 45..210 {
+        dec.feed(frame_amp_vad(idx, 0.0001, 0)).unwrap();
+    }
+    std::env::remove_var("MOZART_ASR_TURN_TRACE");
+
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 1, "纯静音滞后尾词不得发出第二个 Final");
+    assert_eq!(finals[0].text, "今天很好");
+    assert_eq!(shared.status(0).finals, 1);
+    assert!(review_rx.try_recv().is_ok());
+    assert!(review_rx.try_recv().is_err(), "静音尾词不得送入复核");
+    let body = std::fs::read_to_string(&trace).unwrap();
+    assert!(
+        body.contains("\"reason\":\"sava_silent_tail\""),
+        "应记录 sava_silent_tail 取证：{body}"
+    );
+    std::fs::remove_dir_all(trace.parent().unwrap()).ok();
+}
+
+#[test]
+fn sava_short_orphan_vetoed_when_next_sentence_starts() {
+    // 第 1 句在 113 帧切出，随后边界残留的 1-token "YET" 在短暂停顿后迎来下一句 "WE"/"CAN"/"TRY"/"NOW"，
+    // confirm() 应否决孤立 1-token 碎片并与下一句合并，而非切出 1-token 孤立句。
+    let script = [
+        (10, " I", 0.2),
+        (20, " DID", 0.4),
+        (30, " NOT", 0.6),
+        (40, " GO", 0.8),
+        (125, " YET", 2.4),
+        (178, " WE", 3.5),
+        (188, " CAN", 3.7),
+        (198, " TRY", 3.9),
+        (208, " NOW", 4.1),
+    ];
+    let (mut dec, shared, _, rx, _review_rx) = sava_decoder(&script, 1.0);
+    // 第 1 句（0..50 有声，50..120 静音于第 113 帧切出）。
+    for idx in 0..120 {
+        let (amp, vad) = if idx < 50 { (0.15, 1) } else { (0.0001, 0) };
+        dec.feed(frame_amp_vad(idx, amp, vad)).unwrap();
+    }
+    assert_eq!(shared.status(0).finals, 1);
+    // "YET" 在 125 帧吐出，随后短停顿到 175 帧时进入下一句；confirm() 期间下一句 "WE" 到达。
+    for idx in 120..300 {
+        let (amp, vad) = if (175..220).contains(&idx) {
+            (0.15, 1)
+        } else {
+            (0.0001, 0)
+        };
+        dec.feed(frame_amp_vad(idx, amp, vad)).unwrap();
+    }
+    let events = events_now(&rx);
+    let finals: Vec<&Event> = events.iter().filter(|e| e.kind == FINAL).collect();
+    assert_eq!(finals.len(), 2, "不得切出孤立 1-token 'YET' 碎片：{finals:?}");
+    assert_eq!(finals[0].text, "I DID NOT GO");
+    assert_eq!(finals[1].text, "YET WE CAN TRY NOW");
+}
+
+#[test]
+fn review_rejects_hangul_and_kana_hallucinations() {
+    for bogus in ["그.", "どうだ。", "안녕", "こんにちは"] {
+        let (fake, _started) = FakeOffline::new(bogus, Duration::ZERO);
+        let (job_tx, job_rx) = mpsc::sync_channel::<ReviewJob>(2);
+        let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+        let shared = Arc::new(Shared::new("teststart".to_string()));
+        let worker_shared = shared.clone();
+        let handle = std::thread::spawn(move || {
+            review::run_with(job_rx, Ok(fake), tx, worker_shared, stop_flag())
+        });
+        job_tx.send(review_job(1)).unwrap();
+        drop(job_tx);
+        handle.join().unwrap();
+
+        let events = events_now(&rx);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.kind, REFINED);
+        assert_eq!(event.refinement_status.as_deref(), Some(REVIEW_FAILED));
+        assert_eq!(event.refined_text, None);
+        assert_eq!(event.text, "在线1", "拒绝非目标语种后须保留在线文本");
+        assert_eq!(shared.status(0).review_failed, 1);
+    }
+
+    for valid in ["好的。谢谢。", "Yes. Got it. 12.5%", "在Jetson上运行3次。"] {
+        let (fake, _started) = FakeOffline::new(valid, Duration::ZERO);
+        let (job_tx, job_rx) = mpsc::sync_channel::<ReviewJob>(2);
+        let (tx, rx) = mpsc::sync_channel(crate::event::EVENT_QUEUE_CAPACITY);
+        let shared = Arc::new(Shared::new("teststart".to_string()));
+        let worker_shared = shared.clone();
+        let handle = std::thread::spawn(move || {
+            review::run_with(job_rx, Ok(fake), tx, worker_shared, stop_flag())
+        });
+        job_tx.send(review_job(1)).unwrap();
+        drop(job_tx);
+        handle.join().unwrap();
+
+        let events = events_now(&rx);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.refinement_status.as_deref(), Some(REVIEW_COMPLETED));
+        assert_eq!(event.refined_text.as_deref(), Some(valid));
+        assert_eq!(shared.status(0).review_failed, 0);
+    }
 }

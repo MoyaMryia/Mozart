@@ -20,14 +20,14 @@ const MIN_SEGMENT_FRAMES: u64 = 90;
 pub const CAP_FRAMES: u64 = 1000;
 /// 切点至少晚于段起点 3 帧（0.06 s），避免切出零长段。
 const CUT_MARGIN_FRAMES: u64 = 3;
-/// token 吐出即代表该帧解码到它的末尾，切点取最后 token 时间戳加两帧（0.04 s）。
-const TOKEN_TAIL_FRAMES: u64 = 2;
+/// token 吐出即代表该帧解码到它的末尾，切点取最后 token 时间戳加六帧（0.12 s），贴近声学词尾。
+pub(crate) const TOKEN_TAIL_FRAMES: u64 = 6;
 /// 静音门：短段要求深停顿，长段放宽到浅停顿。
 const SILENCE_HOLD_S: f32 = 0.52;
-const SILENCE_IDLE_S: f32 = 0.16;
-/// 静音门的放宽区间（3 s → 8 s）。
+const SILENCE_IDLE_S: f32 = 0.25;
+/// 静音门的放宽区间（3 s → 10 s）。
 const SILENCE_RAMP_FROM_S: f32 = 3.0;
-const SILENCE_RAMP_TO_S: f32 = 8.0;
+const SILENCE_RAMP_TO_S: f32 = 10.0;
 /// 概率门的放宽区间：起点即最短段长，8 s 降到 `th_lo`，8–13 s 继续降到下限地板。
 const PROB_RAMP_TO_S: f32 = 8.0;
 const PROB_LONG_TO_S: f32 = 13.0;
@@ -47,11 +47,15 @@ const CONFIRM_WINDOW_FRAMES: u64 = 23;
 /// token 静默证明：候选期间最后 token 至少落后 22 帧（0.44 s），才说明没有续接片断。
 const PROOF_LAG_FRAMES: u64 = 22;
 /// 常规长静音兜底门限（秒）：持续静音超过此值且 token 静止时，越过短段、虚词否决
-/// 与 SAVA 概率门强行收句，避免短答或句尾虚词干等 20 s 硬上限。
-const SILENCE_FALLBACK_S: f32 = 0.95;
-/// 常规长静音兜底的 token 静默滞后（45 帧 = 0.90 s）：覆盖长词吐字滞后并防止突发响声
-/// 抬高参考 RMS 时在正常语流中误切；真实停顿 ≥ 0.95 s 时最后 token 已落后 ≥ 0.95 s，不增加延迟。
+/// 与 SAVA 概率门强行收句，避免短答拖到 20 s 硬上限。
+const SILENCE_FALLBACK_S: f32 = 1.20;
+/// 常规长静音兜底的 token 静默滞后（45 帧 = 0.90 s）：覆盖流式识别吐词滞后（约 0.3–0.45 s），
+/// 使 1.40 s 轮间停顿的短答可干净切开，同时防止正常语流中突发响声误切。
 const SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 45;
+/// 左末为悬挂词（如 `"because"`、`"因为"`）时的长静音兜底保护门限（1.50 s / 75 帧）：
+/// 防止 0.85–1.15 s 句中停顿越过悬挂词门被强切。
+const HANG_SILENCE_FALLBACK_S: f32 = 1.50;
+const HANG_SILENCE_FALLBACK_TOKEN_LAG_FRAMES: u64 = 75;
 /// 长段（400 帧 = 8 s）长静音兜底：段已较长时在明显停顿处收句，减少撞 20 s 硬上限。
 const LONG_SEGMENT_FRAMES: u64 = 400;
 const LONG_SILENCE_FALLBACK_S: f32 = 0.60;
@@ -71,7 +75,8 @@ const HANG_EN: &[&str] = &[
     "its", "our", "their", "these", "those", "what", "who", "whom", "whose", "when", "where",
     "why", "how", "as", "at", "by", "from", "into", "about", "over", "under", "than", "if", "not",
     "no", "nor", "each", "every", "any", "very", "much", "many", "such", "own", "same", "other",
-    "another", "also", "just", "only", "even",
+    "another", "also", "just", "only", "even", "because", "while", "since", "although", "though",
+    "unless", "until", "before", "after", "whether", "whereas",
 ];
 /// 常见可作句尾但也可续接的英文代词/副词（小写）：抬高门槛，不硬否决。
 const SOFT_HANG_EN: &[&str] = &["that", "this", "there", "here", "so", "then"];
@@ -209,6 +214,8 @@ impl EarlySegmenter {
         let pos = pos_frame?;
         let (silence_need, lag_need) = if elapsed_frames >= LONG_SEGMENT_FRAMES {
             (LONG_SILENCE_FALLBACK_S, LONG_SILENCE_FALLBACK_TOKEN_LAG_FRAMES)
+        } else if !left_gate_tokens(&input.tokens[committed..]) {
+            (HANG_SILENCE_FALLBACK_S, HANG_SILENCE_FALLBACK_TOKEN_LAG_FRAMES)
         } else {
             (SILENCE_FALLBACK_S, SILENCE_FALLBACK_TOKEN_LAG_FRAMES)
         };
@@ -286,6 +293,12 @@ impl EarlySegmenter {
             if idx == input.tokens.len() {
                 // 词中续接直到当前末 token：切点顺延到当前词末，重新等待确认。
                 self.pending = Some(updated);
+                return None;
+            }
+            let committed = input.committed_tokens.min(input.tokens.len());
+            if updated.tokens.saturating_sub(committed) < MIN_TOKENS {
+                // 新句已开口但待切片段不足 4 个 token：属尾词碎片，并入下一句而非孤立切出。
+                self.veto(updated.pos_frame);
                 return None;
             }
             if text_gates(&input.tokens[..idx], &input.tokens[idx].text) {
@@ -618,7 +631,7 @@ mod tests {
         assert_eq!(run(&mut seg, 100..300, &tokens, 0, 0.85, 1.0), None);
         tokens.push(tok("吗", 0.8));
         let (frame, decision) = cut(run(&mut seg, 300..400, &tokens, 0, 0.85, 1.0));
-        assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.8) + TOKEN_TAIL_FRAMES, 4, REASON_PAUSE));
         assert!(cut_parts(&decision).0 <= frame, "切点不得落在未来帧");
     }
 
@@ -669,7 +682,7 @@ mod tests {
         // 否决只针对这一个边界：下一个词到达后，同一停顿处可以切。
         tokens.push(tok(" DOG", 2.2));
         let (_, decision) = cut(run(&mut seg, 113..200, &tokens, 0, 1.0, 1.0));
-        assert_eq!(cut_parts(&decision), (frame_of(2.24), 5, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(2.2) + TOKEN_TAIL_FRAMES, 5, REASON_PAUSE));
     }
 
     #[test]
@@ -684,7 +697,7 @@ mod tests {
         assert_eq!(run(&mut seg, 90..113, &tokens, 0, 0.60, 1.0), None);
         tokens.push(tok("明", 2.2));
         let (_, decision) = cut(run(&mut seg, 113..200, &tokens, 0, 0.60, 1.0));
-        assert_eq!(cut_parts(&decision), (frame_of(2.24), 5, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(2.2) + TOKEN_TAIL_FRAMES, 5, REASON_PAUSE));
     }
 
     #[test]
@@ -700,7 +713,7 @@ mod tests {
         assert_eq!(run(&mut seg, 90..112, &tokens, 0, 1.0, 1.0), None);
         tokens.push(tok("醒", 2.2));
         let (_, decision) = cut(run(&mut seg, 112..300, &tokens, 0, 1.0, 1.0));
-        assert_eq!(cut_parts(&decision), (frame_of(2.24), 5, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(2.2) + TOKEN_TAIL_FRAMES, 5, REASON_PAUSE));
     }
 
     #[test]
@@ -870,13 +883,13 @@ mod tests {
     fn long_silence_fallback_cuts_short_utterance_after_token_lag() {
         let mut seg = EarlySegmenter::new(0.85);
         let tokens = [tok("好", 0.2), tok("的", 0.4)];
-        // 短静音（0.80 s）与短 token 滞后（< 45 帧，即帧 < 65）均不触发兜底，保持短段合并语义。
-        assert_eq!(run(&mut seg, 25..65, &tokens, 0, 0.80, 0.1), None);
+        // 短静音（1.00 s < 1.20 s）与短 token 滞后（< 45 帧，即帧 < 65）均不触发兜底，保持短段合并语义。
         assert_eq!(run(&mut seg, 25..65, &tokens, 0, 1.00, 0.1), None);
-        // 持续静音 ≥ 0.95 s 且最后 token（0.4 s = 20 帧）滞后 ≥ 45 帧（帧 65）时兜底收句。
-        let (frame, decision) = cut(run(&mut seg, 65..80, &tokens, 0, 1.00, 0.1));
+        assert_eq!(run(&mut seg, 25..65, &tokens, 0, 1.20, 0.1), None);
+        // 持续静音 ≥ 1.20 s 且最后 token（0.4 s = 20 帧）滞后 ≥ 45 帧（帧 65）时兜底收句。
+        let (frame, decision) = cut(run(&mut seg, 65..80, &tokens, 0, 1.20, 0.1));
         assert_eq!(frame, 65);
-        assert_eq!(cut_parts(&decision), (frame_of(0.44), 2, REASON_SILENCE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.4) + TOKEN_TAIL_FRAMES, 2, REASON_SILENCE));
     }
 
     #[test]
@@ -888,13 +901,13 @@ mod tests {
             tok("还", 0.6),
             tok("没", 0.8),
         ];
-        // 短停顿（0.80 s < 0.95 s）在悬挂虚词「没」处被否决，且 SAVA 低概率也不触发常规软切。
+        // 短/中停顿（0.80 s 与 1.15 s < 1.50 s）在悬挂虚词「没」处被否决，且 SAVA 低概率也不触发常规软切。
         assert_eq!(run(&mut seg, 90..115, &tokens, 0, 0.80, 0.95), None);
-        assert_eq!(run(&mut seg, 115..125, &tokens, 0, 0.80, 0.15), None);
-        // 长静音（≥ 0.95 s）叠加 token 静默滞后越过否决与低概率直接收句。
-        let (frame, decision) = cut(run(&mut seg, 125..140, &tokens, 0, 1.00, 0.15));
+        assert_eq!(run(&mut seg, 115..125, &tokens, 0, 1.15, 0.15), None);
+        // 悬挂词长静音（≥ 1.50 s）叠加 token 静默滞后（≥ 75 帧）越过否决与低概率收句。
+        let (frame, decision) = cut(run(&mut seg, 125..140, &tokens, 0, 1.50, 0.15));
         assert_eq!(frame, 125);
-        assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_SILENCE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.8) + TOKEN_TAIL_FRAMES, 4, REASON_SILENCE));
     }
 
     #[test]
@@ -912,7 +925,7 @@ mod tests {
         // 满 8 s（400 帧）后，最后 token 在 7.4 s（370 帧，滞后 30 ≥ 30 帧），0.62 s 静音即兜底收句。
         let (frame, decision) = cut(run(&mut seg, 400..410, &tokens, 0, 0.62, 0.20));
         assert_eq!(frame, 400);
-        assert_eq!(cut_parts(&decision), (frame_of(7.44), 5, REASON_SILENCE));
+        assert_eq!(cut_parts(&decision), (frame_of(7.4) + TOKEN_TAIL_FRAMES, 5, REASON_SILENCE));
     }
 
     #[test]
@@ -938,12 +951,12 @@ mod tests {
         assert_eq!(step_at(&mut seg, 120, &normal, 0, 1.30, 0.95), None);
         let (frame, decision) = cut(run(&mut seg, 121..160, &normal, 0, 1.30, 0.95));
         assert_eq!(frame, 143);
-        assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.8) + TOKEN_TAIL_FRAMES, 4, REASON_PAUSE));
 
         // 2) 迟到 token 时间戳早于 seg_start + CUT_MARGIN_FRAMES 时上夹钳，不倒退、不 panic。
         let mut seg = EarlySegmenter::new(0.85);
         seg.reset(100);
-        let stale = [tok("好", 0.2)]; // pos_frame = 12 < 103
+        let stale = [tok("好", 0.2)]; // pos_frame = 16 < 103
         let (frame, decision) = cut(run(&mut seg, 103..120, &stale, 0, 1.30, 0.10));
         assert_eq!(frame, 103);
         assert_eq!(cut_parts(&decision), (103, 1, REASON_SILENCE));
@@ -1015,9 +1028,9 @@ mod tests {
             tok("醒", 0.82),
             tok("在", 0.84),
         ];
-        let decision = step_at(&mut seg, 110, &extended, 0, 1.30, 1.0)
+        let decision = step_at(&mut seg, 120, &extended, 0, 1.55, 1.0)
             .expect("confirm 否决后应同帧落入 silence_fallback");
-        assert_eq!(cut_parts(&decision), (frame_of(0.88), 6, REASON_SILENCE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.84) + TOKEN_TAIL_FRAMES, 6, REASON_SILENCE));
 
         // 2) confirm 的左末文本门（词内续接成悬挂词 THE）否决时，同帧立即落入 silence_fallback。
         let mut seg = EarlySegmenter::new(0.85);
@@ -1037,9 +1050,9 @@ mod tests {
         ];
         assert_eq!(step_at(&mut seg, 95, &with_e, 0, 0.70, 1.0), None);
         assert_eq!(run(&mut seg, 96..118, &with_e, 0, 1.30, 1.0), None);
-        let decision = step_at(&mut seg, 118, &with_e, 0, 1.30, 1.0)
+        let decision = step_at(&mut seg, 118, &with_e, 0, 1.50, 1.0)
             .expect("confirm 左门否决后应同帧落入 silence_fallback");
-        assert_eq!(cut_parts(&decision), (frame_of(0.88), 5, REASON_SILENCE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.84) + TOKEN_TAIL_FRAMES, 5, REASON_SILENCE));
     }
 
     #[test]
@@ -1051,7 +1064,7 @@ mod tests {
         assert_eq!(run(&mut seg, 80..90, &good, 0, 0.70, 0.85), None);
         let (frame, decision) = cut(run(&mut seg, 90..120, &good, 0, 0.80, 0.85));
         assert_eq!(frame, 113);
-        assert_eq!(cut_parts(&decision), (frame_of(0.44), 2, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.4) + TOKEN_TAIL_FRAMES, 2, REASON_PAUSE));
 
         // 2) 单 token 短答「Yes」：lag < 40 不开候选，满 40 帧滞后后开候选并在前瞻后切出。
         let mut seg = EarlySegmenter::new(0.85);
@@ -1059,7 +1072,7 @@ mod tests {
         assert_eq!(run(&mut seg, 40..50, &yes, 0, 0.80, 0.85), None);
         let (frame, decision) = cut(run(&mut seg, 50..80, &yes, 0, 0.80, 0.85));
         assert_eq!(frame, 73);
-        assert_eq!(cut_parts(&decision), (frame_of(0.24), 1, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.2) + TOKEN_TAIL_FRAMES, 1, REASON_PAUSE));
 
         // 3) 悬挂短片段「啊这个」：高概率长静音仍被左门否决，不切。
         let mut seg = EarlySegmenter::new(0.85);
@@ -1095,7 +1108,7 @@ mod tests {
             let (decided_frame, decision) =
                 cut(run(&mut seg, frame + 60..frame + 90, &tokens, 0, 0.32, 0.86));
             assert_eq!(decided_frame, frame + 60 + CONFIRM_WINDOW_FRAMES);
-            assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+            assert_eq!(cut_parts(&decision), (frame_of(0.8) + TOKEN_TAIL_FRAMES, 4, REASON_PAUSE));
         }
     }
 
@@ -1108,7 +1121,7 @@ mod tests {
         // 11.5 s（575 帧）时概率门已斜坡降到 ~0.566，0.58 触发软切而非等 20 s 硬切。
         let (frame, decision) = cut(run(&mut seg, 575..610, &tokens, 0, 0.25, 0.58));
         assert_eq!(frame, 575 + CONFIRM_WINDOW_FRAMES);
-        assert_eq!(cut_parts(&decision), (frame_of(0.84), 4, REASON_PAUSE));
+        assert_eq!(cut_parts(&decision), (frame_of(0.8) + TOKEN_TAIL_FRAMES, 4, REASON_PAUSE));
     }
 
     #[test]
@@ -1141,7 +1154,7 @@ mod tests {
                 tok(space, 1.0),
             ];
             let (_, decision) = cut(run(&mut seg, 90..130, &pass_zh, 0, 0.55, 1.0));
-            assert_eq!(cut_parts(&decision), (frame_of(1.04), 5, REASON_PAUSE));
+            assert_eq!(cut_parts(&decision), (frame_of(1.0) + TOKEN_TAIL_FRAMES, 5, REASON_PAUSE));
 
             let straddle_left = [
                 tok("他", 0.2),
@@ -1152,5 +1165,67 @@ mod tests {
             ];
             assert!(!text_gates(&straddle_left, "醒"));
         }
+    }
+
+    #[test]
+    fn english_subordinating_conjunction_because_vetoes_midpause() {
+        let mut seg = EarlySegmenter::new(0.85);
+        let mut tokens = vec![
+            tok(" I", 0.2),
+            tok(" THINK", 0.6),
+            tok(" WE", 1.0),
+            tok(" HELD", 1.4),
+            tok(" BECAUSE", 1.8),
+        ];
+        // 0.85–1.15 s 停顿不得越过 HANG_EN ("because") 强切。
+        assert_eq!(run(&mut seg, 130..160, &tokens, 0, 0.90, 0.95), None);
+        assert_eq!(run(&mut seg, 160..190, &tokens, 0, 1.15, 0.95), None);
+        // 续接词到达后再于句末停顿处切出整句。
+        tokens.extend([
+            tok(" THE", 2.6),
+            tok(" SPEAKER", 3.0),
+            tok(" PAUSED", 3.4),
+        ]);
+        let (_, decision) = cut(run(&mut seg, 220..260, &tokens, 0, 0.60, 0.95));
+        assert_eq!(
+            cut_parts(&decision),
+            (frame_of(3.4) + TOKEN_TAIL_FRAMES, 8, REASON_PAUSE)
+        );
+    }
+
+    #[test]
+    fn short_turn_with_1400ms_gap_splits_despite_zipformer_emit_lag() {
+        let mut seg = EarlySegmenter::new(0.85);
+        // "GOT IT" 实际声学结束在 1.00 s，但 Zipformer 滞后到 1.40 s（第 70 帧）标时间戳；
+        // 1.40 s 轮间停顿在下一句 2.40 s（第 120 帧）开口前到达 1.25 s 静音与 48 帧滞后，应干净切开。
+        let tokens = [tok(" GOT", 1.2), tok(" IT", 1.4)];
+        assert_eq!(run(&mut seg, 70..115, &tokens, 0, 1.15, 0.15), None);
+        let (frame, decision) = cut(run(&mut seg, 115..125, &tokens, 0, 1.30, 0.15));
+        assert_eq!(frame, 115);
+        assert_eq!(
+            cut_parts(&decision),
+            (frame_of(1.4) + TOKEN_TAIL_FRAMES, 2, REASON_SILENCE)
+        );
+    }
+
+    #[test]
+    fn confirm_vetoes_orphan_token_when_next_sentence_starts_while_standalone_cuts() {
+        // 1) 单 token 尾词碎片在确认窗内遇到新句首词时被否决，不切 1-token 孤立句。
+        let mut seg = EarlySegmenter::new(0.85);
+        let orphan = [tok(" YET", 0.2)];
+        assert_eq!(step_at(&mut seg, 55, &orphan, 0, 0.85, 0.95), None);
+        let next_started = [tok(" YET", 0.2), tok(" WE", 1.2)];
+        assert_eq!(step_at(&mut seg, 60, &next_started, 0, 0.10, 0.20), None);
+        assert_eq!(run(&mut seg, 61..85, &next_started, 0, 0.10, 0.20), None);
+
+        // 2) 独立短答结尾无新词到达，走 token_quiet 超时路径正常切出。
+        let mut seg = EarlySegmenter::new(0.85);
+        assert_eq!(step_at(&mut seg, 55, &orphan, 0, 0.85, 0.95), None);
+        let (frame, decision) = cut(run(&mut seg, 56..90, &orphan, 0, 0.85, 0.95));
+        assert_eq!(frame, 55 + CONFIRM_WINDOW_FRAMES);
+        assert_eq!(
+            cut_parts(&decision),
+            (frame_of(0.2) + TOKEN_TAIL_FRAMES, 1, REASON_PAUSE)
+        );
     }
 }

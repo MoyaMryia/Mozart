@@ -97,7 +97,21 @@ fn skip(job: ReviewJob, events: &SyncSender<Event>, shared: &Shared) {
     deliver(events, event, shared);
 }
 
-/// 复核一句：短于 0.50 s 直接跳过保留在线文本；成功发 completed，空文本、纯标点或错误发 failed。
+/// 过滤非中英目标语种字符（韩文谚文、日文假名）：SenseVoice "auto" 在纯静音或极短语音上
+/// 偶发误识别为韩/日语（如 "그."、"どうだ。"），判为复核失败以保留在线中英文本。
+fn has_unsupported_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{1100}'..='\u{11FF}'
+                | '\u{3040}'..='\u{30FF}'
+                | '\u{3130}'..='\u{318F}'
+                | '\u{AC00}'..='\u{D7AF}'
+        )
+    })
+}
+
+/// 复核一句：短于 0.50 s 直接跳过保留在线文本；成功发 completed，空文本、纯标点、非目标语种或错误发 failed。
 fn process(
     job: ReviewJob,
     recognizer: &Result<Box<dyn OfflineRecognizer>, String>,
@@ -124,7 +138,15 @@ fn process(
     let event = match result {
         Ok(text) => {
             let trimmed = text.trim();
-            if crate::decoder::has_text_content(trimmed) {
+            if has_unsupported_script(trimmed) {
+                shared.add_review_failed(1);
+                job.final_event.into_refined(
+                    REVIEW_FAILED,
+                    None,
+                    Some("复核返回非目标语种文本".to_string()),
+                    0,
+                )
+            } else if crate::decoder::has_text_content(trimmed) {
                 job.final_event.into_refined(
                     REVIEW_COMPLETED,
                     Some(trimmed.to_string()),

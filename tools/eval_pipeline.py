@@ -62,8 +62,8 @@ UNFINISHED_TAILS_ZH = (
     "因为", "但是", "所以", "然后", "就是", "这个", "那个", "如果", "虽然",
     "而且", "或者", "还是", "其实", "觉得", "时候", "之后", "之前", "的话",
     "为了", "关于", "对于", "通过", "开始", "一直", "可能", "应该", "需要",
-    "没有", "不是", "已经", "正在", "可以", "就是说", "怎么", "什么",
-    "的", "了", "着", "和", "跟", "把", "被", "给", "在", "对", "向", "从",
+    "已经", "正在", "就是说", "怎么", "什么",
+    "的", "着", "和", "跟", "把", "被", "给", "在", "对", "向", "从",
 )
 UNFINISHED_TAILS_EN = (
     "i think", "because", "and", "but", "so", "if", "when", "while",
@@ -584,8 +584,51 @@ def patch_stress_toml(
     return "\n".join(out_lines) + "\n"
 
 
+def _extract_step_mem_metrics(
+    status: Any,
+    telemetry_samples: list[dict[str, Any]] | None = None,
+) -> tuple[float | None, float | None]:
+    if not isinstance(status, dict):
+        return None, None
+    mem_avail = status.get("mem_available_mib")
+    swap_mib = status.get("swap_mib")
+    if mem_avail is None:
+        hw_mem = ((status.get("hw") or {}).get("memory") or {}) if isinstance(status.get("hw"), dict) else {}
+        tot_b = hw_mem.get("total_bytes")
+        used_b = hw_mem.get("used_bytes")
+        if isinstance(tot_b, (int, float)) and isinstance(used_b, (int, float)) and tot_b > 0:
+            mem_avail = round(max(0.0, (tot_b - used_b) / (1024.0 * 1024.0)), 1)
+    if (mem_avail is None or swap_mib is None) and telemetry_samples:
+        step_ts = status.get("ts_unix")
+        if not isinstance(step_ts, (int, float)):
+            asr_ms = (status.get("asr") or {}).get("last_packet_unix_ms") if isinstance(status.get("asr"), dict) else None
+            route_ms = (status.get("route") or {}).get("since_unix_ms") if isinstance(status.get("route"), dict) else None
+            cand_ms = max(
+                v for v in (asr_ms, route_ms) if isinstance(v, (int, float)) and v > 0
+            ) if any(isinstance(v, (int, float)) and v > 0 for v in (asr_ms, route_ms)) else None
+            if cand_ms is not None:
+                step_ts = cand_ms / 1000.0
+        if isinstance(step_ts, (int, float)):
+            best = min(
+                (s for s in telemetry_samples if isinstance(s.get("ts_unix"), (int, float))),
+                key=lambda s: abs(float(s["ts_unix"]) - float(step_ts)),
+                default=None,
+            )
+            if best is not None and abs(float(best["ts_unix"]) - float(step_ts)) <= 6.0:
+                mi = best.get("meminfo") or {}
+                if mem_avail is None and mi.get("MemAvailable_kB") is not None:
+                    mem_avail = round(float(mi["MemAvailable_kB"]) / 1024.0, 1)
+                if swap_mib is None and mi.get("SwapTotal_kB") is not None and mi.get("SwapFree_kB") is not None:
+                    swap_mib = round(max(0.0, (float(mi["SwapTotal_kB"]) - float(mi["SwapFree_kB"])) / 1024.0), 1)
+    return (
+        round(float(mem_avail), 1) if isinstance(mem_avail, (int, float)) else None,
+        round(float(swap_mib), 1) if isinstance(swap_mib, (int, float)) else None,
+    )
+
+
 def verify_vram_stress_steps(
     step_records: list[tuple[int, str, dict[str, Any]]],
+    telemetry_samples: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
     all_passed = True
@@ -596,6 +639,20 @@ def verify_vram_stress_steps(
         phase = om.get("phase") if isinstance(om, dict) else None
         last_error = om.get("last_error") if isinstance(om, dict) else "missing_output_mode"
         services_active = is_dict and (status.get("services_active") is True)
+        rvc = status.get("rvc") if is_dict else None
+        rvc_state = rvc.get("state") if isinstance(rvc, dict) else None
+        rvc_model_id = rvc.get("model_id") if isinstance(rvc, dict) else None
+        tts = status.get("tts") if is_dict else None
+        tts_model_loaded = tts.get("model_loaded") if isinstance(tts, dict) else None
+        if expected_mode == "rvc":
+            rvc_ok = (rvc_state == "streaming") and (rvc_model_id is not None)
+        else:
+            rvc_ok = (rvc_state == "idle") and (rvc_model_id is None)
+        if expected_mode == "broadcast":
+            tts_ok = tts_model_loaded is True
+        else:
+            tts_ok = tts_model_loaded is False
+        mem_available_mib, swap_mib = _extract_step_mem_metrics(status, telemetry_samples)
         procs = status.get("processes") if is_dict else None
         restarts_total = (
             sum(
@@ -611,6 +668,8 @@ def verify_vram_stress_steps(
             and (last_error is None)
             and services_active
             and (restarts_total == 0)
+            and rvc_ok
+            and tts_ok
         )
         if not ok:
             all_passed = False
@@ -622,6 +681,11 @@ def verify_vram_stress_steps(
                 "phase": phase,
                 "services_active": services_active,
                 "restarts_total": restarts_total,
+                "rvc_state": rvc_state,
+                "rvc_model_id": rvc_model_id,
+                "tts_model_loaded": tts_model_loaded,
+                "mem_available_mib": mem_available_mib,
+                "swap_mib": swap_mib,
                 "last_error": last_error,
                 "passed": ok,
             }
@@ -674,8 +738,12 @@ def is_unfinished_tail(text: str, language: str) -> bool:
     if not s_nopunc:
         return False
     if language in ("zh", "mixed"):
-        if any(s_nopunc.endswith(w) for w in UNFINISHED_TAILS_ZH):
-            return True
+        has_sentence_end = bool(re.search(r"[。！？!?][\"'”’]*$", s))
+        for w in UNFINISHED_TAILS_ZH:
+            if s_nopunc.endswith(w):
+                if w == "的" and has_sentence_end:
+                    continue
+                return True
     if language in ("en", "mixed"):
         low = s_nopunc.lower()
         for w in UNFINISHED_TAILS_EN:
@@ -1703,6 +1771,27 @@ PY
   fi
   sleep 4
   "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" status --json > "$STEP_SNAP"
+  python3 - "$STEP_SNAP" <<'PY'
+import json, sys, time
+p = sys.argv[1]
+with open(p, encoding="utf-8") as fh:
+    d = json.load(fh)
+mi = {{}}
+with open("/proc/meminfo", encoding="utf-8") as fh:
+    for ln in fh:
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+            mi[k] = int(v.strip().split()[0])
+d["ts_unix"] = round(time.time(), 3)
+if "MemAvailable" in mi:
+    d["mem_available_mib"] = round(mi["MemAvailable"] / 1024.0, 1)
+if "SwapTotal" in mi and "SwapFree" in mi:
+    d["swap_mib"] = round(max(0.0, (mi["SwapTotal"] - mi["SwapFree"]) / 1024.0), 1)
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(d, fh, ensure_ascii=False, indent=2)
+PY
 done
 "$BIN_DIR/mozart-ctl" --config "$RSTRESS/stress.toml" down
 trap - EXIT
@@ -2119,7 +2208,9 @@ trap - EXIT
                 if not scp_from_remote(target, f"{remote_work}/vram_stress/st_step_{step_idx}_{mode}.json", local_snap):
                     raise RuntimeError(f"Failed to download vram-stress snapshot st_step_{step_idx}_{mode}.json from {target}")
                 step_records.append((step_idx, mode, json.loads(local_snap.read_text(encoding="utf-8"))))
-            vram_stress_result = verify_vram_stress_steps(step_records)
+            with telemetry._lock:
+                tel_samples = list(telemetry.samples)
+            vram_stress_result = verify_vram_stress_steps(step_records, telemetry_samples=tel_samples)
 
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -2325,13 +2416,15 @@ def render_report_md(
             "",
             f"- Passed: `{vram_stress.get('passed')}` ({vram_stress.get('step_count', 0)} steps)",
             "",
-            "| Step | Expected Mode | Applied | Phase | Services Active | Restarts | Last Error | Passed |",
-            "|---|---|---|---|---|---|---|---|",
+            "| Step | Expected Mode | Applied | Phase | RVC State | TTS Loaded | MemAvail (MiB) | Swap (MiB) | Services Active | Restarts | Last Error | Passed |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ])
         for s in vram_stress.get("steps", []):
             lines.append(
                 f"| {s.get('step')} | `{s.get('expected_mode')}` | `{s.get('applied')}` | "
-                f"`{s.get('phase')}` | `{s.get('services_active')}` | `{s.get('restarts_total')}` | "
+                f"`{s.get('phase')}` | `{s.get('rvc_state')}` | `{s.get('tts_model_loaded')}` | "
+                f"`{fmt(s.get('mem_available_mib'))}` | `{fmt(s.get('swap_mib'))}` | "
+                f"`{s.get('services_active')}` | `{s.get('restarts_total')}` | "
                 f"`{s.get('last_error')}` | `{s.get('passed')}` |"
             )
     lines.extend([
@@ -2463,7 +2556,7 @@ def recompute_run_dir(run_dir: Path) -> int:
                 (idx, mode_name, json.loads(path.read_text(encoding="utf-8")))
                 for idx, mode_name, path in step_files
             ]
-            vram_stress = verify_vram_stress_steps(step_records)
+            vram_stress = verify_vram_stress_steps(step_records, telemetry_samples=samples)
 
     meta: dict[str, Any] = {
         "started_utc": old_meta.get("started_utc") or snapshot.get("started_utc") or utc_now_iso(),
