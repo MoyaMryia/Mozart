@@ -15,6 +15,16 @@ pub(crate) struct Session {
     deadline: Instant,
     next_id: u32,
     rpc_timeout_ms: u64,
+    start_timeout_ms: u64,
+}
+
+pub(crate) fn command_timeout_ms(rpc_timeout_ms: u64, start_timeout_ms: u64, command: u16) -> u64 {
+    let base = ctl::request_timeout_ms(rpc_timeout_ms, command);
+    if command == ctl::DAEMON_FINDER_WAKE {
+        base.max(start_timeout_ms.saturating_add(1_000))
+    } else {
+        base
+    }
 }
 
 fn timeout(sent: bool) -> ApiError {
@@ -33,11 +43,21 @@ impl RpcClient {
 
     pub(crate) fn connect(&self, command: u16) -> Result<Session, ApiError> {
         let config = &self.config;
-        let budget = Duration::from_millis(ctl::request_timeout_ms(config.daemon.rpc_timeout_ms, command));
+        let budget = Duration::from_millis(command_timeout_ms(
+            config.daemon.rpc_timeout_ms,
+            config.daemon.start_timeout_ms,
+            command,
+        ));
         let deadline = Instant::now().checked_add(budget).ok_or_else(|| ApiError::code("InvalidArgument", "控制请求超时配置超出系统时钟范围"))?;
         let conn = Seqpacket::connect_timeout(&config.daemon_socket(), Some(remaining(deadline, false)?))
             .map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { timeout(false) } else { ApiError::code("UpstreamUnavailable", format!("连接 daemon 失败：{e}")) })?;
-        Ok(Session { conn, deadline, next_id: 1, rpc_timeout_ms: config.daemon.rpc_timeout_ms })
+        Ok(Session {
+            conn,
+            deadline,
+            next_id: 1,
+            rpc_timeout_ms: config.daemon.rpc_timeout_ms,
+            start_timeout_ms: config.daemon.start_timeout_ms,
+        })
     }
 
     pub async fn call(&self, command: u16, body: Value) -> Result<Response, ApiError> {
@@ -72,7 +92,11 @@ impl Session {
     // The boolean marks an operation whose request was sent and response is unknown.
     pub(crate) fn call(&mut self, command: u16, body: Value) -> Result<Response, (ApiError, bool)> {
         if self.next_id != 1 {
-            let budget = Duration::from_millis(ctl::request_timeout_ms(self.rpc_timeout_ms, command));
+            let budget = Duration::from_millis(command_timeout_ms(
+                self.rpc_timeout_ms,
+                self.start_timeout_ms,
+                command,
+            ));
             self.deadline = Instant::now().checked_add(budget)
                 .ok_or_else(|| (ApiError::code("InvalidArgument", "控制请求超时配置超出系统时钟范围"), false))?;
         }
@@ -208,5 +232,13 @@ mod tests {
         let second = client.data(ctl::DAEMON_GET_STATUS, json!({})).await.unwrap();
         assert_eq!(second["cached"], true);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn finder_wake_timeout_covers_start_timeout_plus_one_second() {
+        let base = ctl::request_timeout_ms(2_000, ctl::DAEMON_FINDER_WAKE);
+        assert_eq!(command_timeout_ms(2_000, 5_000, ctl::DAEMON_FINDER_WAKE), base);
+        assert_eq!(command_timeout_ms(2_000, 30_000, ctl::DAEMON_FINDER_WAKE), 31_000);
+        assert_eq!(command_timeout_ms(2_000, 30_000, ctl::DAEMON_GET_STATUS), 2_000);
     }
 }

@@ -1446,8 +1446,6 @@ dependencies = [
  "clap",
  "futures-util",
  "http-body-util",
- "hyper",
- "hyper-util",
  "libc",
  "mozart-core",
  "notify",

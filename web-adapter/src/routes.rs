@@ -82,13 +82,34 @@ fn decode(s: &str) -> Result<String, ApiError> {
     if v.is_empty() || v.contains('/') || v.contains('\\') || v.chars().any(char::is_control) { return Err(bad("invalid path segment")); }
     Ok(v)
 }
+pub(crate) fn validate_query_encoding(q: &str) -> Result<(), ApiError> {
+    let bytes = q.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() || !bytes[i+1].is_ascii_hexdigit() || !bytes[i+2].is_ascii_hexdigit() {
+                return Err(bad("invalid query encoding"));
+            }
+            i += 3;
+        } else {
+            if bytes[i].is_ascii_control() {
+                return Err(bad("invalid query parameter"));
+            }
+            i += 1;
+        }
+    }
+    let decoded = percent_encoding::percent_decode_str(q)
+        .decode_utf8()
+        .map_err(|_| bad("invalid query encoding"))?;
+    if decoded.chars().any(char::is_control) {
+        return Err(bad("invalid query parameter"));
+    }
+    Ok(())
+}
 fn query(q: Option<&str>, allowed: &[&str]) -> Result<std::collections::HashMap<String,String>, ApiError> {
     let mut out = std::collections::HashMap::new();
     if let Some(q) = q {
-        let bytes = q.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() { if bytes[i] == b'%' { if i + 2 >= bytes.len() || !bytes[i+1].is_ascii_hexdigit() || !bytes[i+2].is_ascii_hexdigit() { return Err(bad("invalid query encoding")); } i += 3; } else { i += 1; } }
-        percent_encoding::percent_decode_str(q).decode_utf8().map_err(|_| bad("invalid query encoding"))?;
+        validate_query_encoding(q)?;
         for (k,v) in url::form_urlencoded::parse(q.as_bytes()) {
         if !allowed.contains(&k.as_ref()) || out.insert(k.into_owned(), v.into_owned()).is_some() { return Err(bad("unknown or duplicate query parameter")); }
     }}
@@ -104,7 +125,7 @@ fn parse_bool_query(q: &std::collections::HashMap<String, String>, name: &str) -
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-fn ensure_json_content_type(ct: &str) -> Result<(), ApiError> {
+pub(crate) fn ensure_json_content_type(ct: &str) -> Result<(), ApiError> {
     if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
         return Err(ApiError::code("UnsupportedMediaType", "expected application/json"));
     }
@@ -151,6 +172,12 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     let parts: Vec<String> = path.split('/').skip(1).map(decode).collect::<Result<_,_>>()?;
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" { return Err(ApiError::code("NotFound", "API route not found")); }
     let p: Vec<&str> = parts[2..].iter().map(String::as_str).collect();
+    if p.first() == Some(&"finder") {
+        if p.iter().any(|seg| *seg == "." || *seg == "..") {
+            return Err(forbidden());
+        }
+        return crate::finder_proxy::proxy(s, req).await;
+    }
     let m = req.method().clone();
     let allow = match p.as_slice() {
         ["preset", "save" | "use"]

@@ -1,4 +1,5 @@
 pub mod error;
+pub mod finder_proxy;
 pub mod journal;
 pub mod rpc;
 pub mod streams;
