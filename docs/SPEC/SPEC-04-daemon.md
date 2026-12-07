@@ -1,6 +1,6 @@
 # daemon：入口与控制面
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
 
 ## 职责
 
@@ -166,7 +166,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
   - `mode::tick` 保持既有 `OutputPhase` 枚举不变（兼容 `web/`），在 `OutputPhase::Routing` / `OpeningSpeech` 内执行显存先卸后载：`Direct` 卸载 `tts` 与空闲 `rvc`（手动 `DAEMON_ROUTE_SET` 维持原语义不强制卸载 `rvc`）；`Rvc` 先卸载 `tts` 再加载 `rvc`；`Broadcast` 先停流并卸载 `rvc` 再加载 `tts`（`tts` 缺席时 `Direct <-> Rvc` 仍可切换）；`reconcile` 在 `Broadcast` 已应用但 `tts` 重启回未加载态时自动重入重载。（`daemon/src/mode.rs`、`daemon/src/services.rs`）
   - `FileCoordinator` 在 `OutputMode::Broadcast`（含过渡阶段或 `tts.model_loaded == true`）期间阻塞启动新的 GPU 文件任务；在 `OutputMode::Direct` 下文件任务完成并归还租约时执行 `RVC_UNLOAD_MODEL` 退回空闲显存余量。（`daemon/src/file/mod.rs`）
   - 主机验证：`daemon/tests/{language,file_worker,calibrate}.rs` 已覆盖启动 `--defer-load`、`Direct -> Rvc -> Broadcast -> Direct` 互斥顺序、`Broadcast` 阻塞文件任务、`Direct` 文件收尾卸载 RVC 与 `Broadcast` 显存让位试音校准。
-- [ ] 8 GB 显存互斥的板端 Jetson 实机内存余量验收：部署至 Jetson 后实测 `Direct`、`Rvc`、`Broadcast` 往返切换与 `Broadcast` 试音校准期间 `/proc/meminfo` 的 `MemAvailable >= 700 MiB`（阻塞原因：尚未部署本次改动至 Jetson 硬件；解除条件：部署至 Jetson 运行模式往返与 `tools/jetson-e2e.sh` 实测）。
+- [ ] 8 GB 显存互斥的板端 Jetson 实机内存余量验收：提交 `0769ef9` 已部署至 Jetson 实测，其中 `tools/eval_pipeline.py --mode loopback --vram-stress`（`direct -> rvc -> broadcast -> direct -> rvc -> broadcast` `6/6` 步切换全部通过、`restarts_total = 0`、1122 次采样 `MemAvailable` 最低 `816.7 MiB >= 700 MiB`）与 `tools/jetson-e2e.sh`（退出码 `0`，含 `16/16` CTest `rvc_calibrate` 离线校准）已通过（见 [端到端优化报告](../../reports/pipeline-optimization-20261206/RESULTS.md)）；剩余未验证项：在线 `Broadcast` 模式下执行 `DAEMON_RVC_CALIBRATE` 实机显存让位往返（阻塞原因：本次自动化闭环压测未触发在线 `Broadcast` 校准接口，当前由主机集成测试 `daemon/tests/calibrate.rs` 与板端离线 `rvc_calibrate` CTest 覆盖；解除条件：在 Jetson 运行态切至 `broadcast` 后触发 `DAEMON_RVC_CALIBRATE` 实测 `MemAvailable >= 700 MiB` 与 TTS 恢复）。
 
 ## 待讨论
 
