@@ -958,7 +958,7 @@ export function useConsole() {
       unknownEntries.value[area] = [];
       if (area === 'devices') requiredBaselines.value = [];
     },
-    dismissNotice, pauseNotice, resumeNotice, dismissError, setError,
+    dismissNotice, pauseNotice, resumeNotice, dismissError, setError, setNotice,
     reload, reloadFiles, refreshModels, perform, systemUp, systemDown, useModel, restart, setConfig, useDevice, setMicMixer, setParam, manualPending, setManualParams, submit, download,
     calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy, calibrate, applyCalibration, dismissCalibration,
     saveModelMeta, uploadModelAvatar, clearModelAvatar, submitModelImport, cancelModelImport, removeModel, reloadModels,

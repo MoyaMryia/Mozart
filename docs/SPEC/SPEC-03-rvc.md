@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
 
 ## 边界
 
@@ -89,7 +89,7 @@
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:112-120@f5889a0`、`rvc/control/stream_session.cpp`、`rvc/main.cpp:100-101@02eaeb7`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:116-129@e032718`、`rvc/control/stream_session.cpp`、`rvc/main.cpp:100-101@02eaeb7`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体（错误响应遵循 `core/src/ctl/schema.rs`，`data` 恒为 `null`，数值诊断写入 `reason`）。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
@@ -115,7 +115,7 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 
 实时几何、资产形状与编译参数的单一来源是 `tools/model/realtime_chain_params.json`，三段：`model_contract` 只读训练常量、`geometry` 自由参数、`compile` 编译参数。运行时门控与导出/编译脚本镜像同一套公式，取代「C++ 常量、CLI 手填、门控字面量」三处手动同步。会话五参数归参数边界与 [SPEC-11](SPEC-11-preset.md) 预设（两链共用、按模型存）；文件链几何归 [SPEC-12](SPEC-12-file-chain-params.md)；`[rvc.realtime]` 旋钮文件链不读不扫。
 
-`geometry` 段还定义四个非形状旋钮的默认值（`crossfade_ms`、`sola_search_ms`、`startup_delay_ms`、`skip_silence`）与启动缓冲上限 `startup_delay_max_ms`。C++ 侧常量、默认值、上限与整除模数集中在 `rvc/include/rvc/realtime_geometry.hpp`，`validate_realtime_knobs` 单点判定范围、整除与 overlap 定值，`StartStream` 入口与 `AudioWorker` 默认值都引用它。Rust 侧 `core/src/config.rs:140-158@27627ff` 镜像同一套值。两侧由对拍测试钉住：`tests/test_rvc_realtime_params.cpp` 运行时读 JSON 逐项比对 C++ 常量、按 32k/40k/48k 独立重算几何，并校验 `validate_realtime_knobs` 的接受与拒绝分支；`core/src/config.rs` 的 `realtime_knobs_mirror_params_json` 读同一 JSON 比对 Rust 常量。
+`geometry` 段还定义四个非形状旋钮的默认值（`crossfade_ms`、`sola_search_ms`、`startup_delay_ms`、`skip_silence`）与启动缓冲上限 `startup_delay_max_ms`。C++ 侧常量、默认值、上限与整除模数集中在 `rvc/include/rvc/realtime_geometry.hpp`，`validate_realtime_knobs` 单点判定范围、整除与 overlap 定值，`StartStream` 入口与 `AudioWorker` 默认值都引用它。Rust 侧 `core/src/config.rs:390-408@e99a033` 镜像同一套值。两侧由对拍测试钉住：`tests/test_rvc_realtime_params.cpp` 运行时读 JSON 逐项比对 C++ 常量、按 32k/40k/48k 独立重算几何，并校验 `validate_realtime_knobs` 的接受与拒绝分支；`core/src/config.rs` 的 `realtime_knobs_mirror_params_json` 读同一 JSON 比对 Rust 常量。
 
 ### 推导公式
 

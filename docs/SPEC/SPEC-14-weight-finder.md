@@ -1,6 +1,6 @@
 # AI 权重检索与原料工作区（Weight Finder）
 
-状态：已定稿（待实现）。2026-12-06 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
+状态：本机实现与协议桩端到端验收通过，待补充配置文档与板端实测。2026-12-06 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
 
 ## 目的、范围与合规边界
 
@@ -231,27 +231,28 @@ mozart-ctl finder staging remove <item_id> [--yes]
 ## 七、分阶段实现与验收待办
 
 ### 1. 核心配置、域名策略与单文件 Skill 引擎（`core` / `finder`）
-- [ ] 在 `core/src/config.rs` 与 `core/include/mozart/ctl.h` 补充 `[finder]` 非敏感配置解析、批编译与可选 `tier` 控制面契约，并更新配置文档。
-- [ ] 实现受管 Skill 扫描器与不可变 `DomainPolicy` 编译器（仅解析 YAML Frontmatter，拒绝任意脚本，支持多镜像与通配符 CDN 下载域），内置首批 3 个权重源 Skill（Hugging Face、ModelScope、GitHub）与首批头像源 Skill（Bangumi、Wikimedia，可选 AniList），补主机单元测试。
+- [x] 在 `core/src/config.rs` 与 `core/include/mozart/ctl.h` 补充 `[finder]` 非敏感配置解析、批编译与可选 `tier` 控制面契约。（`core/src/config.rs`、`core/include/mozart/ctl.h`、`core/src/ctl.rs`、`core/src/ctl/schema.rs`、`tests/test_control_contract.cpp`）
+- [ ] 在 `docs/config.md` 补充 `[finder]` 配置段说明。
+- [x] 实现受管 Skill 扫描器与不可变 `DomainPolicy` 编译器（仅解析 YAML Frontmatter，拒绝任意脚本，支持多镜像与通配符 CDN 下载域），内置首批 3 个权重源 Skill（Hugging Face、ModelScope、GitHub）与首批头像源 Skill（Bangumi 优先 `images.grid` 方形人脸裁切、Wikimedia、AniList），补主机单元测试。（`finder/src/skills.rs`、`finder/tests/skills_and_policy.rs`）
 
 ### 2. `rig-core` 独立子进程与 7 个正交工具（`mozart-finder`）
-- [ ] 新建 Rust crate `mozart-finder`，基于 `rig-core` 实现 OpenAI 兼容流式工具循环、`finder.sock` 服务与空闲超时自动退出。
-- [ ] 实现强安全出口传输层（HTTPS 强制、每跳重定向白名单 + DNS 禁内网 IP 防 SSRF、自动注入 `0600` 凭据、响应截断与不可信数据隔离块）与 7 个正交工具（`http_read`、`ws_fetch`、`ws_inspect`、`ws_curate`、`mozart_status`、`present_cards`、`propose_action`）。
-- [ ] 实现原料工作区管理（配额控制、单并发可取消下载、压缩包只读防炸弹列树与按路径提取、复用 `tools/model/import_model.py --check-only` 预检、头像魔数校验与拒收 SVG）及有界会话落盘（默认不重载），补完整主机单测（含 SSRF、越权域名、合集拆解、坏包与 SVG 拒载用例）。
+- [x] 新建 Rust crate `mozart-finder`，基于 `rig-core` 实现 OpenAI 兼容流式工具循环、`finder.sock` 服务与空闲超时自动退出。（`finder/src/agent.rs`、`finder/src/server.rs`、`finder/src/main.rs`）
+- [x] 实现强安全出口传输层（HTTPS 强制、每跳重定向白名单 + DNS 禁内网 IP 防 SSRF、自动注入 `0600` 凭据、响应截断与不可信数据隔离块）与 7 个正交工具（`http_read`、`ws_fetch`、`ws_inspect`、`ws_curate`、`mozart_status`、`present_cards`、`propose_action`）。（`finder/src/net.rs`、`finder/src/secrets.rs`、`finder/src/agent.rs`）
+- [x] 实现原料工作区管理（配额控制、单并发可取消下载、压缩包只读防炸弹列树与按路径提取、复用 `tools/model/import_model.py --check-only` 预检、头像魔数校验与拒收 SVG）及有界会话落盘（默认不重载），补完整主机单测（含 SSRF、越权域名、合集拆解、坏包与 SVG 拒载用例）。（`finder/src/workspace.rs`、`finder/src/sessions.rs`、`finder/tests/workspace.rs`、`finder/tests/net_and_secrets.rs`、`finder/tests/http_and_agent.rs`）
 
 ### 3. `daemon` 协同、批编译扩展与 CLI（`daemon` / `ctl`）
-- [ ] 在 `daemon` 接入 `mozart-finder` 按需拉起与编译期让位协调；扩展 `daemon/src/model_import.rs` 信任原料工作区路径、支持可选 `tier` 档位、单次停服顺序批编译队列与结构化三类失败归因，补桩脚本集成测试。
-- [ ] 在 `mozart-ctl` 补齐 `finder` 子命令集（`status` / `sources` / `ask` / `staging`），补主机 CLI 测试。
+- [x] 在 `daemon` 接入 `mozart-finder` 按需拉起与编译期让位协调；扩展 `daemon/src/model_import.rs` 信任原料工作区路径、支持可选 `tier` 档位、单次停服顺序批编译队列与结构化三类失败归因，补桩脚本集成测试。（`daemon/src/finder.rs`、`daemon/src/model_import.rs`、`daemon/src/server.rs`、`daemon/tests/finder_and_batch.rs`）
+- [x] 在 `mozart-ctl` 补齐 `finder` 子命令集（`status` / `sources` / `ask` / `staging`），补主机 CLI 测试。（`ctl/src/finder.rs`、`ctl/src/main.rs`、`ctl/tests/cli.rs`）
 
 ### 4. HTTP/SSE 适配与凭据隔离（`web-adapter`）
-- [ ] 在 `web-adapter` 新增 `/api/v1/finder/*` 代理路由、SSE 流式转发、工作区预览头像流式读取与 `0600` 密钥只写不回读校验，确保密钥不进日志与 `GetStatus`，补适配器集成测试。
+- [x] 在 `web-adapter` 新增 `/api/v1/finder/*` 代理路由、SSE 流式转发、工作区预览头像流式读取与 `0600` 密钥只写不回读校验，确保密钥不进日志与 `GetStatus`，补适配器集成测试。（`web-adapter/src/finder_proxy.rs`、`web-adapter/src/routes.rs`、`web-adapter/src/rpc.rs`、`web-adapter/tests/finder.rs`）
 
 ### 5. 前端「AI 找音色」入口与极简 AI 质感主交互区（`web`）
-- [ ] 在 `web/src/components/ModelsWorkspace.vue` 新增「AI 找音色」分页，落地极简聚焦主交互区、空态声纹光晕舞台与灵感胶囊、自然语言折叠态检索脉动条、高质感候选与安装卡片（内嵌下载与编译光带及装后切换/校准引导），以及顶角轻弹层（权重库、历史、设置），确保亮/暗双主题与 `prefers-reduced-motion` 兼容，补前端单测与浏览器回归。
+- [x] 在 `web/src/components/ModelsWorkspace.vue` 新增「AI 找音色」分页，落地极简聚焦主交互区、空态声纹光晕舞台与灵感胶囊、自然语言折叠态检索脉动条、高质感候选与安装卡片（内嵌下载与编译光带及装后切换/校准引导），以及顶角轻弹层（权重库、历史、设置），确保亮/暗双主题与 `prefers-reduced-motion` 兼容，补前端单测与实时浏览器校验。（`web/src/components/WeightFinderTab.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ActiveModelCard.vue`、`web/src/api.ts`、`web/src/contracts.ts`、`web/src/models.ts`、`web/src/styles.css`、`web/tests/api.test.ts`、`web/tests/console.test.ts`）
 
 ### 6. 本机与 Jetson 板端实机验收
-- [ ] 主机端通过 `tools/ci-local.sh all` 全阶段检查，完成越权域名拦截、私网 SSRF 拦截、提示词注入不触发无确认写动作、合集包拆解预检与密钥脱敏回归验证。
-- [ ] Jetson 8 GB 实机跑通端到端闭环：自然语言跨源检索（验证主站/镜像切换与 HF/ModelScope/GitHub 三源）→ 下载并自动提取或搜配头像 → 工作区拆解与免停服预检 → 确认单装与批装（验证停服让位无 OOM、进度不断链与失败降档重装）→ 热重载一键切换与 `5 s` 试音校准 → 双入口清理原始权重。
+- [x] 主机端通过 `tools/ci-local.sh` 全阶段检查，完成越权域名拦截、私网 SSRF 拦截、提示词注入不触发无确认写动作、合集包拆解预检、密钥脱敏、搜不到/同名误判拒凑数以及本地协议桩完整检索-下载-配头像-安装-切换闭环验证。
+- [ ] Jetson 8 GB 实机跑通端到端闭环：自然语言跨源检索（验证主站/镜像切换与 HF/ModelScope/GitHub 三源）→ 下载并自动提取或搜配头像 → 工作区拆解与免停服预检 → 确认单装与批装（验证停服让位无 OOM、进度不断链与失败降档重装）→ 热重载一键切换与 `5 s` 试音校准 → 双入口清理原始权重。（未验证项；阻塞原因：本轮在主机以协议桩完成验收，尚未部署至 Jetson 硬件；解除条件：部署 `feat/weight-finder` 至 Jetson 并使用真实 PyTorch/`trtexec` 工具链复测。）
 
 ### 7. 第二批工具扩展（子服务受控运维）
 - [ ] 在既有 3 级 `propose_action` 确认闸门下挂载 `service_control` 动作类型，经 `daemon.sock` 白名单支持用户确认后暂停或重启指定 Mozart 子服务（如 `rvc`、`asr`、`bridge`、`tts`），不新开权限通道并补主机与板端回归。

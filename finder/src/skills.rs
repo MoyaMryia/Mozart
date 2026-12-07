@@ -1,0 +1,569 @@
+//! 单文件声明式数据源 Skill 扫描器与不可变 `DomainPolicy` 编译器（SPEC-14）。
+//!
+//! 仅解析受管目录（只读内置目录 + 用户扩展目录）下的 `<source_id>/SKILL.md`
+//! YAML 策略头与 Markdown 指南（正文 <= 6 KB），严格拒绝任何脚本或可执行文件。
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// Skill Markdown 正文字节上限（单一定义源，SPEC-14）。
+pub const MAX_SKILL_MARKDOWN_BYTES: usize = 6 * 1024;
+/// Skill 显示名称最大 Unicode 字符数。
+pub const MAX_DISPLAY_NAME_CHARS: usize = 48;
+/// 默认单源每分钟请求上限。
+pub const DEFAULT_RATE_LIMIT_RPM: u32 = 30;
+/// 唯一允许解析的声明文件名。
+pub const SKILL_FILE_NAME: &str = "SKILL.md";
+
+/// 严禁出现在 Skill 目录中的脚本与可执行文件扩展名。
+const FORBIDDEN_SCRIPT_EXTENSIONS: &[&str] = &[
+    "py", "pyc", "pyo", "sh", "bash", "zsh", "fish", "js", "mjs", "cjs", "ts", "mts", "cts",
+    "wasm", "rb", "pl", "php", "ps1", "bat", "cmd", "exe", "so", "dylib", "bin",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetKind {
+    Rvc,
+    Avatar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillOrigin {
+    Builtin,
+    User,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSkillFrontmatter {
+    name: String,
+    display_name: String,
+    asset_kinds: Vec<AssetKind>,
+    #[serde(default)]
+    api_hosts: Vec<String>,
+    #[serde(default)]
+    download_hosts: Vec<String>,
+    #[serde(default)]
+    token_slot: Option<String>,
+    #[serde(default)]
+    rate_limit_rpm: Option<u32>,
+}
+
+/// 经 schema 校验后的单文件数据源 Skill。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub display_name: String,
+    pub asset_kinds: Vec<AssetKind>,
+    pub api_hosts: Vec<String>,
+    pub download_hosts: Vec<String>,
+    pub token_slot: Option<String>,
+    pub rate_limit_rpm: u32,
+    pub markdown: String,
+    pub origin: SkillOrigin,
+    pub enabled: bool,
+}
+
+/// 面向前端与管理接口的 Skill 摘要（不含本机路径与密钥）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillSummary {
+    pub name: String,
+    pub display_name: String,
+    pub asset_kinds: Vec<AssetKind>,
+    pub api_hosts: Vec<String>,
+    pub download_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_slot: Option<String>,
+    pub token_configured: bool,
+    pub rate_limit_rpm: u32,
+    pub origin: SkillOrigin,
+    pub builtin: bool,
+    pub enabled: bool,
+}
+
+/// 被拒绝加载的 Skill 目录诊断记录（不含敏感本机路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RejectedSkill {
+    pub dir_name: String,
+    pub origin: SkillOrigin,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiHostPolicy {
+    pub source_id: String,
+    pub token_slot: Option<String>,
+    pub rate_limit_rpm: u32,
+    pub asset_kinds: Vec<AssetKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRule {
+    Exact(String),
+    /// 前缀通配符（如 `*.hf.co` 存为 `.hf.co`，仅匹配子域名如 `cdn.hf.co`）。
+    WildcardSuffix(String),
+}
+
+impl HostRule {
+    pub fn matches(&self, host_lower: &str) -> bool {
+        match self {
+            Self::Exact(exact) => host_lower == exact,
+            Self::WildcardSuffix(suffix) => {
+                host_lower.len() > suffix.len() && host_lower.ends_with(suffix.as_str())
+            }
+        }
+    }
+}
+
+/// 宿主从已启用 Skill 策略头编译出的不可变域名白名单与凭据槽位映射表。
+#[derive(Debug, Clone, Default)]
+pub struct DomainPolicy {
+    api_hosts: BTreeMap<String, ApiHostPolicy>,
+    download_rules: Vec<HostRule>,
+}
+
+impl DomainPolicy {
+    pub fn compile(skills: &[LoadedSkill]) -> Self {
+        let mut api_hosts = BTreeMap::new();
+        let mut download_rules = Vec::new();
+        let mut seen_download = HashSet::new();
+
+        for skill in skills.iter().filter(|s| s.enabled) {
+            for host in &skill.api_hosts {
+                api_hosts.insert(
+                    host.clone(),
+                    ApiHostPolicy {
+                        source_id: skill.name.clone(),
+                        token_slot: skill.token_slot.clone(),
+                        rate_limit_rpm: skill.rate_limit_rpm,
+                        asset_kinds: skill.asset_kinds.clone(),
+                    },
+                );
+            }
+            for pattern in &skill.download_hosts {
+                if seen_download.insert(pattern.clone()) {
+                    if let Some(rest) = pattern.strip_prefix("*.") {
+                        download_rules.push(HostRule::WildcardSuffix(format!(".{rest}")));
+                    } else {
+                        download_rules.push(HostRule::Exact(pattern.clone()));
+                    }
+                }
+            }
+        }
+
+        Self {
+            api_hosts,
+            download_rules,
+        }
+    }
+
+    pub fn match_api_host(&self, host: &str) -> Option<&ApiHostPolicy> {
+        let normalized = normalize_runtime_host(host)?;
+        self.api_hosts.get(&normalized)
+    }
+
+    pub fn is_download_host_allowed(&self, host: &str) -> bool {
+        let Some(normalized) = normalize_runtime_host(host) else {
+            return false;
+        };
+        self.download_rules
+            .iter()
+            .any(|rule| rule.matches(&normalized))
+    }
+
+    /// 仅对已启用 Skill 的精确 `api_hosts` 返回凭据槽位（绝不向通配符 CDN 域名注头）。
+    pub fn token_slot_for_host(&self, host: &str) -> Option<&str> {
+        self.match_api_host(host)
+            .and_then(|p| p.token_slot.as_deref())
+    }
+
+    pub fn is_avatar_api_host(&self, host: &str) -> bool {
+        self.match_api_host(host).is_some_and(|p| {
+            p.asset_kinds.contains(&AssetKind::Avatar) && !p.asset_kinds.contains(&AssetKind::Rvc)
+        })
+    }
+}
+
+/// 扫描结果：所有已加载 Skill、不可变 `DomainPolicy` 与被拒绝目录清单。
+#[derive(Debug, Clone)]
+pub struct SkillRegistry {
+    pub skills: Vec<LoadedSkill>,
+    pub rejected: Vec<RejectedSkill>,
+    pub policy: DomainPolicy,
+}
+
+impl SkillRegistry {
+    pub fn load(
+        builtin_dir: &Path,
+        user_dir: &Path,
+        enabled_sources: Option<&[String]>,
+    ) -> Self {
+        let mut by_name: BTreeMap<String, LoadedSkill> = BTreeMap::new();
+        let mut rejected = Vec::new();
+
+        scan_skills_dir(builtin_dir, SkillOrigin::Builtin, &mut by_name, &mut rejected);
+        scan_skills_dir(user_dir, SkillOrigin::User, &mut by_name, &mut rejected);
+
+        let enabled_set: Option<HashSet<&str>> =
+            enabled_sources.map(|list| list.iter().map(String::as_str).collect());
+
+        let mut skills: Vec<LoadedSkill> = by_name
+            .into_values()
+            .map(|mut skill| {
+                skill.enabled = match &enabled_set {
+                    None => true,
+                    Some(set) => set.contains(skill.name.as_str()),
+                };
+                skill
+            })
+            .collect();
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let policy = DomainPolicy::compile(&skills);
+        Self {
+            skills,
+            rejected,
+            policy,
+        }
+    }
+
+    pub fn enabled_skills(&self) -> impl Iterator<Item = &LoadedSkill> {
+        self.skills.iter().filter(|s| s.enabled)
+    }
+
+    pub fn summaries(&self, has_token: impl Fn(&str) -> bool) -> Vec<SkillSummary> {
+        self.skills
+            .iter()
+            .map(|s| SkillSummary {
+                name: s.name.clone(),
+                display_name: s.display_name.clone(),
+                asset_kinds: s.asset_kinds.clone(),
+                api_hosts: s.api_hosts.clone(),
+                download_hosts: s.download_hosts.clone(),
+                token_configured: s.token_slot.as_deref().is_some_and(&has_token),
+                token_slot: s.token_slot.clone(),
+                rate_limit_rpm: s.rate_limit_rpm,
+                origin: s.origin,
+                builtin: s.origin == SkillOrigin::Builtin,
+                enabled: s.enabled,
+            })
+            .collect()
+    }
+}
+
+fn scan_skills_dir(
+    root: &Path,
+    origin: SkillOrigin,
+    out: &mut BTreeMap<String, LoadedSkill>,
+    rejected: &mut Vec<RejectedSkill>,
+) {
+    let Ok(read_dir) = fs::read_dir(root) else {
+        return;
+    };
+
+    let mut entries: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    for entry_path in entries {
+        let Some(dir_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            rejected.push(RejectedSkill {
+                dir_name: dir_name.to_string(),
+                origin,
+                reason: "skill directory must not be a symlink".to_string(),
+            });
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+
+        match load_single_skill(&entry_path, dir_name, origin) {
+            Ok(skill) => {
+                out.insert(skill.name.clone(), skill);
+            }
+            Err(reason) => {
+                rejected.push(RejectedSkill {
+                    dir_name: dir_name.to_string(),
+                    origin,
+                    reason,
+                });
+            }
+        }
+    }
+}
+
+fn load_single_skill(
+    dir: &Path,
+    dir_name: &str,
+    origin: SkillOrigin,
+) -> Result<LoadedSkill, String> {
+    reject_scripts_recursive(dir)?;
+
+    let skill_path = dir.join(SKILL_FILE_NAME);
+    let meta = fs::symlink_metadata(&skill_path)
+        .map_err(|_| format!("missing {SKILL_FILE_NAME}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{SKILL_FILE_NAME} must be a regular file"));
+    }
+    if meta.len() > (MAX_SKILL_MARKDOWN_BYTES as u64) + 4096 {
+        return Err(format!("{SKILL_FILE_NAME} exceeds maximum allowed size"));
+    }
+
+    let raw = fs::read_to_string(&skill_path)
+        .map_err(|e| format!("failed to read {SKILL_FILE_NAME}: {e}"))?;
+    parse_skill_document(&raw, dir_name, origin)
+}
+
+fn reject_scripts_recursive(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("failed to inspect skill directory: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat entry in skill directory: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("skill directory must not contain symlinks".to_string());
+        }
+        if meta.is_dir() {
+            reject_scripts_recursive(&path)?;
+            continue;
+        }
+        if !meta.is_file() {
+            return Err("skill directory contains unsupported non-file entry".to_string());
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if FORBIDDEN_SCRIPT_EXTENSIONS.contains(&ext_lower.as_str()) {
+                return Err(format!(
+                    "executable or script file '{file_name}' is forbidden in declarative skill"
+                ));
+            }
+        }
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) != 0 {
+            return Err(format!(
+                "file '{file_name}' has executable permission bits; scripts are forbidden"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_skill_document(
+    raw: &str,
+    expected_dir_name: &str,
+    origin: SkillOrigin,
+) -> Result<LoadedSkill, String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let rest = normalized
+        .strip_prefix("---\n")
+        .ok_or_else(|| "SKILL.md must begin with YAML frontmatter '---'".to_string())?;
+
+    let (yaml_block, body) = split_frontmatter(rest)?;
+    if body.len() > MAX_SKILL_MARKDOWN_BYTES {
+        return Err(format!(
+            "SKILL.md markdown body exceeds {} bytes (got {})",
+            MAX_SKILL_MARKDOWN_BYTES,
+            body.len()
+        ));
+    }
+
+    let fm: RawSkillFrontmatter =
+        serde_yaml::from_str(yaml_block).map_err(|e| format!("invalid YAML frontmatter: {e}"))?;
+
+    validate_skill_name(&fm.name)?;
+    if fm.name != expected_dir_name {
+        return Err(format!(
+            "skill name '{}' does not match directory name '{}'",
+            fm.name, expected_dir_name
+        ));
+    }
+
+    let display_name = fm.display_name.trim().to_string();
+    if display_name.is_empty() || display_name.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        return Err(format!(
+            "display_name must be 1..={MAX_DISPLAY_NAME_CHARS} characters"
+        ));
+    }
+
+    if fm.asset_kinds.is_empty() {
+        return Err("asset_kinds must not be empty".to_string());
+    }
+    let mut asset_kinds = Vec::new();
+    for kind in fm.asset_kinds {
+        if !asset_kinds.contains(&kind) {
+            asset_kinds.push(kind);
+        }
+    }
+
+    let mut api_hosts = Vec::new();
+    for host in fm.api_hosts {
+        let h = validate_exact_host(&host)?;
+        if !api_hosts.contains(&h) {
+            api_hosts.push(h);
+        }
+    }
+
+    let mut download_hosts = Vec::new();
+    for host in fm.download_hosts {
+        let h = validate_download_host_pattern(&host)?;
+        if !download_hosts.contains(&h) {
+            download_hosts.push(h);
+        }
+    }
+
+    if api_hosts.is_empty() && download_hosts.is_empty() {
+        return Err("skill must declare at least one api_host or download_host".to_string());
+    }
+
+    let token_slot = match fm.token_slot {
+        Some(raw_slot) => {
+            let slot = raw_slot.trim().to_string();
+            validate_token_slot(&slot)?;
+            Some(slot)
+        }
+        None => None,
+    };
+
+    let rate_limit_rpm = match fm.rate_limit_rpm {
+        Some(0) => return Err("rate_limit_rpm must be greater than zero".to_string()),
+        Some(v) => v,
+        None => DEFAULT_RATE_LIMIT_RPM,
+    };
+
+    Ok(LoadedSkill {
+        name: fm.name,
+        display_name,
+        asset_kinds,
+        api_hosts,
+        download_hosts,
+        token_slot,
+        rate_limit_rpm,
+        markdown: body.trim().to_string(),
+        origin,
+        enabled: true,
+    })
+}
+
+fn split_frontmatter(rest: &str) -> Result<(&str, &str), String> {
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        if trimmed == "---" {
+            let yaml = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            return Ok((yaml, body));
+        }
+        offset += line.len();
+    }
+    Err("SKILL.md YAML frontmatter is missing closing '---'".to_string())
+}
+
+fn validate_skill_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err("skill name must be 1..=32 characters".to_string());
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err("skill name must start with lowercase ASCII letter or digit".to_string());
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err("skill name may only contain lowercase ASCII letters, digits, and '-'".to_string());
+    }
+    Ok(())
+}
+
+fn validate_token_slot(slot: &str) -> Result<(), String> {
+    let bytes = slot.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return Err("token_slot must be 1..=48 characters".to_string());
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    {
+        return Err("token_slot may only contain lowercase ASCII letters, digits, and '_'".to_string());
+    }
+    Ok(())
+}
+
+fn validate_exact_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return Err(format!("invalid exact host '{raw}'"));
+    }
+    validate_hostname_labels(&trimmed, 2)?;
+    Ok(trimmed)
+}
+
+fn validate_download_host_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        if rest.contains('*') {
+            return Err(format!("invalid wildcard host '{raw}'"));
+        }
+        validate_hostname_labels(rest, 2)?;
+        Ok(format!("*.{rest}"))
+    } else {
+        validate_exact_host(&trimmed)
+    }
+}
+
+fn validate_hostname_labels(host: &str, min_labels: usize) -> Result<(), String> {
+    if host.len() > 253 || host.parse::<IpAddr>().is_ok() {
+        return Err(format!("host must be a domain name, not an IP literal: '{host}'"));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < min_labels {
+        return Err(format!("host must have at least {min_labels} labels: '{host}'"));
+    }
+    for label in labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(format!("invalid hostname label in '{host}'"));
+        }
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(format!("hostname label cannot start or end with '-': '{host}'"));
+        }
+        if !bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(format!("invalid characters in hostname '{host}'"));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_runtime_host(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(trimmed)
+}

@@ -1,14 +1,17 @@
+mod finder;
+
 use clap::{Parser, Subcommand, ValueEnum};
+use finder::FinderAction;
 use mozart_core::config::{ensure_log_dir, ensure_run_dir, Config, RvcSessionValues, StartupMode};
 use mozart_core::ctl::schema::{
     Activity, ConfigGetRequest, ConfigSetRequest, DeviceEntry, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileJob, FileJobState, FileProgress,
     FileStatusRequest, FileSubmitRequest, ModelCapabilitiesSummary, ModelEntry,
-    ModelImportCancelData, ModelImportCancelRequest, ModelImportStage, ModelImportState,
-    ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaData,
-    ModelMetaGetRequest, ModelMetaInput, ModelMetaSetRequest, ModelReloadData, ModelRemoveData,
-    ModelRemoveRequest, PresetApplyData, PresetListData, ProcessState, Response, RestartRequest,
-    Route, Status, VoiceHint,
+    ModelImportCancelData, ModelImportCancelRequest, ModelImportFailureClass, ModelImportStage,
+    ModelImportState, ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest,
+    ModelMetaData, ModelMetaGetRequest, ModelMetaInput, ModelMetaSetRequest, ModelReloadData,
+    ModelRemoveData, ModelRemoveRequest, PresetApplyData, PresetListData, ProcessState, Response,
+    RestartRequest, Route, Status, VoiceHint,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
@@ -20,10 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-const EXIT_ERROR: u8 = 1;
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_ERROR: u8 = 1;
+pub(crate) const EXIT_USAGE: u8 = 2;
 const EXIT_UNREACHABLE: u8 = 3;
-const EXIT_REJECTED: u8 = 4;
+pub(crate) const EXIT_REJECTED: u8 = 4;
 const EXIT_TIMEOUT: u8 = 5;
 
 /// 多 RPC 命令（config set / preset / model use）在 daemon 侧最多串行约 7 次
@@ -112,6 +115,11 @@ enum Action {
     Preset {
         #[command(subcommand)]
         action: PresetAction,
+    },
+    /// AI 权重检索与原料工作区（SPEC-14）
+    Finder {
+        #[command(subcommand)]
+        action: FinderAction,
     },
 }
 
@@ -202,6 +210,25 @@ fn parse_voice_hint_patch(raw: &str) -> Result<VoiceHintPatch, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TierArg {
+    Compact,
+    Balanced,
+    Large,
+    Max,
+}
+
+impl TierArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Balanced => "balanced",
+            Self::Large => "large",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ModelAction {
     /// 列出模型（id、展示名、是否存在、是否已加载与能力摘要）
@@ -244,6 +271,9 @@ enum ModelAction {
         /// 独立头像图片路径（PNG/JPEG/WebP，≤ 2 MiB）
         #[arg(long, value_name = "IMAGE_PATH")]
         avatar: Option<PathBuf>,
+        /// 可选文件链编译档位（compact/balanced/large/max）
+        #[arg(long, value_enum)]
+        tier: Option<TierArg>,
         /// 跳过停服交互确认（非交互终端必填）
         #[arg(long)]
         yes: bool,
@@ -401,13 +431,13 @@ enum PresetAction {
 }
 
 #[derive(Debug)]
-struct CliError {
+pub(crate) struct CliError {
     code: u8,
     message: String,
 }
 
 impl CliError {
-    fn new(code: u8, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: u8, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -479,6 +509,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             ConfigAction::Save => config_save(&config, cli.json),
         },
         Action::Preset { action } => preset_command(&config, action, cli.json),
+        Action::Finder { action } => finder::run(&config, action, cli.json),
     }
 }
 
@@ -817,6 +848,7 @@ fn model_command(config: &Config, action: ModelAction, json_output: bool) -> Res
             voice_hint,
             source_label,
             avatar,
+            tier,
             yes,
         } => model_import(
             config,
@@ -830,6 +862,7 @@ fn model_command(config: &Config, action: ModelAction, json_output: bool) -> Res
                 voice_hint,
                 source_label,
                 avatar,
+                tier,
                 yes,
             },
             json_output,
@@ -882,6 +915,7 @@ struct ModelImportCliArgs {
     voice_hint: Option<VoiceHint>,
     source_label: Option<String>,
     avatar: Option<PathBuf>,
+    tier: Option<TierArg>,
     yes: bool,
 }
 
@@ -1025,7 +1059,11 @@ fn confirm_action(
     }
 }
 
-fn confirm_interactive(yes: bool, prompt: &str, non_tty_reason: &str) -> Result<(), CliError> {
+pub(crate) fn confirm_interactive(
+    yes: bool,
+    prompt: &str,
+    non_tty_reason: &str,
+) -> Result<(), CliError> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
     let mut reader = stdin.lock();
@@ -1063,6 +1101,7 @@ fn build_import_request(args: ModelImportCliArgs) -> Result<ModelImportSubmitReq
         model_id: args.model_id,
         meta,
         avatar_path,
+        tier: args.tier.map(|tier| tier.as_str().to_string()),
         confirm_stop_services: true,
     })
 }
@@ -1159,6 +1198,36 @@ fn format_model_import_status(status: &ModelImportStatus) -> String {
     }
     if let Some(error) = &status.error {
         let _ = writeln!(&mut out, "error     {error}");
+    }
+    if let Some(class) = status.failure_class {
+        let _ = writeln!(&mut out, "class     {}", import_failure_class_name(class));
+    }
+    if let Some(batch_id) = &status.batch_id {
+        match (status.batch_index, status.batch_total) {
+            (Some(idx), Some(total)) => {
+                let _ = writeln!(&mut out, "batch     {batch_id} ({idx}/{total})");
+            }
+            _ => {
+                let _ = writeln!(&mut out, "batch     {batch_id}");
+            }
+        }
+        for item in &status.batch_results {
+            let class_suffix = item
+                .failure_class
+                .map(|c| format!(" [{}]", import_failure_class_name(c)))
+                .unwrap_or_default();
+            let err_suffix = item
+                .error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                &mut out,
+                "  item    {} {}{class_suffix}{err_suffix}",
+                item.model_id,
+                import_state_name(item.state)
+            );
+        }
     }
     if status.max_upload_bytes > 0 {
         let _ = writeln!(
@@ -1463,6 +1532,14 @@ fn import_stage_name(stage: ModelImportStage) -> &'static str {
     }
 }
 
+fn import_failure_class_name(class: ModelImportFailureClass) -> &'static str {
+    match class {
+        ModelImportFailureClass::IncompatibleWeight => "incompatible_weight",
+        ModelImportFailureClass::ResourceOrTimeout => "resource_or_timeout",
+        ModelImportFailureClass::ToolchainUnavailable => "toolchain_unavailable",
+    }
+}
+
 /// 文件/模型命令共用：连接 → 发命令 → 收应答 → ok 取 data。
 fn call(config: &Config, type_: u16, body: &[u8]) -> Result<Value, CliError> {
     call_with_timeout(config, type_, body, config.daemon.rpc_timeout_ms)
@@ -1470,7 +1547,7 @@ fn call(config: &Config, type_: u16, body: &[u8]) -> Result<Value, CliError> {
 
 /// 同 `call`，客户端超时由调用方指定：config set、preset 与 model use 覆盖
 /// daemon 的多次串行 RPC（含 LoadModel），其他命令沿用 rpc_timeout_ms。
-fn call_with_timeout(
+pub(crate) fn call_with_timeout(
     config: &Config,
     type_: u16,
     body: &[u8],
@@ -1752,7 +1829,7 @@ fn print_preset_values(prefix: &str, values: &RvcSessionValues) {
     );
 }
 
-fn body_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CliError> {
+pub(crate) fn body_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CliError> {
     serde_json::to_vec(value).map_err(|err| CliError::new(EXIT_ERROR, err.to_string()))
 }
 
@@ -1982,14 +2059,14 @@ fn connect(config: &Config) -> Result<Seqpacket, CliError> {
     })
 }
 
-fn is_unreachable(err: &io::Error) -> bool {
+pub(crate) fn is_unreachable(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
 }
 
-fn classify_io(err: io::Error) -> CliError {
+pub(crate) fn classify_io(err: io::Error) -> CliError {
     match err.kind() {
         io::ErrorKind::TimedOut => CliError::new(EXIT_TIMEOUT, err.to_string()),
         io::ErrorKind::NotFound
@@ -2639,6 +2716,8 @@ mod tests {
             "自备素材",
             "--avatar",
             "/tmp/avatar.png",
+            "--tier",
+            "balanced",
             "--yes",
             "--json",
         ])
@@ -2657,6 +2736,7 @@ mod tests {
                         voice_hint,
                         source_label,
                         avatar,
+                        tier,
                         yes,
                     },
             } => {
@@ -2669,12 +2749,14 @@ mod tests {
                 assert_eq!(voice_hint, Some(VoiceHint::Female));
                 assert_eq!(source_label.as_deref(), Some("自备素材"));
                 assert_eq!(avatar, Some(PathBuf::from("/tmp/avatar.png")));
+                assert_eq!(tier, Some(TierArg::Balanced));
                 assert!(yes);
             }
             _ => panic!("expected model import"),
         }
         assert!(parse(&["model", "import"]).is_err());
         assert!(parse(&["model", "import", "/tmp/a.pth", "--voice-hint", "robot"]).is_err());
+        assert!(parse(&["model", "import", "/tmp/a.pth", "--tier", "invalid"]).is_err());
     }
 
     #[test]
@@ -2886,12 +2968,14 @@ mod tests {
             voice_hint: Some(VoiceHint::Female),
             source_label: None,
             avatar: Some(PathBuf::from("face.png")),
+            tier: Some(TierArg::Compact),
             yes: true,
         })
         .unwrap();
         assert!(Path::new(&import_req.source_path).is_absolute());
         assert!(Path::new(import_req.index_path.as_deref().unwrap()).is_absolute());
         assert!(Path::new(import_req.avatar_path.as_deref().unwrap()).is_absolute());
+        assert_eq!(import_req.tier.as_deref(), Some("compact"));
         assert!(import_req.confirm_stop_services);
         let meta = import_req.meta.unwrap();
         assert_eq!(meta.display_name.as_deref(), Some("星野"));
@@ -2943,7 +3027,12 @@ mod tests {
             stage: Some(ModelImportStage::CompilingRealtime),
             percent: 60,
             error: None,
+            failure_class: None,
             max_upload_bytes: 512 * 1024 * 1024,
+            batch_id: None,
+            batch_index: None,
+            batch_total: None,
+            batch_results: Vec::new(),
         };
         let rendered = format_model_import_status(&import_status);
         assert!(rendered.contains("available yes"));
@@ -2951,5 +3040,101 @@ mod tests {
         assert!(rendered.contains("frieren-40k (芙莉莲)"));
         assert!(rendered.contains("compiling_realtime 60%"));
         assert!(rendered.contains("512 MiB"));
+    }
+
+    #[test]
+    fn finder_subcommands_parse_cleanly() {
+        use crate::finder::{FinderSourcesAction, FinderStagingAction};
+
+        assert!(matches!(
+            parse(&["finder", "status"]).unwrap().command,
+            Action::Finder {
+                action: FinderAction::Status
+            }
+        ));
+        assert!(matches!(
+            parse(&["finder", "sources", "list"]).unwrap().command,
+            Action::Finder {
+                action: FinderAction::Sources {
+                    action: FinderSourcesAction::List
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["finder", "sources", "reload"]).unwrap().command,
+            Action::Finder {
+                action: FinderAction::Sources {
+                    action: FinderSourcesAction::Reload
+                }
+            }
+        ));
+        match parse(&["finder", "ask", "find a clear voice", "--json"])
+            .unwrap()
+            .command
+        {
+            Action::Finder {
+                action: FinderAction::Ask { prompt, session_id },
+            } => {
+                assert_eq!(prompt, "find a clear voice");
+                assert!(session_id.is_none());
+            }
+            _ => panic!("expected finder ask"),
+        }
+        assert!(matches!(
+            parse(&["finder", "staging", "list"]).unwrap().command,
+            Action::Finder {
+                action: FinderAction::Staging {
+                    action: FinderStagingAction::List
+                }
+            }
+        ));
+        match parse(&[
+            "finder",
+            "staging",
+            "install",
+            "item-1",
+            "item-2",
+            "--tier",
+            "compact",
+            "--yes",
+        ])
+        .unwrap()
+        .command
+        {
+            Action::Finder {
+                action:
+                    FinderAction::Staging {
+                        action:
+                            FinderStagingAction::Install {
+                                item_ids,
+                                tier,
+                                yes,
+                            },
+                    },
+            } => {
+                assert_eq!(item_ids, vec!["item-1", "item-2"]);
+                assert_eq!(tier, Some(TierArg::Compact));
+                assert!(yes);
+            }
+            _ => panic!("expected finder staging install"),
+        }
+        match parse(&["finder", "staging", "remove", "item-1", "--yes"])
+            .unwrap()
+            .command
+        {
+            Action::Finder {
+                action:
+                    FinderAction::Staging {
+                        action: FinderStagingAction::Remove { item_id, yes },
+                    },
+            } => {
+                assert_eq!(item_id, "item-1");
+                assert!(yes);
+            }
+            _ => panic!("expected finder staging remove"),
+        }
+        assert!(parse(&["finder"]).is_err());
+        assert!(parse(&["finder", "staging", "install"]).is_err());
+        assert!(parse(&["finder", "staging", "install", "item-1", "--tier", "bogus"]).is_err());
     }
 }

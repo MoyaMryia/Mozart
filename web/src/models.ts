@@ -1,4 +1,4 @@
-import type { ModelEntry, ModelImportStage, ModelImportState, VoiceHint } from './contracts';
+import type { ModelEntry, ModelImportFailureClass, ModelImportStage, ModelImportState, VoiceHint } from './contracts';
 
 // 与 core/src/model_meta.rs 保持一致的单一前端常量源；组件仅引用此处定义，不重复写死。
 export const MODEL_ID_MAX_LEN = 64;
@@ -68,9 +68,31 @@ export function activeImportStageLabel(stage?: ModelImportStage | null): string 
 
 export const MODEL_IMPORT_UNAVAILABLE_MESSAGE = '当前设备未启用本地模型导入功能，请检查设备配置后重试';
 
+export const MODEL_IMPORT_FAILURE_CLASS_GUIDANCE: Record<
+  ModelImportFailureClass,
+  { title: string; advice: string; canLowerTier: boolean }
+> = {
+  incompatible_weight: {
+    title: '权重格式不兼容',
+    advice: '该权重不符合本机支持的音色格式，建议更换其他来源或删除此原料文件。',
+    canLowerTier: false,
+  },
+  resource_or_timeout: {
+    title: '设备内存紧张或适配超时',
+    advice: '可尝试切到轻量档位重新安装，或稍后重试。',
+    canLowerTier: true,
+  },
+  toolchain_unavailable: {
+    title: '本机适配环境尚未就绪',
+    advice: '请检查设备模型适配配置后重试。',
+    canLowerTier: false,
+  },
+};
+
 // 拦截底层编译工具链词（含下划线复合词如 python_bin / rvc_venv / onnxruntime）与本机绝对路径，
 // 防止从任意诊断字符串透出到界面。
 const TOOLCHAIN_SENSITIVE_RE = /(?:python|venv|virtualenv|conda|onnx|trtexec|tensorrt|rvc_source|import_model|models_dir|pytorch|torch|cuda|pickle|\.py\b)/i;
+const FINDER_SENSITIVE_RE = /(?:rig[-_]?core|http_read|ws_fetch|ws_inspect|ws_curate|mozart_status|present_cards|propose_action|domain_?policy|api_hosts|download_hosts|token_slot|skill\.md|finder\.sock|daemon\.sock|finder-secrets|mozart-finder|mozart-daemon|reqwest|hyper|axum|serde|seqpacket|ssrf|jsonpath|traceback|stacktrace|\bstdout\b|\bstderr\b|\berrno\b)/i;
 const LOCAL_PATH_RE = /(?:~\/|(?<![a-z0-9:/])\/(?:home|root|usr|opt|var|tmp|etc|mnt|srv|data|media|run|lib|bin|sbin|proc|sys)\/|[A-Za-z]:\\)/i;
 
 export function sanitizeImportError(raw?: string | null): string {
@@ -114,11 +136,77 @@ export function sanitizeImportError(raw?: string | null): string {
   return text;
 }
 
-export type ModelWorkspaceTab = 'switch' | 'import' | 'training';
+export function sanitizeFinderError(raw?: string | null): string {
+  const text = raw?.trim() ?? '';
+  if (!text) return '';
+
+  if (/weight finder service is disabled|Unsupported.*finder|finder.*disabled|未启用/i.test(text)) {
+    return '当前设备未启用 AI 找音色功能，请检查设备配置后开启。';
+  }
+  if (/api.?key.*(?:missing|not configured|empty|invalid|required)|unauthorized|\b401\b|密钥.*(?:未配置|无效|缺失)/i.test(text)) {
+    return '请先在右上角「设置」中填写可用的大模型接口地址与密钥。';
+  }
+  if (/rate.?limit|too many requests|\b429\b|限流|频繁/i.test(text)) {
+    return '当前公开社区访问较频繁，请稍候片刻再试，或在「设置」中补充站点令牌。';
+  }
+  if (/staging.*(?:quota|full|exceed)|max_staging_bytes|配额/i.test(text)) {
+    return '权重库空间已接近上限，请先清理部分已保存权重后再下载。';
+  }
+  if (/(?:candidate|proposal).*(?:not found|expired|invalid)|失效/i.test(text)) {
+    return '该候选项或操作确认已失效，请重新发起检索后再试。';
+  }
+  if (/UpstreamUnavailable|SourceUnavailable|BadGateway|GatewayTimeout|NetworkUnavailable|connection refused|timed? ?out|连接.*失败|唤醒/i.test(text)) {
+    return '暂时无法连接检索服务或目标社区，请稍后重试。';
+  }
+
+  const importMapped = sanitizeImportError(text);
+  if (importMapped !== text) {
+    return importMapped;
+  }
+
+  if (FINDER_SENSITIVE_RE.test(text) || TOOLCHAIN_SENSITIVE_RE.test(text) || LOCAL_PATH_RE.test(text)) {
+    return '检索或整理未能完成，请稍后重试或换个关键词再找。';
+  }
+  return text;
+}
+
+export function sanitizeFinderHint(raw?: string | null): string {
+  const text = raw?.trim() ?? '';
+  if (!text) return '正在为你检索并核对音色…';
+  if (/\bhttp_read\b/i.test(text)) return '正在公开社区检索合适音色…';
+  if (/\bws_fetch\b/i.test(text)) return '正在安全获取候选音色文件…';
+  if (/\bws_inspect\b/i.test(text)) return '正在核对压缩包与兼容性…';
+  if (/\bws_curate\b/i.test(text)) return '正在整理音色资料与预览图…';
+  if (/\bmozart_status\b/i.test(text)) return '正在查看本机当前音色状态…';
+  if (/\bpresent_cards\b/i.test(text)) return '正在整理候选音色清单…';
+  if (/\bpropose_action\b/i.test(text)) return '正在准备安装或清理确认…';
+  if (
+    FINDER_SENSITIVE_RE.test(text)
+    || TOOLCHAIN_SENSITIVE_RE.test(text)
+    || LOCAL_PATH_RE.test(text)
+    || /[{}]/.test(text)
+  ) {
+    return '正在为你检索并核对音色…';
+  }
+  return text;
+}
+
+export function isSafeLocalAvatarUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return url.startsWith('/api/v1/finder/') || url.startsWith('/api/v1/models/');
+}
+
+export function isSafeExternalUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
+export type ModelWorkspaceTab = 'switch' | 'finder' | 'import' | 'training';
 
 export function parseModelsHash(hash: string): ModelWorkspaceTab | null {
   const normalized = hash.replace(/^#/, '').trim().toLowerCase();
   if (normalized === 'models' || normalized === 'models/switch') return 'switch';
+  if (normalized === 'models/finder') return 'finder';
   if (normalized === 'models/import') return 'import';
   if (normalized === 'models/training') return 'training';
   return null;

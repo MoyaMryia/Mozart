@@ -15,6 +15,7 @@ import ModelMetaEditor from './ModelMetaEditor.vue';
 import PendingResult from './PendingResult.vue';
 import RefreshIcon from './RefreshIcon.vue';
 import TrainingDemoTab from './TrainingDemoTab.vue';
+import WeightFinderTab from './WeightFinderTab.vue';
 
 const props = defineProps<{
   activeTab: ModelWorkspaceTab;
@@ -54,6 +55,7 @@ const emit = defineEmits<{
   removeModel: [id: string, done: (ok: boolean) => void];
   reloadModels: [];
   refreshStatus: [];
+  goCalibrate: [modelId?: string];
   acknowledgeImport: [];
   dismissSwitchError: [];
   dismissMetaError: [];
@@ -63,6 +65,7 @@ const emit = defineEmits<{
 
 const TABS: ReadonlyArray<{ id: ModelWorkspaceTab; label: string }> = [
   { id: 'switch', label: '角色切换' },
+  { id: 'finder', label: 'AI 找音色' },
   { id: 'import', label: '导入与管理' },
   { id: 'training', label: '定制训练' },
 ];
@@ -321,7 +324,28 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 分页 2：导入与管理 -->
+    <!-- 分页 2：AI 找音色 -->
+    <div
+      v-else-if="activeTab === 'finder'"
+      id="panel-models-finder"
+      role="tabpanel"
+      aria-labelledby="tab-models-finder"
+    >
+      <WeightFinderTab
+        :models="models"
+        :active-model-id="activeModelId"
+        :model-import="modelImport"
+        :model-import-active="modelImportActive"
+        :ready="ready"
+        :can-switch="canSwitchAny"
+        @use-model="id => emit('useModel', id)"
+        @cancel-import="jobId => emit('cancelImport', jobId)"
+        @reload-models="emit('reloadModels')"
+        @go-calibrate="modelId => emit('goCalibrate', modelId)"
+      />
+    </div>
+
+    <!-- 分页 3：导入与管理 -->
     <div
       v-else-if="activeTab === 'import'"
       id="panel-models-import"

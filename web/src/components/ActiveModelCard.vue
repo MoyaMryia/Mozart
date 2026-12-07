@@ -173,6 +173,16 @@ onUnmounted(() => {
           <button
             type="button"
             class="btn btn-outline btn-sm"
+            @click="emit('openModels', 'finder')"
+          >
+            <svg class="w-3.5 h-3.5 text-[color:var(--state-ok)]" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+              <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
+            </svg>
+            <span>AI 找音色</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
             @click="emit('openModels', 'import')"
           >
             <span v-if="modelImportActive" class="model-tab-dot dot-pulse" aria-hidden="true"></span>

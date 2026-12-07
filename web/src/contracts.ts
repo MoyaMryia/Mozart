@@ -87,6 +87,22 @@ export const modelImportStageSchema = z.enum([
 ]);
 export type ModelImportStage = z.infer<typeof modelImportStageSchema>;
 
+export const modelImportFailureClassSchema = z.enum([
+  'incompatible_weight',
+  'resource_or_timeout',
+  'toolchain_unavailable',
+]);
+export type ModelImportFailureClass = z.infer<typeof modelImportFailureClassSchema>;
+
+export const modelImportBatchItemResultSchema = z.object({
+  model_id: z.string(),
+  display_name: z.string().nullable().optional().default(null),
+  state: modelImportStateSchema,
+  error: z.string().nullable().optional().default(null),
+  failure_class: modelImportFailureClassSchema.nullable().optional().default(null),
+}).passthrough();
+export type ModelImportBatchItemResult = z.infer<typeof modelImportBatchItemResultSchema>;
+
 export const modelImportStatusSchema = z.object({
   available: z.boolean(),
   unavailable_reason: z.string().nullable().optional().default(null),
@@ -97,7 +113,12 @@ export const modelImportStatusSchema = z.object({
   stage: modelImportStageSchema.nullable().optional().default(null),
   percent: z.number().default(0),
   error: z.string().nullable().optional().default(null),
+  failure_class: modelImportFailureClassSchema.nullable().optional().default(null),
   max_upload_bytes: z.number().default(0),
+  batch_id: z.string().nullable().optional().default(null),
+  batch_index: z.number().int().nonnegative().nullable().optional().default(null),
+  batch_total: z.number().int().nonnegative().nullable().optional().default(null),
+  batch_results: z.array(modelImportBatchItemResultSchema).optional().default([]),
 }).passthrough();
 export type ModelImportStatus = z.infer<typeof modelImportStatusSchema>;
 
@@ -297,3 +318,227 @@ export const envelopeSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('ok'), code: z.literal('Ok'), reason: z.literal(''), data: z.unknown() }),
   z.object({ status: z.literal('error'), code: z.string().min(1), reason: z.string().min(1), data: z.null() }),
 ]);
+
+/* ---------- AI 找音色与原料工作区（SPEC-14） ---------- */
+
+export const finderTokenStateSchema = z.object({
+  configured: z.boolean().default(false),
+  hint: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderTokenState = z.infer<typeof finderTokenStateSchema>;
+
+export const finderConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  llm_base_url: z.string().default(''),
+  llm_model: z.string().default(''),
+  api_key_configured: z.boolean().default(false),
+  api_key_hint: z.string().nullable().optional().default(null),
+  llm_ready: z.boolean().optional(),
+  max_staging_bytes: z.number().default(0),
+  max_tool_steps: z.number().default(12),
+  enabled_sources: z.array(z.string()).default([]),
+  token_slots: z.record(z.string(), finderTokenStateSchema).optional().default({}),
+}).passthrough();
+export type FinderConfig = z.infer<typeof finderConfigSchema>;
+
+export const finderSourceSchema = z.object({
+  name: z.string(),
+  display_name: z.string(),
+  asset_kinds: z.array(z.string()).default([]),
+  enabled: z.boolean().default(true),
+  token_slot: z.string().nullable().optional().default(null),
+  token_configured: z.boolean().optional().default(false),
+  builtin: z.boolean().optional().default(true),
+}).passthrough();
+export type FinderSource = z.infer<typeof finderSourceSchema>;
+
+export const finderSourcesDataSchema = z.object({
+  sources: z.array(finderSourceSchema).default([]),
+}).passthrough();
+export type FinderSourcesData = z.infer<typeof finderSourcesDataSchema>;
+
+export const finderCardSchema = z.object({
+  candidate_id: z.string().nullable().optional().default(null),
+  item_id: z.string().nullable().optional().default(null),
+  title: z.string(),
+  summary: z.string().default(''),
+  source_id: z.string().nullable().optional().default(null),
+  source_name: z.string().nullable().optional().default(null),
+  page_url: z.string().nullable().optional().default(null),
+  license: z.string().nullable().optional().default(null),
+  size_bytes: z.number().nullable().optional().default(null),
+  avatar_url: z.string().nullable().optional().default(null),
+  avatar_item_id: z.string().nullable().optional().default(null),
+  tags: z.array(z.string()).optional().default([]),
+  voice_hint: voiceHintSchema.nullable().optional().default(null),
+  preflight_ok: z.boolean().nullable().optional().default(null),
+  installed: z.boolean().optional().default(false),
+  model_id: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderCard = z.infer<typeof finderCardSchema>;
+
+export const finderProposalItemSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  detail: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderProposalItem = z.infer<typeof finderProposalItemSchema>;
+
+export const finderActionProposalSchema = z.object({
+  proposal_id: z.string(),
+  action_type: z.string(),
+  summary: z.string(),
+  impact: z.string().nullable().optional().default(null),
+  tier: z.string().nullable().optional().default(null),
+  items: z.array(finderProposalItemSchema).optional().default([]),
+  item_ids: z.array(z.string()).optional().default([]),
+  requires_stop_services: z.boolean().optional().default(false),
+  status: z.enum(['pending', 'confirmed', 'rejected', 'executed', 'failed']).optional().default('pending'),
+}).passthrough();
+export type FinderActionProposal = z.infer<typeof finderActionProposalSchema>;
+
+export const finderPreflightStateSchema = z.enum(['ok', 'incompatible', 'pending', 'unknown']);
+export type FinderPreflightState = z.infer<typeof finderPreflightStateSchema>;
+
+export const finderStagingItemSchema = z.object({
+  item_id: z.string(),
+  model_id: z.string().nullable().optional().default(null),
+  display_name: z.string(),
+  source_id: z.string().nullable().optional().default(null),
+  source_name: z.string().nullable().optional().default(null),
+  repo_id: z.string().nullable().optional().default(null),
+  page_url: z.string().nullable().optional().default(null),
+  license: z.string().nullable().optional().default(null),
+  total_bytes: z.number().default(0),
+  has_avatar: z.boolean().optional().default(false),
+  avatar_version: z.string().nullable().optional().default(null),
+  preflight: finderPreflightStateSchema.optional().default('unknown'),
+  preflight_ok: z.boolean().nullable().optional().default(null),
+  preflight_note: z.string().nullable().optional().default(null),
+  installed: z.boolean().optional().default(false),
+  installed_model_id: z.string().nullable().optional().default(null),
+  downloaded_at: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderStagingItem = z.infer<typeof finderStagingItemSchema>;
+
+export const finderDownloadProgressSchema = z.object({
+  active: z.boolean().default(false),
+  download_id: z.string().nullable().optional().default(null),
+  candidate_id: z.string().nullable().optional().default(null),
+  item_id: z.string().nullable().optional().default(null),
+  title: z.string().nullable().optional().default(null),
+  downloaded_bytes: z.number().default(0),
+  total_bytes: z.number().nullable().optional().default(null),
+  percent: z.number().nullable().optional().default(null),
+  stage: z.string().nullable().optional().default(null),
+  error: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderDownloadProgress = z.infer<typeof finderDownloadProgressSchema>;
+
+export const finderStagingDataSchema = z.object({
+  items: z.array(finderStagingItemSchema).default([]),
+  used_bytes: z.number().default(0),
+  max_bytes: z.number().default(0),
+  download: finderDownloadProgressSchema.nullable().optional().default(null),
+}).passthrough();
+export type FinderStagingData = z.infer<typeof finderStagingDataSchema>;
+
+export const finderSessionSummarySchema = z.object({
+  session_id: z.string(),
+  title: z.string(),
+  updated_at: z.string().nullable().optional().default(null),
+  message_count: z.number().int().nonnegative().optional().default(0),
+}).passthrough();
+export type FinderSessionSummary = z.infer<typeof finderSessionSummarySchema>;
+
+export const finderSessionListSchema = z.object({
+  sessions: z.array(finderSessionSummarySchema).default([]),
+}).passthrough();
+export type FinderSessionList = z.infer<typeof finderSessionListSchema>;
+
+export const finderMessageSchema = z.object({
+  id: z.string().optional(),
+  role: z.enum(['user', 'assistant']),
+  text: z.string().default(''),
+  status_summary: z.string().nullable().optional().default(null),
+  cards: z.array(finderCardSchema).optional().default([]),
+  proposals: z.array(finderActionProposalSchema).optional().default([]),
+  created_at: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderMessage = z.infer<typeof finderMessageSchema>;
+
+export const finderSessionDetailSchema = z.object({
+  session_id: z.string(),
+  title: z.string().default(''),
+  updated_at: z.string().nullable().optional().default(null),
+  messages: z.array(finderMessageSchema).default([]),
+}).passthrough();
+export type FinderSessionDetail = z.infer<typeof finderSessionDetailSchema>;
+
+export const finderDownloadResponseSchema = z.object({
+  item_id: z.string().nullable().optional().default(null),
+  download_id: z.string().nullable().optional().default(null),
+  state: z.string().default('downloading'),
+}).passthrough();
+export type FinderDownloadResponse = z.infer<typeof finderDownloadResponseSchema>;
+
+export const finderInstallResponseSchema = z.object({
+  job_id: z.string().nullable().optional().default(null),
+  batch_id: z.string().nullable().optional().default(null),
+  model_id: z.string().nullable().optional().default(null),
+  state: z.string().default('running'),
+}).passthrough();
+export type FinderInstallResponse = z.infer<typeof finderInstallResponseSchema>;
+
+export const finderProposalResultSchema = z.object({
+  proposal_id: z.string(),
+  status: z.string(),
+  message: z.string().nullable().optional().default(null),
+  job_id: z.string().nullable().optional().default(null),
+  batch_id: z.string().nullable().optional().default(null),
+  deleted_ids: z.array(z.string()).optional().default([]),
+}).passthrough();
+export type FinderProposalResult = z.infer<typeof finderProposalResultSchema>;
+
+export const finderSseSessionSchema = z.object({
+  session_id: z.string(),
+  title: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderSseSession = z.infer<typeof finderSseSessionSchema>;
+
+export const finderSseStatusHintSchema = z.object({
+  text: z.string(),
+  phase: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderSseStatusHint = z.infer<typeof finderSseStatusHintSchema>;
+
+export const finderSseTextDeltaSchema = z.object({
+  delta: z.string().optional(),
+  text: z.string().optional(),
+}).passthrough();
+
+export const finderSseCardsSchema = z.object({
+  cards: z.array(finderCardSchema).default([]),
+}).passthrough();
+
+export const finderSseDoneSchema = z.object({
+  session_id: z.string().nullable().optional().default(null),
+  summary: z.string().nullable().optional().default(null),
+  message: z.string().nullable().optional().default(null),
+}).passthrough();
+export type FinderSseDone = z.infer<typeof finderSseDoneSchema>;
+
+export const finderSseErrorSchema = z.object({
+  code: z.string().optional().default('Error'),
+  reason: z.string().optional().default(''),
+  message: z.string().optional().default(''),
+}).passthrough();
+
+export type FinderChatEvent =
+  | { type: 'session'; data: FinderSseSession }
+  | { type: 'status_hint'; data: FinderSseStatusHint }
+  | { type: 'text_delta'; data: { delta: string } }
+  | { type: 'cards'; data: { cards: FinderCard[] } }
+  | { type: 'action_proposal'; data: FinderActionProposal }
+  | { type: 'done'; data: FinderSseDone }
+  | { type: 'error'; data: { code: string; reason: string } };

@@ -77,6 +77,22 @@
   --card-top: #D6E7DB;
   --card-bottom: #6D9E81;
   --card-mobile-bottom: #96BBA5;
+  --finder-glow-a: rgba(16, 185, 129, 0.22);
+  --finder-glow-b: rgba(14, 165, 233, 0.14);
+  --finder-glass-bg: rgba(255, 255, 255, 0.82);
+  --finder-glass-border: rgba(5, 150, 105, 0.22);
+  --finder-glass-hover-border: rgba(5, 150, 105, 0.48);
+  --finder-shimmer-base: rgba(5, 150, 105, 0.08);
+  --finder-shimmer-highlight: rgba(16, 185, 129, 0.24);
+  --finder-cta-from: #059669;
+  --finder-cta-mid: #0D9488;
+  --finder-cta-to: #047857;
+  --finder-cta-text: #FFFFFF;
+  --finder-cta-shadow: 0 4px 14px rgba(5, 150, 105, 0.26);
+  --finder-stage-bg:
+    radial-gradient(ellipse 75% 58% at 50% 16%, rgba(16, 185, 129, 0.09), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 78% 86%, rgba(14, 165, 233, 0.06), transparent 68%),
+    var(--surface);
 }
 
 [data-theme="dark"] {
@@ -123,6 +139,22 @@
   --card-top: #314439;
   --card-bottom: #090E0B;
   --card-mobile-bottom: #0C130F;
+  --finder-glow-a: rgba(52, 211, 153, 0.24);
+  --finder-glow-b: rgba(45, 212, 191, 0.16);
+  --finder-glass-bg: rgba(21, 27, 24, 0.8);
+  --finder-glass-border: rgba(52, 211, 153, 0.22);
+  --finder-glass-hover-border: rgba(52, 211, 153, 0.5);
+  --finder-shimmer-base: rgba(52, 211, 153, 0.1);
+  --finder-shimmer-highlight: rgba(52, 211, 153, 0.28);
+  --finder-cta-from: #10B981;
+  --finder-cta-mid: #14B8A6;
+  --finder-cta-to: #059669;
+  --finder-cta-text: #041A12;
+  --finder-cta-shadow: 0 4px 18px rgba(16, 185, 129, 0.28);
+  --finder-stage-bg:
+    radial-gradient(ellipse 75% 58% at 50% 16%, rgba(52, 211, 153, 0.11), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 78% 86%, rgba(45, 212, 191, 0.07), transparent 68%),
+    var(--surface);
 }
 
 html {
@@ -1353,6 +1385,10 @@ button, a, input, select { touch-action: manipulation; }
   background: var(--subtle);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease;
 }
+.model-avatar img,
+.finder-card-avatar img {
+  object-position: 50% 18%;
+}
 .model-avatar.is-active {
   border-color: var(--state-ok);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--state-ok) 22%, transparent);
@@ -1577,8 +1613,522 @@ button, a, input, select { touch-action: manipulation; }
 
 .muted { color: var(--ink-3); }
 
+/* ---------- AI 找音色（SPEC-14）：极简声纹光晕主舞台、微光候选卡与轻弹层 ---------- */
+.finder-stage {
+  display: flex;
+  flex-direction: column;
+  min-height: min(68vh, 620px);
+  border: 1.5px solid var(--edge);
+  border-radius: 1.125rem;
+  background: var(--finder-stage-bg);
+  overflow: hidden;
+}
+.finder-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.65rem 0.9rem;
+  border-bottom: 1px solid var(--edge-soft);
+  background: color-mix(in srgb, var(--surface) 76%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.finder-status-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  flex: none;
+  background: var(--ink-4);
+}
+.finder-status-dot.is-ready {
+  background: var(--state-ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-ok) 22%, transparent);
+}
+.finder-status-dot.is-warn {
+  background: var(--state-warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-warn) 22%, transparent);
+}
+.finder-pill-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 1.875rem;
+  padding: 0.2rem 0.65rem;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--finder-glass-bg);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease, transform 120ms ease;
+}
+.finder-pill-btn:hover:not(:disabled) {
+  border-color: var(--finder-glass-hover-border);
+  color: var(--ink);
+}
+.finder-pill-btn:active:not(:disabled) { transform: scale(0.97); }
+.finder-pill-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.finder-pill-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.finder-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.125rem;
+  height: 1.125rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-family: theme("fontFamily.mono");
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.finder-pill-alert-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--state-warn);
+  flex: none;
+}
+
+.finder-setup-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.55rem 0.9rem;
+  border-bottom: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+}
+
+.finder-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+@media (min-width: 768px) {
+  .finder-body { padding: 1.25rem 1.5rem; }
+}
+
+/* 空态居中的声纹光晕舞台 */
+.finder-empty-stage {
+  margin: auto;
+  width: 100%;
+  max-width: 34rem;
+  padding: 1.5rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 1rem;
+}
+.finder-orb-wrap {
+  position: relative;
+  width: 5.5rem;
+  height: 5.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.finder-orb-aura {
+  position: absolute;
+  inset: -0.75rem;
+  border-radius: 999px;
+  background: radial-gradient(circle, var(--finder-glow-a) 0%, var(--finder-glow-b) 48%, transparent 74%);
+  animation: finder-aura-breathe 4.4s ease-in-out infinite;
+  pointer-events: none;
+}
+.finder-orb-ring {
+  position: absolute;
+  inset: 0.1rem;
+  border-radius: 999px;
+  border: 1px solid var(--finder-glass-border);
+  animation: finder-ring-ripple 3.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  pointer-events: none;
+}
+.finder-orb-ring-2 {
+  animation-delay: 1.9s;
+}
+.finder-orb-core {
+  position: relative;
+  width: 3.75rem;
+  height: 3.75rem;
+  border-radius: 999px;
+  border: 1.5px solid var(--finder-glass-border);
+  background: var(--finder-glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px -8px var(--finder-glow-a), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.finder-wave-bar {
+  width: 3px;
+  border-radius: 999px;
+  background: linear-gradient(to top, var(--finder-cta-from), var(--finder-cta-mid));
+  transform-origin: center;
+  animation: finder-wave-pulse 2.2s ease-in-out infinite;
+}
+.finder-wave-bar:nth-child(1) { height: 12px; animation-delay: 0s; }
+.finder-wave-bar:nth-child(2) { height: 22px; animation-delay: 0.22s; }
+.finder-wave-bar:nth-child(3) { height: 28px; animation-delay: 0.44s; }
+.finder-wave-bar:nth-child(4) { height: 20px; animation-delay: 0.66s; }
+.finder-wave-bar:nth-child(5) { height: 12px; animation-delay: 0.88s; }
+
+.finder-prompt-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  max-width: 32rem;
+}
+.finder-prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.85rem;
+  border: 1px solid var(--finder-glass-border);
+  border-radius: 999px;
+  background: var(--finder-glass-bg);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
+}
+.finder-prompt-chip:hover:not(:disabled) {
+  border-color: var(--finder-glass-hover-border);
+  transform: translateY(-1.5px);
+  box-shadow: 0 6px 16px -8px var(--finder-glow-a);
+}
+.finder-prompt-chip:active:not(:disabled) { transform: scale(0.97); }
+.finder-prompt-chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.finder-prompt-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* 对话气泡与流光脉动状态条 */
+.finder-msg-user {
+  align-self: flex-end;
+  max-width: min(84%, 34rem);
+  padding: 0.6rem 0.9rem;
+  border-radius: 1rem 1rem 0.3rem 1rem;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.finder-msg-assistant {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  max-width: 48rem;
+}
+.finder-assistant-text {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.finder-shimmer-strip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--finder-glass-border);
+  border-radius: 999px;
+  background: var(--finder-shimmer-base);
+  color: var(--ok-text);
+  font-size: 12px;
+  font-weight: 700;
+  overflow: hidden;
+}
+.finder-shimmer-strip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(90deg, transparent, var(--finder-shimmer-highlight), transparent);
+  transform: translateX(-120%);
+  animation: finder-shimmer-sweep 1.85s ease-in-out infinite;
+  pointer-events: none;
+}
+.finder-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  align-self: flex-start;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--subtle) 75%, transparent);
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease;
+}
+.finder-summary-pill:hover { border-color: var(--ink-4); color: var(--ink-2); }
+.finder-summary-pill:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+/* 磨砂微光候选音色卡片 */
+.finder-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+}
+@media (min-width: 680px) {
+  .finder-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.finder-candidate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 0.9rem;
+  border: 1px solid var(--finder-glass-border);
+  border-radius: 1rem;
+  background: var(--finder-glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--card-shadow);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease;
+}
+.finder-candidate-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--finder-glass-hover-border);
+  box-shadow: 0 10px 24px -10px var(--finder-glow-a), var(--card-shadow);
+}
+.finder-card-avatar {
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--finder-glass-border);
+  background: color-mix(in srgb, var(--subtle) 80%, transparent);
+  overflow: hidden;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ok-text);
+}
+
+.btn-finder-luminous {
+  background: linear-gradient(125deg, var(--finder-cta-from), var(--finder-cta-mid), var(--finder-cta-to));
+  color: var(--finder-cta-text);
+  border-color: transparent;
+  box-shadow: var(--finder-cta-shadow);
+}
+.btn-finder-luminous:hover:not(:disabled) {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+.btn-finder-luminous:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* 内嵌流动进度光带（下载 → 编译 → 装后切换与试音校准） */
+.finder-ribbon {
+  border: 1px solid var(--finder-glass-border);
+  border-radius: 1rem;
+  padding: 0.8rem 0.95rem;
+  background: var(--finder-glass-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.finder-ribbon.is-error {
+  border-color: var(--err-border);
+  background: color-mix(in srgb, var(--err-bg) 80%, var(--surface));
+}
+.finder-ribbon-track {
+  position: relative;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--subtle);
+  overflow: hidden;
+}
+.finder-ribbon-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--finder-cta-from), var(--finder-cta-mid), var(--state-ok));
+  transition: width 260ms ease-out;
+  overflow: hidden;
+}
+.finder-ribbon-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  transform: translateX(-120%);
+  animation: finder-shimmer-sweep 1.6s linear infinite;
+}
+.finder-ribbon-indeterminate {
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--finder-cta-mid), transparent);
+  animation: finder-indeterminate 1.5s ease-in-out infinite;
+}
+
+/* 三级写动作提案确认卡片 */
+.finder-proposal-card {
+  border: 1px solid var(--warn-border);
+  border-left-width: 3px;
+  border-left-color: var(--state-warn);
+  border-radius: 0.95rem;
+  padding: 0.85rem 0.95rem;
+  background: color-mix(in srgb, var(--warn-bg) 72%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+/* 底部极简输入区 */
+.finder-composer {
+  padding: 0.75rem 0.9rem;
+  border-top: 1px solid var(--edge-soft);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.finder-composer-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding: 0.4rem 0.45rem 0.4rem 0.85rem;
+  border: 1.5px solid var(--edge);
+  border-radius: 1.125rem;
+  background: var(--surface);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.finder-composer-box:focus-within {
+  border-color: var(--finder-glass-hover-border);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-ok) 14%, transparent);
+}
+.finder-composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 2rem;
+  max-height: 7rem;
+  resize: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 0.25rem 0;
+  outline: none;
+}
+.finder-composer-input::placeholder { color: var(--ink-4); }
+
+/* 顶角轻弹层（右侧滑出抽屉，小屏自适应全宽） */
+.finder-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(12, 18, 16, 0.48);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.finder-drawer-panel {
+  width: min(100vw, 27rem);
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-left: 1px solid var(--edge);
+  box-shadow: var(--toast-shadow);
+  overflow: hidden;
+  animation: finder-drawer-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.finder-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.9rem 1.1rem;
+  border-bottom: 1px solid var(--edge-soft);
+}
+.finder-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem 1.1rem;
+}
+
+@keyframes finder-aura-breathe {
+  0%, 100% { opacity: 0.62; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.06); }
+}
+@keyframes finder-ring-ripple {
+  0% { opacity: 0.55; transform: scale(0.92); }
+  100% { opacity: 0; transform: scale(1.42); }
+}
+@keyframes finder-wave-pulse {
+  0%, 100% { transform: scaleY(0.48); opacity: 0.68; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+@keyframes finder-shimmer-sweep {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(260%); }
+}
+@keyframes finder-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+@keyframes finder-drawer-in {
+  from { opacity: 0.5; transform: translateX(20px); }
+  to { opacity: 1; transform: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  .finder-orb-aura,
+  .finder-orb-ring,
+  .finder-wave-bar,
+  .finder-shimmer-strip::after,
+  .finder-ribbon-fill::after,
+  .finder-ribbon-indeterminate {
+    animation: none !important;
+  }
+  .finder-shimmer-strip::after,
+  .finder-ribbon-fill::after {
+    display: none;
+  }
+  .finder-orb-aura { opacity: 0.85; transform: none; }
+  .finder-wave-bar { transform: none; opacity: 0.9; }
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;

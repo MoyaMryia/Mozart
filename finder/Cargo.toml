@@ -1,0 +1,31 @@
+[package]
+name = "mozart-finder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mozart-core = { path = "../core" }
+rig-core = "0.47"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "process", "fs", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+async-stream = "0.3"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+schemars = "1"
+sha2 = "0.10"
+url = "2"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+tempfile = "3"
+libc = "0.2"
+toml = "0.8"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

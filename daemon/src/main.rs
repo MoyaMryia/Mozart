@@ -1,5 +1,6 @@
 mod device;
 mod file;
+mod finder;
 mod hwmon;
 mod mode;
 mod model_import;

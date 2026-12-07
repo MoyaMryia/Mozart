@@ -102,6 +102,10 @@ pub const DAEMON_MODEL_RELOAD: u16 = 0x012C;
 pub const DAEMON_MODEL_AVATAR_FETCH: u16 = 0x012D;
 /// 体：schema::RvcCalibrateRequest {}（空）；data schema::RvcCalibrateData（5 s 闭环试音校准，SPEC-04）。
 pub const DAEMON_RVC_CALIBRATE: u16 = 0x012E;
+/// 体：{}（空）；按需唤醒 mozart-finder 子进程，data schema::DaemonFinderWakeData（SPEC-14）。
+pub const DAEMON_FINDER_WAKE: u16 = 0x012F;
+/// 体：schema::ModelImportBatchSubmitRequest；单次停服顺序批编译队列，data schema::ModelImportBatchSubmitData（SPEC-14）。
+pub const DAEMON_MODEL_IMPORT_BATCH_SUBMIT: u16 = 0x0130;
 
 /// Budget for operations involving up to six serial RPCs.
 pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
@@ -119,9 +123,10 @@ pub const MODEL_LOAD_TIMEOUT_MIN_MS: u64 = 30_000;
 
 pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
     match command {
-        DAEMON_MODEL_IMPORT_SUBMIT => {
+        DAEMON_MODEL_IMPORT_SUBMIT | DAEMON_MODEL_IMPORT_BATCH_SUBMIT => {
             config_set_timeout_ms(rpc_timeout_ms).max(MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS)
         }
+        DAEMON_FINDER_WAKE => config_set_timeout_ms(rpc_timeout_ms),
         DAEMON_RVC_CALIBRATE => rpc_timeout_ms
             .saturating_mul(10)
             .max(RVC_CALIBRATE_TIMEOUT_MIN_MS)
@@ -875,6 +880,11 @@ mod tests {
         ("DAEMON_MODEL_RELOAD", DAEMON_MODEL_RELOAD),
         ("DAEMON_MODEL_AVATAR_FETCH", DAEMON_MODEL_AVATAR_FETCH),
         ("DAEMON_RVC_CALIBRATE", DAEMON_RVC_CALIBRATE),
+        ("DAEMON_FINDER_WAKE", DAEMON_FINDER_WAKE),
+        (
+            "DAEMON_MODEL_IMPORT_BATCH_SUBMIT",
+            DAEMON_MODEL_IMPORT_BATCH_SUBMIT,
+        ),
         ("PRE_HELLO", PRE_HELLO),
         ("PRE_SET_ROUTE", PRE_SET_ROUTE),
         ("PRE_SET_MUTE", PRE_SET_MUTE),

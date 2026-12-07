@@ -385,7 +385,7 @@ fn start_child(
     command.spawn()
 }
 
-fn resolve_bin(bin: &Path) -> PathBuf {
+pub(crate) fn resolve_bin(bin: &Path) -> PathBuf {
     if bin.components().count() > 1 {
         return bin.to_path_buf();
     }

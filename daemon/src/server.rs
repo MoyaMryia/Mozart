@@ -1,5 +1,6 @@
 use crate::device;
 use crate::file::{worker::FileWorker, FileCoordinator};
+use crate::finder::FinderSupervisor;
 use crate::model_import::{ModelImportManager, IMPORT_IN_PROGRESS_REASON};
 use crate::model_meta;
 use crate::poller::Poller;
@@ -17,10 +18,10 @@ use mozart_core::config::{
 use mozart_core::ctl::schema::{
     self, Activity, ConfigGetRequest, ConfigSetRequest, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileStatusRequest, FileSubmitRequest,
-    MicMixerSetRequest, ModelAvatarFetchRequest, ModelImportCancelRequest,
-    ModelImportSubmitRequest, ModelMetaData, ModelMetaGetRequest, ModelMetaInfo,
-    ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest, MuteSetRequest,
-    RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
+    MicMixerSetRequest, ModelAvatarFetchRequest, ModelImportBatchSubmitRequest,
+    ModelImportCancelRequest, ModelImportSubmitRequest, ModelMetaData, ModelMetaGetRequest,
+    ModelMetaInfo, ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest,
+    MuteSetRequest, RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
 };
 use mozart_core::ctl::{self, Message, Seqpacket};
 use serde_json::json;
@@ -42,6 +43,7 @@ struct Ctx {
     state: Arc<Mutex<State>>,
     services: Arc<Services>,
     file: Arc<FileCoordinator>,
+    finder: Arc<FinderSupervisor>,
     model_import: Arc<ModelImportManager>,
     presets: Arc<PresetManager>,
     config: SharedConfig,
@@ -146,12 +148,18 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         running.clone(),
         Arc::new(FileWorker),
     )?);
+    let finder = Arc::new(FinderSupervisor::spawn(
+        shared.clone(),
+        config_path.clone(),
+        running.clone(),
+    )?);
     let model_import = Arc::new(ModelImportManager::new(
         shared.clone(),
         config_path.clone(),
         state.clone(),
         services.clone(),
         file.clone(),
+        finder.clone(),
         bridge_restore.clone(),
         toml_lock.clone(),
         meta_lock.clone(),
@@ -174,6 +182,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         state,
         services,
         file,
+        finder,
         model_import,
         presets,
         config: shared,
@@ -189,6 +198,7 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
     let outcome = accept_loop(&listener, &ctx);
     ctx.running.store(false, Ordering::Release);
     ctx.model_import.shutdown();
+    ctx.finder.shutdown();
     for supervisor in supervisors {
         supervisor.join();
     }
@@ -432,8 +442,18 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
             },
             Err(reply) => (reply, false),
         },
+        ctl::DAEMON_MODEL_IMPORT_BATCH_SUBMIT => {
+            match parse_body::<ModelImportBatchSubmitRequest>(&msg.body) {
+                Ok(request) => match ctx.model_import.submit_batch(request) {
+                    Ok(data) => (serialize_ok_reply(data), false),
+                    Err((code, reason)) => (schema::error_body(&code, &reason), false),
+                },
+                Err(reply) => (reply, false),
+            }
+        }
         ctl::DAEMON_MODEL_IMPORT_STATUS => (model_import_status_reply(ctx, &msg.body), false),
         ctl::DAEMON_MODEL_IMPORT_CANCEL => (model_import_cancel_reply(ctx, &msg.body), false),
+        ctl::DAEMON_FINDER_WAKE => (finder_wake_reply(ctx, &msg.body), false),
         ctl::DAEMON_MODEL_AVATAR_FETCH => match parse_body::<ModelAvatarFetchRequest>(&msg.body) {
             Ok(request) => (model_avatar_fetch_reply(ctx, &request.model_id), false),
             Err(reply) => (reply, false),
@@ -1041,6 +1061,22 @@ fn model_avatar_fetch_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
             let (code, reason) = err.into_rejection();
             schema::error_body(&code, &reason)
         }
+    }
+}
+
+/// `DAEMON_FINDER_WAKE`（`0x012F`）：按需唤醒 `mozart-finder` 子进程（SPEC-14）。
+/// 活跃模型导入期间拒收（回 `Busy`），防止编译期重新拉起 `mozart-finder` 挤占 8 GB 内存。
+fn finder_wake_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    if let Err(reply) = parse_empty_body(body, "finder wake body must be an empty object") {
+        return reply;
+    }
+    let _transition = ctx.services.transition();
+    if let Err(reply) = ensure_no_active_model_import(ctx) {
+        return reply;
+    }
+    match ctx.finder.wake() {
+        Ok(data) => serialize_ok_reply(data),
+        Err((code, reason)) => schema::error_body(&code, &reason),
     }
 }
 

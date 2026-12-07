@@ -10,6 +10,7 @@
 //! 持 `inner` 期间绝不获取其他锁。
 
 use crate::file::FileCoordinator;
+use crate::finder::FinderSupervisor;
 use crate::model_meta::{self, MetaError};
 use crate::runtime::SharedConfig;
 use crate::server::{start_business_services_locked, stop_business_services_locked};
@@ -19,19 +20,24 @@ use crate::state_file::BridgeRestore;
 use mozart_core::config::{append_model_entry, Config, ModelEntry as ConfigModelEntry, ModelImportConfig};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    Activity, ModelImportCancelData, ModelImportCancelRequest, ModelImportStage, ModelImportState,
-    ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaInput,
-    ModelMetaSetRequest, ProcessState,
+    Activity, ModelImportBatchItemResult, ModelImportBatchSubmitData,
+    ModelImportBatchSubmitRequest, ModelImportCancelData, ModelImportCancelRequest,
+    ModelImportFailureClass, ModelImportStage, ModelImportState, ModelImportStatus,
+    ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaInput, ModelMetaSetRequest,
+    ProcessState,
 };
-use mozart_core::model_meta::{validate_model_id, ModelMetaInfo, MODEL_ID_MAX_LEN};
+use mozart_core::model_meta::{
+    validate_model_id, ModelMetaInfo, MODEL_ID_MAX_LEN, MODEL_SOURCE_MAX_CHARS,
+};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -47,6 +53,12 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const PROCESS_POLL: Duration = Duration::from_millis(50);
 const SERVICE_WAIT_POLL: Duration = Duration::from_millis(25);
 pub(crate) const RESTORE_DEGRADED_PREFIX: &str = "model import service restore:";
+/// 合法文件链编译档位集合（对应 `tools/model/file_chain_tiers.json`，SPEC-12 / SPEC-14）。
+pub const VALID_IMPORT_TIERS: [&str; 4] = ["compact", "balanced", "large", "max"];
+/// 单次顺次批编译队列上限（SPEC-14）。
+pub const MAX_BATCH_IMPORT_ITEMS: usize = 16;
+const MAX_STAGING_MANIFEST_BYTES: u64 = 256 * 1024;
+const STAGING_AVATAR_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 /// 活跃导入期间拒收业务控制命令的统一提示（单一来源）。
 pub(crate) const IMPORT_IN_PROGRESS_REASON: &str = "model import is in progress";
@@ -57,6 +69,7 @@ pub struct ModelImportManager {
     state: Arc<Mutex<State>>,
     services: Arc<Services>,
     file: Arc<FileCoordinator>,
+    finder: Arc<FinderSupervisor>,
     bridge_restore: Arc<Mutex<BridgeRestore>>,
     toml_lock: Arc<Mutex<()>>,
     meta_lock: Arc<RwLock<()>>,
@@ -75,6 +88,11 @@ struct ImportInner {
     stage: Option<ModelImportStage>,
     percent: u8,
     error: Option<String>,
+    failure_class: Option<ModelImportFailureClass>,
+    batch_id: Option<String>,
+    batch_index: Option<u32>,
+    batch_total: Option<u32>,
+    batch_results: Vec<ModelImportBatchItemResult>,
     cancel_requested: bool,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -90,6 +108,11 @@ impl ImportInner {
             stage: None,
             percent: 0,
             error: None,
+            failure_class: None,
+            batch_id: None,
+            batch_index: None,
+            batch_total: None,
+            batch_results: Vec::new(),
             cancel_requested: false,
             worker_thread: None,
         }
@@ -119,15 +142,23 @@ struct ResolvedToolchain {
     trtexec: PathBuf,
 }
 
-struct BuildJob {
+struct PreparedItem {
+    job_id: String,
     model_id: String,
+    display_name: String,
     source_copy: PathBuf,
     index_copy: Option<PathBuf>,
     avatar_copy: Option<PathBuf>,
     meta: Option<ModelMetaInput>,
+    tier: Option<String>,
     staging_job_dir: PathBuf,
     staging_out: PathBuf,
     staging_work: PathBuf,
+}
+
+struct BuildBatch {
+    batch_id: Option<String>,
+    items: Vec<PreparedItem>,
     models_dir: PathBuf,
     config_path: PathBuf,
     python_bin: PathBuf,
@@ -204,16 +235,24 @@ impl Drop for PreflightGuard<'_> {
     }
 }
 
-/// 兜底守卫：即便工作线程意外 panic，也释放活跃占位并清理暂存目录。
+/// 兜底守卫：即便工作线程意外 panic，也释放活跃占位并清理全部暂存目录。
 struct WorkerFinishGuard<'a> {
     manager: &'a ModelImportManager,
-    staging: StagingCleanup,
+    staging_dirs: Vec<PathBuf>,
     finished: bool,
+}
+
+impl WorkerFinishGuard<'_> {
+    fn cleanup_all_now(&mut self) {
+        for dir in self.staging_dirs.drain(..) {
+            remove_staging_dir(&dir);
+        }
+    }
 }
 
 impl Drop for WorkerFinishGuard<'_> {
     fn drop(&mut self) {
-        self.staging.cleanup_now();
+        self.cleanup_all_now();
         if !self.finished {
             let _transition = self.manager.services.transition();
             lock_state(&self.manager.state).set_model_import_active(false);
@@ -221,6 +260,7 @@ impl Drop for WorkerFinishGuard<'_> {
             if inner.is_active() {
                 inner.state = ModelImportState::Failed;
                 inner.error = Some("model import worker terminated unexpectedly".to_string());
+                inner.failure_class = Some(ModelImportFailureClass::ResourceOrTimeout);
                 inner.cancel_requested = false;
             }
             self.manager.cancel_cv.notify_all();
@@ -236,6 +276,7 @@ impl ModelImportManager {
         state: Arc<Mutex<State>>,
         services: Arc<Services>,
         file: Arc<FileCoordinator>,
+        finder: Arc<FinderSupervisor>,
         bridge_restore: Arc<Mutex<BridgeRestore>>,
         toml_lock: Arc<Mutex<()>>,
         meta_lock: Arc<RwLock<()>>,
@@ -248,6 +289,7 @@ impl ModelImportManager {
             state,
             services,
             file,
+            finder,
             bridge_restore,
             toml_lock,
             meta_lock,
@@ -288,7 +330,12 @@ impl ModelImportManager {
             stage: inner.stage,
             percent: inner.percent,
             error: inner.error.clone(),
+            failure_class: inner.failure_class,
             max_upload_bytes: effective.max_upload_bytes,
+            batch_id: inner.batch_id.clone(),
+            batch_index: inner.batch_index,
+            batch_total: inner.batch_total,
+            batch_results: inner.batch_results.clone(),
         }
     }
 
@@ -298,55 +345,110 @@ impl ModelImportManager {
         self: &Arc<Self>,
         request: ModelImportSubmitRequest,
     ) -> Result<ModelImportSubmitData, (String, String)> {
-        // 1. 显式停服确认。
         if !request.confirm_stop_services {
             return Err((
                 ctl::CODE_INVALID_ARGUMENT.to_string(),
                 "confirm_stop_services must be true to start model import".to_string(),
             ));
         }
+        let tier = validate_tier(request.tier.as_deref())?;
 
-        // 2. 探测工具链与成品根目录可用性。
         let config = self.config.snapshot();
         let toolchain = probe_toolchain(&config, self.config_path.as_deref())
             .map_err(|reason| (ctl::CODE_NOT_READY.to_string(), reason))?;
+        let preflight_guard = PreflightGuard::acquire(self)?;
+        self.check_disk_and_staging_root(&toolchain)?;
 
-        // 3. 单实例提交互斥占位（防止并发 submit 同时跑预检或构建）。
-        let mut preflight_guard = PreflightGuard::acquire(self)?;
-
-        // 4. 提前校验可选元数据字段合法性（复用 core 单一校验源）。
-        let mut display_name_override = None;
-        if let Some(meta_input) = &request.meta {
-            let mut probe = ModelMetaInfo::new_empty();
-            meta_input
-                .apply_to(&mut probe)
-                .map_err(|reason| (ctl::CODE_INVALID_ARGUMENT.to_string(), reason))?;
-            display_name_override = probe.display_name;
-        }
-
-        // 5. 校验输入文件扩展名与存在性、非符号链接、体积上限与头像真实魔数。
-        let source_ext = validate_source_extension(&request.source_path)?;
-        if let Some(raw_index) = &request.index_path {
-            validate_index_extension(raw_index)?;
-        }
-        let prepared_avatar = match &request.avatar_path {
-            Some(raw_avatar) => Some(
-                model_meta::read_and_validate_avatar(raw_avatar)
-                    .map_err(MetaError::into_rejection)?,
-            ),
-            None => None,
-        };
-
-        // 6. 解析并校验 model_id（显式严格校验且拒覆盖；缺省自动生成并避重）。
-        let model_id = resolve_model_id(
-            request.model_id,
-            Path::new(&request.source_path),
+        let log_path = config.log_dir().join(IMPORT_LOG_FILE);
+        let mut reserved_ids = HashSet::new();
+        let prepared = self.prepare_and_preflight_item(
+            request,
+            tier,
             &config,
-            &toolchain.models_dir,
+            &toolchain,
+            &log_path,
+            &mut reserved_ids,
         )?;
-        let display_name = display_name_override.unwrap_or_else(|| model_id.clone());
+        let jobs = self.launch_batch(None, vec![prepared], &toolchain, log_path, preflight_guard)?;
+        Ok(jobs.into_iter().next().expect("single submit produces one job"))
+    }
 
-        // 7. 检查目标文件系统可用磁盘空间 >= min_free_disk_bytes。
+    /// `DAEMON_MODEL_IMPORT_BATCH_SUBMIT`（`0x0130`）：单次停服顺序批编译队列（SPEC-14）。
+    /// 停服前完成整批校验与 `--check-only` 预检（任一不合法即当场拒绝、绝不停服），
+    /// 通过后停服一次、按序编译与原子发布，整批结束后按原状恢复一次业务服务。
+    pub fn submit_batch(
+        self: &Arc<Self>,
+        request: ModelImportBatchSubmitRequest,
+    ) -> Result<ModelImportBatchSubmitData, (String, String)> {
+        if !request.confirm_stop_services {
+            return Err((
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                "confirm_stop_services must be true to start batch model import".to_string(),
+            ));
+        }
+        if request.items.is_empty() {
+            return Err((
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                "batch items must not be empty".to_string(),
+            ));
+        }
+        if request.items.len() > MAX_BATCH_IMPORT_ITEMS {
+            return Err((
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                format!("batch item count exceeds limit ({MAX_BATCH_IMPORT_ITEMS})"),
+            ));
+        }
+
+        // 快速入口校验：检查每项 tier 与批内显式重复 model_id，避免无效请求触碰磁盘或预检子进程。
+        let mut validated_tiers = Vec::with_capacity(request.items.len());
+        let mut explicit_ids = HashSet::new();
+        for item in &request.items {
+            validated_tiers.push(validate_tier(item.tier.as_deref())?);
+            if let Some(id) = item.model_id.as_deref() {
+                if !explicit_ids.insert(id) {
+                    return Err((
+                        ctl::CODE_INVALID_ARGUMENT.to_string(),
+                        format!("duplicate model_id '{id}' in batch"),
+                    ));
+                }
+            }
+        }
+
+        let config = self.config.snapshot();
+        let toolchain = probe_toolchain(&config, self.config_path.as_deref())
+            .map_err(|reason| (ctl::CODE_NOT_READY.to_string(), reason))?;
+        let preflight_guard = PreflightGuard::acquire(self)?;
+        self.check_disk_and_staging_root(&toolchain)?;
+
+        let log_path = config.log_dir().join(IMPORT_LOG_FILE);
+        let mut reserved_ids = HashSet::new();
+        let mut prepared = Vec::with_capacity(request.items.len());
+        for (item, tier) in request.items.into_iter().zip(validated_tiers) {
+            prepared.push(self.prepare_and_preflight_item(
+                item,
+                tier,
+                &config,
+                &toolchain,
+                &log_path,
+                &mut reserved_ids,
+            )?);
+        }
+
+        let batch_id = next_import_batch_id();
+        let jobs = self.launch_batch(
+            Some(batch_id.clone()),
+            prepared,
+            &toolchain,
+            log_path,
+            preflight_guard,
+        )?;
+        Ok(ModelImportBatchSubmitData { batch_id, jobs })
+    }
+
+    fn check_disk_and_staging_root(
+        &self,
+        toolchain: &ResolvedToolchain,
+    ) -> Result<(), (String, String)> {
         let free_bytes = available_disk_bytes(&toolchain.models_dir).map_err(|err| {
             eprintln!(
                 "mozart-daemon: statvfs {}: {err}",
@@ -367,11 +469,55 @@ impl ModelImportManager {
                 ),
             ));
         }
-
-        // 8. 创建本次任务的私有暂存目录并校验与 models_dir 同文件系统，随后复制受管输入副本。
-        let job_id = next_import_job_id();
         ensure_staging_root(&toolchain.staging_root)?;
         ensure_same_filesystem(&toolchain.staging_root, &toolchain.models_dir)?;
+        Ok(())
+    }
+
+    fn prepare_and_preflight_item(
+        &self,
+        request: ModelImportSubmitRequest,
+        tier: Option<String>,
+        config: &Config,
+        toolchain: &ResolvedToolchain,
+        log_path: &Path,
+        reserved_ids: &mut HashSet<String>,
+    ) -> Result<(PreparedItem, StagingCleanup), (String, String)> {
+        let finder_staging_dir = config.effective_finder().staging_dir;
+        let resolved = resolve_and_validate_import_sources(&request, &finder_staging_dir)?;
+
+        let mut display_name_override = None;
+        if let Some(meta_input) = &resolved.meta {
+            let mut probe = ModelMetaInfo::new_empty();
+            meta_input
+                .apply_to(&mut probe)
+                .map_err(|reason| (ctl::CODE_INVALID_ARGUMENT.to_string(), reason))?;
+            display_name_override = probe.display_name;
+        }
+
+        let source_ext = validate_source_extension(&resolved.source_path)?;
+        if let Some(raw_index) = &resolved.index_path {
+            validate_index_extension(raw_index)?;
+        }
+        let prepared_avatar = match &resolved.avatar_path {
+            Some(raw_avatar) => Some(
+                model_meta::read_and_validate_avatar(raw_avatar)
+                    .map_err(MetaError::into_rejection)?,
+            ),
+            None => None,
+        };
+
+        let model_id = resolve_model_id_with_reserved(
+            request.model_id,
+            Path::new(&resolved.source_path),
+            config,
+            &toolchain.models_dir,
+            reserved_ids,
+        )?;
+        reserved_ids.insert(model_id.clone());
+        let display_name = display_name_override.unwrap_or_else(|| model_id.clone());
+
+        let job_id = next_import_job_id();
         let staging_job_dir = toolchain.staging_root.join(&job_id);
         fs::create_dir(&staging_job_dir).map_err(|err| {
             eprintln!(
@@ -383,7 +529,7 @@ impl ModelImportManager {
                 "failed to create model import staging directory".to_string(),
             )
         })?;
-        let mut staging_cleanup = StagingCleanup::new(staging_job_dir.clone());
+        let staging_cleanup = StagingCleanup::new(staging_job_dir.clone());
         let inputs_dir = staging_job_dir.join("inputs");
         let preflight_work = staging_job_dir.join("preflight-work");
         let staging_work = staging_job_dir.join("work");
@@ -421,7 +567,7 @@ impl ModelImportManager {
 
         let source_copy = inputs_dir.join(format!("source.{source_ext}"));
         let source_bytes = copy_bounded_regular_file(
-            &request.source_path,
+            &resolved.source_path,
             &source_copy,
             "source",
             remaining_upload,
@@ -429,7 +575,7 @@ impl ModelImportManager {
         )?;
         remaining_upload -= source_bytes;
 
-        let index_copy = if let Some(raw_index) = &request.index_path {
+        let index_copy = if let Some(raw_index) = &resolved.index_path {
             let dest = inputs_dir.join("source.index");
             copy_bounded_regular_file(
                 raw_index,
@@ -443,8 +589,6 @@ impl ModelImportManager {
             None
         };
 
-        // 9. 停服前跑 `--check-only` 预检子进程（验证压缩包、单 .pth、weights_only=True、v2+f0）。
-        let log_path = config.log_dir().join(IMPORT_LOG_FILE);
         let mut check_cmd = Command::new(&toolchain.cfg.python_bin);
         check_cmd
             .arg(&toolchain.script_path)
@@ -470,7 +614,7 @@ impl ModelImportManager {
         match self.run_import_subprocess(
             check_cmd,
             preflight_timeout,
-            &log_path,
+            log_path,
             |_, _| {},
             |_inner| false,
         ) {
@@ -522,7 +666,41 @@ impl ModelImportManager {
         }
         remove_staging_dir(&preflight_work);
 
-        // 10. 持 transition 锁复核互斥条件、登记活跃导入任务并拉起后台工作线程。
+        let item = PreparedItem {
+            job_id,
+            model_id,
+            display_name,
+            source_copy,
+            index_copy,
+            avatar_copy,
+            meta: resolved.meta,
+            tier,
+            staging_job_dir,
+            staging_out,
+            staging_work,
+        };
+        Ok((item, staging_cleanup))
+    }
+
+    fn launch_batch(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        prepared: Vec<(PreparedItem, StagingCleanup)>,
+        toolchain: &ResolvedToolchain,
+        log_path: PathBuf,
+        mut preflight_guard: PreflightGuard<'_>,
+    ) -> Result<Vec<ModelImportSubmitData>, (String, String)> {
+        let (items, mut cleanups): (Vec<PreparedItem>, Vec<StagingCleanup>) =
+            prepared.into_iter().unzip();
+        let jobs_summary: Vec<ModelImportSubmitData> = items
+            .iter()
+            .map(|item| ModelImportSubmitData {
+                job_id: item.job_id.clone(),
+                model_id: item.model_id.clone(),
+                state: ModelImportState::Running,
+            })
+            .collect();
+
         let prev_handle = {
             let _transition = self.services.transition();
             if !self.running.load(Ordering::Acquire) || lock_state(&self.state).is_shutting_down() {
@@ -547,30 +725,32 @@ impl ModelImportManager {
                 ));
             }
             let latest_cfg = self.config.snapshot();
-            if !check_target_free(&latest_cfg, &toolchain.models_dir, &model_id)? {
-                return Err((
-                    ctl::CODE_INVALID_ARGUMENT.to_string(),
-                    format!("model_id '{model_id}' already exists"),
-                ));
+            for item in &items {
+                if !check_target_free(&latest_cfg, &toolchain.models_dir, &item.model_id)? {
+                    return Err((
+                        ctl::CODE_INVALID_ARGUMENT.to_string(),
+                        format!("model_id '{}' already exists", item.model_id),
+                    ));
+                }
             }
 
             let was_services_active = self.services_active.load(Ordering::Acquire);
             let (initial_stage, initial_percent) = initial_import_progress(was_services_active);
-            let job = BuildJob {
-                model_id: model_id.clone(),
-                source_copy,
-                index_copy,
-                avatar_copy,
-                meta: request.meta,
-                staging_job_dir: staging_job_dir.clone(),
-                staging_out,
-                staging_work,
-                models_dir: toolchain.models_dir,
-                config_path: toolchain.config_path,
-                python_bin: toolchain.cfg.python_bin,
-                script_path: toolchain.script_path,
-                rvc_source: toolchain.cfg.rvc_source,
-                trtexec: toolchain.trtexec,
+            let total = items.len() as u32;
+            let batch_meta = batch_id.as_ref().map(|id| (id.clone(), 1u32, total));
+            let initial_job_id = items[0].job_id.clone();
+            let initial_model_id = items[0].model_id.clone();
+            let initial_display_name = items[0].display_name.clone();
+
+            let batch = BuildBatch {
+                batch_id,
+                items,
+                models_dir: toolchain.models_dir.clone(),
+                config_path: toolchain.config_path.clone(),
+                python_bin: toolchain.cfg.python_bin.clone(),
+                script_path: toolchain.script_path.clone(),
+                rvc_source: toolchain.cfg.rvc_source.clone(),
+                trtexec: toolchain.trtexec.clone(),
                 max_extract_bytes: toolchain.cfg.max_extract_bytes,
                 timeout: Duration::from_millis(toolchain.cfg.timeout_ms),
                 log_path,
@@ -584,12 +764,26 @@ impl ModelImportManager {
                 let mut inner = self.lock_inner();
                 debug_assert!(!inner.is_active());
                 inner.state = ModelImportState::Running;
-                inner.job_id = Some(job_id.clone());
-                inner.model_id = Some(model_id.clone());
-                inner.display_name = Some(display_name);
+                inner.job_id = Some(initial_job_id);
+                inner.model_id = Some(initial_model_id);
+                inner.display_name = Some(initial_display_name);
                 inner.stage = Some(initial_stage);
                 inner.percent = initial_percent;
                 inner.error = None;
+                inner.failure_class = None;
+                match batch_meta {
+                    Some((id, index, total)) => {
+                        inner.batch_id = Some(id);
+                        inner.batch_index = Some(index);
+                        inner.batch_total = Some(total);
+                    }
+                    None => {
+                        inner.batch_id = None;
+                        inner.batch_index = None;
+                        inner.batch_total = None;
+                    }
+                }
+                inner.batch_results.clear();
                 inner.cancel_requested = false;
             }
             lock_state(&self.state).set_model_import_active(true);
@@ -597,7 +791,7 @@ impl ModelImportManager {
             let manager = Arc::clone(self);
             let handle = match thread::Builder::new()
                 .name("mozart-model-import".to_string())
-                .spawn(move || manager.run_worker(job))
+                .spawn(move || manager.run_worker(batch))
             {
                 Ok(handle) => handle,
                 Err(err) => {
@@ -605,8 +799,8 @@ impl ModelImportManager {
                     let mut inner = self.lock_inner();
                     inner.state = ModelImportState::Failed;
                     inner.error = Some(format!("spawn model import worker: {err}"));
+                    inner.failure_class = Some(ModelImportFailureClass::ResourceOrTimeout);
                     inner.cancel_requested = false;
-                    // preflight_guard 在 Err 返回 Drop 时自动置 preflight_in_progress = false 并唤醒 shutdown()。
                     return Err((
                         ctl::CODE_INTERNAL.to_string(),
                         format!("spawn model import worker: {err}"),
@@ -614,7 +808,9 @@ impl ModelImportManager {
                 }
             };
 
-            staging_cleanup.disarm();
+            for cleanup in &mut cleanups {
+                cleanup.disarm();
+            }
             let prev_handle = {
                 let mut inner = self.lock_inner();
                 let prev = inner.worker_thread.replace(handle);
@@ -630,14 +826,10 @@ impl ModelImportManager {
             let _ = handle.join();
         }
 
-        Ok(ModelImportSubmitData {
-            job_id,
-            model_id,
-            state: ModelImportState::Running,
-        })
+        Ok(jobs_summary)
     }
 
-    /// `DAEMON_MODEL_IMPORT_CANCEL`（`0x012A`）：校验可选 `job_id` 并触发进程组终止。
+    /// `DAEMON_MODEL_IMPORT_CANCEL`（`0x012A`）：校验可选 `job_id`（支持当前 `job_id` 或 `batch_id`）并触发进程组终止。
     pub fn cancel(
         &self,
         request: ModelImportCancelRequest,
@@ -650,8 +842,11 @@ impl ModelImportManager {
             ));
         }
         let active_id = inner.job_id.clone().unwrap_or_default();
+        let active_batch_id = inner.batch_id.clone();
         if let Some(req_id) = request.job_id.as_deref() {
-            if req_id != active_id {
+            let matches_job = req_id == active_id;
+            let matches_batch = active_batch_id.as_deref() == Some(req_id);
+            if !matches_job && !matches_batch {
                 return Err((
                     ctl::CODE_INVALID_ARGUMENT.to_string(),
                     format!("active import job_id is '{active_id}', not '{req_id}'"),
@@ -698,18 +893,22 @@ impl ModelImportManager {
         self.lock_inner().apply_progress(stage, percent);
     }
 
-    fn run_worker(self: Arc<Self>, job: BuildJob) {
+    fn run_worker(self: Arc<Self>, batch: BuildBatch) {
         let mut guard = WorkerFinishGuard {
             manager: &self,
-            staging: StagingCleanup::new(job.staging_job_dir.clone()),
+            staging_dirs: batch
+                .items
+                .iter()
+                .map(|item| item.staging_job_dir.clone())
+                .collect(),
             finished: false,
         };
 
-        let result = self.execute_pipeline(&job);
+        let result = self.execute_pipeline(&batch);
 
-        // 无论成功、失败或取消，先彻底删除暂存目录，再按导入前原状恢复业务服务。
-        guard.staging.cleanup_now();
-        if job.was_services_active && self.running.load(Ordering::Acquire) {
+        // 无论成功、失败或取消，先彻底删除全部暂存目录，再按导入前原状恢复一次业务服务。
+        guard.cleanup_all_now();
+        if batch.was_services_active && self.running.load(Ordering::Acquire) {
             self.restore_services(matches!(result, PipelineOutcome::Completed));
         }
 
@@ -723,14 +922,17 @@ impl ModelImportManager {
                     inner.stage = None;
                     inner.percent = 100;
                     inner.error = None;
+                    inner.failure_class = None;
                 }
                 PipelineOutcome::Cancelled => {
                     inner.state = ModelImportState::Cancelled;
                     inner.error = None;
+                    inner.failure_class = None;
                 }
-                PipelineOutcome::Failed(reason) => {
+                PipelineOutcome::Failed(reason, failure_class) => {
                     inner.state = ModelImportState::Failed;
                     inner.error = Some(reason);
+                    inner.failure_class = Some(failure_class);
                 }
             }
             inner.cancel_requested = false;
@@ -739,13 +941,23 @@ impl ModelImportManager {
         self.cancel_cv.notify_all();
     }
 
-    fn execute_pipeline(self: &Arc<Self>, job: &BuildJob) -> PipelineOutcome {
-        // 步骤 A：若导入前业务服务处于运行态，停掉业务子服务组释放 8 GB GPU/内存。
+    fn execute_pipeline(self: &Arc<Self>, batch: &BuildBatch) -> PipelineOutcome {
+        let is_batch = batch.batch_id.is_some();
+        let total = batch.items.len();
+
+        // 步骤 A：若导入前业务服务处于运行态，停掉 mozart-finder 与业务子服务组释放 8 GB GPU/内存（整批只停一次）。
         if self.is_cancelled_or_stopping() {
+            if is_batch {
+                self.record_remaining_cancelled(&batch.items);
+            }
             return PipelineOutcome::Cancelled;
         }
-        if job.was_services_active {
-            self.update_progress(ModelImportStage::StoppingServices, 10);
+
+        if batch.was_services_active {
+            let stop_pct = if is_batch { 5 } else { 10 };
+            self.update_progress(ModelImportStage::StoppingServices, stop_pct);
+            // 停业务服务前先让 mozart-finder 让位退出，释放空闲内存。
+            self.finder.stop_if_running();
             let stop_result = {
                 let _transition = self.services.transition();
                 stop_business_services_locked(
@@ -755,42 +967,159 @@ impl ModelImportManager {
                 )
             };
             if let Err((_, reason)) = stop_result {
-                return PipelineOutcome::Failed(format!("stop business services failed: {reason}"));
+                return PipelineOutcome::Failed(
+                    format!("stop business services failed: {reason}"),
+                    ModelImportFailureClass::ResourceOrTimeout,
+                );
             }
+        } else {
+            // 业务服务原已停服时，仍让 mozart-finder 让位退出释放内存。
+            self.finder.stop_if_running();
         }
 
         if self.is_cancelled_or_stopping() {
+            if is_batch {
+                self.record_remaining_cancelled(&batch.items);
+            }
             return PipelineOutcome::Cancelled;
         }
 
-        // 步骤 B：在独立进程组拉起 import_model.py 并实时解析阶段进度。
-        self.update_progress(ModelImportStage::Exporting, 15);
-        let mut build_cmd = Command::new(&job.python_bin);
+        // 步骤 B：按序编译、原子发布与写回 [[models]]；批模式单项失败记录归因并清理其暂存后继续剩余条目。
+        let mut first_failure: Option<(String, String, ModelImportFailureClass)> = None;
+        let mut failed_count: usize = 0;
+
+        for (idx, item) in batch.items.iter().enumerate() {
+            if self.is_cancelled_or_stopping() {
+                if is_batch {
+                    self.record_remaining_cancelled(&batch.items[idx..]);
+                }
+                return PipelineOutcome::Cancelled;
+            }
+
+            {
+                let mut inner = self.lock_inner();
+                inner.job_id = Some(item.job_id.clone());
+                inner.model_id = Some(item.model_id.clone());
+                inner.display_name = Some(item.display_name.clone());
+                if is_batch {
+                    inner.batch_index = Some((idx + 1) as u32);
+                }
+                inner.apply_progress(
+                    ModelImportStage::Exporting,
+                    map_item_progress(is_batch, idx, total, 15),
+                );
+            }
+
+            let item_outcome = self.execute_single_item(batch, item, is_batch, idx, total);
+            // 单项结束后立即清理其暂存目录，防止多模型批编译期间暂存累积占满磁盘。
+            remove_staging_dir(&item.staging_job_dir);
+
+            match item_outcome {
+                PipelineOutcome::Completed => {
+                    if is_batch {
+                        self.lock_inner().batch_results.push(ModelImportBatchItemResult {
+                            model_id: item.model_id.clone(),
+                            display_name: Some(item.display_name.clone()),
+                            state: ModelImportState::Completed,
+                            error: None,
+                            failure_class: None,
+                        });
+                    }
+                }
+                PipelineOutcome::Cancelled => {
+                    if is_batch {
+                        self.record_remaining_cancelled(&batch.items[idx..]);
+                    }
+                    return PipelineOutcome::Cancelled;
+                }
+                PipelineOutcome::Failed(reason, failure_class) => {
+                    if !is_batch {
+                        return PipelineOutcome::Failed(reason, failure_class);
+                    }
+                    failed_count += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some((item.model_id.clone(), reason.clone(), failure_class));
+                    }
+                    self.lock_inner().batch_results.push(ModelImportBatchItemResult {
+                        model_id: item.model_id.clone(),
+                        display_name: Some(item.display_name.clone()),
+                        state: ModelImportState::Failed,
+                        error: Some(reason),
+                        failure_class: Some(failure_class),
+                    });
+                }
+            }
+        }
+
+        if let Some((model_id, reason, failure_class)) = first_failure {
+            let summary = if failed_count == 1 && total == 1 {
+                reason
+            } else if failed_count == 1 {
+                format!("1 of {total} models failed ({model_id}: {reason})")
+            } else {
+                format!("{failed_count} of {total} models failed (first: {model_id}: {reason})")
+            };
+            return PipelineOutcome::Failed(summary, failure_class);
+        }
+
+        PipelineOutcome::Completed
+    }
+
+    fn record_remaining_cancelled(&self, items: &[PreparedItem]) {
+        let mut inner = self.lock_inner();
+        for item in items {
+            inner.batch_results.push(ModelImportBatchItemResult {
+                model_id: item.model_id.clone(),
+                display_name: Some(item.display_name.clone()),
+                state: ModelImportState::Cancelled,
+                error: None,
+                failure_class: None,
+            });
+        }
+    }
+
+    fn execute_single_item(
+        self: &Arc<Self>,
+        batch: &BuildBatch,
+        item: &PreparedItem,
+        is_batch: bool,
+        item_idx: usize,
+        batch_total: usize,
+    ) -> PipelineOutcome {
+        let mut build_cmd = Command::new(&batch.python_bin);
         build_cmd
-            .arg(&job.script_path)
+            .arg(&batch.script_path)
             .arg("--source")
-            .arg(&job.source_copy)
+            .arg(&item.source_copy)
             .arg("--model-id")
-            .arg(&job.model_id)
+            .arg(&item.model_id)
             .arg("--output-dir")
-            .arg(&job.staging_out)
+            .arg(&item.staging_out)
             .arg("--work-dir")
-            .arg(&job.staging_work)
+            .arg(&item.staging_work)
             .arg("--rvc-source")
-            .arg(&job.rvc_source)
+            .arg(&batch.rvc_source)
             .arg("--max-extract-bytes")
-            .arg(job.max_extract_bytes.to_string());
-        if let Some(index) = &job.index_copy {
+            .arg(batch.max_extract_bytes.to_string());
+        if let Some(index) = &item.index_copy {
             build_cmd.arg("--index").arg(index);
         }
-        build_cmd.arg("--trtexec").arg(&job.trtexec);
+        build_cmd.arg("--trtexec").arg(&batch.trtexec);
+        if let Some(tier) = &item.tier {
+            build_cmd.arg("--tier").arg(tier);
+        }
 
         let progress_target = Arc::clone(self);
         let done_event = match self.run_import_subprocess(
             build_cmd,
-            job.timeout,
-            &job.log_path,
-            move |stage, percent| progress_target.update_progress(stage, percent),
+            batch.timeout,
+            &batch.log_path,
+            move |stage, percent| {
+                progress_target.update_progress(
+                    stage,
+                    map_item_progress(is_batch, item_idx, batch_total, percent),
+                );
+            },
             |inner| inner.cancel_requested,
         ) {
             SubprocessOutcome::Exited {
@@ -802,32 +1131,52 @@ impl ModelImportManager {
                     return PipelineOutcome::Cancelled;
                 }
                 if let Some(err_ev) = error {
-                    return PipelineOutcome::Failed(err_ev.reason);
+                    let norm_code = normalize_error_code(&err_ev.code, status);
+                    let class = classify_failure(Some(&norm_code), &err_ev.reason);
+                    return PipelineOutcome::Failed(err_ev.reason, class);
                 }
                 if !status.success() {
-                    return PipelineOutcome::Failed(format!(
-                        "model import build failed ({status})"
-                    ));
+                    let reason = format!("model import build failed ({status})");
+                    let code = if status.code() == Some(2) {
+                        Some(ctl::CODE_INVALID_ARGUMENT)
+                    } else {
+                        Some(ctl::CODE_INFERENCE_FAILED)
+                    };
+                    let class = classify_failure(code, &reason);
+                    return PipelineOutcome::Failed(reason, class);
                 }
                 match done {
                     Some(ev) => ev,
                     None => {
                         return PipelineOutcome::Failed(
                             "model import script exited without completion event".to_string(),
+                            ModelImportFailureClass::ResourceOrTimeout,
                         );
                     }
                 }
             }
             SubprocessOutcome::Cancelled => return PipelineOutcome::Cancelled,
             SubprocessOutcome::TimedOut => {
-                return PipelineOutcome::Failed(format!(
-                    "model import build timed out after {} ms",
-                    job.timeout.as_millis()
-                ));
+                return PipelineOutcome::Failed(
+                    format!(
+                        "model import build timed out after {} ms",
+                        batch.timeout.as_millis()
+                    ),
+                    ModelImportFailureClass::ResourceOrTimeout,
+                );
             }
             SubprocessOutcome::SpawnFailed(err) => {
                 eprintln!("mozart-daemon: spawn model import build: {err}");
-                return PipelineOutcome::Failed(format!("failed to start model import: {err}"));
+                let reason = format!("failed to start model import: {err}");
+                let class = if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) {
+                    ModelImportFailureClass::ToolchainUnavailable
+                } else {
+                    classify_failure(Some(ctl::CODE_INTERNAL), &reason)
+                };
+                return PipelineOutcome::Failed(reason, class);
             }
         };
 
@@ -835,13 +1184,18 @@ impl ModelImportManager {
             return PipelineOutcome::Cancelled;
         }
 
-        // 步骤 C：写入初始 meta/、持 transition → toml_lock → meta_lock.write() 原子发布并写回 [[models]]。
-        self.update_progress(ModelImportStage::Publishing, 96);
-        if let Err(reason) = self.publish_staged_model(job, done_event.extracted_avatar.as_deref()) {
+        self.update_progress(
+            ModelImportStage::Publishing,
+            map_item_progress(is_batch, item_idx, batch_total, 96),
+        );
+        if let Err(reason) =
+            self.publish_staged_model(batch, item, done_event.extracted_avatar.as_deref())
+        {
             return if self.is_cancelled_or_stopping() {
                 PipelineOutcome::Cancelled
             } else {
-                PipelineOutcome::Failed(reason)
+                let class = classify_failure(None, &reason);
+                PipelineOutcome::Failed(reason, class)
             };
         }
 
@@ -850,15 +1204,16 @@ impl ModelImportManager {
 
     fn publish_staged_model(
         &self,
-        job: &BuildJob,
+        batch: &BuildBatch,
+        item: &PreparedItem,
         extracted_avatar: Option<&str>,
     ) -> Result<(), String> {
-        if !job.staging_out.is_dir() || !job.staging_out.join("config.json").is_file() {
+        if !item.staging_out.is_dir() || !item.staging_out.join("config.json").is_file() {
             return Err("staged model directory is incomplete (missing config.json)".to_string());
         }
 
         // 1. 先在暂存成品目录写入初始 meta/（独立上传头像优先于压缩包内提取头像）。
-        write_initial_meta(job, extracted_avatar)?;
+        write_initial_meta(item, extracted_avatar)?;
 
         // 2. 严格按无环锁序 transition → toml_lock → meta_lock.write() 原子发布并更新配置。
         let _transition = self.services.transition();
@@ -876,31 +1231,32 @@ impl ModelImportManager {
         }
 
         let current_cfg = self.config.snapshot();
-        match check_target_free(&current_cfg, &job.models_dir, &job.model_id) {
+        match check_target_free(&current_cfg, &batch.models_dir, &item.model_id) {
             Ok(true) => {}
             Ok(false) => {
-                return Err(format!("model_id '{}' already exists", job.model_id));
+                return Err(format!("model_id '{}' already exists", item.model_id));
             }
             Err((_, reason)) => return Err(reason),
         }
 
-        let final_dir = job.models_dir.join(&job.model_id);
-        fs::rename(&job.staging_out, &final_dir).map_err(|err| {
+        let final_dir = batch.models_dir.join(&item.model_id);
+        fs::rename(&item.staging_out, &final_dir).map_err(|err| {
             eprintln!(
                 "mozart-daemon: rename staged model {} -> {}: {err}",
-                job.staging_out.display(),
+                item.staging_out.display(),
                 final_dir.display()
             );
             "failed to atomically publish model directory".to_string()
         })?;
 
-        if let Err(err) = append_model_entry(&job.config_path, &job.model_id, "rvc", &final_dir) {
+        if let Err(err) = append_model_entry(&batch.config_path, &item.model_id, "rvc", &final_dir)
+        {
             // 尽量回滚目录：先尝试移回 staging_out，失败则删除 final_dir。
-            if let Err(move_err) = fs::rename(&final_dir, &job.staging_out) {
+            if let Err(move_err) = fs::rename(&final_dir, &item.staging_out) {
                 eprintln!(
                     "mozart-daemon: rollback rename {} -> {}: {move_err}",
                     final_dir.display(),
-                    job.staging_out.display()
+                    item.staging_out.display()
                 );
                 if let Err(rm_err) = fs::remove_dir_all(&final_dir) {
                     eprintln!(
@@ -909,21 +1265,21 @@ impl ModelImportManager {
                     );
                     lock_state(&self.state).push_degraded(format!(
                         "model import rollback '{}': failed to remove published directory after config write error",
-                        job.model_id
+                        item.model_id
                     ));
                 }
             }
             eprintln!(
                 "mozart-daemon: append_model_entry {} for '{}': {err}",
-                job.config_path.display(),
-                job.model_id
+                batch.config_path.display(),
+                item.model_id
             );
             return Err("failed to register model in config".to_string());
         }
 
         let mut fresh = (*current_cfg).clone();
         fresh.models.push(ConfigModelEntry {
-            id: job.model_id.clone(),
+            id: item.model_id.clone(),
             model_type: "rvc".to_string(),
             path: final_dir,
         });
@@ -1099,7 +1455,7 @@ impl ModelImportManager {
 enum PipelineOutcome {
     Completed,
     Cancelled,
-    Failed(String),
+    Failed(String, ModelImportFailureClass),
 }
 
 enum LoopOutcome {
@@ -1315,7 +1671,7 @@ fn is_live_member_of_pgid(stat: &str, pgid: libc::pid_t) -> bool {
     pgrp == pgid && !matches!(state, "Z" | "X" | "x")
 }
 
-fn write_initial_meta(job: &BuildJob, extracted_avatar: Option<&str>) -> Result<(), String> {
+fn write_initial_meta(job: &PreparedItem, extracted_avatar: Option<&str>) -> Result<(), String> {
     let base = job.meta.clone().unwrap_or_default();
     let make_req = |avatar_path: Option<String>| ModelMetaSetRequest {
         model_id: job.model_id.clone(),
@@ -1551,16 +1907,501 @@ fn check_target_free(
     }
 }
 
+fn map_item_progress(is_batch: bool, item_idx: usize, batch_total: usize, raw_pct: u8) -> u8 {
+    if !is_batch || batch_total <= 1 {
+        return raw_pct.min(99);
+    }
+    let span_start = 10 + (85 * item_idx) / batch_total;
+    let span_end = 10 + (85 * (item_idx + 1)) / batch_total;
+    let scaled = span_start + ((span_end - span_start) * usize::from(raw_pct.min(100))) / 100;
+    scaled.min(99) as u8
+}
+
+/// 校验可选文件链编译档位（`compact` / `balanced` / `large` / `max`）。
+pub(crate) fn validate_tier(tier: Option<&str>) -> Result<Option<String>, (String, String)> {
+    let Some(raw) = tier else {
+        return Ok(None);
+    };
+    if VALID_IMPORT_TIERS.contains(&raw) {
+        Ok(Some(raw.to_string()))
+    } else {
+        Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!(
+                "invalid tier '{}'; expected one of: {}",
+                raw,
+                VALID_IMPORT_TIERS.join(", ")
+            ),
+        ))
+    }
+}
+
+/// 将导入/编译失败归类为三类结构化原因（SPEC-14），供前端与 AI 给出可执行下一步。
+pub(crate) fn classify_failure(code: Option<&str>, reason: &str) -> ModelImportFailureClass {
+    let lower = reason.to_ascii_lowercase();
+
+    let is_trtexec_missing = lower.contains("trtexec")
+        && (lower.contains("not found")
+            || lower.contains("not executable")
+            || lower.contains("missing")
+            || lower.contains("no such file"));
+    let is_models_dir_missing = lower.contains("models_dir")
+        && (lower.contains("not configured") || lower.contains("does not exist"));
+    let is_spawn_missing = lower.contains("failed to start model import")
+        && (lower.contains("no such file")
+            || lower.contains("not found")
+            || lower.contains("permission denied"));
+    if is_trtexec_missing
+        || is_models_dir_missing
+        || is_spawn_missing
+        || lower.contains("toolchain")
+        || lower.contains("python_bin")
+        || lower.contains("import_model.py")
+        || lower.contains("rvc_source")
+        || lower.contains("rvc source")
+        || lower.contains("model import is disabled")
+        || lower.contains("config file baseline")
+        || lower.contains("pytorch is required")
+        || lower.contains("onnx package is required")
+        || lower.contains("no module named")
+    {
+        return ModelImportFailureClass::ToolchainUnavailable;
+    }
+
+    let is_incompatible_text = lower.contains("unsupported rvc version")
+        || lower.contains("requires 'v2'")
+        || lower.contains("f0-enabled")
+        || lower.contains("f0=1")
+        || lower.contains("missing f0")
+        || lower.contains("without f0")
+        || lower.contains("sampling_rate")
+        || lower.contains("sample_rate")
+        || lower.contains("sample rate")
+        || lower.contains("emb_channels")
+        || (lower.contains("checkpoint")
+            && (lower.contains("invalid")
+                || lower.contains("missing")
+                || lower.contains("unsupported")
+                || lower.contains("weights_only")
+                || lower.contains("must be a dictionary")
+                || lower.contains("corrupt")))
+        || (lower.contains(".pth")
+            && (lower.contains("no .pth")
+                || lower.contains("expected exactly 1")
+                || lower.contains("unsupported")
+                || lower.contains("invalid")
+                || lower.contains("corrupt")))
+        || lower.contains("invalid zip")
+        || lower.contains("archive contains")
+        || lower.contains("zip contains")
+        || lower.contains("zip file count")
+        || lower.contains("zip extracted size")
+        || lower.contains("sculptor.")
+        || lower.contains("unsupported source");
+
+    if code == Some(ctl::CODE_INVALID_ARGUMENT) || is_incompatible_text {
+        return ModelImportFailureClass::IncompatibleWeight;
+    }
+
+    ModelImportFailureClass::ResourceOrTimeout
+}
+
+struct ResolvedImportSources {
+    source_path: String,
+    index_path: Option<String>,
+    avatar_path: Option<String>,
+    meta: Option<ModelMetaInput>,
+}
+
+/// 信任 `finder.staging_dir` 内的已整理原料条目，并严格拦截路径穿越与符号链接：
+/// - 若路径落在或试图穿越 `finder.staging_dir`，入口逐段校验无 `..`、无符号链接、规范化后严格位于 `staging_dir` 内部；
+/// - 支持指向已整理条目目录（自动定位其中的单个 `.pth`、可选 `.index`/头像与 `manifest.json`）或直接指向条目内文件；
+/// - 存在 `manifest.json` 且请求未显式指定 `meta.source` 时，自动写入来源站点/仓库/协议摘要。
+fn resolve_and_validate_import_sources(
+    request: &ModelImportSubmitRequest,
+    finder_staging_dir: &Path,
+) -> Result<ResolvedImportSources, (String, String)> {
+    let canon_staging = fs::symlink_metadata(finder_staging_dir)
+        .ok()
+        .filter(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
+        .and_then(|_| fs::canonicalize(finder_staging_dir).ok());
+
+    let mut source_path = request.source_path.clone();
+    let mut index_path = request.index_path.clone();
+    let mut avatar_path = request.avatar_path.clone();
+    let mut meta = request.meta.clone();
+
+    if is_staging_related(&request.source_path, finder_staging_dir, canon_staging.as_deref()) {
+        let (canon_source, canon_root) =
+            validate_strict_staging_path(&request.source_path, finder_staging_dir, "source")?;
+        let entry_dir = if canon_source.is_dir() {
+            let discovered = inspect_curated_staging_dir(&canon_source)?;
+            source_path = discovered.pth_path.to_string_lossy().into_owned();
+            if index_path.is_none() {
+                index_path = discovered
+                    .index_path
+                    .map(|p| p.to_string_lossy().into_owned());
+            }
+            if avatar_path.is_none() {
+                avatar_path = discovered
+                    .avatar_path
+                    .map(|p| p.to_string_lossy().into_owned());
+            }
+            Some(canon_source)
+        } else {
+            source_path = canon_source.to_string_lossy().into_owned();
+            canon_source
+                .parent()
+                .filter(|p| *p != canon_root && p.starts_with(&canon_root))
+                .map(Path::to_path_buf)
+        };
+
+        if let Some(dir) = entry_dir {
+            if let Some(source_summary) = read_staging_manifest_source(&dir) {
+                let target_meta = meta.get_or_insert_with(ModelMetaInput::default);
+                if target_meta.source.is_none() {
+                    target_meta.source = Some(source_summary);
+                }
+            }
+        }
+    }
+
+    if let Some(raw_index) = &request.index_path {
+        if is_staging_related(raw_index, finder_staging_dir, canon_staging.as_deref()) {
+            let (canon_index, _) =
+                validate_strict_staging_path(raw_index, finder_staging_dir, "index")?;
+            index_path = Some(canon_index.to_string_lossy().into_owned());
+        }
+    }
+
+    if let Some(raw_avatar) = &request.avatar_path {
+        if is_staging_related(raw_avatar, finder_staging_dir, canon_staging.as_deref()) {
+            let (canon_avatar, _) =
+                validate_strict_staging_path(raw_avatar, finder_staging_dir, "avatar")?;
+            avatar_path = Some(canon_avatar.to_string_lossy().into_owned());
+        }
+    }
+
+    Ok(ResolvedImportSources {
+        source_path,
+        index_path,
+        avatar_path,
+        meta,
+    })
+}
+
+fn is_staging_related(
+    raw_path: &str,
+    staging_dir: &Path,
+    canon_staging: Option<&Path>,
+) -> bool {
+    if raw_path.trim().is_empty() || staging_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let path = Path::new(raw_path);
+    if path.starts_with(staging_dir) {
+        return true;
+    }
+    if let Some(canon_root) = canon_staging {
+        if path.starts_with(canon_root) {
+            return true;
+        }
+        if let Ok(canon_p) = fs::canonicalize(path) {
+            if canon_p.starts_with(canon_root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_absolute_no_parent(path: &Path, label: &str) -> Result<PathBuf, (String, String)> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| {
+                eprintln!("mozart-daemon: current_dir while validating staging {label}: {err}");
+                (
+                    ctl::CODE_INTERNAL.to_string(),
+                    "failed to resolve staging path".to_string(),
+                )
+            })?
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err((
+                    ctl::CODE_INVALID_ARGUMENT.to_string(),
+                    format!("{label} path traversal is not allowed in finder staging directory"),
+                ));
+            }
+            _ => clean.push(comp.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
+fn validate_strict_staging_path(
+    raw_path: &str,
+    staging_dir: &Path,
+    label: &str,
+) -> Result<(PathBuf, PathBuf), (String, String)> {
+    let path = Path::new(raw_path);
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!("{label} path traversal is not allowed in finder staging directory"),
+        ));
+    }
+
+    let staging_md = fs::symlink_metadata(staging_dir).map_err(|_| {
+        (
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            "finder staging directory not found".to_string(),
+        )
+    })?;
+    if staging_md.file_type().is_symlink() || !staging_md.file_type().is_dir() {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            "finder staging directory is invalid or a symbolic link".to_string(),
+        ));
+    }
+    let canon_staging = fs::canonicalize(staging_dir).map_err(|_| {
+        (
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            "finder staging directory not found".to_string(),
+        )
+    })?;
+
+    // 逐段检查符号链接：落在已配置 staging_dir / canon_staging 下的检查相对段，
+    // 词法位于其外的路径检查全部祖先与末端节点，拦截经外部符号链接指入 staging 的绕过。
+    let clean_abs = normalize_absolute_no_parent(path, label)?;
+    let clean_staging = normalize_absolute_no_parent(staging_dir, label).ok();
+    let (mut current, to_check) = if let Ok(rel) = clean_abs.strip_prefix(&canon_staging) {
+        (canon_staging.clone(), rel)
+    } else if let Some((base, rel)) = clean_staging
+        .as_deref()
+        .and_then(|base| clean_abs.strip_prefix(base).ok().map(|rel| (base, rel)))
+    {
+        (base.to_path_buf(), rel)
+    } else {
+        (PathBuf::new(), clean_abs.as_path())
+    };
+    for comp in to_check.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err((
+                    ctl::CODE_INVALID_ARGUMENT.to_string(),
+                    format!("{label} path traversal is not allowed in finder staging directory"),
+                ));
+            }
+            Component::Normal(seg) => {
+                current.push(seg);
+                let md = fs::symlink_metadata(&current).map_err(|err| {
+                    eprintln!(
+                        "mozart-daemon: stat staging {label} {}: {err}",
+                        current.display()
+                    );
+                    (
+                        ctl::CODE_INVALID_ARGUMENT.to_string(),
+                        format!("{label} file not found in finder staging directory"),
+                    )
+                })?;
+                if md.file_type().is_symlink() {
+                    return Err((
+                        ctl::CODE_INVALID_ARGUMENT.to_string(),
+                        format!(
+                            "{label} must not traverse or reference a symbolic link in finder staging directory"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let canon_path = fs::canonicalize(&clean_abs).map_err(|err| {
+        eprintln!(
+            "mozart-daemon: canonicalize staging {label} {}: {err}",
+            clean_abs.display()
+        );
+        (
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!("{label} file not found in finder staging directory"),
+        )
+    })?;
+    if canon_path == canon_staging || !canon_path.starts_with(&canon_staging) {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!("{label} path must be strictly inside finder staging directory"),
+        ));
+    }
+    Ok((canon_path, canon_staging))
+}
+
+struct CuratedDirFiles {
+    pth_path: PathBuf,
+    index_path: Option<PathBuf>,
+    avatar_path: Option<PathBuf>,
+}
+
+fn inspect_curated_staging_dir(dir: &Path) -> Result<CuratedDirFiles, (String, String)> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        eprintln!("mozart-daemon: read staging entry {}: {err}", dir.display());
+        (
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            "failed to inspect curated finder staging entry".to_string(),
+        )
+    })?;
+    let mut pths = Vec::new();
+    let mut indexes = Vec::new();
+    let mut avatars = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            eprintln!("mozart-daemon: iterate staging entry {}: {err}", dir.display());
+            (
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                "failed to inspect curated finder staging entry".to_string(),
+            )
+        })?;
+        let path = entry.path();
+        let md = fs::symlink_metadata(&path).map_err(|err| {
+            eprintln!("mozart-daemon: stat staging child {}: {err}", path.display());
+            (
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                "failed to inspect curated finder staging entry".to_string(),
+            )
+        })?;
+        if md.file_type().is_symlink() {
+            return Err((
+                ctl::CODE_INVALID_ARGUMENT.to_string(),
+                "curated finder staging entry must not contain symbolic links".to_string(),
+            ));
+        }
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "pth" {
+            pths.push(path);
+        } else if ext == "index" {
+            indexes.push(path);
+        } else if STAGING_AVATAR_EXTS.contains(&ext.as_str()) {
+            avatars.push(path);
+        }
+    }
+    if pths.len() != 1 {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!(
+                "curated finder staging entry contains {} .pth files; expected exactly 1",
+                pths.len()
+            ),
+        ));
+    }
+    if indexes.len() > 1 {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!(
+                "curated finder staging entry contains {} .index files; expected at most 1",
+                indexes.len()
+            ),
+        ));
+    }
+    let avatar_path = if avatars.len() == 1 {
+        avatars.pop()
+    } else {
+        avatars
+            .into_iter()
+            .find(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("avatar")))
+    };
+    Ok(CuratedDirFiles {
+        pth_path: pths.pop().unwrap(),
+        index_path: indexes.pop(),
+        avatar_path,
+    })
+}
+
+fn read_staging_manifest_source(entry_dir: &Path) -> Option<String> {
+    let manifest_path = entry_dir.join("manifest.json");
+    let md = fs::symlink_metadata(&manifest_path).ok()?;
+    if md.file_type().is_symlink() || !md.file_type().is_file() || md.len() > MAX_STAGING_MANIFEST_BYTES {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&manifest_path)
+        .ok()?;
+    let mut text = String::new();
+    file.take(MAX_STAGING_MANIFEST_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let non_empty = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let source_id = non_empty("source_id");
+    let repo_id = non_empty("repo_id");
+    let license = non_empty("license");
+    let page_url = non_empty("page_url");
+
+    let mut summary = match (source_id, repo_id) {
+        (Some(src), Some(repo)) => format!("{src}: {repo}"),
+        (Some(src), None) => src.to_string(),
+        (None, Some(repo)) => repo.to_string(),
+        (None, None) => page_url?.to_string(),
+    };
+    if let Some(lic) = license {
+        summary.push_str(&format!(" ({lic})"));
+    }
+    let bounded: String = summary.chars().take(MODEL_SOURCE_MAX_CHARS).collect();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+#[cfg(test)]
 fn resolve_model_id(
     explicit: Option<String>,
     source_path: &Path,
     config: &Config,
     models_dir: &Path,
 ) -> Result<String, (String, String)> {
+    resolve_model_id_with_reserved(explicit, source_path, config, models_dir, &HashSet::new())
+}
+
+fn resolve_model_id_with_reserved(
+    explicit: Option<String>,
+    source_path: &Path,
+    config: &Config,
+    models_dir: &Path,
+    reserved: &HashSet<String>,
+) -> Result<String, (String, String)> {
+    let is_available = |candidate: &str| -> Result<bool, (String, String)> {
+        if reserved.contains(candidate) {
+            return Ok(false);
+        }
+        check_target_free(config, models_dir, candidate)
+    };
+
     if let Some(id) = explicit {
         validate_model_id(&id)
             .map_err(|reason| (ctl::CODE_INVALID_ARGUMENT.to_string(), reason.to_string()))?;
-        if !check_target_free(config, models_dir, &id)? {
+        if !is_available(&id)? {
             return Err((
                 ctl::CODE_INVALID_ARGUMENT.to_string(),
                 format!("model_id '{id}' already exists"),
@@ -1576,7 +2417,7 @@ fn resolve_model_id(
         .unwrap_or_default();
 
     if !base_slug.is_empty() {
-        if check_target_free(config, models_dir, &base_slug)? {
+        if is_available(&base_slug)? {
             return Ok(base_slug);
         }
         for n in 2..=10_000u32 {
@@ -1587,7 +2428,7 @@ fn resolve_model_id(
                 break;
             }
             let candidate = format!("{trimmed}{suffix}");
-            if check_target_free(config, models_dir, &candidate)? {
+            if is_available(&candidate)? {
                 return Ok(candidate);
             }
         }
@@ -1597,7 +2438,7 @@ fn resolve_model_id(
     for _ in 0..1024 {
         let short = next_short_hex4();
         let candidate = format!("voice-{date}-{short}");
-        if check_target_free(config, models_dir, &candidate)? {
+        if is_available(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -1659,6 +2500,16 @@ fn next_import_job_id() -> String {
         .unwrap_or(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("import_{micros}_{seq}")
+}
+
+fn next_import_batch_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("batch_{micros}_{seq}")
 }
 
 fn available_disk_bytes(path: &Path) -> io::Result<u64> {
@@ -2171,5 +3022,214 @@ mod tests {
             !TRTEXEC_NOT_FOUND_REASON.contains(STANDARD_TRTEXEC_PATH),
             "{TRTEXEC_NOT_FOUND_REASON}"
         );
+    }
+
+    #[test]
+    fn validate_tier_accepts_known_and_rejects_unknown() {
+        assert_eq!(validate_tier(None).unwrap(), None);
+        for tier in VALID_IMPORT_TIERS {
+            assert_eq!(validate_tier(Some(tier)).unwrap().as_deref(), Some(tier));
+        }
+        for bad in ["", "small", "ultra", "LARGE", " compact "] {
+            let err = validate_tier(Some(bad)).unwrap_err();
+            assert_eq!(err.0, ctl::CODE_INVALID_ARGUMENT, "tier={bad}");
+        }
+    }
+
+    #[test]
+    fn classify_failure_maps_all_three_classes() {
+        assert_eq!(
+            classify_failure(Some(ctl::CODE_INTERNAL), "trtexec executable not found"),
+            ModelImportFailureClass::ToolchainUnavailable
+        );
+        assert_eq!(
+            classify_failure(
+                Some(ctl::CODE_NOT_READY),
+                "model import python_bin not found or not executable"
+            ),
+            ModelImportFailureClass::ToolchainUnavailable
+        );
+        assert_eq!(
+            classify_failure(
+                Some(ctl::CODE_INVALID_ARGUMENT),
+                "RVC source directory not found"
+            ),
+            ModelImportFailureClass::ToolchainUnavailable
+        );
+
+        assert_eq!(
+            classify_failure(
+                Some(ctl::CODE_INVALID_ARGUMENT),
+                "unsupported RVC version 'v1'; Mozart requires 'v2'"
+            ),
+            ModelImportFailureClass::IncompatibleWeight
+        );
+        assert_eq!(
+            classify_failure(
+                None,
+                "Mozart requires an F0-enabled RVC checkpoint (f0=1)"
+            ),
+            ModelImportFailureClass::IncompatibleWeight
+        );
+        assert_eq!(
+            classify_failure(None, "unsupported sampling_rate 24000"),
+            ModelImportFailureClass::IncompatibleWeight
+        );
+        assert_eq!(
+            classify_failure(None, "archive contains 2 .pth files; expected exactly 1"),
+            ModelImportFailureClass::IncompatibleWeight
+        );
+
+        assert_eq!(
+            classify_failure(Some(ctl::CODE_INFERENCE_FAILED), "trtexec out of memory"),
+            ModelImportFailureClass::ResourceOrTimeout
+        );
+        assert_eq!(
+            classify_failure(
+                Some(ctl::CODE_INFERENCE_FAILED),
+                "model import build timed out after 1800000 ms"
+            ),
+            ModelImportFailureClass::ResourceOrTimeout
+        );
+        assert_eq!(
+            classify_failure(
+                Some(ctl::CODE_INFERENCE_FAILED),
+                "model import build failed (signal: 9 (SIGKILL))"
+            ),
+            ModelImportFailureClass::ResourceOrTimeout
+        );
+    }
+
+    #[test]
+    fn staging_source_trust_validates_containment_manifest_and_blocks_escapes() {
+        let dir = temp_dir("staging-trust");
+        let staging_root = dir.join("finder-staging");
+        let item_dir = staging_root.join("item-demo-1");
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&item_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let pth = item_dir.join("demo-voice.pth");
+        let idx = item_dir.join("demo-voice.index");
+        let avatar = item_dir.join("avatar.png");
+        fs::write(&pth, b"weights").unwrap();
+        fs::write(&idx, b"index").unwrap();
+        fs::write(&avatar, b"\x89PNG\r\n\x1a\nimg").unwrap();
+        fs::write(
+            item_dir.join("manifest.json"),
+            r#"{"source_id":"huggingface","repo_id":"example/demo-voice","license":"mit"}"#,
+        )
+        .unwrap();
+
+        // 1. 指向已整理目录：自动发现 .pth/.index/avatar 并从 manifest.json 写入 meta.source。
+        let dir_req = ModelImportSubmitRequest {
+            source_path: item_dir.to_string_lossy().into_owned(),
+            index_path: None,
+            model_id: Some("demo-voice".to_string()),
+            meta: None,
+            avatar_path: None,
+            tier: Some("balanced".to_string()),
+            confirm_stop_services: true,
+        };
+        let resolved = resolve_and_validate_import_sources(&dir_req, &staging_root).unwrap();
+        assert_eq!(Path::new(&resolved.source_path), fs::canonicalize(&pth).unwrap());
+        assert_eq!(
+            resolved.index_path.as_deref().map(Path::new),
+            Some(fs::canonicalize(&idx).unwrap().as_path())
+        );
+        assert_eq!(
+            resolved.avatar_path.as_deref().map(Path::new),
+            Some(fs::canonicalize(&avatar).unwrap().as_path())
+        );
+        assert_eq!(
+            resolved.meta.as_ref().and_then(|m| m.source.as_deref()),
+            Some("huggingface: example/demo-voice (mit)")
+        );
+
+        // 2. 路径穿越（..）必须被拒绝。
+        let outside_pth = outside_dir.join("escape.pth");
+        fs::write(&outside_pth, b"outside").unwrap();
+        let traversal_req = ModelImportSubmitRequest {
+            source_path: format!("{}/../../outside/escape.pth", item_dir.display()),
+            index_path: None,
+            model_id: None,
+            meta: None,
+            avatar_path: None,
+            tier: None,
+            confirm_stop_services: true,
+        };
+        let err = resolve_and_validate_import_sources(&traversal_req, &staging_root)
+            .err()
+            .unwrap();
+        assert_eq!(err.0, ctl::CODE_INVALID_ARGUMENT);
+        assert!(err.1.contains("traversal"), "{}", err.1);
+
+        // 3. 中间符号链接目录逃逸、外部符号链接指入 staging 以及文件符号链接均须拒绝。
+        let link_dir = staging_root.join("link-dir");
+        std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+        let sym_dir_req = ModelImportSubmitRequest {
+            source_path: link_dir.join("escape.pth").to_string_lossy().into_owned(),
+            index_path: None,
+            model_id: None,
+            meta: None,
+            avatar_path: None,
+            tier: None,
+            confirm_stop_services: true,
+        };
+        let err = resolve_and_validate_import_sources(&sym_dir_req, &staging_root)
+            .err()
+            .unwrap();
+        assert_eq!(err.0, ctl::CODE_INVALID_ARGUMENT);
+        assert!(err.1.contains("symbolic link"), "{}", err.1);
+
+        let outside_alias = outside_dir.join("alias-to-staging-item");
+        std::os::unix::fs::symlink(&item_dir, &outside_alias).unwrap();
+        let alias_into_staging_req = ModelImportSubmitRequest {
+            source_path: outside_alias
+                .join("demo-voice.pth")
+                .to_string_lossy()
+                .into_owned(),
+            index_path: None,
+            model_id: None,
+            meta: None,
+            avatar_path: None,
+            tier: None,
+            confirm_stop_services: true,
+        };
+        let err = resolve_and_validate_import_sources(&alias_into_staging_req, &staging_root)
+            .err()
+            .unwrap();
+        assert_eq!(err.0, ctl::CODE_INVALID_ARGUMENT);
+        assert!(err.1.contains("symbolic link"), "{}", err.1);
+
+        // 4. staging 根目录本身不是合法条目。
+        let root_req = ModelImportSubmitRequest {
+            source_path: staging_root.to_string_lossy().into_owned(),
+            index_path: None,
+            model_id: None,
+            meta: None,
+            avatar_path: None,
+            tier: None,
+            confirm_stop_services: true,
+        };
+        assert_eq!(
+            resolve_and_validate_import_sources(&root_req, &staging_root)
+                .err()
+                .unwrap()
+                .0,
+            ctl::CODE_INVALID_ARGUMENT
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_item_progress_is_monotonic_across_batch() {
+        assert_eq!(map_item_progress(false, 0, 1, 55), 55);
+        let a = map_item_progress(true, 0, 2, 0);
+        let b = map_item_progress(true, 0, 2, 100);
+        let c = map_item_progress(true, 1, 2, 0);
+        let d = map_item_progress(true, 1, 2, 100);
+        assert!(a < b && b <= c && c < d && d <= 99, "{a} {b} {c} {d}");
     }
 }
