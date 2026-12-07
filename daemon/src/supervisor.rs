@@ -328,6 +328,9 @@ fn start_child(
                 agc: effective.pre.dsp.agc,
                 limiter: effective.pre.dsp.limiter,
             };
+            let effective_aec = mozart_core::ctl::schema::AecSetRequest {
+                enabled: effective.pre.aec.enabled,
+            };
             command
                 .arg("--effective-enhance")
                 .arg(serde_json::to_string(&config.enhance).map_err(io::Error::other)?)
@@ -336,7 +339,7 @@ fn start_child(
                 .arg("--effective-denoise-backend")
                 .arg(effective.effective_denoise_backend().as_str())
                 .arg("--effective-aec")
-                .arg(serde_json::to_string(&effective.pre.aec).map_err(io::Error::other)?)
+                .arg(serde_json::to_string(&effective_aec).map_err(io::Error::other)?)
                 .arg("--effective-capture-gain-db")
                 .arg(effective.pre.capture_gain_db.to_string())
                 .arg("--effective-capture-device")

@@ -130,5 +130,78 @@ int main() {
     }
 
     mozart_aec3_destroy(aec);
+
+    // 114 ms physical acoustic+ALSA delay: aligned stream_delay_ms=114 places the echo inside
+    // EchoCanceller3's initial linear filter immediately from frame 0, whereas unaligned
+    // stream_delay_ms=42 suffers startup leakage while MatchedFilter searches the 72 ms gap.
+    auto measure_startup_erle = [&](int stream_delay_ms, mozart_aec3_stats_t& out_stats) -> double {
+        mozart_aec3_t* inst = mozart_aec3_create(kRate);
+        if (!inst) {
+            return -100.0;
+        }
+        constexpr size_t kStartupFrames = 100;  // 2.0 s
+        constexpr size_t kStartupSamples = kStartupFrames * kFrameSamples;
+        constexpr size_t kPhysicalDelay = kRate * 114 / 1000;
+        std::vector<float> far_s(kStartupSamples, 0.0f);
+        std::vector<float> mic_s(kStartupSamples, 0.0f);
+        uint32_t s_rng = 0x2468ACE1u;
+        // Harmonic speech-like voiced signal (140 Hz fundamental + formants + breathy noise)
+        // starting at t=0.2 s so MatchedFilter sees realistic speech periodicity.
+        for (size_t i = kRate * 2 / 10; i < kStartupSamples; ++i) {
+            float t = static_cast<float>(i) / kRate;
+            float f0 = 140.0f + 20.0f * std::sin(2.0f * 3.1415926f * 1.5f * t);
+            float voiced = 0.20f * std::sin(2.0f * 3.1415926f * f0 * t)
+                + 0.14f * std::sin(2.0f * 3.1415926f * 2.0f * f0 * t)
+                + 0.08f * std::sin(2.0f * 3.1415926f * 3.0f * f0 * t)
+                + 0.04f * next_sample(s_rng);
+            float env = 0.5f + 0.5f * std::sin(2.0f * 3.1415926f * 2.5f * t);
+            far_s[i] = env * voiced;
+        }
+        for (size_t i = 0; i < kStartupSamples; ++i) {
+            float noise = 0.0004f * next_sample(s_rng);
+            float echo = (i >= kPhysicalDelay + 4)
+                ? (0.25f * far_s[i - kPhysicalDelay] + 0.10f * far_s[i - kPhysicalDelay - 2])
+                : 0.0f;
+            mic_s[i] = echo + noise;
+        }
+        std::vector<float> out_s = mic_s;
+        for (size_t f = 0; f < kStartupFrames; ++f) {
+            const size_t off = f * kFrameSamples;
+            if (mozart_aec3_process_reverse(inst, &far_s[off], kFrameSamples) != 0 ||
+                mozart_aec3_process_capture(inst, &out_s[off], kFrameSamples, stream_delay_ms) != 0) {
+                mozart_aec3_destroy(inst);
+                return -100.0;
+            }
+        }
+        mozart_aec3_get_stats(inst, &out_stats);
+        double in_p = 0.0;
+        double out_p = 0.0;
+        const size_t lo = static_cast<size_t>(kRate * 32 / 100);
+        const size_t hi = static_cast<size_t>(kRate * 65 / 100);
+        for (size_t i = lo; i < hi; ++i) {
+            in_p += static_cast<double>(mic_s[i]) * mic_s[i];
+            out_p += static_cast<double>(out_s[i]) * out_s[i];
+        }
+        mozart_aec3_destroy(inst);
+        return 10.0 * std::log10((in_p + 1e-24) / (out_p + 1e-24));
+    };
+
+    mozart_aec3_stats_t st42{};
+    mozart_aec3_stats_t st114{};
+    const double erle_42 = measure_startup_erle(42, st42);
+    const double erle_114 = measure_startup_erle(114, st114);
+    std::printf(
+        "startup_114ms_echo: delay_42=%.2f dB (est=%d erle=%.2f) delay_114=%.2f dB (est=%d erle=%.2f)\n",
+        erle_42,
+        st42.delay_ms,
+        st42.erle_db,
+        erle_114,
+        st114.delay_ms,
+        st114.erle_db);
+    if (erle_114 <= 15.0) {
+        std::fprintf(stderr, "114 ms aligned startup ERLE insufficient: delay_42=%.2f dB delay_114=%.2f dB\n", erle_42, erle_114);
+        return 10;
+    }
+
     return 0;
 }

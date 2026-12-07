@@ -1,6 +1,6 @@
 # core：契约与传输
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-06。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
 
 ## 职责
 
@@ -20,7 +20,7 @@
 - [x] 数据面：Unix `SOCK_DGRAM`，一帧一条消息；控制面：Unix `SOCK_SEQPACKET`，定长头 + JSON 体。（`core/src/dgram.rs:136-147@72f2655`、`core/src/ctl.rs:241-254@f2f6be2`）
 - [x] 控制信封：16 B 小端定长头（magic `'MCTL'`、version、type、request_id、body_len），体为 JSON，上限 64 KiB；命令号按平面分段：daemon `0x01xx`、pre `0x02xx`、rvc `0x03xx`、asr `0x04xx`、bridge `0x05xx`、tts `0x06xx`。（`core/src/ctl.rs:20,241-254@f2f6be2`）
 - [x] 响应契约统一：响应 type 回显、体固定 `status` / `code` / `reason` / `data`。TTS 任务应答已对齐：type 回显请求号（SUBMIT→0x0610、STOP→0x0612），`utterance_id` 放 `data`，受理三态映射 ok/Ok（submitted）、error/Busy（队满 skipped）、error（failed）。（`tts/src/jobs.rs`、`bridge/src/speech.rs`）
-- [x] 识别事件流（识别服务 → 字幕桥）：Unix `SOCK_SEQPACKET`，一条消息一个 JSON 事件，无定长头；socket 默认 `asr-events.sock`（run_dir 下）；事件契约见 SPEC-05。（`core/src/ctl.rs:549-581@4518efb`、`core/src/config.rs:518,536,1135-1136@7b83c7d`）
+- [x] 识别事件流（识别服务 → 字幕桥）：Unix `SOCK_SEQPACKET`，一条消息一个 JSON 事件，无定长头；socket 默认 `asr-events.sock`（run_dir 下）；事件契约见 SPEC-05。（`core/src/ctl.rs:549-581@4518efb`、`core/src/config.rs:543,561,1160-1161@7b83c7d`）
 - [x] 线包：4 B 魔数 + 16 B 元数据 + PCM。输入 1300 B；输出 3868 B，元数据后插两个 u32 字段。（`core/include/mozart/frame.h:86-91@4518efb`、`core/src/lib.rs:83-84@4518efb` 编译期断言）
 - [x] 输出帧新增字段：`sample_rate` 为模型原生采样率（32000 / 40000 / 48000），`valid_samples` 为有效样本数。完整帧为采样率 / 50（640／800／960）；实时欠载允许为 0 或短帧，文件末帧标记实际有效样本数。有效段之后补零，结构大小不变。结构体内偏移 16 与 20，线包偏移 20 与 24（前置 4 B 魔数）。（`frame.h:74-84`、`core/src/lib.rs:94-97@4518efb`）
 - [x] 帧契约以 C 头文件为单一来源；Rust 用 `#[repr(C)]` 镜像，加编译期大小与偏移断言。（`core/src/lib.rs:119-139@72f2655`）

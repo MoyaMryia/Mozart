@@ -100,6 +100,7 @@ fn install_capture_pcm(
     shared.bump_capture_epoch();
     shared.clear_startup_open_error_if_ready();
     shared.refresh_capture_mixer(pcm.as_ref(), target);
+    shared.refresh_aec_device_delay();
 }
 
 /// 采集线程主体：攒满 960 样本即组装 RawFrame 入队。

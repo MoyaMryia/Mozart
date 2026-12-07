@@ -55,10 +55,11 @@
 └── legacy/                   # 历史实验目录，仅作追溯
 
 # 可选 systemd 托管文件（仅运行 tools/install-jetson-systemd.sh 时写入）
-/etc/systemd/system/mozart-clocks.service  # 开机定频（jetson_clocks）
-/etc/systemd/system/mozart.service         # 运行时自启（普通运行用户前台托管 daemon）
-/etc/sudoers.d/mozart-deploy               # 最小权限免密（仅放行启停/重启 mozart.service）
-/var/lib/mozart/l4t_dfs.conf               # 原动态调频备份（停止 mozart-clocks 时恢复）
+/etc/systemd/system/mozart-clocks.service              # 开机定频（jetson_clocks）
+/etc/systemd/system/mozart.service                     # 运行时自启（普通运行用户前台托管 daemon）
+/etc/sudoers.d/mozart-deploy                           # 最小权限免密（仅放行启停/重启 mozart.service）
+/etc/wireplumber/main.lua.d/51-mozart-disable-usb-audio.lua  # WirePlumber 0.4 USB 音频隔离规则（仅检测到 main.lua.d 时写入）
+/var/lib/mozart/l4t_dfs.conf                           # 原动态调频备份（停止 mozart-clocks 时恢复）
 ```
 
 规则：
@@ -122,7 +123,7 @@ MOZART_JETSON=<SSH目标> uv run tools/jetson-audio.py
 
 `tools/deploy-jetson.sh` 默认保留构建缓存，`--full` 清理缓存后重编。两种模式均在构建前暂停运行时，释放 Jetson 共享内存。
 
-AEC3 为可选构建依赖：部署脚本只编 `mozart-rvc` 与 `mozart-enhance` 两个 C++ 目标，不编 `mozart_aec3`。封装库需预先构建并放入资产 lib 目录（`libmozart_aec3.so`）；部署脚本检测到后导出 `MOZART_AEC3_LIB_DIR` 供 pre 链接真实后端，否则 pre 用未链接桩，`pre.aec.enabled` 开启会报告不可用原因。构建依赖与链接契约见 [SPEC-02](SPEC/SPEC-02-pre.md)。
+AEC3 为可选构建依赖：部署脚本优先配置并构建 `jetson-release`（包含 `mozart-rvc`、`mozart-enhance`，且当板端存在 `webrtc-audio-processing-1` 时一并构建 `mozart_aec3` 并原子更新至资产目录 `$assets/lib/libmozart_aec3.so`）；随后检测到 `$assets/lib/libmozart_aec3.so` 后导出 `MOZART_AEC3_LIB_DIR` 供 `mozart-pre` 链接真实后端，否则回退未链接桩并在开启 `pre.aec.enabled` 时报告不可用原因。构建依赖与链接契约见 [SPEC-02](SPEC/SPEC-02-pre.md)。
 
 1. 通过独立 SSH 会话持有 `flock` 文件锁。创建事务源码快照，并同步到 `~/.mozart-prev`。遇到含 `owner` 的历史锁目录时停止，请先核实旧事务。
 2. rsync 本机仓库到 `~/Mozart`，排除 `target/`、`build/`、`.git/`。默认按内容同步（`--checksum --no-times`）：变更文件落传输时刻的 mtime，未变更文件保持原 mtime，构建缓存保留。`--full` 在设备构建阶段运行 `cargo clean` 和 CMake `--clean-first`。
@@ -141,6 +142,7 @@ AEC3 为可选构建依赖：部署脚本只编 `mozart-rvc` 与 `mozart-enhance
 
 - `deploy/systemd/mozart-clocks.service.in`：开机在 `nvpmodel.service` 之后备份原调频配置到 `/var/lib/mozart/l4t_dfs.conf`，并执行 `jetson_clocks` 锁定最高频（默认保留自动调速风扇，需满载可加 `--fan`；不声明 `After=nvfancontrol.service` 以避免 `jetson_clocks --restore` 内部启停 `nvfancontrol` 时触发 systemd 死锁）；停止该服务时自动恢复原调频状态。
 - `deploy/systemd/mozart.service.in`：在 `mozart-clocks.service` 就绪后，以运行用户前台启动 `~/mozart-runtime/bin/mozart-daemon --config ~/mozart-runtime/mozart.toml`，停止时发送 `SIGTERM` 由 daemon 在 30 s 内平滑收尾（`KillMode=mixed`）。
+- `deploy/wireplumber/51-mozart-disable-usb-audio.lua`：检测到 WirePlumber 0.4（`/usr/share/wireplumber/main.lua.d`）时自动安装到 `/etc/wireplumber/main.lua.d/`，禁止 PipeWire/WirePlumber 在停服或 SSH 登录期间接管 Mozart 专用 USB 声卡（`HK MIC` 与 `USB PnP Sound Device`），从而保护 `/var/lib/alsa/asound.state`（经 `sudo alsactl store` 固化）中的低增益硬件采集基线不被重置；非 WirePlumber 设备自动跳过，`--uninstall` 一并移除。
 
 安装、切换策略或卸载均通过 `tools/install-jetson-systemd.sh` 完成（也支持在 Jetson 本机加 `--local` 执行）：
 

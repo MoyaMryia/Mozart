@@ -26,21 +26,226 @@ const CMD_POLL: Duration = Duration::from_millis(20);
 /// 再等播放槽切换，同时仍把峰值缓冲限制在有界范围内。
 const SEG_BUFFER: usize = 32;
 
-/// 每句时长上限（min(45, max(8, 字符数 × 0.35 + 3)) 秒，留足 MOSS 短句波动余量）：超限拒绝计 failed。
+/// 每句时长上限边界（按真实词数/字数动态估算，短句收紧至 2 s，长句封顶 45 s）。
 const DURATION_CAP_MAX_MS: usize = 45_000;
-const DURATION_CAP_MIN_MS: usize = 8_000;
-const DURATION_PER_CHAR_MS: usize = 350;
-const DURATION_BASE_MS: usize = 3_000;
+const DURATION_CAP_MIN_MS: usize = 2_000;
+const DURATION_BASE_MS: usize = 1_100;
+const DURATION_PER_CJK_MS: usize = 420;
+const DURATION_PER_WORD_MS: usize = 600;
+const DURATION_EXTRA_WORD_CHUNK_MS: usize = 300;
+const DURATION_PER_DIGIT_MS: usize = 350;
+const DURATION_COMMA_PAUSE_MS: usize = 250;
+const DURATION_SENTENCE_PAUSE_MS: usize = 350;
+
+/// 播后静音早停参数（48 kHz 下按 20 ms = 960 样本滑窗判定）：
+/// 已播有效语音达到文本最小预期时长后，若紧随足够长的静音停顿，
+/// 说明自回归 TTS 已念完正文、进入尾音或即将续说幻觉，提前平滑结束。
+const SILENCE_WIN_SAMPLES: usize = (OUTPUT_SAMPLE_RATE as usize) / 50; // 20 ms
+const SPEECH_ACTIVE_RMS: f32 = 0.015;
+const TRAILING_SILENCE_RMS: f32 = 0.008;
+const SHORT_UTTERANCE_MAX_UNITS: usize = 5;
+const EARLY_STOP_SILENCE_SHORT_MS: usize = 360;
+const EARLY_STOP_SILENCE_LONG_MS: usize = 750;
+const MIN_SPEECH_PER_CJK_MS: usize = 160;
+const MIN_SPEECH_PER_WORD_MS: usize = 220;
+const MIN_SPEECH_PER_DIGIT_MS: usize = 160;
+const FADE_OUT_SAMPLES: usize = (OUTPUT_SAMPLE_RATE as usize) / 50; // 20 ms
 /// 引擎幅度安全上限（沿用旧 clone_worker.py:201-203）：peak > 4 拒绝。
 const PEAK_LIMIT: f32 = 4.0;
 /// 归一化目标峰值（沿用旧 clone_worker.py:204）：gain = min(1, 0.98 / peak)。
 const TARGET_PEAK: f32 = 0.98;
 
-fn duration_cap_samples(text_chars: usize) -> usize {
-    let ms = text_chars.saturating_mul(DURATION_PER_CHAR_MS)
-        .saturating_add(DURATION_BASE_MS)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpeechBudget {
+    cap_samples: usize,
+    min_active_speech_samples: usize,
+    early_stop_silence_samples: usize,
+}
+
+fn is_cjk_syllable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_clause_pause_punct(ch: char) -> bool {
+    matches!(ch, ',' | ';' | ':' | '，' | '、' | '；' | '：')
+}
+
+fn is_sentence_pause_punct(ch: char) -> bool {
+    matches!(ch, '.' | '?' | '!' | '。' | '？' | '！')
+}
+
+/// 按真实发音单元（中文字、英文实词、数字与句内停顿）估算单句时长预算与播后静音早停参数。
+fn estimate_speech_budget(text: &str) -> SpeechBudget {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut cjk_count = 0usize;
+    let mut word_count = 0usize;
+    let mut extra_word_chunks = 0usize;
+    let mut digit_count = 0usize;
+    let mut comma_pauses = 0usize;
+    let mut internal_sentence_pauses = 0usize;
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_cjk_syllable(ch) {
+            cjk_count += 1;
+            i += 1;
+        } else if ch.is_ascii_digit() {
+            digit_count += 1;
+            i += 1;
+        } else if ch.is_alphabetic() {
+            let mut letters = 0usize;
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_alphabetic() && !is_cjk_syllable(c) {
+                    letters += 1;
+                    i += 1;
+                } else if matches!(c, '\'' | '’')
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|&n| n.is_alphabetic() && !is_cjk_syllable(n))
+                {
+                    // 英文缩写词（You're / don't）计作 1 个词。
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if letters > 0 {
+                word_count += 1;
+                if letters > 8 {
+                    extra_word_chunks += (letters - 8).div_ceil(6);
+                }
+            }
+        } else if is_clause_pause_punct(ch) {
+            let is_thousand_sep = ch == ','
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+            if !is_thousand_sep {
+                comma_pauses += 1;
+            }
+            i += 1;
+        } else if is_sentence_pause_punct(ch) {
+            let is_decimal = ch == '.'
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+            let has_more_spoken = chars[i + 1..].iter().any(|&c| c.is_alphanumeric());
+            if !is_decimal && has_more_spoken {
+                internal_sentence_pauses += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    let cap_ms = DURATION_BASE_MS
+        .saturating_add(cjk_count.saturating_mul(DURATION_PER_CJK_MS))
+        .saturating_add(word_count.saturating_mul(DURATION_PER_WORD_MS))
+        .saturating_add(extra_word_chunks.saturating_mul(DURATION_EXTRA_WORD_CHUNK_MS))
+        .saturating_add(digit_count.saturating_mul(DURATION_PER_DIGIT_MS))
+        .saturating_add(comma_pauses.saturating_mul(DURATION_COMMA_PAUSE_MS))
+        .saturating_add(internal_sentence_pauses.saturating_mul(DURATION_SENTENCE_PAUSE_MS))
         .clamp(DURATION_CAP_MIN_MS, DURATION_CAP_MAX_MS);
-    ms * OUTPUT_SAMPLE_RATE as usize / 1000
+
+    let min_active_ms = cjk_count
+        .saturating_mul(MIN_SPEECH_PER_CJK_MS)
+        .saturating_add(word_count.saturating_mul(MIN_SPEECH_PER_WORD_MS))
+        .saturating_add(digit_count.saturating_mul(MIN_SPEECH_PER_DIGIT_MS))
+        .clamp(200, cap_ms.saturating_sub(400).max(200));
+
+    let spoken_units = word_count + cjk_count.div_ceil(2) + digit_count.div_ceil(3);
+    let is_short_single_clause =
+        spoken_units <= SHORT_UTTERANCE_MAX_UNITS && comma_pauses == 0 && internal_sentence_pauses == 0;
+    let early_stop_ms = if is_short_single_clause {
+        EARLY_STOP_SILENCE_SHORT_MS
+    } else {
+        EARLY_STOP_SILENCE_LONG_MS
+    };
+
+    let ms_to_samples = |ms: usize| ms * OUTPUT_SAMPLE_RATE as usize / 1000;
+    SpeechBudget {
+        cap_samples: ms_to_samples(cap_ms),
+        min_active_speech_samples: ms_to_samples(min_active_ms),
+        early_stop_silence_samples: ms_to_samples(early_stop_ms),
+    }
+}
+
+#[cfg(test)]
+fn duration_cap_samples(text: &str) -> usize {
+    estimate_speech_budget(text).cap_samples
+}
+
+fn apply_fade_out(pcm: &mut [f32]) {
+    let n = pcm.len().min(FADE_OUT_SAMPLES);
+    if n == 0 {
+        return;
+    }
+    let start = pcm.len() - n;
+    let denom = n as f32;
+    for (idx, sample) in pcm[start..].iter_mut().enumerate() {
+        let gain = 1.0 - (idx as f32 + 1.0) / denom;
+        *sample *= gain.max(0.0);
+    }
+}
+
+/// 流式播后静音早停检测器：按 20 ms 子帧累加有效语音时长与连续尾静音时长，
+/// 防止自回归 TTS 念完短句正文后歇一口气继续生成幻觉语音。
+struct PostSpeechSilenceTracker {
+    min_active_samples: usize,
+    early_stop_silence_samples: usize,
+    active_samples: usize,
+    trailing_silence_samples: usize,
+    win_sq_sum: f64,
+    win_count: usize,
+}
+
+impl PostSpeechSilenceTracker {
+    fn new(budget: SpeechBudget) -> Self {
+        Self {
+            min_active_samples: budget.min_active_speech_samples,
+            early_stop_silence_samples: budget.early_stop_silence_samples,
+            active_samples: 0,
+            trailing_silence_samples: 0,
+            win_sq_sum: 0.0,
+            win_count: 0,
+        }
+    }
+
+    /// 扫描已归一化 PCM；若触发播后静音早停，返回应截断保留的样本长度（含平滑淡出前界）。
+    fn feed_and_check_stop(&mut self, pcm: &[f32]) -> Option<usize> {
+        for (idx, &s) in pcm.iter().enumerate() {
+            let v = s as f64;
+            self.win_sq_sum += v * v;
+            self.win_count += 1;
+            if self.win_count == SILENCE_WIN_SAMPLES {
+                let rms = (self.win_sq_sum / SILENCE_WIN_SAMPLES as f64).sqrt() as f32;
+                self.win_sq_sum = 0.0;
+                self.win_count = 0;
+                if rms >= SPEECH_ACTIVE_RMS {
+                    self.active_samples += SILENCE_WIN_SAMPLES;
+                    self.trailing_silence_samples = 0;
+                } else if rms < TRAILING_SILENCE_RMS && self.active_samples >= self.min_active_samples {
+                    self.trailing_silence_samples += SILENCE_WIN_SAMPLES;
+                    if self.trailing_silence_samples >= self.early_stop_silence_samples {
+                        return Some(idx + 1);
+                    }
+                } else if self.active_samples > 0 && rms >= TRAILING_SILENCE_RMS {
+                    self.trailing_silence_samples = 0;
+                }
+            }
+        }
+        None
+    }
 }
 
 /// 合成结果安全校验与归一化（沿用旧 clone_worker.py:195-211）：
@@ -408,7 +613,7 @@ fn synthesize_utterance(
     seg_tx: mpsc::SyncSender<Vec<f32>>,
 ) -> SynthOutcome {
     let text = engine.prepare_text(&job.text);
-    let budget = duration_cap_samples(job.text.chars().count());
+    let speech_budget = estimate_speech_budget(&job.text);
     let rate = engine.sample_rate();
     let upsample = match rate {
         OUTPUT_SAMPLE_RATE => false,
@@ -417,14 +622,17 @@ fn synthesize_utterance(
     };
 
     // 用累计样本核算时长，包括句末插值样本。句内增益单调不增。
-    let mut remaining_samples = budget;
+    let mut remaining_samples = speech_budget.cap_samples;
     let mut running_gain = 1.0f32;
     let mut total_samples = 0usize;
     let mut stream_err: Option<String> = None;
     let mut truncated_at_cap = false;
+    let mut stopped_by_silence = false;
+    let mut silence_tracker = PostSpeechSilenceTracker::new(speech_budget);
     let mut resampler = Upsample2::default();
     let result = {
         let mut submit = |mut pcm: Vec<f32>| -> Result<(), String> {
+            let mut hit_cap_after_send = false;
             if total_samples > 0
                 && !pcm.is_empty()
                 && pcm.iter().all(|v| v.is_finite())
@@ -432,11 +640,30 @@ fn synthesize_utterance(
             {
                 let peak = pcm.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 if peak <= PEAK_LIMIT {
-                    truncated_at_cap = true;
-                    return Err(String::new());
+                    if remaining_samples == 0 {
+                        truncated_at_cap = true;
+                        return Err(String::new());
+                    }
+                    pcm.truncate(remaining_samples);
+                    hit_cap_after_send = true;
                 }
             }
             sanitize_segment(&mut pcm, OUTPUT_SAMPLE_RATE, &mut remaining_samples, &mut running_gain)?;
+            if let Some(keep_len) = silence_tracker.feed_and_check_stop(&pcm) {
+                pcm.truncate(keep_len);
+                apply_fade_out(&mut pcm);
+                total_samples += pcm.len();
+                seg_tx.send(pcm).map_err(|_| "播报输出已停止".to_string())?;
+                stopped_by_silence = true;
+                return Err(String::new());
+            }
+            if hit_cap_after_send {
+                apply_fade_out(&mut pcm);
+                total_samples += pcm.len();
+                seg_tx.send(pcm).map_err(|_| "播报输出已停止".to_string())?;
+                truncated_at_cap = true;
+                return Err(String::new());
+            }
             total_samples += pcm.len();
             seg_tx.send(pcm).map_err(|_| "播报输出已停止".to_string())
         };
@@ -466,11 +693,20 @@ fn synthesize_utterance(
 
     if let Err(reason) = result {
         SynthOutcome::Failed(reason)
+    } else if stopped_by_silence {
+        eprintln!(
+            "mozart-tts: utterance {} stopped early after post-speech silence ({:.3}s played, cap={:.3}s)",
+            job.utterance_id,
+            total_samples as f64 / OUTPUT_SAMPLE_RATE as f64,
+            speech_budget.cap_samples as f64 / OUTPUT_SAMPLE_RATE as f64
+        );
+        SynthOutcome::Finished(total_samples)
     } else if truncated_at_cap {
         eprintln!(
-            "mozart-tts: utterance {} reached duration cap ({:.3}s played), stopping stream gracefully",
+            "mozart-tts: utterance {} reached duration cap ({:.3}s played, cap={:.3}s), stopping stream gracefully",
             job.utterance_id,
-            total_samples as f64 / OUTPUT_SAMPLE_RATE as f64
+            total_samples as f64 / OUTPUT_SAMPLE_RATE as f64,
+            speech_budget.cap_samples as f64 / OUTPUT_SAMPLE_RATE as f64
         );
         SynthOutcome::Finished(total_samples)
     } else if let Some(reason) = stream_err {
@@ -844,14 +1080,105 @@ mod tests {
     }
 
     #[test]
-    fn duration_cap_clamps_to_bounds() {
-        assert_eq!(duration_cap_samples(0), 384_000);
-        assert_eq!(duration_cap_samples("It.".chars().count()), 384_000);
-        assert_eq!(duration_cap_samples("12月6日。".chars().count()), 384_000);
-        assert_eq!(duration_cap_samples("明白了，谢谢。".chars().count()), 384_000);
-        assert_eq!(duration_cap_samples(10), 384_000);
-        assert_eq!(duration_cap_samples(100), 1_824_000);
-        assert_eq!(duration_cap_samples(200), 2_160_000);
+    fn duration_cap_scales_by_spoken_units_and_clamps_bounds() {
+        // 空串与 1 词超短句压到 2.0 s（96_000 样本 @ 48 kHz），不给 8 s 幻觉空间。
+        assert_eq!(duration_cap_samples(""), 96_000);
+        assert_eq!(duration_cap_samples("Why?"), 96_000);
+        assert_eq!(duration_cap_samples("It."), 96_000);
+        // 2 词英文缩写：1.1 + 2 * 0.6 = 2.3 s（110_400 样本）。
+        assert_eq!(duration_cap_samples("You're right."), 110_400);
+        assert_eq!(duration_cap_samples("Hey there."), 110_400);
+        // 3 词英文：1.1 + 3 * 0.6 = 2.9 s（139_200 样本）。
+        assert_eq!(duration_cap_samples("What the hell?"), 139_200);
+        // 中文数字混合 "12月6日。"：1.1 + 3*0.35 + 2*0.42 = 2.99 s（143_520 样本）。
+        assert_eq!(duration_cap_samples("12月6日。"), 143_520);
+        // 5 字中文 + 1 逗号 "明白了，谢谢。"：1.1 + 5*0.42 + 0.25 = 3.45 s（165_600 样本）。
+        assert_eq!(duration_cap_samples("明白了，谢谢。"), 165_600);
+        // 150 个中文字符封顶 45.0 s（2_160_000 样本）。
+        assert_eq!(duration_cap_samples(&"测".repeat(150)), 2_160_000);
+        // 英文按实词计数而非字母数：12 词英文上限应远低于旧字符算法（~30 s）。
+        let en12 = "Good morning everyone, today we verify our broadcast translation pipeline on Jetson.";
+        let en12_cap_s = duration_cap_samples(en12) as f64 / OUTPUT_SAMPLE_RATE as f64;
+        assert!((8.0..=10.0).contains(&en12_cap_s), "unexpected en12 cap {en12_cap_s:.2}s");
+    }
+
+    #[test]
+    fn post_speech_silence_early_stops_short_hallucination_without_cutting_multiclause() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct HallucinatingShortEngine {
+            chunks_delivered: Arc<AtomicUsize>,
+        }
+        impl Synthesizer for HallucinatingShortEngine {
+            fn sample_rate(&self) -> u32 {
+                OUTPUT_SAMPLE_RATE
+            }
+            fn synthesize(
+                &self,
+                _text: &str,
+                _reference: &[f32],
+                _ref_rate: u32,
+                _abort: &Abort<'_>,
+                sink: &mut dyn FnMut(&[f32]) -> bool,
+            ) -> Result<(), String> {
+                // 模拟 MOSS 念完 "Why?"（0.40 s 有效语音）→ 0.48 s 静音 → 准备续说 1.20 s 幻觉。
+                let chunk_80ms = (OUTPUT_SAMPLE_RATE as usize) * 80 / 1000;
+                let speech = vec![0.20f32; chunk_80ms];
+                let silence = vec![0.001f32; chunk_80ms];
+                let hallucination = vec![0.25f32; chunk_80ms];
+                let sequence = [
+                    // 5 * 80ms = 400ms speech
+                    &speech, &speech, &speech, &speech, &speech,
+                    // 6 * 80ms = 480ms silence (should stop at 360ms, i.e. 5th silence chunk)
+                    &silence, &silence, &silence, &silence, &silence, &silence,
+                    // Hallucinated extra sentence must never be delivered
+                    &hallucination, &hallucination, &hallucination, &hallucination,
+                ];
+                for seg in sequence {
+                    self.chunks_delivered
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if !sink(seg) {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (path, mut writer, shared, _rx) = writer_fixture("early-stop-short");
+        let stop = AtomicBool::new(false);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let engine = HallucinatingShortEngine {
+            chunks_delivered: delivered.clone(),
+        };
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(Job {
+            issued_ns: mozart_core::speech::monotonic_ns(),
+            text: "Why?".to_string(),
+            utterance_id: "es:1".to_string(),
+        })
+        .unwrap();
+        shared.queue_push();
+        drop(tx);
+        run_with(rx, &engine, None, &mut writer, &shared, &stop);
+
+        let status = shared.status();
+        assert_eq!(status.synthesized, 1);
+        assert_eq!(status.failed, 0);
+        // 必须在第 5 块静音（400ms speech + 360ms silence = 760ms）截停，远早于幻觉块（第 12 块）。
+        assert!(delivered.load(std::sync::atomic::Ordering::SeqCst) <= 10);
+        assert!(status.frames_out <= 42, "frames_out={} too long", status.frames_out);
+        cleanup(&path);
+
+        // 多子句长句中间的 400ms 正常停顿不得被误早停。
+        let multi_budget = estimate_speech_budget("Hello everyone, welcome to the live translation test today.");
+        let mut tracker = PostSpeechSilenceTracker::new(multi_budget);
+        let speech_1s = vec![0.20f32; OUTPUT_SAMPLE_RATE as usize];
+        let pause_400ms = vec![0.001f32; (OUTPUT_SAMPLE_RATE as usize) * 400 / 1000];
+        assert_eq!(tracker.feed_and_check_stop(&speech_1s), None);
+        assert_eq!(tracker.feed_and_check_stop(&speech_1s), None);
+        assert_eq!(tracker.feed_and_check_stop(&pause_400ms), None);
+        assert_eq!(tracker.feed_and_check_stop(&speech_1s), None);
     }
 
     #[test]
@@ -1144,8 +1471,8 @@ mod tests {
                 _abort: &Abort<'_>,
                 sink: &mut dyn FnMut(&[f32]) -> bool,
             ) -> Result<(), String> {
-                // 10 段 × 1.0 s = 10.0 s；短句预算 8.0 s，第 9 段触发上限并优雅停止。
-                for _ in 0..10 {
+                // 5 段 × 1.0 s = 5.0 s；短句 "It." 预算 2.0 s，第 3 段触发上限并优雅停止。
+                for _ in 0..5 {
                     if !sink(&vec![0.1; OUTPUT_SAMPLE_RATE as usize]) {
                         break;
                     }
@@ -1174,10 +1501,10 @@ mod tests {
         run_with(rx, &engine, None, &mut writer, &shared, &stop);
 
         let status = shared.status();
-        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(status.synthesized, 1);
         assert_eq!(status.failed, 0);
-        assert_eq!(status.frames_out, 400);
+        assert_eq!(status.frames_out, 100);
         assert_eq!(status.last_error, None);
         cleanup(&path);
     }

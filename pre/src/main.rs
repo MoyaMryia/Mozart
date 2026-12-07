@@ -132,7 +132,7 @@ struct Args {
     effective_enhance: Option<Option<mozart_core::config::EnhanceConfig>>,
     effective_dsp: Option<mozart_core::config::PreDspConfig>,
     effective_denoise_backend: Option<mozart_core::denoise::DenoiseBackend>,
-    effective_aec: Option<mozart_core::config::PreAecConfig>,
+    effective_aec: Option<bool>,
     effective_capture_gain_db: Option<f32>,
     effective_capture_device: Option<String>,
     effective_playback_device: Option<String>,
@@ -173,9 +173,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                 let json = args.next().ok_or("--effective-aec needs JSON")?;
                 let aec: mozart_core::ctl::schema::AecSetRequest =
                     serde_json::from_str(&json).map_err(|err| format!("--effective-aec: {err}"))?;
-                effective_aec = Some(mozart_core::config::PreAecConfig {
-                    enabled: aec.enabled,
-                });
+                effective_aec = Some(aec.enabled);
             }
             "--effective-capture-gain-db" => {
                 let raw = args
@@ -248,6 +246,15 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct AecFrameContext {
+    playback_active: bool,
+    hw_delay_ms: u16,
+    is_physical_audio: bool,
+    tts_playing_active: bool,
+    force_bypass_suppressor: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_captured_frame(
     pipeline: &mut mozart_dsp::TrunkProcessor,
@@ -258,7 +265,7 @@ fn process_captured_frame(
     gain_epoch: u64,
     gain_db: f32,
     cap_start_ns: u64,
-    playback_active: bool,
+    aec_ctx: AecFrameContext,
     aec_on: bool,
 ) -> Option<f32> {
     let mut raw_pcm = frame.pcm;
@@ -275,7 +282,11 @@ fn process_captured_frame(
         gain_epoch,
         cap_start_ns,
         raw_clipped,
-        playback_active,
+        playback_active: aec_ctx.playback_active,
+        hw_delay_ms: aec_ctx.hw_delay_ms,
+        is_physical_audio: aec_ctx.is_physical_audio,
+        tts_playing_active: aec_ctx.tts_playing_active,
+        force_bypass_suppressor: aec_ctx.force_bypass_suppressor,
     };
     let conf = denoiser.process_trunk_frame(pipeline, frame, |pcm| {
         aec.process_capture(pcm, aec_meta, aec_on, |err| {
@@ -321,7 +332,12 @@ fn process_thread(
     let mut denoiser = denoise::DenoiseProcessor::new(
         mozart_core::denoise::DenoiseMode::from_parts(switches.denoise, backend),
     );
-    let mut aec = aec::AecProcessor::new(aec::default_backend(), ref_rx, shared.aec_telemetry());
+    let mut aec = aec::AecProcessor::with_policy(
+        aec::default_backend(),
+        ref_rx,
+        shared.aec_telemetry(),
+        shared.aec_policy(),
+    );
     let mut last_capture_epoch = 0u64;
     let mut last_capture_idx: Option<u32> = None;
     let mut local_capture_bump = 0u64;
@@ -362,6 +378,15 @@ fn process_thread(
             // 先读 gain_epoch 再读 capture_gain_db，与 apply_capture_gain_db 的写序对称。
             let gain_epoch = shared.aec_gain_epoch();
             let gain_db = shared.capture_gain_db();
+            let (hw_delay_ms, is_physical_audio) = shared.aec_device_delay();
+            let aec_ctx = AecFrameContext {
+                playback_active: shared.is_playback_active(),
+                hw_delay_ms,
+                is_physical_audio,
+                tts_playing_active: shared.is_tts_playing_active(crate::capture::now_ns()),
+                force_bypass_suppressor: shared.playout_policy()
+                    == mozart_core::ctl::schema::PlayoutPolicy::RealtimeOnly,
+            };
             let conf = process_captured_frame(
                 &mut pipeline,
                 &mut denoiser,
@@ -371,7 +396,7 @@ fn process_thread(
                 gain_epoch,
                 gain_db,
                 captured.cap_start_ns,
-                shared.is_playback_active(),
+                aec_ctx,
                 aec_on,
             );
             let input_frame = pipeline.pack_frame(&frame, conf);
@@ -460,8 +485,8 @@ fn main() -> ExitCode {
             config.pre.dsp.backend = Some(backend);
         }
         config.validate_denoise_backend(config.pre.dsp.backend, config.enhance.as_ref())?;
-        if let Some(effective) = args.effective_aec {
-            config.pre.aec = effective;
+        if let Some(enabled) = args.effective_aec {
+            config.pre.aec.enabled = enabled;
         }
         if let Some(db) = args.effective_capture_gain_db {
             config.pre.capture_gain_db = db;
@@ -514,6 +539,7 @@ fn main() -> ExitCode {
         state::DspSwitches::from_config(&config.pre.dsp),
     );
     shared.set_aec_enabled(config.pre.aec.enabled);
+    shared.init_aec_config(&config.pre.aec, config.pre.capture_file.is_some());
     shared.set_capture_gain_db(config.pre.capture_gain_db);
     if std::env::var_os(mozart_core::ctl::schema::SUPERVISED_PLAYOUT_ENV).is_some() {
         shared.set_playout_policy(mozart_core::ctl::schema::PlayoutPolicy::Silent);
@@ -855,16 +881,18 @@ mod tests {
             )
         };
         assert!(parse(&[]).unwrap().effective_aec.is_none());
-        assert!(parse(&["--effective-aec", r#"{"enabled":true}"#])
-            .unwrap()
-            .effective_aec
-            .unwrap()
-            .enabled);
-        assert!(!parse(&["--effective-aec", r#"{"enabled":false}"#])
-            .unwrap()
-            .effective_aec
-            .unwrap()
-            .enabled);
+        assert_eq!(
+            parse(&["--effective-aec", r#"{"enabled":true}"#])
+                .unwrap()
+                .effective_aec,
+            Some(true)
+        );
+        assert_eq!(
+            parse(&["--effective-aec", r#"{"enabled":false}"#])
+                .unwrap()
+                .effective_aec,
+            Some(false)
+        );
         for invalid in [
             "{}",
             "null",
@@ -874,6 +902,27 @@ mod tests {
             assert!(parse(&["--effective-aec", invalid]).is_err());
         }
         assert!(parse(&["--effective-aec"]).is_err());
+
+        // --effective-aec only toggles enabled and preserves TOML [pre.aec] fields.
+        let dir = std::env::temp_dir().join(format!("mozart-pre-eff-aec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mozart.toml");
+        std::fs::write(
+            &cfg_path,
+            "[pre.aec]\nenabled = true\nacoustic_delay_ms = 90\nclosed_loop_delay = false\nconvergence_guard = false\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(Some(&cfg_path)).unwrap();
+        let parsed = parse(&["--effective-aec", r#"{"enabled":false}"#]).unwrap();
+        if let Some(enabled) = parsed.effective_aec {
+            cfg.pre.aec.enabled = enabled;
+        }
+        assert!(!cfg.pre.aec.enabled);
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, Some(90));
+        assert!(!cfg.pre.aec.closed_loop_delay);
+        assert!(!cfg.pre.aec.convergence_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1343,7 +1392,7 @@ mod tests {
             0,
             6.0,
             0,
-            false,
+            AecFrameContext::default(),
             true,
         );
         let peak_at_aec = *seen_peak.lock().unwrap();
@@ -1383,7 +1432,7 @@ mod tests {
             0,
             0.0,
             0,
-            false,
+            AecFrameContext::default(),
             false,
         );
         d2.process_trunk_frame(&mut p2, &mut expected_frame, |_| {});
@@ -1412,7 +1461,7 @@ mod tests {
             0,
             -6.0,
             0,
-            false,
+            AecFrameContext::default(),
             true,
         );
         assert_eq!(t3.status(true).capture_clips, 1);

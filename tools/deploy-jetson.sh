@@ -319,22 +319,31 @@ set -euo pipefail
 cd "$HOME/Mozart"
 assets=${MOZART_ASSETS_DIR:-$HOME/mozart-assets}
 if [ -e "$assets/lib/libsherpa-onnx-c-api.so" ]; then export SHERPA_ONNX_LIB_DIR="$assets/lib"; fi
-if [ -e "$assets/lib/libmozart_aec3.so" ]; then export MOZART_AEC3_LIB_DIR="$assets/lib"; fi
 export LD_LIBRARY_PATH="$assets/lib:$assets/llama${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+t1=$SECONDS
+cmake --preset jetson-release -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+targets=(mozart-rvc mozart-enhance)
+if [ -f build/jetson-release/build.ninja ] && ninja -C build/jetson-release -t targets all 2>/dev/null | grep -q '^mozart_aec3:'; then
+  targets+=(mozart_aec3)
+fi
+# 部署不跑测试：只编运行时目标，不随部署编测试程序。
+if [ "$FULL" = 1 ]; then
+  cmake --build --preset jetson-release --parallel 2 --clean-first --target "${targets[@]}"
+else
+  cmake --build --preset jetson-release --parallel 2 --target "${targets[@]}"
+fi
+echo "-- 耗时 cmake：$((SECONDS - t1)) s"
+if [ -e build/jetson-release/aec3/libmozart_aec3.so ]; then
+  mkdir -p "$assets/lib"
+  install -m 755 build/jetson-release/aec3/libmozart_aec3.so "$assets/lib/libmozart_aec3.so.new"
+  mv -f "$assets/lib/libmozart_aec3.so.new" "$assets/lib/libmozart_aec3.so"
+fi
+if [ -e "$assets/lib/libmozart_aec3.so" ]; then export MOZART_AEC3_LIB_DIR="$assets/lib"; fi
 if [ "$FULL" = 1 ]; then cargo clean; fi
 t0=$SECONDS
 # 部署只安装 rvc_stub 一个桩，不编其余 examples（SPEC-09 部署提速）。
 cargo build --workspace --bins --example rvc_stub --jobs 2 --locked
 echo "-- 耗时 cargo：$((SECONDS - t0)) s"
-t1=$SECONDS
-cmake --preset jetson-release -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
-# 部署不跑测试：只编运行时两个可执行目标，不随部署编测试程序。
-if [ "$FULL" = 1 ]; then
-  cmake --build --preset jetson-release --parallel 2 --clean-first --target mozart-rvc mozart-enhance
-else
-  cmake --build --preset jetson-release --parallel 2 --target mozart-rvc mozart-enhance
-fi
-echo "-- 耗时 cmake：$((SECONDS - t1)) s"
 cp build/jetson-release/rvc/mozart-rvc target/debug/mozart-rvc
 cp build/jetson-release/enhance/mozart-enhance target/debug/mozart-enhance
 BUILD

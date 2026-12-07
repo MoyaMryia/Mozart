@@ -134,6 +134,9 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
             .map(Supervisor::restart_handle)
             .collect::<Vec<_>>(),
     );
+    if let Some(tts_restart) = restarts.iter().find(|h| h.role() == Role::Tts) {
+        services.set_tts_restart(tts_restart.clone());
+    }
     // 文件数据面：解码/喂帧/收帧/编码在独立 worker 线程跑，不占控制面。
     let file = Arc::new(FileCoordinator::new(
         shared.clone(),

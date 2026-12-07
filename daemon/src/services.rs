@@ -10,11 +10,12 @@ use crate::state::{
     RVC_CALIBRATE_STREAM_RESTORE_REASON, RVC_CALIBRATE_TTS_RESTORE_REASON, RVC_SESSION_REASON,
 };
 use crate::state_file::{BridgeRestore, SpeechStop, StateFile};
+use crate::supervisor::RestartHandle;
 use mozart_core::config::{Config, RvcConfig};
 use mozart_core::ctl::schema::{
     Activity, AsrStatus, BridgeStatus, DeviceKind, DeviceUseRequest, EnhanceStatus, ModelEntry,
-    ModelReloadData, OutputMode, OutputPhase, PreStatus, Response, Route, RvcCalibrateData,
-    RvcRegistryEntry, RvcReloadRegistryRequest, RvcStatus, TtsStatus,
+    ModelReloadData, OutputMode, OutputPhase, PreStatus, ProcessState, Response, Route,
+    RvcCalibrateData, RvcRegistryEntry, RvcReloadRegistryRequest, RvcStatus, TtsStatus,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
@@ -36,6 +37,7 @@ pub struct Services {
     asr: Mutex<ServiceLink>,
     tts: Mutex<ServiceLink>,
     bridge: Mutex<ServiceLink>,
+    tts_restart: Mutex<Option<RestartHandle>>,
     device_policy: Mutex<AutoDevicePolicy>,
     transition: Mutex<()>,
 }
@@ -77,12 +79,20 @@ impl Services {
                 initial.bridge_socket(),
                 config.clone(),
             )),
+            tts_restart: Mutex::new(None),
             device_policy: Mutex::new(AutoDevicePolicy::new(
                 initial.pre.capture_device.clone(),
                 initial.pre.playback_device.clone(),
             )),
             transition: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn set_tts_restart(&self, handle: RestartHandle) {
+        *self
+            .tts_restart
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
     }
 
     fn device_policy(&self) -> MutexGuard<'_, AutoDevicePolicy> {
@@ -197,7 +207,10 @@ impl Services {
         &self,
         aec: &mozart_core::config::PreAecConfig,
     ) -> Result<(), (String, String)> {
-        let body = serde_json::to_vec(aec)
+        let req = ctl::schema::AecSetRequest {
+            enabled: aec.enabled,
+        };
+        let body = serde_json::to_vec(&req)
             .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))?;
         let data = self
             .pre()
@@ -491,6 +504,10 @@ impl ServiceLink {
 
     fn timeout(&self) -> Duration {
         Duration::from_millis(self.config.snapshot().daemon.rpc_timeout_ms)
+    }
+
+    fn reset(&mut self) {
+        self.conn = None;
     }
 
     fn call_ok(&mut self, type_: u16, body: &[u8]) -> Result<Response, CallError> {
@@ -819,16 +836,71 @@ fn is_peer_absent(err: &CallError) -> bool {
     )
 }
 
+struct TtsVramYieldGuard<'a>(&'a Mutex<State>);
+
+impl Drop for TtsVramYieldGuard<'_> {
+    fn drop(&mut self) {
+        lock_state(self.0).set_tts_vram_yielding(false);
+    }
+}
+
+/// 卸载已加载的 TTS 后执行计划内进程回收（`--defer-load`，不计崩溃 `restarts`），
+/// 使 ORT/CUDA 统一内存与显存上下文彻底归还系统，防止切换 RVC 时触及 8 GB 内存红线。
+fn recycle_tts_after_unload(
+    state: &Mutex<State>,
+    services: &Services,
+    old_pid: Option<u32>,
+) {
+    let handle = services
+        .tts_restart
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(handle) = handle else {
+        return;
+    };
+    lock_state(state).set_tts_vram_yielding(true);
+    let _guard = TtsVramYieldGuard(state);
+    services.tts().reset();
+    if handle.restart(services.config.snapshot()).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let (proc_state, pid) = lock_state(state).tts_process();
+        if proc_state == ProcessState::Running && pid.is_some() && pid != old_pid {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    services.tts().reset();
+    while Instant::now() < deadline {
+        if services.tts().call_ok(ctl::TTS_GET_STATUS, b"{}").is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub(crate) fn unload_tts_for_mode(
     state: &Mutex<State>,
     services: &Services,
 ) -> Result<(), (String, String)> {
-    if lock_state(state).tts_absent() {
+    let (absent, was_loaded, old_pid) = {
+        let current = lock_state(state);
+        let (_, pid) = current.tts_process();
+        (current.tts_absent(), current.tts_model_loaded(), pid)
+    };
+    if absent {
         return Ok(());
     }
-    match services.tts().call_ok(ctl::TTS_UNLOAD_MODEL, b"{}") {
+    let reply = services.tts().call_ok(ctl::TTS_UNLOAD_MODEL, b"{}");
+    match reply {
         Ok(_) => {
             lock_state(state).set_tts_model_loaded(false);
+            if was_loaded {
+                recycle_tts_after_unload(state, services, old_pid);
+            }
             Ok(())
         }
         Err(err) if is_peer_absent(&err) => {
@@ -1955,7 +2027,9 @@ fn restore_model_stream(
 fn restore_calibrate_mute(state: &Mutex<State>, services: &Services, saved_mute: bool) {
     match set_pre_mute(services, saved_mute) {
         Ok(()) => {
-            lock_state(state).clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+            let mut current = lock_state(state);
+            current.clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+            current.patch_pre_status(|pre| pre.mute = saved_mute);
         }
         Err(err) => {
             lock_state(state).push_degraded(format!(
@@ -2299,7 +2373,10 @@ mod tests {
 
     #[test]
     fn aec_echo_requires_exact_boolean_match() {
-        let expected = mozart_core::config::PreAecConfig { enabled: true };
+        let expected = mozart_core::config::PreAecConfig {
+            enabled: true,
+            ..Default::default()
+        };
         assert!(validate_aec_echo(serde_json::json!({"enabled": true}), &expected).is_ok());
         for invalid in [
             serde_json::json!({}),

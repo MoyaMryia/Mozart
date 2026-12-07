@@ -664,7 +664,7 @@ pub struct DenoiseSetRequest {
 }
 
 /// 声学回声消除开关请求体（PRE_SET_AEC）：{"enabled": bool}。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AecSetRequest {
     pub enabled: bool,

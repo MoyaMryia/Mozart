@@ -1,0 +1,561 @@
+{
+  "schema_version": 1,
+  "suite_name": "20261207_mozart_breathy_suite",
+  "sample_rate_hz": 48000,
+  "channels": 2,
+  "sample_format": "S16_LE",
+  "leading_silence_ms": 1000,
+  "trailing_silence_ms": 2500,
+  "trim_threshold_db": -65,
+  "trim_pad_ms": 50,
+  "cases": [
+    {
+      "id": "br_zh_onset_01",
+      "category": "breathy",
+      "subcategory": "zh_weak_onset_fricatives",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "br_zh_onset_01.wav",
+      "short_response": false,
+      "target_level_db": -12.0,
+      "target_speech_rms": 0.025119,
+      "trim_threshold_db": -65,
+      "reference_text": "好像风声轻轻吹过山坡，小心确认呼吸和细微声响。",
+      "chunks": [
+        {
+          "text": "好像风声轻轻吹过山坡，",
+          "pause_after_ms": 450,
+          "pause_type": "intra_clause",
+          "should_split": false
+        },
+        {
+          "text": "小心确认呼吸和细微声响。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "好像风声轻轻吹过山坡，小心确认呼吸和细微声响。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["好", "像"],
+        "required_tails": ["声", "响"],
+        "required_tokens": ["好", "风", "声", "轻", "山", "小", "呼", "吸", "细"],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_zh_tail_01",
+      "category": "breathy",
+      "subcategory": "zh_weak_tail_fricatives",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "br_zh_tail_01.wav",
+      "short_response": false,
+      "target_level_db": -12.0,
+      "target_speech_rms": 0.025119,
+      "trim_threshold_db": -65,
+      "reference_text": "请核实风扇转速和信号强度，稍微休息后再试一下。",
+      "chunks": [
+        {
+          "text": "请核实风扇转速和信号强度，",
+          "pause_after_ms": 400,
+          "pause_type": "intra_clause",
+          "should_split": false
+        },
+        {
+          "text": "稍微休息后再试一下。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "请核实风扇转速和信号强度，稍微休息后再试一下。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["请", "核"],
+        "required_tails": ["一", "下"],
+        "required_tokens": ["请", "核", "实", "风", "扇", "信", "号", "强", "稍", "休", "息", "下"],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_zh_xqt_01",
+      "category": "breathy",
+      "subcategory": "zh_x_q_h_f_s_sh_consonants",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "br_zh_xqt_01.wav",
+      "short_response": false,
+      "target_level_db": -12.0,
+      "target_speech_rms": 0.025119,
+      "trim_threshold_db": -65,
+      "reference_text": "希望下次确认细节后，轻轻呼气再开始测试。",
+      "chunks": [
+        {
+          "text": "希望下次确认细节后，",
+          "pause_after_ms": 400,
+          "pause_type": "intra_clause",
+          "should_split": false
+        },
+        {
+          "text": "轻轻呼气再开始测试。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "希望下次确认细节后，轻轻呼气再开始测试。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["希", "望"],
+        "required_tails": ["测", "试"],
+        "required_tokens": ["希", "下", "确", "细", "后", "轻", "呼", "气", "始", "试"],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_zh_short_01",
+      "category": "breathy",
+      "subcategory": "zh_short_breathy_responses",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "br_zh_short_01.wav",
+      "short_response": true,
+      "target_level_db": -10.0,
+      "target_speech_rms": 0.031623,
+      "trim_threshold_db": -65,
+      "reference_text": "好。行。收到。请稍候。谢谢。",
+      "chunks": [
+        {
+          "text": "好。",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "行。",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "收到。",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "请稍候。",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "谢谢。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "好。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "行。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 2,
+          "text": "收到。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 3,
+          "text": "请稍候。",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 4,
+          "text": "谢谢。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 5,
+      "expected_segment_range": [
+        4,
+        6
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["好", "行"],
+        "required_tails": ["谢", "谢"],
+        "required_tokens": ["好", "行", "收", "请", "稍", "候", "谢"],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_en_fricative_01",
+      "category": "breathy",
+      "subcategory": "en_voiceless_fricatives",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "br_en_fricative_01.wav",
+      "short_response": false,
+      "target_level_db": -12.0,
+      "target_speech_rms": 0.025119,
+      "trim_threshold_db": -65,
+      "reference_text": "She softly thinks three fresh hypotheses help solve subtle threshold shifts.",
+      "chunks": [
+        {
+          "text": "She softly thinks three fresh hypotheses help solve subtle threshold shifts.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "She softly thinks three fresh hypotheses help solve subtle threshold shifts.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["she", "softly"],
+        "required_tails": ["threshold", "shifts"],
+        "required_tokens": [
+          "she",
+          "softly",
+          "thinks",
+          "three",
+          "fresh",
+          "hypotheses",
+          "help",
+          "solve",
+          "subtle",
+          "threshold",
+          "shifts"
+        ],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_en_tail_01",
+      "category": "breathy",
+      "subcategory": "en_weak_onset_tail",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-GuyNeural",
+      "rate": "+0%",
+      "wav_filename": "br_en_tail_01.wav",
+      "short_response": false,
+      "target_level_db": -15.0,
+      "target_speech_rms": 0.017783,
+      "trim_threshold_db": -65,
+      "reference_text": "First check the soft breath threshold, then confirm the fifth path.",
+      "chunks": [
+        {
+          "text": "First check the soft breath threshold, then confirm the fifth path.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "First check the soft breath threshold, then confirm the fifth path.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["first", "check"],
+        "required_tails": ["fifth", "path"],
+        "required_tokens": [
+          "first",
+          "soft",
+          "breath",
+          "threshold",
+          "fifth",
+          "path"
+        ],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_en_short_01",
+      "category": "breathy",
+      "subcategory": "en_short_breathy_responses",
+      "language": "en",
+      "target_language": "zh",
+      "voice": "en-US-JennyNeural",
+      "rate": "+0%",
+      "wav_filename": "br_en_short_01.wav",
+      "short_response": true,
+      "target_level_db": -10.0,
+      "target_speech_rms": 0.031623,
+      "trim_threshold_db": -65,
+      "reference_text": "Yes. Fine. Thank you. Hold on. Sure.",
+      "chunks": [
+        {
+          "text": "Yes.",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Fine.",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Thank you.",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Hold on.",
+          "pause_after_ms": 1100,
+          "pause_type": "inter_turn",
+          "should_split": true
+        },
+        {
+          "text": "Sure.",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "Yes.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 1,
+          "text": "Fine.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 2,
+          "text": "Thank you.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 3,
+          "text": "Hold on.",
+          "boundary_type": "hard_end"
+        },
+        {
+          "index": 4,
+          "text": "Sure.",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 5,
+      "expected_segment_range": [
+        4,
+        6
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["yes", "fine"],
+        "required_tails": ["on", "sure"],
+        "required_tokens": [
+          "yes",
+          "fine",
+          "thank",
+          "hold",
+          "sure"
+        ],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_mixed_weak_01",
+      "category": "breathy",
+      "subcategory": "mixed_zh_en_fricatives",
+      "language": "mixed",
+      "target_language": "en",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "wav_filename": "br_mixed_weak_01.wav",
+      "short_response": false,
+      "target_level_db": -12.0,
+      "target_speech_rms": 0.025119,
+      "trim_threshold_db": -65,
+      "reference_text": "请检查 half duplex 和 soft threshold 参数是否生效。",
+      "chunks": [
+        {
+          "text": "请检查 half duplex 和 soft threshold 参数是否生效。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "请检查 half duplex 和 soft threshold 参数是否生效。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["请", "检"],
+        "required_tails": ["生", "效"],
+        "required_tokens": [
+          "请",
+          "half",
+          "和",
+          "soft",
+          "threshold",
+          "参",
+          "数",
+          "是",
+          "否",
+          "生",
+          "效"
+        ],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.25
+      }
+    },
+    {
+      "id": "br_bargein_zh_01",
+      "category": "double_talk",
+      "subcategory": "near_end_bargein_zh",
+      "language": "zh",
+      "target_language": "en",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+0%",
+      "wav_filename": "br_bargein_zh_01.wav",
+      "short_response": false,
+      "target_level_db": 6.0,
+      "target_speech_rms": 0.199526,
+      "trim_threshold_db": -65,
+      "reference_text": "等一下，请暂停播报，立刻确认现场麦克风拾音。",
+      "chunks": [
+        {
+          "text": "等一下，请暂停播报，立刻确认现场麦克风拾音。",
+          "pause_after_ms": 0,
+          "pause_type": "end",
+          "should_split": true
+        }
+      ],
+      "expected_segments": [
+        {
+          "index": 0,
+          "text": "等一下，请暂停播报，立刻确认现场麦克风拾音。",
+          "boundary_type": "hard_end"
+        }
+      ],
+      "expected_segment_count": 1,
+      "expected_segment_range": [
+        1,
+        2
+      ],
+      "interference": [],
+      "condition": "clean",
+      "interference_type": "none",
+      "breathy_checks": {
+        "required_onsets": ["等", "一"],
+        "required_tails": ["拾", "音"],
+        "required_tokens": ["等", "请", "暂", "停", "现", "拾", "音"],
+        "min_token_recall": 0.85,
+        "max_error_rate": 0.30
+      }
+    }
+  ]
+}

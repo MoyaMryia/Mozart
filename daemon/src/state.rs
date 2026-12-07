@@ -161,6 +161,9 @@ pub struct State {
     /// 一个键影响多个服务时，全部服务都重启后才算生效。
     pending_restart_keys: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     services_active: bool,
+    /// 卸载 TTS 后正在执行计划内显存回收重启时置真，确保即使处于 Broadcast 校准让位
+    /// 期间重拉起的 `mozart-tts` 也会收到 `--defer-load`。
+    tts_vram_yielding: bool,
     /// 模型导入活跃标志：由 `ModelImportManager` 在 `transition` 锁内维护，
     /// 供 `mode::tick` 与 `FileCoordinator::tick` 在同一 `transition` 锁内互斥门控。
     model_import_active: bool,
@@ -203,6 +206,7 @@ impl State {
             pending_restart: std::collections::BTreeSet::new(),
             pending_restart_keys: std::collections::BTreeMap::new(),
             services_active: true,
+            tts_vram_yielding: false,
             model_import_active: false,
             shutting_down: false,
         }
@@ -328,6 +332,14 @@ impl State {
             )
     }
 
+    pub(crate) fn tts_process(&self) -> (ProcessState, Option<u32>) {
+        (self.processes.tts.state, self.processes.tts.pid)
+    }
+
+    pub(crate) fn set_tts_vram_yielding(&mut self, yielding: bool) {
+        self.tts_vram_yielding = yielding;
+    }
+
     pub fn set_tts_model_loaded(&mut self, loaded: bool) {
         if let Some(tts) = self.tts.as_mut() {
             tts.model_loaded = loaded;
@@ -339,9 +351,12 @@ impl State {
     }
 
     /// 判断当前或目标输出模式是否应为 `Role::Tts` 传入 `--defer-load`：
-    /// 非 `Broadcast` 模式一律延迟加载；即使目标已是 `Broadcast`，只要 RVC
-    /// 尚未完全退回空闲直通态，也先延迟加载以避免 8 GB 双模型显存并存。
+    /// 非 `Broadcast` 模式一律延迟加载；即使目标已是 `Broadcast`，只要正在让渡显存
+    /// 或 RVC 尚未完全退回空闲直通态，也先延迟加载以避免 8 GB 双模型显存并存。
     pub fn should_defer_tts_load(&self) -> bool {
+        if self.tts_vram_yielding {
+            return true;
+        }
         let is_broadcast = self
             .output_mode
             .as_ref()
@@ -968,5 +983,18 @@ mod tests {
             "queue_depth": 0
         })).unwrap()));
         assert!(state.should_defer_tts_load());
+
+        state.set_rvc_status(None);
+        state.output_mode = Some(OutputModeStatus {
+            requested: OutputMode::Broadcast,
+            applied: Some(OutputMode::Broadcast),
+            phase: OutputPhase::Applied,
+            last_error: None,
+        });
+        assert!(!state.should_defer_tts_load());
+        state.set_tts_vram_yielding(true);
+        assert!(state.should_defer_tts_load());
+        state.set_tts_vram_yielding(false);
+        assert!(!state.should_defer_tts_load());
     }
 }
