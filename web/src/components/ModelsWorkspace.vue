@@ -3,7 +3,6 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload, ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  activeImportStageLabel,
   matchesModelQuery,
   modelDisplayName,
   resolveCurrentModelId,
@@ -30,6 +29,8 @@ const props = defineProps<{
   busyMeta: boolean;
   busyImport: boolean;
   busyManage: boolean;
+  reloading?: boolean;
+  refreshBlocked?: boolean;
   switchError: string;
   metaError: string;
   importError: string;
@@ -52,6 +53,7 @@ const emit = defineEmits<{
   cancelImport: [jobId?: string];
   removeModel: [id: string, done: (ok: boolean) => void];
   reloadModels: [];
+  refreshStatus: [];
   acknowledgeImport: [];
   dismissSwitchError: [];
   dismissMetaError: [];
@@ -77,7 +79,6 @@ const editingModel = computed(() => editingModelId.value ? (props.models.find(it
 const opsBlocked = computed(() => !!props.unknowns.length);
 const importBlocked = computed(() => !!props.importUnknowns.length);
 const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
-const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
 
 function setTab(tab: ModelWorkspaceTab) {
   emit('update:activeTab', tab);
@@ -189,27 +190,17 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 导入进行中提示条（当用户处于其他分页时） -->
-    <div
-      v-if="modelImportActive && activeTab !== 'import'"
-      class="alert-box alert-box-warn items-center"
-      role="status"
-    >
-      <div class="flex-1 min-w-0">
-        <p class="text-xs font-bold">
-          {{ activeImportStageText }}（{{ modelImport?.percent ?? 0 }}%）· 导入期间暂不可切换角色
-        </p>
-      </div>
-      <button type="button" class="btn btn-outline btn-sm shrink-0" @click="setTab('import')">查看进度</button>
-    </div>
-
-    <PendingResult :messages="systemUnknowns" :manual="false" />
-    <PendingResult :messages="unknowns" :manual="false" />
+    <PendingResult :messages="systemUnknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" @refresh="emit('refreshStatus')" />
+    <PendingResult :messages="unknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" @refresh="emit('refreshStatus')" />
     <PendingResult
       :messages="importUnknowns"
       :enabled="ackImportReady"
       :busy="busyImport"
       :manual="manualImportAck ?? true"
+      :can-refresh="true"
+      :reloading="reloading"
+      :refresh-blocked="refreshBlocked"
+      @refresh="emit('refreshStatus')"
       @acknowledge="emit('acknowledgeImport')"
     />
 
@@ -375,12 +366,15 @@ onUnmounted(() => {
       v-if="editingModel"
       :model="editingModel"
       :busy="busyMeta"
+      :reloading="reloading"
+      :refresh-blocked="refreshBlocked"
       :error="metaError"
       :unknowns="unknowns"
       @close="editingModelId = null"
       @save-meta="(id, patch, done) => emit('saveMeta', id, patch, done)"
       @upload-avatar="(id, file, done) => emit('uploadAvatar', id, file, done)"
       @clear-avatar="(id, done) => emit('clearAvatar', id, done)"
+      @refresh-status="emit('refreshStatus')"
       @dismiss-error="emit('dismissMetaError')"
     />
 
@@ -399,7 +393,7 @@ onUnmounted(() => {
               位于受管模型目录的资产文件会一并删除；指向外部自定义目录的模型仅摘除注册记录。
             </p>
           </div>
-          <PendingResult :messages="unknowns" :manual="false" />
+          <PendingResult :messages="unknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" @refresh="emit('refreshStatus')" />
           <AlertBanner :message="manageError" dismissible @dismiss="emit('dismissManageError')" />
           <div class="flex items-center justify-end gap-2">
             <button type="button" class="btn btn-outline btn-md" :disabled="busyManage" @click="removingModel = null">取消</button>

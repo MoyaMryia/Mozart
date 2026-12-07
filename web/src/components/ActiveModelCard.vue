@@ -2,7 +2,6 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
-  activeImportStageLabel,
   findCurrentModel,
   matchesModelQuery,
   modelDisplayName,
@@ -22,6 +21,8 @@ const props = withDefaults(defineProps<{
   modelsFresh: boolean;
   systemBlocked?: boolean;
   busySwitch?: boolean;
+  reloading?: boolean;
+  refreshBlocked?: boolean;
   error: string;
   unknowns: string[];
   importUnknowns: string[];
@@ -32,12 +33,15 @@ const props = withDefaults(defineProps<{
 }>(), {
   systemBlocked: false,
   busySwitch: false,
+  reloading: false,
+  refreshBlocked: false,
   systemUnknowns: () => [],
 });
 
 const emit = defineEmits<{
   useModel: [id: string];
   openModels: [tab: ModelWorkspaceTab];
+  refreshStatus: [];
   acknowledgeImport: [];
   dismissError: [];
 }>();
@@ -63,7 +67,6 @@ const statusChip = computed(() => {
   if (currentModel.value || props.activeModelId) return { text: '当前', cls: 'chip-ok' };
   return { text: '未加载', cls: 'chip-muted' };
 });
-const activeImportStageText = computed(() => activeImportStageLabel(props.modelImport?.stage));
 const canOpenPicker = computed(() => props.ready && props.modelsFresh && !props.modelImportActive && props.models.length > 0);
 const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
 const filteredModels = computed(() => props.models.filter(item => matchesModelQuery(item, pickerQuery.value)));
@@ -186,19 +189,9 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 后台导入进行中状态提示条 -->
-    <div
-      v-if="modelImportActive"
-      class="relative z-[1] alert-box alert-box-warn items-center"
-      role="status"
-    >
-      <p class="alert-text font-bold">{{ activeImportStageText }}（{{ modelImport?.percent ?? 0 }}%）· 导入期间暂不可切换角色</p>
-      <button type="button" class="btn btn-outline btn-sm shrink-0" @click="emit('openModels', 'import')">查看进度</button>
-    </div>
-
     <AlertBanner :message="error" dismissible class="relative z-[1]" @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :manual="false" class="relative z-[1]" />
-    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" :manual="manualImportAck ?? true" class="relative z-[1]" @acknowledge="emit('acknowledgeImport')" />
+    <PendingResult :messages="unknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" class="relative z-[1]" @refresh="emit('refreshStatus')" />
+    <PendingResult :messages="importUnknowns" :enabled="ackImportReady" :busy="busyImport" :manual="manualImportAck ?? true" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" class="relative z-[1]" @refresh="emit('refreshStatus')" @acknowledge="emit('acknowledgeImport')" />
 
     <!-- 主页快速选角弹窗（Teleport 至 body 顶层） -->
     <Teleport to="body">
@@ -230,7 +223,7 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <PendingResult :messages="systemUnknowns" :manual="false" />
+          <PendingResult :messages="systemUnknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" @refresh="emit('refreshStatus')" />
 
           <div class="relative min-w-0">
             <label for="quick-model-search" class="sr-only">搜索角色</label>

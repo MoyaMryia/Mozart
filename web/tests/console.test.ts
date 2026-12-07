@@ -474,7 +474,8 @@ describe('控制台', () => {
     const manual = button(panel, '手动调参（备用）');
     manual.click(); await flush();
     expect(manual.getAttribute('aria-checked')).toBe('false');
-    expect(panel.textContent).toContain('InferenceFailed：切换失败');
+    expect(panel.textContent).toContain('切换失败');
+    expect(panel.textContent).not.toContain('InferenceFailed');
     expect(panel.querySelector('input')).toBeNull();
   });
   it('关闭请求在途时锁定手动输入并取消防抖，明确拒绝则恢复已确认值', async () => {
@@ -573,8 +574,10 @@ describe('控制台', () => {
     expect(backend.snapshot.output_mode?.requested).toBe('rvc'); expect(backend.snapshot.output_mode?.applied).toBeNull();
     expect(route.value).toBe('rvc');
     const routeCardText = section(root, '路由').textContent ?? '';
-    expect(routeCardText).toContain('切换路由中');
     expect(routeCardText).not.toContain('实际：变声');
+    const toastStack = root.querySelector('.toast-stack')!;
+    expect(toastStack.textContent).toContain('正在切换至变声 · 切换路由中');
+    expect(toastStack.querySelector('.toast-progress .m3-progress-indeterminate')).not.toBeNull();
     const writes = backend.fetcher.mock.calls.filter(([, init]) => init?.method && init.method !== 'GET');
     expect(writes).toHaveLength(1); expect(writes[0][0]).toBe('/api/v1/mode');
   });
@@ -584,7 +587,7 @@ describe('控制台', () => {
       ? Promise.resolve(errorResponse('NotReady', '模型未就绪', 409)) : original(path, init));
     const root = mount(); await flush(); const route = root.querySelector<HTMLSelectElement>('#system-route')!;
     route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('NotReady：模型未就绪'); expect(route.value).toBe('direct');
+    expect(root.textContent).toContain('模型未就绪'); expect(root.textContent).not.toContain('NotReady：'); expect(route.value).toBe('direct');
   });
   it('迟到的状态查询错误不能覆盖较新的 SSE 成功状态', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
@@ -605,7 +608,8 @@ describe('控制台', () => {
     const root = mount(); await flush();
     const mute = section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!;
     mute.click(); await flush();
-    expect(root.textContent).toContain('NotReady：处理器不可达');
+    expect(root.textContent).toContain('处理器不可达');
+    expect(root.textContent).not.toContain('NotReady：');
     expect(mute.checked).toBe(false); expect(backend.snapshot.mute).toBe(false);
   });
   it('静音后只经 HTTP 确认状态，不重拉资源列表，也不闪成未知', async () => {
@@ -709,7 +713,10 @@ describe('控制台', () => {
   it('daemon 停止后页面和启动操作仍在，停止不伪装成健康', async () => {
     mockBackend(); const root = mount(); await flush();
     button(root, '停止系统').click(); await flush();
-    expect(root.textContent).toContain('daemon 未运行'); expect(root.textContent).toContain('API 在线');
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('后台控制服务未启动');
+    expect(root.querySelector('.toast-stack')?.textContent ?? '').not.toContain('后台控制服务未启动');
+    expect(root.textContent).toContain('API 在线');
     expect(button(root, '停止系统').disabled).toBe(true);
     button(root, '启动系统').click(); await flush(); expect(root.querySelector('[data-service="pre"][data-state="running"]')).not.toBeNull();
   });
@@ -717,7 +724,8 @@ describe('控制台', () => {
     const backend = mockBackend(); const root = mount(); await flush();
     pickFile(section(root, '文件转换'), 'sample.wav'); await flush();
     const files = section(root, '文件转换');
-    expect(root.textContent).toContain('已受理 job-new'); expect(root.textContent).toContain('转换尚未完成');
+    expect(root.querySelector('.toast-stack')?.textContent).toContain('已加入转换队列：sample.wav');
+    expect(root.textContent).not.toContain('job-new');
     expect(files.textContent).toContain('排队中'); expect(files.textContent).not.toContain('已完成');
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/route' || path === '/api/v1/mode')).toBe(false);
     expect(files.querySelector<HTMLInputElement>('input[type=file]')!.files!.length).toBe(0);
@@ -802,7 +810,8 @@ describe('控制台', () => {
     index.value = '90'; index.dispatchEvent(new Event('input', { bubbles: true }));
     // 只让音高那次写入发生并被拒绝；索引比例仍在挂起，错误横幅可见。
     await vi.advanceTimersByTimeAsync(130); await flush();
-    expect(section(root, '变声参数').textContent).toContain('InvalidArgument：音高超出范围');
+    expect(section(root, '变声参数').textContent).toContain('音高超出范围');
+    expect(section(root, '变声参数').textContent).not.toContain('InvalidArgument：');
     expect(pitch.value).toBe('0');
     expect(index.value).toBe('90');
     await vi.advanceTimersByTimeAsync(150); await flush();
@@ -819,7 +828,7 @@ describe('控制台', () => {
     // 1. 热切换调用 PUT /api/v1/devices/use，不重启 pre、不重拉设备/模型/基线列表，立即生效并提示。
     expect(backend.fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/v1/devices/use', '/api/v1/health', '/api/v1/status']);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(false);
-    expect(root.textContent).toContain('已热切当前输入声卡：mic-b');
+    expect(root.textContent).toContain('已切换输入设备：麦克风 B');
     expect(panel.textContent).toContain('当前仅临时生效');
     expect(panel.textContent).not.toContain('REALTIME');
     expect(panel.textContent).not.toContain('实际：');
@@ -846,7 +855,11 @@ describe('控制台', () => {
   });
   it('没有适配器时显示未连接，不填入模拟状态', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>Vite</html>')));
-    const root = mount(); await flush(); expect(root.textContent).toContain('HTTP 适配器未连接');
+    const root = mount(); await flush();
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('服务没有返回 JSON 响应');
+    expect(banner.querySelectorAll('.alert-box')).toHaveLength(1);
+    expect(root.querySelector('.toast-stack')?.querySelectorAll('.toast')).toHaveLength(0);
     expect(root.textContent).toContain('CPU —'); expect(root.querySelector('[data-service="pre"]')?.getAttribute('data-state')).toBe('unknown');
   });
   it('错误按控件归属展示在对应卡片内，且可手动关闭', async () => {
@@ -858,13 +871,15 @@ describe('控制台', () => {
     });
     const root = mount(); await flush();
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
-    expect(section(root, '设备').textContent).toContain('NotReady：静音拒绝');
+    expect(section(root, '设备').textContent).toContain('静音拒绝');
+    expect(section(root, '设备').textContent).not.toContain('NotReady：');
     expect(section(root, '路由').textContent).not.toContain('静音拒绝');
     openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
-    expect(section(root, '变声音色与模型管理').textContent).toContain('NotLoaded：模型损坏');
+    expect(section(root, '变声音色与模型管理').textContent).toContain('模型损坏');
+    expect(section(root, '变声音色与模型管理').textContent).not.toContain('NotLoaded：');
     button(root, '返回控制台').click(); await nextTick();
-    expect(section(root, '变声音色').textContent).toContain('NotLoaded：模型损坏');
+    expect(section(root, '变声音色').textContent).toContain('模型损坏');
     expect(section(root, '路由').textContent).not.toContain('模型损坏');
     iconButton(section(root, '变声音色'), '关闭提示').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
@@ -960,18 +975,31 @@ describe('控制台', () => {
     expect(details.querySelector('pre')!.textContent).toContain('pre 日志第一行');
     expect(details.querySelector('pre')!.textContent).not.toContain('迟到的 rvc 日志');
   });
-  it('操作通知支持自动消隐与手动关闭', async () => {
-    mockBackend(); const root = mount(); await flush();
-    const route = root.querySelector<HTMLSelectElement>('#system-route')!;
-    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('请求已受理');
-    await vi.advanceTimersByTimeAsync(5300); await flush();
-    expect(root.textContent).not.toContain('请求已受理');
-    route.value = 'direct'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('请求已受理');
+  it('操作通知支持 M3 倒计时消隐、悬停暂停与手动关闭', async () => {
+    const backend = mockBackend(true); const root = mount(); await flush();
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    const toast = () => root.querySelector('.toast-info');
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    expect(toast()?.querySelector('.m3-progress-countdown')).not.toBeNull();
+
+    // 悬停期间暂停倒计时，离开后继续并在剩余时间后消隐。
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    toast()!.dispatchEvent(new MouseEvent('mouseenter')); await nextTick();
+    expect(toast()?.querySelector('.m3-progress.is-paused')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(4000); await flush();
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    toast()!.dispatchEvent(new MouseEvent('mouseleave')); await nextTick();
+    await vi.advanceTimersByTimeAsync(1800); await flush();
+    expect(root.querySelector('.toast-info')).toBeNull();
+
+    // 支持手动关闭。
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '恢复 default 预设').click(); await flush();
+    expect(toast()?.textContent).toContain('已恢复默认参数');
     iconButton(root, '关闭通知').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
-    expect(root.textContent).not.toContain('请求已受理');
+    expect(root.querySelector('.toast-info')).toBeNull();
   });
   it('无本地主题存储时保留首屏检测到的暗色主题', async () => {
     mockBackend();
@@ -1266,7 +1294,7 @@ describe('设备草稿', () => {
       && init.body.includes('"pre.dsp.denoise_mode"')
       && init.body.includes('"ulunas"'),
     )).toBe(true);
-    expect(root.textContent).toContain('降噪模型已切换为 UL-UNAS。');
+    expect(root.querySelector('.toast-info')).toBeNull();
   });
 
   it('麦克风混音器写入按实际回读校正并在拒绝时回滚草稿，纯 AGC 设备也显示开关', async () => {
@@ -1302,7 +1330,8 @@ describe('设备草稿', () => {
     sw.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
     expect(slider().value).toBe('77');
-    expect(section(root, '设备').textContent).toContain('NotReady：混音器不可用');
+    expect(section(root, '设备').textContent).toContain('混音器不可用');
+    expect(section(root, '设备').textContent).not.toContain('NotReady：');
 
     // 无音量滑块但有 AGC 开关的设备仍应显示硬件 AGC 按钮。
     const status = reactive(statusFixture());
@@ -1855,7 +1884,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
     expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(initialModelFetches + 1);
-    expect(root.textContent).toContain('模型导入完成：晴空男声');
+    expect(root.textContent).toContain('「晴空男声」导入完成');
 
     // 重复收到同一 fast-job-2 不重复刷新。
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
@@ -1974,7 +2003,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(root.textContent).toContain('演示预览');
   });
 
-  it('后台导入进行中时主页卡片显示进度并可一键跳转查看导入页', async () => {
+  it('后台导入进行中时通过过程 Toast 展示 M3 进度条并可一键跳转查看导入页', async () => {
     const backend = mockBackend();
     backend.snapshot.model_import = modelImportFixture({
       state: 'running', job_id: 'imp-bg', model_id: 'new-voice', display_name: '后台角色', stage: 'compiling_realtime', percent: 45,
@@ -1982,9 +2011,13 @@ describe('模型管理、导入与定制训练演示', () => {
     const root = mount(); await flush();
     const activeCard = section(root, '变声音色');
     expect(activeCard.textContent).toContain('导入中 45%');
-    expect(activeCard.textContent).toContain('正在优化实时变声适配');
-    button(activeCard, '查看进度').click(); await nextTick();
+    const progressToast = root.querySelector('.toast-progress')!;
+    expect(progressToast.textContent).toContain('正在优化实时变声适配');
+    expect(progressToast.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('45');
+    button(progressToast as HTMLElement, '查看进度').click(); await nextTick();
+    await vi.advanceTimersByTimeAsync(300); await flush();
     expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+    expect(root.querySelector('.toast-progress')).toBeNull();
     expect(section(root, '变声音色与模型管理').textContent).toContain('45%');
   });
 
@@ -2556,7 +2589,8 @@ describe('模型管理、导入与定制训练演示', () => {
       .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
       .map(([, init]) => JSON.parse(String(init?.body)).key);
     expect(putsC1).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
-    expect(panelC.textContent).toContain('InvalidArgument：protect 超出范围');
+    expect(panelC.textContent).toContain('protect 超出范围');
+    expect(panelC.textContent).not.toContain('InvalidArgument：');
     expect(panelC.textContent).toContain('校准推荐参数');
     // 重试成功
     button(panelC, '应用推荐参数').click(); await flush(); await flush();
@@ -2784,14 +2818,19 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(panel.textContent).not.toContain('frames');
   });
 
-  it('一次性操作报错 8 秒后自动消隐，持久连接或列表读取错误不自动清除', async () => {
+  it('操作报错保持展示不自动消失，直到手动关闭或再次操作；待核对提示提供「立即刷新」按钮', async () => {
     vi.useFakeTimers();
     try {
       const backend = mockBackend(false);
       const orig = backend.fetcher.getMockImplementation()!;
+      let mode = 'err';
       backend.fetcher.mockImplementation((path, init) => {
-        if (path === '/api/v1/rvc/calibrate') {
+        if (path === '/api/v1/rvc/calibrate' && mode === 'err') {
           return Promise.resolve(errorResponse('InvalidArgument', 'insufficient voiced speech (10 frames / 0.10s < 0.50 s)', 400));
+        }
+        if (path === '/api/v1/mute' && mode === 'unknown') {
+          mode = 'ok';
+          return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
         }
         return orig(path, init);
       });
@@ -2802,11 +2841,25 @@ describe('模型管理、导入与定制训练演示', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(panel.textContent).toContain('有效人声不足');
 
-      await vi.advanceTimersByTimeAsync(7900);
+      // 超过原 8 秒阈值后报错依然清晰保留，不自动溜走。
+      await vi.advanceTimersByTimeAsync(12000);
       expect(panel.textContent).toContain('有效人声不足');
 
-      await vi.advanceTimersByTimeAsync(200);
+      // 用户手动关闭后清除。
+      iconButton(panel, '关闭提示').click();
+      await vi.advanceTimersByTimeAsync(300);
       expect(panel.textContent).not.toContain('有效人声不足');
+
+      // 结果未知时，PendingResult 内直接提供「立即刷新」按钮，点击后立刻拉取状态自动解锁。
+      mode = 'unknown';
+      section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      const pending = section(root, '路由').parentElement!.querySelector('.pending-box') as HTMLElement;
+      expect(pending.getAttribute('role')).toBe('alert');
+      expect(pending.textContent).toContain('执行结果未知');
+      button(pending, '立即刷新').click();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(section(root, '路由').parentElement!.querySelector('.pending-box')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -2951,7 +3004,9 @@ describe('模型管理、导入与定制训练演示', () => {
     backend.fetcher.mockImplementation((path, init) => offline && path === '/api/v1/health'
       ? Promise.reject(new TypeError('offline')) : original(path, init));
     await vi.advanceTimersByTimeAsync(3000); await flush();
-    expect(root.textContent).toContain('HTTP 适配器未连接');
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('无法连接到设备服务');
+    expect(root.querySelector('.toast-stack')?.textContent ?? '').not.toContain('无法连接到设备服务');
     offline = false;
     backend.fetcher.mockClear();
     await vi.advanceTimersByTimeAsync(3000); await flush();
@@ -3039,13 +3094,13 @@ describe('模型管理、导入与定制训练演示', () => {
     const playback = root.querySelector<HTMLSelectElement>('#device-playback')!;
     playback.value = 'speaker-b'; playback.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     iconButton(panel, '设置输出设备').click(); await flush();
-    expect(root.textContent).toContain('已热切当前输出声卡：speaker-b');
+    expect(root.textContent).toContain('已切换输出设备：扬声器 B');
     expect(panel.textContent).toContain('当前仅临时生效');
 
     backend.fetcher.mockClear();
     button(panel, '设为默认').click(); await flush();
     expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/services/pre/restart')).toBe(false);
-    expect(root.textContent).toContain('已将输出设备设为默认：speaker-b');
+    expect(root.textContent).toContain('已设为默认输出设备');
     expect(panel.textContent).not.toContain('当前仅临时生效');
     expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
   });
@@ -3064,7 +3119,10 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
     await vi.advanceTimersByTimeAsync(2000);
     emitSubError(); await nextTick();
-    expect(root.textContent).toContain('字幕推送异常：SourceUnavailable：字幕损坏（持续异常，已降级为低频重试）');
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('实时字幕同步异常：字幕损坏（持续异常，已降级为低频重试）');
+    expect(banner.textContent).not.toContain('SourceUnavailable');
+    expect(root.querySelector('.toast-stack')?.textContent ?? '').not.toContain('字幕损坏');
 
     await vi.advanceTimersByTimeAsync(10000);
     sendSubtitle('g1:10', { zh: '恢复', en: 'ok', translation_status: 'completed' });
@@ -3235,5 +3293,34 @@ describe('模型管理、导入与定制训练演示', () => {
     const infoDrawer = root.querySelector('details.console-log')!;
     expect(infoDrawer.textContent).toContain('增强后端：ulunas');
     expect(infoDrawer.textContent).toContain('AEC webrtc-aec3');
+  });
+
+  it('单服务重启仅弹出一条重启过程 Toast（不冲突显示启动系统），且 Toast 悬停与聚焦状态互相独立', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.processes.rvc.state = 'restarting';
+    const root = mount(); await flush();
+
+    // 单服务 restarting 时只弹「正在重启变声引擎…」，不误弹「正在启动系统服务…」。
+    const progressToasts = [...root.querySelectorAll('.toast-progress')].map(el => el.textContent?.trim() ?? '');
+    expect(progressToasts).toEqual(['正在重启变声引擎…']);
+
+    // 同时悬停与聚焦通知时，仅移出鼠标不恢复倒计时；失去焦点后才恢复并自动消隐。
+    backend.snapshot.processes.rvc.state = 'running';
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    const toast = () => root.querySelector('.toast-info') as HTMLElement | null;
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    toast()!.dispatchEvent(new MouseEvent('mouseenter'));
+    toast()!.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    await nextTick();
+    toast()!.dispatchEvent(new MouseEvent('mouseleave'));
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(4000); await flush();
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    toast()!.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body }));
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(1800); await flush();
+    expect(toast()).toBeNull();
   });
 });

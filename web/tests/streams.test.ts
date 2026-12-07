@@ -93,7 +93,7 @@ describe('命名 SSE', () => {
     });
     sources[0].emit('error', { status: 'error', code: 'SourceUnavailable', reason: '字幕坏行', data: null });
     vi.advanceTimersByTime(1000); sources[1].onopen?.(new Event('open'));
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行');
+    expect(error).toHaveBeenLastCalledWith('字幕坏行');
     expect(state).toHaveBeenLastCalledWith('connecting');
     sources[1].emit('subtitle', subtitleFixture(), 'g:100');
     expect(error).toHaveBeenLastCalledWith(''); expect(state).toHaveBeenLastCalledWith('online'); stop();
@@ -104,7 +104,7 @@ describe('命名 SSE', () => {
       const source = new Source(url); sources.push(source); return source as unknown as EventSource;
     });
     sources[0].emit('error', { status: 'error', code: 'SourceUnavailable', reason: '坏行', data: null });
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：坏行');
+    expect(error).toHaveBeenLastCalledWith('坏行');
     vi.advanceTimersByTime(1000); sources[0].emit('subtitle', subtitleFixture(), 'g:99');
     expect(accept).not.toHaveBeenCalled(); stop(); vi.advanceTimersByTime(10000); expect(sources).toHaveLength(2);
   });
@@ -157,7 +157,7 @@ describe('命名 SSE', () => {
     // 第 1 次数据错误：1 s 重试，尚未进入持久降级。
     emitDataErr();
     expect(degraded).not.toHaveBeenCalled();
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行');
+    expect(error).toHaveBeenLastCalledWith('字幕坏行');
     vi.advanceTimersByTime(1000);
     expect(sources).toHaveLength(2);
 
@@ -169,8 +169,8 @@ describe('命名 SSE', () => {
 
     // 第 3 次数据错误：触发持久降级提示，并立即切换至上限 10 s 低频重试。
     emitDataErr();
-    expect(degraded).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行（持续异常，已降级为低频重试）');
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行（持续异常，已降级为低频重试）');
+    expect(degraded).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
+    expect(error).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
     vi.advanceTimersByTime(9999);
     expect(sources).toHaveLength(3);
     vi.advanceTimersByTime(1);
@@ -207,7 +207,7 @@ describe('命名 SSE', () => {
     emitDataErr(); vi.advanceTimersByTime(1000);
     emitDataErr(); vi.advanceTimersByTime(2000);
     emitDataErr();
-    expect(degraded).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行（持续异常，已降级为低频重试）');
+    expect(degraded).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
     vi.advanceTimersByTime(10000);
 
     // 服务端重建空字幕文件后仅推送 reset：应清除持久降级告警并切回 online。

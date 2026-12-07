@@ -4,6 +4,7 @@ import type { RvcCalibrateData, RvcParams } from '../contracts';
 import { RVC_PARAM_FIELDS, RVC_PARAM_MAP, sliderPercent, type RvcParamKey } from '../rvcParams';
 import type { CalibrationPhase } from '../useConsole';
 import AlertBanner from './AlertBanner.vue';
+import ProgressBar from './ProgressBar.vue';
 
 const props = withDefaults(defineProps<{
   params: RvcParams | null;
@@ -236,9 +237,7 @@ onUnmounted(stopTimers);
             </div>
             <span class="calibrate-badge">扬声器已静音</span>
           </div>
-          <div class="calibrate-progress-track mt-2" aria-hidden="true">
-            <div class="calibrate-progress-fill" :style="{ width: `${captureProgress}%` }" />
-          </div>
+          <ProgressBar class="mt-2" size="md" :value="captureProgress" label="试音采音进度" />
           <p class="text-micro text-ink-3 mt-1.5">采音期间扬声器输出已临时静音，请自然说话或唱歌…</p>
         </template>
         <template v-else>
@@ -246,7 +245,8 @@ onUnmounted(stopTimers);
             <svg class="w-3.5 h-3.5 text-ink-2 icon-spin shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
             <p class="text-xs font-extrabold text-ink">正在闭环分析评分…</p>
           </div>
-          <p class="text-micro text-ink-3 mt-1">正在评估音高与音色参数，扬声器将在完成后自动恢复。</p>
+          <ProgressBar class="mt-2" size="md" indeterminate label="正在分析试音结果" />
+          <p class="text-micro text-ink-3 mt-1.5">正在评估音高与音色参数，扬声器将在完成后自动恢复。</p>
         </template>
       </div>
       <div v-else-if="calibrationResult && (calibrationPhase === 'preview' || calibrationPhase === 'applying')" class="calibrate-preview mt-2.5" aria-label="试音校准推荐结果">
@@ -269,9 +269,12 @@ onUnmounted(stopTimers);
           </div>
         </dl>
         <p class="calibrate-summary mt-2 tabular-nums">{{ calibrationSummary }}</p>
-        <div v-if="!calibrationResult.diagnostics.has_index" class="alert-box alert-box-warn mt-2" role="status">
-          <p class="alert-text">当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。</p>
-        </div>
+        <AlertBanner
+          v-if="!calibrationResult.diagnostics.has_index"
+          tone="warn"
+          message="当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。"
+          class="mt-2"
+        />
         <details class="calibrate-diag-details mt-2">
           <summary class="calibrate-diag-summary">
             <svg class="w-3 h-3 console-chevron shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>

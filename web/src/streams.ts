@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { API_ROOT, ApiError, parsePayload } from './api';
 import { envelopeSchema, subtitleSchema, type ConnectionState, type SubtitleRecord } from './contracts';
+import { formatApiError } from './messages';
 
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
@@ -205,7 +206,7 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
         try {
           const envelope = decode(event, envelopeSchema);
           if (envelope.status !== 'error') throw new ApiError('error 事件没有携带错误信封', 'InvalidResponse');
-          message = `${envelope.code}：${envelope.reason}`;
+          message = formatApiError({ message: envelope.reason, resultUnknown: false });
         } catch (error) {
           if (!(error instanceof ApiError)) throw error;
           message = error.message;

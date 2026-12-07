@@ -88,7 +88,7 @@ async function send(path: string, init: RequestInit) {
   try { response = await fetch(`${API_ROOT}${path}`, { ...init, cache: 'no-store' }); }
   catch (error) {
     if (!isTransportFailure(error)) throw error;
-    throw new ApiError(error.name === 'AbortError' ? '请求已中断' : '无法连接 HTTP 适配器', 'NetworkUnavailable', 0, write);
+    throw new ApiError(error.name === 'AbortError' ? '请求已中断' : '无法连接到设备服务，请检查设备是否在线', 'NetworkUnavailable', 0, write);
   }
   const date = Date.parse(response.headers.get('date') ?? '');
   if (!Number.isNaN(date)) deviceClock = date / 1000;

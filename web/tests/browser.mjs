@@ -249,8 +249,8 @@ try {
   assert.equal(await card('翻译播报').count(), 0);
   assert.equal(await card('播报设置').count(), 0);
   await page.getByLabel('路由', { exact: true }).selectOption('rvc');
-  await page.getByText('请求已受理；实际状态以下次查询为准。', { exact: true }).waitFor();
-  await card('路由').getByText('切换路由中', { exact: true }).waitFor();
+  await page.locator('.toast-progress').getByText('正在切换至变声 · 切换路由中', { exact: true }).waitFor();
+  assert.equal(await page.locator('.toast-progress .m3-progress-indeterminate').count(), 1);
   assert.equal(snapshot.output_mode.requested, 'rvc'); assert.equal(snapshot.output_mode.applied, null);
   assert.equal(writes.filter(item => item.path === '/mode').length, 1);
   assert.equal(await card('播报设置').count(), 0);
@@ -261,7 +261,7 @@ try {
   await broadcastMode;
   await card('播报设置').waitFor({ state: 'visible' });
   await card('播报设置').getByRole('button', { name: '清除播报队列', exact: true }).click();
-  await page.getByText('已请求清除播报队列。', { exact: true }).waitFor();
+  await page.locator('.toast-info').getByText('已清空播报队列', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/speech/clear'), true);
   assert.equal(snapshot.bridge.speech_enabled, true);
   assert.equal(await card('播报设置').isVisible(), true);
@@ -295,7 +295,7 @@ try {
   assert.equal(snapshot.rvc_manual_params, true);
   // 滑块与快捷按钮调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
   await card('变声参数').getByRole('button', { name: '-12', exact: true }).click();
-  await page.getByText('InvalidArgument：音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
+  await card('变声参数').getByText('音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
   assert.equal(await page.getByLabel('音高偏移', { exact: true }).inputValue(), '0');
   await page.getByLabel('音高偏移', { exact: true }).fill('3');
   await page.locator('.preset-actions.is-visible').waitFor();
@@ -548,7 +548,7 @@ try {
   await page.setViewportSize({ width: 1366, height: 900 });
 
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
-  await page.getByText('已受理 job-new · queued，转换尚未完成。', { exact: true }).waitFor();
+  await page.locator('.toast-info').getByText('已加入转换队列：sample.wav', { exact: true }).waitFor();
   await card('文件转换').getByText('排队中', { exact: true }).waitFor();
   jobs[0] = jobFixture({ job_id: 'job-new', state: 'completed', result_ready: true, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } });
   await card('文件转换').getByRole('button', { name: '刷新', exact: true }).click();
@@ -597,7 +597,9 @@ try {
   await page.getByRole('button', { name: '切换亮暗主题' }).click(); assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.screenshot({ path: join(evidence, 'mobile-dark.png'), fullPage: true });
 
-  await page.getByRole('button', { name: '停止系统', exact: true }).click(); await page.getByText('UpstreamUnavailable：daemon 未运行', { exact: true }).first().waitFor();
+  await page.getByRole('button', { name: '停止系统', exact: true }).click();
+  await page.locator('[aria-label="系统连接状态"]').getByText('后台控制服务未启动', { exact: true }).waitFor();
+  assert.equal(await page.locator('.toast-stack .toast-error').count(), 0);
   assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), true);
   await page.getByRole('button', { name: '启动系统', exact: true }).click(); await page.locator('[data-service="pre"][data-state="running"]').waitFor();
   assert.deepEqual(failures, []);

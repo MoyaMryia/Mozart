@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
 import { formatBytes } from '../models';
+import AlertBanner from './AlertBanner.vue';
+import ProgressBar from './ProgressBar.vue';
 
 // 纯前端独立演示页：绝不调用后端 API，绝不修改真实模型列表或设备状态。
 const emit = defineEmits<{ goImport: [] }>();
@@ -110,17 +112,17 @@ function resetDemo() {
 <template>
   <div class="space-y-4 max-w-4xl mx-auto">
     <!-- 醒目演示标识与隔离声明 -->
-    <div class="alert-box alert-box-warn" role="status">
-      <div class="flex-1 min-w-0 space-y-1">
+    <AlertBanner tone="warn">
+      <div class="space-y-1">
         <div class="flex items-center gap-2 flex-wrap">
           <span class="chip chip-warn">演示预览</span>
           <span class="text-xs font-extrabold">私密音色定制流程预览</span>
         </div>
-        <p class="text-xs leading-relaxed">
+        <p class="alert-text">
           本页仅用于展示私密定制流程，不发起真实训练，不会上传音频，也不会修改设备状态或模型列表。
         </p>
       </div>
-    </div>
+    </AlertBanner>
 
     <!-- 步骤 1：本地干声与声明 -->
     <div class="rounded-xl border border-edge bg-surface/75 p-3.5 space-y-3">
@@ -208,7 +210,7 @@ function resetDemo() {
         <span class="text-xs font-mono font-bold text-ink-2 tabular-nums">{{ percent }}%</span>
       </div>
 
-      <progress :value="percent" max="100">{{ percent }}%</progress>
+      <ProgressBar size="md" :value="percent" label="模拟定制进度" />
 
       <ol class="grid grid-cols-1 sm:grid-cols-3 gap-2 list-none">
         <li

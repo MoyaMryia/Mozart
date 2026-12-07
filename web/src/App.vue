@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { client } from './api';
-import { useConsole } from './useConsole';
+import { NOTICE_MS, useConsole } from './useConsole';
 import { requestSelect } from './inputs';
-import { findCurrentModel, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
+import { serviceLabel } from './messages';
+import { activeImportStageLabel, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
 import { systemActivity } from './system';
 import RefreshIcon from './components/RefreshIcon.vue';
 import ResourceStats from './components/ResourceStats.vue';
@@ -18,9 +19,10 @@ import BroadcastPanel from './components/BroadcastPanel.vue';
 import SubtitlesPanel from './components/SubtitlesPanel.vue';
 import PendingResult from './components/PendingResult.vue';
 import AlertBanner from './components/AlertBanner.vue';
+import SystemBanner, { type SystemBannerItem } from './components/SystemBanner.vue';
 import ToastStack, { type ToastItem } from './components/ToastStack.vue';
 import MobileNav, { MOBILE_SECTIONS, type MobileSection } from './components/MobileNav.vue';
-import type { OutputMode, OutputPhase } from './contracts';
+import { services, type OutputMode, type OutputPhase } from './contracts';
 
 const MODE_LABELS: Record<OutputMode, string> = {
   direct: '直出',
@@ -44,7 +46,8 @@ const ERROR_GROUPS = {
 } as const;
 
 const ui = useConsole();
-const { status, health, ready, adapterOnline, busy, writing, reloading, notice, errors, models, preset, devices, jobs, paused,
+const { status, health, ready, adapterOnline, busy, writing, reloading, notice, noticeId, errors, models, preset, devices, jobs, paused,
+  lifecycleAction, restartingService, switchingModelName,
   records, subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
   uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
   calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
@@ -62,15 +65,36 @@ const modeValue = computed<OutputMode | ''>(() => {
   return status.value.bridge?.speech_enabled ? 'broadcast' : status.value.route.desired;
 });
 const modeActual = computed(() => {
-  if (!ready.value || !status.value) return { text: '实际：未知', transitioning: false, visible: true };
+  if (!ready.value || !status.value) return { text: '实际：未知', visible: true };
   const om = status.value.output_mode;
   if (om) {
-    if (om.applied) return { text: `实际：${MODE_LABELS[om.applied]}`, transitioning: false, visible: om.applied !== om.requested };
-    return { text: om.phase === 'applied' ? '同步中' : PHASE_LABELS[om.phase], transitioning: true, visible: true };
+    if (om.applied) return { text: `实际：${MODE_LABELS[om.applied]}`, visible: om.applied !== om.requested };
+    return { text: '', visible: false };
   }
   const base = `实际：${MODE_LABELS[status.value.route.active]}`;
   const text = status.value.bridge?.speech_enabled ? `${base} + 播报` : base;
-  return { text, transitioning: false, visible: status.value.route.active !== status.value.route.desired };
+  return { text, visible: status.value.route.active !== status.value.route.desired };
+});
+const routeTransitionText = computed(() => {
+  if (ready.value && status.value?.output_mode && !status.value.output_mode.applied) {
+    const om = status.value.output_mode;
+    const target = MODE_LABELS[om.requested];
+    const phase = om.phase === 'applied' ? '同步中' : PHASE_LABELS[om.phase];
+    return `正在切换至${target} · ${phase}`;
+  }
+  if (busy.value.route) return '正在切换输出模式…';
+  return '';
+});
+const anyServiceStarting = computed(() =>
+  ready.value && !!status.value && services.some(name => status.value?.processes[name]?.state === 'starting'),
+);
+const restartingNames = computed(() => {
+  if (restartingService.value) return serviceLabel(restartingService.value);
+  if (!ready.value || !status.value) return '';
+  const active = services
+    .filter(name => status.value?.processes[name]?.state === 'restarting')
+    .map(serviceLabel);
+  return active.join('、');
 });
 const translateEnabled = computed(() => ready.value && !!status.value?.bridge?.translate_enabled);
 const broadcastVisible = computed(() => ready.value && !!status.value && (
@@ -91,17 +115,90 @@ const subtitleProblem = computed(() => [subtitleError.value, subtitleStorageErro
 const presetDirty = computed(() => !!preset.value && presetFresh.value &&
   (preset.value.dirty || (status.value?.rvc_params ? JSON.stringify(preset.value.preset_values) !== JSON.stringify(status.value.rvc_params) : false)));
 
+const systemBanners = computed<SystemBannerItem[]>(() => {
+  const list: SystemBannerItem[] = [];
+  if (!adapterOnline.value) {
+    list.push({
+      id: 'offline',
+      tone: 'error',
+      message: errors.value.connection || '未连接到设备服务，当前状态已暂停更新',
+      retryable: true,
+    });
+  } else if (errors.value.status) {
+    list.push({
+      id: 'status',
+      tone: 'error',
+      message: errors.value.status,
+      retryable: true,
+    });
+  }
+  if (statusStreamDegraded.value) {
+    list.push({ id: 'status-degraded', tone: 'warn', message: `实时状态同步异常：${statusStreamDegraded.value}` });
+  }
+  if (subtitleStreamDegraded.value) {
+    list.push({ id: 'subtitle-degraded', tone: 'warn', message: `实时字幕同步异常：${subtitleStreamDegraded.value}` });
+  }
+  if (health.value?.uploads.retained) {
+    list.push({
+      id: 'retained',
+      tone: 'warn',
+      message: `有 ${health.value.uploads.retained} 个未确认的上传暂存：${health.value.uploads.reasons.join('；')}`,
+    });
+  }
+  return list;
+});
+
 const toasts = computed<ToastItem[]>(() => {
   const list: ToastItem[] = [];
-  if (errors.value.connection) list.push({ id: 'connection', tone: 'error', message: errors.value.connection });
-  if (errors.value.status) list.push({ id: 'status', tone: 'error', message: errors.value.status });
+  if (routeTransitionText.value) {
+    list.push({ id: 'process-route', tone: 'progress', message: routeTransitionText.value });
+  }
+  if (busy.value.lifecycle || anyServiceStarting.value) {
+    list.push({
+      id: 'process-lifecycle',
+      tone: 'progress',
+      message: lifecycleAction.value === 'down' ? '正在停止系统服务…' : '正在启动系统服务…',
+    });
+  }
+  if (restartingNames.value) {
+    list.push({ id: 'process-restart', tone: 'progress', message: `正在重启${restartingNames.value}…` });
+  }
+  if (busy.value.model) {
+    list.push({
+      id: 'process-model',
+      tone: 'progress',
+      message: switchingModelName.value ? `正在切换至「${switchingModelName.value}」…` : '正在切换角色…',
+    });
+  }
+  if (manualPending.value !== null) {
+    list.push({
+      id: 'process-manual',
+      tone: 'progress',
+      message: manualPending.value ? '正在开启手动调参…' : '正在切换为自动模式…',
+    });
+  }
+  if (modelImportActive.value && !(view.value === 'models' && modelTab.value === 'import')) {
+    const percent = modelImport.value?.percent ?? 0;
+    const stage = activeImportStageLabel(modelImport.value?.stage);
+    list.push({
+      id: 'process-import',
+      tone: 'progress',
+      message: `角色导入中（${percent}%）· ${stage}`,
+      progress: percent,
+      actionLabel: '查看进度',
+    });
+  }
   if (errors.value.lifecycle) list.push({ id: 'lifecycle', tone: 'error', message: errors.value.lifecycle, dismissible: true });
   if (errors.value.theme) list.push({ id: 'theme', tone: 'warn', message: errors.value.theme, dismissible: true });
-  if (!adapterOnline.value) list.push({ id: 'offline', tone: 'warn', message: 'HTTP 适配器未连接。当前页面不使用模拟运行状态。' });
-  if (statusStreamDegraded.value) list.push({ id: 'status-degraded', tone: 'warn', message: `状态推送异常：${statusStreamDegraded.value}` });
-  if (subtitleStreamDegraded.value) list.push({ id: 'subtitle-degraded', tone: 'warn', message: `字幕推送异常：${subtitleStreamDegraded.value}` });
-  if (health.value?.uploads.retained) list.push({ id: 'retained', tone: 'warn', message: `保留上传 ${health.value.uploads.retained} 项：${health.value.uploads.reasons.join('；')}` });
-  if (notice.value) list.push({ id: 'notice', tone: 'info', message: notice.value, dismissible: true });
+  if (notice.value) {
+    list.push({
+      id: `notice-${noticeId.value}`,
+      tone: 'info',
+      message: notice.value,
+      dismissible: true,
+      durationMs: NOTICE_MS,
+    });
+  }
   return list;
 });
 
@@ -114,9 +211,18 @@ const sectionAlerts = computed<Record<MobileSection, boolean>>(() => ({
 
 function selectMode(event: Event) { requestSelect<OutputMode>(event, modeValue.value, value => ui.perform('route', () => client.mode(value), { context: '切换路由' })); }
 function dismissToast(id: string) {
-  if (id === 'notice') ui.dismissNotice();
+  if (id.startsWith('notice-')) ui.dismissNotice();
   else if (id === 'lifecycle') ui.dismissError('lifecycle');
   else if (id === 'theme') ui.dismissError('theme');
+}
+function onToastAction(id: string) {
+  if (id === 'process-import') openModels('import');
+}
+function onToastPause(id: string) {
+  if (id.startsWith('notice-')) ui.pauseNotice();
+}
+function onToastResume(id: string) {
+  if (id.startsWith('notice-')) ui.resumeNotice();
 }
 function dismissErrorGroup(group: keyof typeof ERROR_GROUPS) {
   for (const key of ERROR_GROUPS[group]) ui.dismissError(key);
@@ -293,6 +399,8 @@ onUnmounted(() => {
     </button>
   </header>
 
+  <SystemBanner :items="systemBanners" :reloading="reloading" :refresh-blocked="writing" @retry="ui.reload()" />
+
   <!-- 独立模型整页视图：保留顶栏，隐藏主页字幕/文件/右侧栏与底部导航 -->
   <main v-if="view === 'models'" id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col px-4 pt-1.5 pb-6 md:px-5 md:py-4 bg-app overflow-visible md:overflow-y-auto outline-none">
     <ModelsWorkspace
@@ -308,6 +416,8 @@ onUnmounted(() => {
       :busy-meta="busy.modelMeta"
       :busy-import="busy.modelImport"
       :busy-manage="busy.modelManage"
+      :reloading="reloading"
+      :refresh-blocked="writing"
       :switch-error="voiceSwitchError"
       :meta-error="errors.modelMeta"
       :import-error="voiceImportError"
@@ -327,6 +437,7 @@ onUnmounted(() => {
       @cancel-import="jobId => void ui.cancelModelImport(jobId)"
       @remove-model="(id, done) => void ui.removeModel(id).then(done)"
       @reload-models="() => void ui.reloadModels()"
+      @refresh-status="ui.reload()"
       @acknowledge-import="ui.acknowledge('modelImport')"
       @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
       @dismiss-meta-error="ui.dismissError('modelMeta')"
@@ -349,6 +460,8 @@ onUnmounted(() => {
         :models-fresh="modelsFresh"
         :system-blocked="systemBlocked"
         :busy-switch="busy.model || calibrationBusy"
+        :reloading="reloading"
+        :refresh-blocked="writing"
         :error="activeCardError"
         :unknowns="unknowns.modelOps"
         :import-unknowns="unknowns.modelImport"
@@ -358,6 +471,7 @@ onUnmounted(() => {
         :busy-import="busy.modelImport"
         @use-model="ui.useModel"
         @open-models="openModels"
+        @refresh-status="ui.reload()"
         @acknowledge-import="ui.acknowledge('modelImport')"
         @dismiss-error="dismissErrorGroup('activeCard')"
       />
@@ -365,8 +479,8 @@ onUnmounted(() => {
       <div id="sec-files" class="order-5 md:order-none scroll-mt-4">
         <FilesPanel :key="uploadGeneration" :jobs="jobs" :paused="paused" :ready="ready && filesFresh && !modelImportActive" :busy="busy.files" :reloading="reloading" :refresh-blocked="writing"
           :ack-ready="ui.canAcknowledge('files')" :manual-ack="ui.needsManualAck('files')" :download-supported="downloadSupported" :error="filesError" :unknowns="unknowns.files" @acknowledge="ui.acknowledge('files')"
-          @submit="ui.submit" @cancel="jobId => ui.perform('files', () => client.cancel(jobId))"
-          @pause="value => ui.perform('files', () => client.pause(value))" @refresh="ui.reloadFiles()" @download="ui.download"
+          @submit="ui.submit" @cancel="jobId => ui.perform('files', () => client.cancel(jobId), { message: '已取消转换任务', context: '取消转换任务' })"
+          @pause="value => ui.perform('files', () => client.pause(value), { context: value ? '暂停队列' : '继续队列' })" @refresh="ui.reloadFiles()" @download="ui.download"
           @dismiss-error="dismissErrorGroup('files')" />
       </div>
       <ConnectionLog class="order-7 md:order-none" :status="status" :ready="ready" :status-stream-state="statusStreamState" :status-stream-error="statusStreamError" :subtitle-state="subtitleState" :subtitle-error="subtitleProblem" />
@@ -374,12 +488,12 @@ onUnmounted(() => {
 
     <aside class="right-sidebar contents md:flex md:flex-col md:gap-5 md:p-4 md:border-l md:border-edge-soft bg-app md:overflow-y-auto md:h-full" aria-label="控制与设备">
       <div id="sec-live" class="order-1 md:order-none scroll-mt-4">
-        <PendingResult class="mb-3" :messages="unknowns.system" :manual="false" />
+        <PendingResult class="mb-3" :messages="unknowns.system" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
         <!-- 路由切换与独立翻译开关 -->
         <section class="card p-5 md:p-3" aria-label="路由切换">
           <div class="flex items-center justify-between gap-2 mb-3 md:mb-2 min-w-0">
             <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">路由</h2>
-            <span v-if="modeActual.visible" :class="['text-micro font-mono truncate', modeActual.transitioning ? 'state-warn font-bold' : 'text-ink-3']">{{ modeActual.text }}</span>
+            <span v-if="modeActual.visible" class="text-micro font-mono truncate text-ink-3">{{ modeActual.text }}</span>
           </div>
           <AlertBanner :message="errors.route" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('route')" />
           <AlertBanner :message="errors.translate" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('translate')" />
@@ -401,7 +515,7 @@ onUnmounted(() => {
             <span class="translate-toggle-state">{{ ready && status?.bridge ? (translateEnabled ? '已开启' : '已关闭') : '未知' }}</span>
           </button>
         </section>
-        <PendingResult class="mt-3" :messages="unknowns.speech" :manual="false" />
+        <PendingResult class="mt-3" :messages="unknowns.speech" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
         <Transition name="card-reveal">
           <div v-if="broadcastVisible" class="card-reveal-wrap">
             <div class="card-reveal-inner pt-5">
@@ -410,7 +524,7 @@ onUnmounted(() => {
                 :ready="ready"
                 :busy="busy.speech || !!unknowns.speech.length"
                 :error="errors.speech"
-                @clear="ui.perform('speech', client.speechClear, { message: '已请求清除播报队列。', context: '清除播报队列' })"
+                @clear="ui.perform('speech', client.speechClear, { message: '已清空播报队列', context: '清除播报队列' })"
                 @dismiss-error="ui.dismissError('speech')"
               />
             </div>
@@ -419,14 +533,14 @@ onUnmounted(() => {
       </div>
 
       <div class="order-4 md:order-none space-y-3">
-        <PendingResult :messages="unknowns.devices" :manual="false" />
+        <PendingResult :messages="unknowns.devices" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
         <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length || modelImportActive"
           :error="devicesError"
           :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length || modelImportActive"
           @use="ui.useDevice"
           @set="(key, value) => ui.setConfig(key, value, 'devices')"
           @mixer="ui.setMicMixer"
-          @mute="value => ui.perform('mute', () => client.mute(value))"
+          @mute="value => ui.perform('mute', () => client.mute(value), { context: value ? '静音' : '取消静音' })"
           @dismiss-error="dismissErrorGroup('devices')" />
       </div>
 
@@ -441,12 +555,12 @@ onUnmounted(() => {
           @calibrate="ui.calibrate"
           @apply-calibration="ui.applyCalibration"
           @dismiss-calibration="ui.dismissCalibration"
-          @save="ui.perform('model', client.savePreset, { context: '保存预设' })"
-          @restore="ui.perform('model', client.usePreset, { context: '使用预设' })"
+          @save="ui.perform('model', client.savePreset, { message: '已保存为默认参数', context: '保存预设' })"
+          @restore="ui.perform('model', client.usePreset, { message: '已恢复默认参数', context: '恢复预设' })"
           @dismiss-error="ui.dismissError('params')">
           <template #alerts>
             <AlertBanner :message="errors.preset" dismissible class="mb-2.5" @dismiss="ui.dismissError('preset')" />
-            <PendingResult class="mb-2.5" :messages="unknowns.params" :manual="false" />
+            <PendingResult class="mb-2.5" :messages="unknowns.params" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
           </template>
         </ParamsPanel>
       </section>
@@ -456,7 +570,7 @@ onUnmounted(() => {
     </aside>
   </main>
 
-  <ToastStack :items="toasts" @dismiss="dismissToast" />
+  <ToastStack :items="toasts" @dismiss="dismissToast" @action="onToastAction" @pause="onToastPause" @resume="onToastResume" />
   <MobileNav v-if="view === 'console'" :active="activeSection" :alerts="sectionAlerts" :has-subtitles="records.length > 0 && subtitleState === 'online'" @select="jumpSection" />
   </div>
 </template>

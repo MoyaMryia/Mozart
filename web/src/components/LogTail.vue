@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { ApiError, client } from '../api';
+import { formatApiError } from '../messages';
 
 // 日志尾随独立渲染：INFO 面板里的连接与计数刷新不会带着下拉框重渲染。
 const props = defineProps<{ active: boolean }>();
@@ -31,7 +32,7 @@ async function load() {
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     if (seq !== requestSeq) return;
-    logError.value = `${error.code}：${error.message}`;
+    logError.value = formatApiError(error);
   }
 }
 function stop() { if (timer !== undefined) { clearInterval(timer); timer = undefined; } }

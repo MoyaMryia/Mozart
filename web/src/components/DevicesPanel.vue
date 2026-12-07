@@ -3,6 +3,7 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { requestCheckbox } from '../inputs';
 import type { DeviceEntry, DeviceKind, Status } from '../contracts';
 import { buildDenoiseOptions, isEnhanceIpcStage } from '../denoise';
+import { serviceLabel } from '../messages';
 import AlertBanner from './AlertBanner.vue';
 
 const props = defineProps<{ devices: DeviceEntry[]; status: Status | null; ready: boolean; busy: boolean; muted?: boolean; muteBlocked?: boolean; error?: string; baselines: Partial<Record<DeviceKind, string>> }>();
@@ -439,7 +440,7 @@ function nudgeSwGain(delta: number) {
         </div>
       </div>
     </details>
-    <AlertBanner v-if="status?.pending_restart.includes('pre')" message="设备设置待重启 pre 生效。" tone="warn" class="mt-2.5" />
+    <AlertBanner v-if="status?.pending_restart.includes('pre')" :message="`设备设置已保存，待重启${serviceLabel('pre')}后生效。`" tone="warn" class="mt-2.5" />
     <AlertBanner v-if="recentXrunMessage" :message="recentXrunMessage" tone="warn" dismissible class="mt-2.5" @dismiss="dismissXrunWarning" />
     <AlertBanner v-if="persistentPreError" :message="persistentPreError" class="mt-2.5" />
   </section>

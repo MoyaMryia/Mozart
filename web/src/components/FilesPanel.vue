@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import type { FileJob } from '../contracts';
 import AlertBanner from './AlertBanner.vue';
 import PendingResult from './PendingResult.vue';
+import ProgressBar from './ProgressBar.vue';
 import RefreshIcon from './RefreshIcon.vue';
 
 // 文件任务与实时共用右侧选择并已加载的模型；不带 model_id 时后端使用当前模型。
@@ -46,7 +47,7 @@ function onDrop(event: DragEvent) {
       </div>
     </div>
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" :manual="manualAck ?? true" label="已核对队列" @acknowledge="emit('acknowledge')" />
+    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" :manual="manualAck ?? true" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" label="已核对队列" @refresh="emit('refresh')" @acknowledge="emit('acknowledge')" />
     <label
       class="dropzone relative py-8 px-5 md:p-6 flex flex-col items-center justify-center cursor-pointer"
       :class="{ 'opacity-50 cursor-not-allowed': uploadDisabled, 'is-dragging': dragging }"
@@ -92,7 +93,14 @@ function onDrop(event: DragEvent) {
             </div>
             <AlertBanner v-if="job.error" :message="job.error" class="mt-2" />
           </div>
-          <progress v-if="job.state === 'processing' || job.state === 'cancelling'" class="queue-progress" :value="job.progress.percent" max="100">{{ job.progress.percent }}%</progress>
+          <ProgressBar
+            v-if="job.state === 'processing' || job.state === 'cancelling'"
+            size="sm"
+            flush
+            :value="job.progress.percent"
+            :indeterminate="job.state === 'cancelling'"
+            :label="`${job.name} 转换进度`"
+          />
         </li>
       </ul>
     </div>

@@ -1,6 +1,6 @@
 # web：控制台与 HTTP API
 
-状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-06。
+状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-07。
 
 适配器作为独立进程连接 daemon 控制 socket；本机入口仍包括
 `mozart-ctl`，见 [SPEC-04](SPEC-04-daemon.md#本机程序集成)。
@@ -376,6 +376,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - [x] 模型管理、头像展示与线上训练演示页：补齐 `/api/v1/models/{id}/meta`、`/avatar`、`/import`、`DELETE /models/{id}`、`POST /models/reload` 路由（沿用安全上传与无本机路径泄露约束）；保持顶栏不变，主页左侧主工作区上方展示当前在用模型紧凑卡片并附「切换/管理」「导入」「定制训练」跳转按钮，点击进入占满主内容整页的独立模型视图（带返回控制台与三分页切换）；前端屏蔽底层编译工具链细节，提交导入前显式弹窗确认停服，演示页与真实设备状态及模型清单完全隔离；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`web-adapter/src/routes.rs`、`web-adapter/src/uploads.rs`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/components/ModelImportTab.vue`、`web/src/components/TrainingDemoTab.vue`）
 - [x] 修复手动调参开关未启用态外观与主页模型舞台交互升级：为 `ParamsPanel` 的「手动调参（备用）」补齐明确的开关轨道、边框与底色；在主页 `ActiveModelCard` 增加「快速切换」弹窗实现主页直接换模，并放大主页与模型页头像及角色名称强化舞台层次感。（`web/src/components/ParamsPanel.vue`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/App.vue`、`web/src/styles.css`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 - [x] 精简控制台冗余小字与技术标签：移除「变声参数」卡重复模型徽章、双层标题与底部音高提取说明，移除「设备」卡 `REALTIME`/`UNKNOWN` 徽章与常驻「实际/基线」ALSA 路径小字（仅在临时生效或未应用时提示），将 AEC、增强后端与 GPU 占用等工程遥测统一收拢至可折叠 `INFO` 面板，仅在路由过渡/不一致时显示实际模式标签，并移除文件区空状态/0 项计数、播报零计数、文件队列内部阶段名与 `L2 已就绪` 等内部/占位文案。（`web/src/App.vue`、`web/src/components/ParamsPanel.vue`、`web/src/components/DevicesPanel.vue`、`web/src/components/SystemPanel.vue`、`web/src/components/ConnectionLog.vue`、`web/src/components/FilesPanel.vue`、`web/src/components/BroadcastPanel.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
+- [x] 优化控制台提示体系、文案与 Material Design 3 风格统一：集中清洗错误码前缀与底层技术术语，去掉有即时状态反馈操作的冗余成功提示与下载提示；将离线、状态读取失败、推送降级与保留上传等常驻异常抽离到顶栏下系统状态横幅（附重试入口）；将模式切换、系统启停、服务重启、角色切换、调参模式切换与后台导入等过程性提示统一改为带 M3 线形进度条的 Snackbar（高对比反色表面，桌面端右下角停靠、移动端避让顶栏首行与底栏，支持悬停/聚焦独立暂停倒计时）；操作类报错不再定时自动消失，待核对结果提示补充「立即刷新」按钮，并统一全站告警横幅与线形进度条样式。（`web/src/messages.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/styles.css`、`web/src/components/{AlertBanner,PendingResult,ToastStack,SystemBanner,ProgressBar,ActiveModelCard,ModelsWorkspace,DevicesPanel,ParamsPanel,FilesPanel,LogTail,ModelMetaEditor,ModelImportTab,TrainingDemoTab}.vue`、`web/tests/{console.test.ts,streams.test.ts,browser.mjs}`）
 
 当前主线迁移和控制台复核记录见[2026-11-22 报告](../../reports/web-console-20261122/RESULTS.md)。
 
