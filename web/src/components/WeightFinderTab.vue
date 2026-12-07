@@ -11,6 +11,7 @@ import type {
   FinderActionProposal,
   FinderCard,
   FinderConfig,
+  FinderDownloadProgress,
   FinderSessionSummary,
   FinderSource,
   FinderStagingData,
@@ -47,6 +48,21 @@ const emit = defineEmits<{
   goCalibrate: [modelId?: string];
 }>();
 
+interface TaskFollowup {
+  kind: 'saved' | 'installed' | 'install_failed';
+  title: string;
+  itemId?: string | null;
+  modelId?: string | null;
+  canLowerTier?: boolean;
+}
+
+interface CandidateTaskState {
+  mode: 'download_and_install' | 'download_only';
+  state: 'active' | 'saved' | 'installing' | 'failed';
+  itemId?: string | null;
+  title: string;
+}
+
 interface ChatTurn {
   id: string;
   role: 'user' | 'assistant';
@@ -58,6 +74,7 @@ interface ChatTurn {
   statusSummary?: string | null;
   cards: FinderCard[];
   proposals: FinderActionProposal[];
+  followup?: TaskFollowup | null;
 }
 
 interface ConfirmAction {
@@ -128,6 +145,12 @@ const settingsSaving = ref(false);
 const lastInstalledItemId = ref<string | null>(null);
 const dismissedImportJobId = ref<string | null>(null);
 const failedAvatars = ref<Record<string, boolean>>({});
+const submittedCandidates = ref<Record<string, CandidateTaskState>>({});
+const completedDownload = ref<{ itemId: string; title: string } | null>(null);
+const activeTaskTurnId = ref<string | null>(null);
+const activeTaskMode = ref<'download_and_install' | 'download_only' | 'install_staging' | null>(null);
+const activeTaskTitle = ref('');
+const activeTaskCandidateId = ref<string | null>(null);
 
 const bodyRef = ref<HTMLElement | null>(null);
 const drawerRef = ref<HTMLElement | null>(null);
@@ -250,6 +273,70 @@ const showImportRibbon = computed(() => {
   return dismissedImportJobId.value !== importJobKey.value;
 });
 
+const hasDockContent = computed(() =>
+  finderDisabled.value
+  || Boolean(bannerError.value)
+  || Boolean(noticeText.value)
+  || Boolean(activeDownload.value)
+  || Boolean(completedDownload.value)
+  || Boolean(showImportRibbon.value && props.modelImport),
+);
+
+function downloadStageText(dl: FinderDownloadProgress): string {
+  if (dl.stage === 'curating') return '正在校验兼容性并整理文件';
+  if (dl.stage === 'installing') return '预检通过，正在提交本机适配安装';
+  return '正在从公开社区下载权重';
+}
+
+function findActiveTaskTurn(): ChatTurn | null {
+  if (!activeTaskTurnId.value) return null;
+  return messages.value.find(turn => turn.id === activeTaskTurnId.value) ?? null;
+}
+
+function clearActiveTaskTracking() {
+  activeTaskTurnId.value = null;
+  activeTaskMode.value = null;
+  activeTaskTitle.value = '';
+  activeTaskCandidateId.value = null;
+}
+
+function appendTaskTurn(
+  userLabel: string,
+  initialText: string,
+  initialHint: string,
+  mode: 'download_and_install' | 'download_only' | 'install_staging',
+  title: string,
+  candidateId?: string,
+) {
+  messages.value.push({
+    id: nextTurnId(),
+    role: 'user',
+    text: userLabel,
+    hints: [],
+    cards: [],
+    proposals: [],
+  });
+  const turn: ChatTurn = {
+    id: nextTurnId(),
+    role: 'assistant',
+    text: initialText,
+    streaming: true,
+    currentHint: initialHint,
+    hints: [initialHint],
+    hintsExpanded: false,
+    statusSummary: null,
+    cards: [],
+    proposals: [],
+    followup: null,
+  };
+  messages.value.push(turn);
+  activeTaskTurnId.value = turn.id;
+  activeTaskMode.value = mode;
+  activeTaskTitle.value = title;
+  activeTaskCandidateId.value = candidateId ?? null;
+  scrollToBottom();
+}
+
 const importStageText = computed(() => {
   const imp = props.modelImport;
   if (!imp) return '';
@@ -364,12 +451,100 @@ async function refreshStaging(fromPoll = false) {
     finderBusyForImport.value = false;
     const wasDownloading = Boolean(staging.value.download?.active);
     staging.value = data;
-    if (data.download?.active) {
+    const dl = data.download;
+    const trackingDownload = wasDownloading
+      || (Boolean(activeTaskTurnId.value) && (activeTaskMode.value === 'download_only' || activeTaskMode.value === 'download_and_install'));
+    const trackedCandidateId = dl?.candidate_id ?? activeTaskCandidateId.value ?? null;
+    const taskTitle = dl?.title || activeTaskTitle.value || '新音色权重';
+
+    if (dl?.active) {
       scheduleDownloadPolling();
+      if (trackedCandidateId) {
+        const prev = submittedCandidates.value[trackedCandidateId];
+        submittedCandidates.value[trackedCandidateId] = {
+          mode: prev?.mode ?? (activeTaskMode.value === 'download_only' ? 'download_only' : 'download_and_install'),
+          state: dl.stage === 'installing' ? 'installing' : 'active',
+          itemId: dl.item_id ?? prev?.itemId ?? null,
+          title: taskTitle,
+        };
+      }
+      const turn = findActiveTaskTurn();
+      if (turn && (activeTaskMode.value === 'download_only' || activeTaskMode.value === 'download_and_install')) {
+        const pct = dl.percent != null ? `${Math.round(dl.percent)}%` : '';
+        const bytesPart = dl.downloaded_bytes > 0
+          ? (dl.total_bytes ? `${formatBytes(dl.downloaded_bytes)} / ${formatBytes(dl.total_bytes)}` : formatBytes(dl.downloaded_bytes))
+          : '';
+        const detail = [pct, bytesPart].filter(Boolean).join(' · ');
+        const stageLabel = downloadStageText(dl);
+        turn.currentHint = detail && dl.stage !== 'curating' && dl.stage !== 'installing'
+          ? `${stageLabel}（${detail}）`
+          : `${stageLabel}…`;
+      }
     } else {
       stopDownloadPolling();
-      if (wasDownloading && data.download?.error) {
-        bannerError.value = sanitizeFinderError(data.download.error);
+      if (trackingDownload && dl) {
+        if (dl.error) {
+          const cleanErr = sanitizeFinderError(dl.error);
+          bannerError.value = cleanErr;
+          if (trackedCandidateId && submittedCandidates.value[trackedCandidateId]) {
+            submittedCandidates.value[trackedCandidateId] = {
+              ...submittedCandidates.value[trackedCandidateId],
+              state: 'failed',
+            };
+          }
+          const turn = findActiveTaskTurn();
+          if (turn) {
+            turn.streaming = false;
+            turn.currentHint = '';
+            turn.statusSummary = '下载或整理未完成';
+            turn.text = `「${taskTitle}」处理未能完成：${cleanErr}`;
+            clearActiveTaskTracking();
+            scrollToBottom();
+          }
+        } else if (dl.stage === 'installing' || (activeTaskMode.value === 'download_and_install' && dl.item_id)) {
+          if (dl.item_id) lastInstalledItemId.value = dl.item_id;
+          if (trackedCandidateId) {
+            submittedCandidates.value[trackedCandidateId] = {
+              mode: 'download_and_install',
+              state: 'installing',
+              itemId: dl.item_id ?? null,
+              title: taskTitle,
+            };
+          }
+          finderBusyForImport.value = true;
+          dismissedImportJobId.value = null;
+          showNotice(`「${taskTitle}」下载与预检完成，正在停服适配本机音色…`);
+          const turn = findActiveTaskTurn();
+          if (turn) {
+            activeTaskMode.value = 'install_staging';
+            turn.streaming = true;
+            turn.currentHint = '已通过兼容性预检，正在暂停语音服务并适配本机…';
+            if (!turn.hints.includes(turn.currentHint)) turn.hints.push(turn.currentHint);
+            turn.text = `「${taskTitle}」已经下载并通过兼容性预检，正在暂停语音服务进行本机适配，完成后会自动恢复并通知你。`;
+            scrollToBottom();
+          }
+        } else if (dl.stage === 'completed' && dl.item_id) {
+          if (trackedCandidateId) {
+            submittedCandidates.value[trackedCandidateId] = {
+              mode: 'download_only',
+              state: 'saved',
+              itemId: dl.item_id,
+              title: taskTitle,
+            };
+          }
+          completedDownload.value = { itemId: dl.item_id, title: taskTitle };
+          showNotice(`「${taskTitle}」已下载并通过预检，存入权重库。`);
+          const turn = findActiveTaskTurn();
+          if (turn) {
+            turn.streaming = false;
+            turn.currentHint = '';
+            turn.statusSummary = '下载与兼容性预检已完成';
+            turn.text = `「${taskTitle}」已经下载并通过兼容性预检，存入权重库了。你可以直接点击下方按钮安装到设备，或随时在右上角权重库里管理。`;
+            turn.followup = { kind: 'saved', title: taskTitle, itemId: dl.item_id };
+            clearActiveTaskTracking();
+            scrollToBottom();
+          }
+        }
       }
     }
   } catch (err) {
@@ -482,6 +657,8 @@ function startNewChat() {
   messages.value = [];
   draft.value = '';
   bannerError.value = '';
+  completedDownload.value = null;
+  clearActiveTaskTracking();
 }
 
 function stopStreaming() {
@@ -689,6 +866,21 @@ function openStagingInstallConfirm(item: FinderStagingItem, tier?: string) {
   };
 }
 
+function openSavedItemInstallConfirm(itemId: string, title: string) {
+  const existing = staging.value.items.find(item => item.item_id === itemId);
+  if (existing) {
+    openStagingInstallConfirm(existing);
+    return;
+  }
+  bannerError.value = '';
+  complianceChecked.value = false;
+  confirmAction.value = {
+    mode: 'install_staging',
+    title,
+    itemId,
+  };
+}
+
 async function executeConfirmedAction() {
   const action = confirmAction.value;
   if (!action || !complianceChecked.value || confirmBusy.value) return;
@@ -698,20 +890,40 @@ async function executeConfirmedAction() {
   try {
     if (action.mode === 'download_and_install' || action.mode === 'download_only') {
       if (!action.candidateId) throw new ApiError('缺少候选令牌', 'BadRequest');
+      const isAutoInstall = action.mode === 'download_and_install';
       const res = await client.finderDownload({
         candidate_id: action.candidateId,
-        auto_install: action.mode === 'download_and_install',
+        auto_install: isAutoInstall,
+        confirm_stop_services: isAutoInstall,
         confirm_compliance: true,
       });
       if (disposed) return;
       if (res.item_id) lastInstalledItemId.value = res.item_id;
+      completedDownload.value = null;
+      submittedCandidates.value[action.candidateId] = {
+        mode: action.mode,
+        state: 'active',
+        itemId: res.item_id ?? null,
+        title: action.title,
+      };
       confirmAction.value = null;
-      showNotice(action.mode === 'download_and_install' ? '已开始下载，完成后将自动衔接安装。' : '已开始下载到权重库。');
+      appendTaskTurn(
+        isAutoInstall ? `下载并安装：${action.title}` : `保存到权重库：${action.title}`,
+        isAutoInstall
+          ? `好的，开始为你下载「${action.title}」，下载后会自动核验兼容性并衔接停服适配安装，全程进度会在上方和这里实时更新。`
+          : `好的，开始为你将「${action.title}」下载并整理到权重库，不会中断当前实时语音服务。`,
+        '正在从公开社区拉取权重文件…',
+        action.mode,
+        action.title,
+        action.candidateId,
+      );
+      showNotice(isAutoInstall ? `已开始下载「${action.title}」，完成后将自动衔接安装。` : `已开始下载「${action.title}」到权重库。`);
       await refreshStaging(true);
     } else if (action.mode === 'install_staging') {
       if (!action.itemId) throw new ApiError('缺少权重条目编号', 'BadRequest');
       lastInstalledItemId.value = action.itemId;
       dismissedImportJobId.value = null;
+      completedDownload.value = null;
       await client.finderInstallStaging(action.itemId, {
         confirm_stop_services: true,
         confirm_compliance: true,
@@ -722,7 +934,14 @@ async function executeConfirmedAction() {
       finderBusyForImport.value = true;
       confirmAction.value = null;
       if (activeOverlay.value === 'staging') closeOverlay();
-      showNotice('已提交安装任务，服务将短暂暂停并在完成后自动恢复。');
+      appendTaskTurn(
+        `安装为本机音色：${action.title}`,
+        `好的，已提交「${action.title}」的本机适配安装，实时语音服务会短暂暂停，完成后自动恢复并通知你。`,
+        '正在暂停语音服务并准备本机适配…',
+        'install_staging',
+        action.title,
+      );
+      showNotice(`已提交安装「${action.title}」，服务将短暂暂停并在完成后自动恢复。`);
     }
   } catch (err) {
     if (!disposed) {
@@ -740,6 +959,20 @@ async function cancelActiveDownload() {
   try {
     await client.finderCancelDownload();
     if (disposed) return;
+    if (activeTaskCandidateId.value && submittedCandidates.value[activeTaskCandidateId.value]) {
+      submittedCandidates.value[activeTaskCandidateId.value] = {
+        ...submittedCandidates.value[activeTaskCandidateId.value],
+        state: 'failed',
+      };
+    }
+    const turn = findActiveTaskTurn();
+    if (turn && (activeTaskMode.value === 'download_only' || activeTaskMode.value === 'download_and_install')) {
+      turn.streaming = false;
+      turn.currentHint = '';
+      turn.statusSummary = '已取消下载';
+      turn.text = '已取消本次权重下载。';
+      clearActiveTaskTracking();
+    }
     showNotice('已取消下载任务。');
     await refreshStaging(true);
   } catch (err) {
@@ -809,6 +1042,15 @@ async function confirmProposal(proposal: FinderActionProposal) {
       // 编译完成后由 useConsole 自动刷新模型列表，并由 modelImportActive 监听再刷新权重库。
       stopDownloadPolling();
       finderBusyForImport.value = true;
+      completedDownload.value = null;
+      const label = proposal.items[0]?.label || proposal.summary || '所选音色';
+      appendTaskTurn(
+        `确认安装：${label}`,
+        `好的，已提交「${label}」的本机适配安装，实时语音服务会短暂暂停，完成后自动恢复并通知你。`,
+        '正在暂停语音服务并准备本机适配…',
+        'install_staging',
+        label,
+      );
     } else {
       await refreshStaging(true);
     }
@@ -951,6 +1193,51 @@ watch(() => props.modelImportActive, (active, wasActive) => {
   }
 });
 
+watch(() => props.modelImport, imp => {
+  if (!imp || !activeTaskTurnId.value || activeTaskMode.value !== 'install_staging') return;
+  const turn = findActiveTaskTurn();
+  if (!turn) return;
+  const label = imp.display_name || activeTaskTitle.value || imp.model_id || '新音色';
+  if (imp.state === 'running' || imp.state === 'cancelling') {
+    const batchPrefix = imp.batch_total && imp.batch_total > 1
+      ? `第 ${imp.batch_index ?? 1}/${imp.batch_total} 个 · `
+      : '';
+    turn.streaming = true;
+    turn.currentHint = `${batchPrefix}${activeImportStageLabel(imp.stage)}（${imp.percent}%）`;
+  } else if (imp.state === 'completed') {
+    turn.streaming = false;
+    turn.currentHint = '';
+    turn.statusSummary = '已完成本机适配并热重载';
+    turn.text = `「${label}」已经安装并载入设备，实时语音服务已恢复。现在就可以直接切换过去，或去 5 秒试音校准。`;
+    const targetModelId = completedModelId.value;
+    turn.followup = targetModelId
+      ? { kind: 'installed', title: label, modelId: targetModelId }
+      : null;
+    clearActiveTaskTracking();
+    scrollToBottom();
+  } else if (imp.state === 'failed') {
+    const guidance = importFailureGuidance.value;
+    turn.streaming = false;
+    turn.currentHint = '';
+    turn.statusSummary = '本机适配未完成';
+    turn.text = guidance
+      ? `「${label}」未能完成安装（${guidance.title}）：${guidance.advice}`
+      : `「${label}」未能完成安装：${importFailureDetail.value || '请稍后重试。'}`;
+    turn.followup = guidance?.canLowerTier && lastInstalledItemId.value
+      ? { kind: 'install_failed', title: label, itemId: lastInstalledItemId.value, canLowerTier: true }
+      : null;
+    clearActiveTaskTracking();
+    scrollToBottom();
+  } else if (imp.state === 'cancelled') {
+    turn.streaming = false;
+    turn.currentHint = '';
+    turn.statusSummary = '已取消安装';
+    turn.text = '安装已取消，实时语音服务已恢复正常。';
+    clearActiveTaskTracking();
+    scrollToBottom();
+  }
+}, { deep: true });
+
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown);
   // 仅读取轻量配置态与权重库数量，绝不自动加载历史对话（SPEC-14）；
@@ -1028,8 +1315,8 @@ onUnmounted(() => {
       <button type="button" class="btn btn-outline btn-sm shrink-0" @click="openOverlay('settings')">去配置</button>
     </div>
 
-    <!-- 单一聚焦主交互区 -->
-    <div ref="bodyRef" class="finder-body">
+    <!-- 固定在视口内的状态与进度停靠区（绝不随消息流滚走） -->
+    <div v-if="hasDockContent" class="finder-dock">
       <AlertBanner
         v-if="finderDisabled"
         tone="warn"
@@ -1042,21 +1329,21 @@ onUnmounted(() => {
       />
       <div
         v-if="noticeText"
-        class="rounded-xl border border-[color:var(--finder-glass-border)] bg-[color:var(--ok-bg)] text-[color:var(--ok-text)] px-3 py-2 text-xs font-bold flex items-center justify-between gap-2"
+        class="rounded-xl border border-[color:var(--finder-glass-border)] bg-[color:var(--ok-bg)] text-[color:var(--ok-text)] px-3.5 py-2 text-sm font-bold flex items-center justify-between gap-2"
         role="status"
       >
         <span>{{ noticeText }}</span>
-        <button type="button" class="link-muted text-micro" @click="noticeText = ''">知道了</button>
+        <button type="button" class="link-muted text-xs shrink-0" @click="noticeText = ''">知道了</button>
       </div>
 
-      <!-- 内嵌流动进度光带：下载中 / 编译适配中 / 装后闭环（一键切换 + 5 s 试音校准） -->
+      <!-- 内嵌流动进度光带：下载中 / 校验整理 / 存入完成 / 编译适配 / 装后闭环 -->
       <div v-if="activeDownload" class="finder-ribbon" role="status" aria-label="权重下载进度">
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="min-w-0">
-            <p class="text-xs font-extrabold text-ink truncate">
-              正在下载：{{ activeDownload.title || '候选音色权重' }}
+            <p class="text-sm font-extrabold text-ink truncate">
+              {{ downloadStageText(activeDownload) }}：{{ activeDownload.title || '候选音色权重' }}
             </p>
-            <p class="text-micro text-ink-3 mt-0.5 tabular-nums">
+            <p class="text-xs text-ink-3 mt-0.5 tabular-nums">
               {{ formatBytes(activeDownload.downloaded_bytes) }}
               <template v-if="activeDownload.total_bytes"> / {{ formatBytes(activeDownload.total_bytes) }}</template>
             </p>
@@ -1078,6 +1365,30 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="completedDownload && !activeDownload && !modelImportActive" class="finder-ribbon" role="status" aria-label="权重保存完成">
+        <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div class="min-w-0">
+            <p class="text-sm font-extrabold text-ink truncate">
+              已保存到权重库：{{ completedDownload.title }}
+            </p>
+            <p class="text-xs text-ink-2 mt-0.5">兼容性预检已通过，可直接停服安装到设备。</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              class="btn btn-finder-luminous btn-sm"
+              @click="openSavedItemInstallConfirm(completedDownload.itemId, completedDownload.title)"
+            >
+              立即安装为模型
+            </button>
+            <button type="button" class="btn btn-outline btn-sm" @click="openOverlay('staging')">
+              打开权重库
+            </button>
+            <button type="button" class="link-muted text-xs" @click="completedDownload = null">收起</button>
+          </div>
+        </div>
+      </div>
+
       <div
         v-if="showImportRibbon && modelImport"
         :class="['finder-ribbon', { 'is-error': modelImport.state === 'failed' }]"
@@ -1087,7 +1398,7 @@ onUnmounted(() => {
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-              <span class="text-xs font-extrabold text-ink truncate">
+              <span class="text-sm font-extrabold text-ink truncate">
                 {{ modelImport.display_name || modelImport.model_id || '新音色' }}
               </span>
               <span
@@ -1130,7 +1441,7 @@ onUnmounted(() => {
             <button
               v-else-if="!modelImportActive"
               type="button"
-              class="link-muted text-micro"
+              class="link-muted text-xs"
               aria-label="收起安装提示"
               @click="dismissedImportJobId = importJobKey"
             >
@@ -1155,7 +1466,7 @@ onUnmounted(() => {
         </div>
 
         <!-- 失败归因与自然语言建议 -->
-        <div v-if="modelImport.state === 'failed'" class="space-y-2 text-xs">
+        <div v-if="modelImport.state === 'failed'" class="space-y-2 text-sm">
           <p v-if="importFailureGuidance" class="font-bold state-err">
             {{ importFailureGuidance.title }}：{{ importFailureGuidance.advice }}
           </p>
@@ -1188,6 +1499,10 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- 单一聚焦主交互区（内部滚动） -->
+    <div ref="bodyRef" class="finder-body">
 
       <!-- 空态居中声纹光晕舞台 -->
       <div v-if="!messages.length" class="finder-empty-stage">
@@ -1205,8 +1520,8 @@ onUnmounted(() => {
         </div>
 
         <div class="space-y-1.5">
-          <h3 class="text-base md:text-lg font-extrabold text-ink tracking-tight">想找什么样的音色？</h3>
-          <p class="text-xs text-ink-3 leading-relaxed">
+          <h3 class="text-lg md:text-xl font-extrabold text-ink tracking-tight">想找什么样的音色？</h3>
+          <p class="text-sm text-ink-3 leading-relaxed">
             用自然语言描述声线或风格，自动检索公开社区、核验文件并准备好安装。
           </p>
         </div>
@@ -1250,7 +1565,7 @@ onUnmounted(() => {
               </button>
               <ul
                 v-if="turn.hintsExpanded && turn.hints.length"
-                class="pl-3 space-y-1 text-micro text-ink-3 list-disc list-inside"
+                class="pl-3 space-y-1 text-xs text-ink-3 list-disc list-inside"
               >
                 <li v-for="(step, idx) in turn.hints" :key="idx">{{ step }}</li>
               </ul>
@@ -1258,6 +1573,56 @@ onUnmounted(() => {
 
             <!-- AI 自然语言回复正文 -->
             <p v-if="turn.text" class="finder-assistant-text">{{ turn.text }}</p>
+
+            <!-- 卡片操作后的对话内跟进动作按钮 -->
+            <div v-if="turn.followup" class="flex flex-wrap items-center gap-2">
+              <template v-if="turn.followup.kind === 'saved' && turn.followup.itemId">
+                <button
+                  type="button"
+                  class="btn btn-finder-luminous btn-sm"
+                  :disabled="modelImportActive"
+                  @click="openSavedItemInstallConfirm(turn.followup.itemId, turn.followup.title)"
+                >
+                  立即停服并安装
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  @click="openOverlay('staging')"
+                >
+                  打开权重库
+                </button>
+              </template>
+              <template v-else-if="turn.followup.kind === 'installed' && turn.followup.modelId">
+                <button
+                  v-if="turn.followup.modelId !== currentModelId"
+                  type="button"
+                  class="btn btn-finder-luminous btn-sm"
+                  :disabled="!canSwitch"
+                  @click="emit('useModel', turn.followup.modelId)"
+                >
+                  立即切换此音色
+                </button>
+                <span v-else class="chip chip-ok">已切换为当前音色</span>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  @click="emit('goCalibrate', turn.followup.modelId)"
+                >
+                  去 5 s 试音校准
+                </button>
+              </template>
+              <template v-else-if="turn.followup.kind === 'install_failed' && turn.followup.canLowerTier">
+                <button
+                  type="button"
+                  class="btn btn-finder-luminous btn-sm"
+                  :disabled="modelImportActive"
+                  @click="retryLowerTier"
+                >
+                  切轻量档位重试
+                </button>
+              </template>
+            </div>
 
             <!-- 磨砂微光候选音色卡片 -->
             <div v-if="turn.cards.length" class="finder-card-grid">
@@ -1286,11 +1651,11 @@ onUnmounted(() => {
 
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex items-start justify-between gap-2">
-                      <h4 class="text-sm font-extrabold text-ink leading-snug break-words">{{ card.title }}</h4>
+                      <h4 class="text-[15px] font-extrabold text-ink leading-snug break-words">{{ card.title }}</h4>
                       <span v-if="card.installed" class="chip chip-info shrink-0">已安装</span>
                     </div>
 
-                    <div class="flex flex-wrap items-center gap-1.5 text-micro">
+                    <div class="flex flex-wrap items-center gap-1.5 text-xs">
                       <span v-if="card.source_name || card.source_id" class="chip chip-muted">
                         {{ card.source_name || card.source_id }}
                       </span>
@@ -1305,7 +1670,7 @@ onUnmounted(() => {
                         :href="card.page_url!"
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="link-muted text-micro underline underline-offset-2 ml-auto"
+                        class="link-muted text-xs underline underline-offset-2 ml-auto"
                       >
                         查看来源
                       </a>
@@ -1313,26 +1678,55 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <p v-if="card.summary" class="text-xs text-ink-2 leading-relaxed">{{ card.summary }}</p>
+                <p v-if="card.summary" class="text-sm text-ink-2 leading-relaxed">{{ card.summary }}</p>
 
                 <div class="flex flex-wrap items-center gap-2 mt-auto pt-2 border-t border-edge-soft">
                   <template v-if="card.candidate_id">
-                    <button
-                      type="button"
-                      class="btn btn-finder-luminous btn-sm flex-1"
-                      :disabled="Boolean(activeDownload) || modelImportActive"
-                      @click="openCardConfirm(card, 'download_and_install')"
-                    >
-                      下载并安装
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-outline btn-sm"
-                      :disabled="Boolean(activeDownload)"
-                      @click="openCardConfirm(card, 'download_only')"
-                    >
-                      先存权重库
-                    </button>
+                    <template v-if="submittedCandidates[card.candidate_id]?.state === 'active'">
+                      <button type="button" class="btn btn-finder-luminous btn-sm flex-1" disabled>
+                        正在下载整理…
+                      </button>
+                    </template>
+                    <template v-else-if="submittedCandidates[card.candidate_id]?.state === 'installing'">
+                      <button type="button" class="btn btn-finder-luminous btn-sm flex-1" disabled>
+                        正在本机适配安装…
+                      </button>
+                    </template>
+                    <template v-else-if="submittedCandidates[card.candidate_id]?.state === 'saved' && submittedCandidates[card.candidate_id]?.itemId">
+                      <button
+                        type="button"
+                        class="btn btn-finder-luminous btn-sm flex-1"
+                        :disabled="modelImportActive"
+                        @click="openSavedItemInstallConfirm(submittedCandidates[card.candidate_id].itemId!, card.title)"
+                      >
+                        已存入 · 安装为模型
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-outline btn-sm"
+                        @click="openOverlay('staging')"
+                      >
+                        权重库
+                      </button>
+                    </template>
+                    <template v-else>
+                      <button
+                        type="button"
+                        class="btn btn-finder-luminous btn-sm flex-1"
+                        :disabled="Boolean(activeDownload) || modelImportActive"
+                        @click="openCardConfirm(card, 'download_and_install')"
+                      >
+                        下载并安装
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-outline btn-sm"
+                        :disabled="Boolean(activeDownload)"
+                        @click="openCardConfirm(card, 'download_only')"
+                      >
+                        先存权重库
+                      </button>
+                    </template>
                   </template>
                   <template v-else-if="card.item_id">
                     <button
@@ -1367,7 +1761,7 @@ onUnmounted(() => {
               aria-label="操作确认卡片"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-extrabold text-ink">请确认操作</span>
+                <span class="text-sm font-extrabold text-ink">请确认操作</span>
                 <span
                   :class="[
                     'chip',
@@ -1382,19 +1776,19 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <p class="text-xs text-ink leading-relaxed">{{ proposal.summary }}</p>
-              <p v-if="proposal.impact" class="text-micro text-ink-2">{{ proposal.impact }}</p>
+              <p class="text-sm text-ink leading-relaxed">{{ proposal.summary }}</p>
+              <p v-if="proposal.impact" class="text-xs text-ink-2">{{ proposal.impact }}</p>
 
-              <ul v-if="proposal.items.length" class="space-y-1 rounded-lg bg-surface/75 border border-edge-soft px-3 py-2 text-xs">
+              <ul v-if="proposal.items.length" class="space-y-1 rounded-lg bg-surface/75 border border-edge-soft px-3 py-2 text-sm">
                 <li v-for="item in proposal.items" :key="item.id" class="flex items-center justify-between gap-2">
                   <span class="font-bold text-ink truncate">{{ item.label }}</span>
-                  <span v-if="item.detail" class="text-micro text-ink-3 shrink-0">{{ item.detail }}</span>
+                  <span v-if="item.detail" class="text-xs text-ink-3 shrink-0">{{ item.detail }}</span>
                 </li>
               </ul>
 
               <label
                 v-if="proposal.status === 'pending' && proposal.action_type === 'install_models'"
-                class="flex items-start gap-2 text-xs text-ink-2 cursor-pointer"
+                class="flex items-start gap-2 text-sm text-ink-2 cursor-pointer"
               >
                 <input
                   v-model="proposalCompliance[proposal.proposal_id]"

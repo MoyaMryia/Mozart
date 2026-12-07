@@ -155,7 +155,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="card p-5 md:p-5 space-y-4" aria-label="变声音色与模型管理">
+  <section :class="['card p-5 md:p-5 space-y-4', { 'finder-workspace-card': activeTab === 'finder' }]" aria-label="变声音色与模型管理">
     <!-- 独立模型页顶部栏：左侧返回控制台 + 标题 + 当前角色徽章，右侧 3 分页切换 -->
     <div class="flex flex-wrap items-center gap-2.5 min-w-0 pb-3 border-b border-edge-soft">
       <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -330,6 +330,7 @@ onUnmounted(() => {
       id="panel-models-finder"
       role="tabpanel"
       aria-labelledby="tab-models-finder"
+      class="flex-1 min-h-0 flex flex-col"
     >
       <WeightFinderTab
         :models="models"

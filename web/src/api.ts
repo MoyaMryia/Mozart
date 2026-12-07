@@ -50,7 +50,9 @@ export interface FinderChatPayload {
 export interface FinderDownloadPayload {
   candidate_id: string;
   auto_install?: boolean;
+  confirm_stop_services?: boolean;
   confirm_compliance: true;
+  tier?: string;
 }
 
 export interface FinderInstallPayload {
