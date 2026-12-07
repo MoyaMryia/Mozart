@@ -179,7 +179,7 @@ Mozart 实时语音管线由 9 个协同进程组成（`pre`、`enhance`、`rvc`
 
 ## 七、板端全量 E2E 与主机 CI 验证
 
-在终版提交 `0769ef9` 部署至 Jetson（`moyamryia@10.0.0.4`）后执行全量板端验证：
+在终版提交 `0769ef9` 部署至 Jetson（目标 Jetson 板端，由 `MOZART_JETSON` 指定）后执行全量板端验证：
 
 1. **板端 E2E（`tools/jetson-e2e.sh`，退出码 `0`，末尾恢复 `mozart.service` 运行）**：
    - **`unit`（`tools/jetson-unit-test.sh`）**：Rust `cargo test --workspace -- --test-threads=1` 共 **`1096 passed, 0 failed, 3 ignored`**；C++ `ctest --test-dir build/jetson-release` 共 **`16/16 passed`**（注：`tools/deploy-jetson.sh` 仅增量编译 `mozart-rvc` 与 `mozart-enhance`，跑 `unit` 前在板端停服补齐 `cmake --build --preset jetson-release --parallel 2` 后 `rvc_calibrate` 实测通过）。
