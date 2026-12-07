@@ -99,6 +99,8 @@ pub struct DownloadProgress {
     pub stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub downloaded_files: Vec<String>,
     pub files_done: usize,
     pub files_total: usize,
 }
@@ -192,6 +194,21 @@ impl DownloadGuard {
             active.progress.stage = Some(stage.to_string());
             active.progress.percent = Some(100);
             active.progress.error = None;
+            *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(active.progress);
+        }
+    }
+
+    /// 原始文件下载完成后直接交还给上层 Agent 核验、补头像与整理（不重复提前入库）。
+    pub fn finish_downloaded(&self, downloaded_files: Vec<String>) {
+        self.finished.store(true, Ordering::Release);
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut active) = guard.take() {
+            active.progress.active = false;
+            active.progress.item_id = None;
+            active.progress.stage = Some("downloaded".to_string());
+            active.progress.percent = Some(100);
+            active.progress.error = None;
+            active.progress.downloaded_files = downloaded_files;
             *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(active.progress);
         }
     }
@@ -601,6 +618,7 @@ impl Workspace {
                 percent: None,
                 stage: Some("downloading".to_string()),
                 error: None,
+                downloaded_files: Vec::new(),
                 files_done: 0,
                 files_total,
             },

@@ -550,6 +550,9 @@ struct ChatRequest {
     message: String,
     #[serde(default)]
     session_id: Option<String>,
+    /// 可选：写入会话历史供用户阅读的简短文案（用于下载完成后的自动接力，避免把内部路径存进可见历史）。
+    #[serde(default)]
+    display_message: Option<String>,
 }
 
 async fn handle_chat(
@@ -561,6 +564,13 @@ async fn handle_chat(
     if user_message.is_empty() {
         return Err(ApiError::invalid("message must not be empty"));
     }
+    let stored_user_message = req
+        .display_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&user_message)
+        .to_string();
 
     let cfg = state.config_snapshot();
     let api_key = state.secrets.llm_api_key();
@@ -582,7 +592,7 @@ async fn handle_chat(
             let now = now_unix_ms();
             SessionRecord {
                 id: SessionStore::new_session_id(),
-                title: make_session_title(&user_message),
+                title: make_session_title(&stored_user_message),
                 created_unix_ms: now,
                 updated_unix_ms: now,
                 messages: Vec::new(),
@@ -595,7 +605,7 @@ async fn handle_chat(
     let now = now_unix_ms();
     session.messages.push(SessionMessage {
         role: "user".to_string(),
-        content: user_message.clone(),
+        content: stored_user_message,
         cards: Vec::new(),
         proposals: Vec::new(),
         status_hints: Vec::new(),
@@ -765,6 +775,9 @@ struct StagingDownloadRequest {
     auto_install: bool,
     #[serde(default)]
     confirm_stop_services: bool,
+    /// 为 true 时只下载原始文件并回传相对路径，下载完成后由前端自动唤醒同会话 AI 核验、补头像与整理。
+    #[serde(default)]
+    handoff_to_agent: bool,
     #[serde(default)]
     tier: Option<String>,
     #[serde(
@@ -828,6 +841,7 @@ async fn handle_staging_download(
     let candidate_id = req.candidate_id.clone();
     let bg_candidate_id = candidate_id.clone();
     let auto_install = req.auto_install;
+    let handoff_to_agent = req.handoff_to_agent;
     let tier = req.tier;
     let bg_state = state.clone();
 
@@ -888,6 +902,16 @@ async fn handle_staging_download(
             }
         }
 
+        if handoff_to_agent {
+            let mut rel_paths: Vec<String> =
+                weight_files.iter().map(|f| f.rel_path.clone()).collect();
+            if let Some(ref av) = optional_avatar {
+                rel_paths.push(av.clone());
+            }
+            dl_guard.finish_downloaded(rel_paths);
+            return;
+        }
+
         curate_fetched_and_maybe_install(
             &bg_state,
             &candidate,
@@ -907,6 +931,7 @@ async fn handle_staging_download(
         "state": "downloading",
         "status": "downloading",
         "auto_install": auto_install,
+        "handoff_to_agent": handoff_to_agent,
     })))
 }
 

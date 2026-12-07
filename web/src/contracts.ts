@@ -432,6 +432,7 @@ export const finderDownloadProgressSchema = z.object({
   percent: z.number().nullable().optional().default(null),
   stage: z.string().nullable().optional().default(null),
   error: z.string().nullable().optional().default(null),
+  downloaded_files: z.array(z.string()).optional().default([]),
 }).passthrough();
 export type FinderDownloadProgress = z.infer<typeof finderDownloadProgressSchema>;
 

@@ -45,12 +45,14 @@ export interface FinderConfigPatch {
 export interface FinderChatPayload {
   session_id?: string | null;
   message: string;
+  display_message?: string;
 }
 
 export interface FinderDownloadPayload {
   candidate_id: string;
   auto_install?: boolean;
   confirm_stop_services?: boolean;
+  handoff_to_agent?: boolean;
   confirm_compliance: true;
   tier?: string;
 }

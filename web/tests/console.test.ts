@@ -3759,12 +3759,14 @@ describe('AI 找音色与原料工作区', () => {
     expect(errBox?.textContent).not.toMatch(/finder\.sock|\/run\//);
   });
 
-  it('AI 找音色卡片点击下载并安装时传递 confirm_stop_services 并在固定停靠区与对话流中全程跟进', async () => {
+  it('AI 找音色卡片点击下载并安装时打通下载完成唤醒 AI 与安装完成唤醒 AI 全链路', async () => {
     const backend = mockBackend();
     const original = backend.fetcher.getMockImplementation()!;
     const encoder = new TextEncoder();
     let downloadBody: Record<string, unknown> | null = null;
-    let stagingPhase: 'idle' | 'downloading' | 'installing' = 'idle';
+    let installBody: Record<string, unknown> | null = null;
+    const chatBodies: Array<Record<string, unknown>> = [];
+    let stagingPhase: 'idle' | 'downloading' | 'downloaded' | 'curated' = 'idle';
 
     backend.fetcher.mockImplementation(async (path, init = {}) => {
       const method = (init.method ?? 'GET').toUpperCase();
@@ -3782,7 +3784,7 @@ describe('AI 找音色与原料工作区', () => {
       }
       if (path === '/api/v1/finder/staging') {
         return jsonResponse({
-          items: stagingPhase === 'installing'
+          items: stagingPhase === 'curated'
             ? [{ item_id: 'stg-auto-1', model_id: 'clear-voice', display_name: '清亮女声', total_bytes: 2048, preflight: 'ok', preflight_ok: true, installed: false }]
             : [],
           used_bytes: stagingPhase === 'idle' ? 0 : 2048,
@@ -3798,27 +3800,47 @@ describe('AI 找音色与原料工作区', () => {
                 percent: 50,
                 stage: 'downloading',
               }
-            : stagingPhase === 'installing'
+            : stagingPhase === 'downloaded' || stagingPhase === 'curated'
               ? {
                   active: false,
                   download_id: 'dl-1',
                   candidate_id: 'cand-auto-1',
-                  item_id: 'stg-auto-1',
                   title: '清亮女声',
                   downloaded_bytes: 2048,
                   total_bytes: 2048,
                   percent: 100,
-                  stage: 'installing',
+                  stage: 'downloaded',
+                  downloaded_files: ['downloads/cand-auto-1/clear.pth'],
                 }
               : null,
         });
       }
       if (path === '/api/v1/finder/chat' && method === 'POST') {
-        const sse = [
-          'event: session\ndata: {"session_id":"sess-auto","title":"找清亮女声"}\n\n',
-          'event: cards\ndata: {"cards":[{"candidate_id":"cand-auto-1","title":"清亮女声","source_name":"DemoHub","license":"MIT","size_bytes":2048,"summary":"公开测试音色"}]}\n\n',
-          'event: done\ndata: {"session_id":"sess-auto","message":"为你找到一款公开音色。"}\n\n',
-        ].join('');
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        chatBodies.push(body);
+        const turnIndex = chatBodies.length;
+        let sse: string;
+        if (turnIndex === 1) {
+          sse = [
+            'event: session\ndata: {"session_id":"sess-auto","title":"找清亮女声"}\n\n',
+            'event: cards\ndata: {"cards":[{"candidate_id":"cand-auto-1","title":"清亮女声","source_name":"DemoHub","license":"MIT","size_bytes":2048,"summary":"公开测试音色"}]}\n\n',
+            'event: done\ndata: {"session_id":"sess-auto","message":"为你找到一款公开音色。"}\n\n',
+          ].join('');
+        } else if (turnIndex === 2) {
+          // 模拟下载完成后 AI 核验、补头像并整理出新条目 stg-auto-1
+          stagingPhase = 'curated';
+          sse = [
+            'event: session\ndata: {"session_id":"sess-auto","title":"找清亮女声"}\n\n',
+            'event: status_hint\ndata: {"text":"正在补配角色头像并整理条目…"}\n\n',
+            'event: done\ndata: {"session_id":"sess-auto","message":"已校验兼容并补好头像，接下来自动衔接停服安装。"}\n\n',
+          ].join('');
+        } else {
+          // 模拟本机适配完成后 AI 自动收尾汇报
+          sse = [
+            'event: session\ndata: {"session_id":"sess-auto","title":"找清亮女声"}\n\n',
+            'event: done\ndata: {"session_id":"sess-auto","message":"清亮女声已安装完成并载入设备，可直接切换试音。"}\n\n',
+          ].join('');
+        }
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(encoder.encode(sse));
@@ -3830,7 +3852,11 @@ describe('AI 找音色与原料工作区', () => {
       if (path === '/api/v1/finder/staging/download' && method === 'POST') {
         downloadBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
         stagingPhase = 'downloading';
-        return jsonResponse({ download_id: 'dl-1', candidate_id: 'cand-auto-1', state: 'downloading', auto_install: true });
+        return jsonResponse({ download_id: 'dl-1', candidate_id: 'cand-auto-1', state: 'downloading', auto_install: true, handoff_to_agent: true });
+      }
+      if (path === '/api/v1/finder/staging/stg-auto-1/install' && method === 'POST') {
+        installBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({ item_id: 'stg-auto-1', job_id: 'imp-auto-1', model_id: 'clear-voice', state: 'running' });
       }
       return original(path, init);
     });
@@ -3852,25 +3878,37 @@ describe('AI 找音色与原料工作区', () => {
       candidate_id: 'cand-auto-1',
       auto_install: true,
       confirm_stop_services: true,
+      handoff_to_agent: true,
       confirm_compliance: true,
     });
-    // 固定停靠区在滚动消息区之外始终展示下载光带，对话流内也有自然跟进回复与卡片状态。
     const dock = finderStage.querySelector('.finder-dock')!;
     expect(dock).not.toBeNull();
     expect(dock.textContent).toContain('正在从公开社区下载权重');
     expect(dock.textContent).toContain('50%');
-    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('开始为你下载「清亮女声」');
-    expect(finderStage.querySelector('.finder-candidate-card')?.textContent).toContain('正在下载整理');
 
-    // 下载完成转入停服安装并编译完成后，对话流自动切到完成态与一键切换入口。
-    stagingPhase = 'installing';
+    // 下载完成（stage: downloaded）-> 自动唤醒同会话 AI 核验整理 -> 自动提交停服安装。
+    stagingPhase = 'downloaded';
     vi.advanceTimersByTime(1300); await flush();
+    expect(chatBodies.length).toBe(2);
+    expect(chatBodies[1].session_id).toBe('sess-auto');
+    expect(String(chatBodies[1].display_message)).toContain('下载完成');
+    expect(String(chatBodies[1].message)).toContain('downloads/cand-auto-1/clear.pth');
+    expect(installBody).toMatchObject({
+      confirm_stop_services: true,
+      confirm_compliance: true,
+    });
+    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('已校验兼容并补好头像');
+
+    // 本机适配完成 -> 自动唤醒同会话 AI 收尾汇报，并挂出一键切换按钮。
     const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
     const doneSnap = statusFixture();
     doneSnap.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-auto-1', model_id: 'clear-voice', display_name: '清亮女声', percent: 100 });
     statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(doneSnap) }));
     await flush();
-    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('已经安装并载入设备');
+    expect(chatBodies.length).toBe(3);
+    expect(chatBodies[2].session_id).toBe('sess-auto');
+    expect(String(chatBodies[2].display_message)).toContain('已完成本机适配安装');
+    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('清亮女声已安装完成并载入设备');
     expect(finderStage.querySelector('.finder-body')?.textContent).toContain('立即切换此音色');
   });
 });

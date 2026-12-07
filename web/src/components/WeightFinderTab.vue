@@ -81,11 +81,28 @@ interface ConfirmAction {
   mode: 'download_and_install' | 'download_only' | 'install_staging';
   title: string;
   source?: string | null;
+  sourceId?: string | null;
+  repoId?: string | null;
+  pageUrl?: string | null;
   license?: string | null;
+  summary?: string | null;
   sizeBytes?: number | null;
   candidateId?: string;
   itemId?: string;
   tier?: string;
+}
+
+interface PendingDownloadHandoff {
+  mode: 'download_and_install' | 'download_only';
+  title: string;
+  candidateId: string;
+  source?: string | null;
+  sourceId?: string | null;
+  repoId?: string | null;
+  pageUrl?: string | null;
+  license?: string | null;
+  summary?: string | null;
+  prevItemIds: Set<string>;
 }
 
 const PROMPT_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
@@ -151,6 +168,7 @@ const activeTaskTurnId = ref<string | null>(null);
 const activeTaskMode = ref<'download_and_install' | 'download_only' | 'install_staging' | null>(null);
 const activeTaskTitle = ref('');
 const activeTaskCandidateId = ref<string | null>(null);
+const pendingDownloadHandoff = ref<PendingDownloadHandoff | null>(null);
 
 const bodyRef = ref<HTMLElement | null>(null);
 const drawerRef = ref<HTMLElement | null>(null);
@@ -161,6 +179,8 @@ let chatAbort: AbortController | null = null;
 let downloadPollTimer: ReturnType<typeof setTimeout> | undefined;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 let turnCounter = 0;
+const handledDownloadHandoffs = new Set<string>();
+const handledImportHandoffs = new Set<string>();
 
 function nextTurnId() {
   turnCounter += 1;
@@ -298,6 +318,337 @@ function clearActiveTaskTracking() {
   activeTaskMode.value = null;
   activeTaskTitle.value = '';
   activeTaskCandidateId.value = null;
+  pendingDownloadHandoff.value = null;
+}
+
+function appendAssistantStatusTurn(initialText: string, initialHint: string): ChatTurn {
+  const turn: ChatTurn = {
+    id: nextTurnId(),
+    role: 'assistant',
+    text: initialText,
+    streaming: true,
+    currentHint: initialHint,
+    hints: initialHint ? [initialHint] : [],
+    hintsExpanded: false,
+    statusSummary: null,
+    cards: [],
+    proposals: [],
+    followup: null,
+  };
+  messages.value.push(turn);
+  scrollToBottom();
+  return turn;
+}
+
+async function runAgentContinuation(options: {
+  turn: ChatTurn;
+  prompt: string;
+  displayMessage: string;
+  initialHint: string;
+  fallbackText: string;
+  fallbackSummary: string;
+}): Promise<{ ok: boolean; aborted: boolean; hadProposal: boolean }> {
+  if (disposed || !llmReady.value || finderDisabled.value || streaming.value) {
+    options.turn.streaming = false;
+    options.turn.currentHint = '';
+    options.turn.statusSummary = options.fallbackSummary;
+    if (!options.turn.text) options.turn.text = options.fallbackText;
+    return { ok: false, aborted: false, hadProposal: false };
+  }
+
+  const controller = new AbortController();
+  chatAbort = controller;
+  streaming.value = true;
+  options.turn.streaming = true;
+  options.turn.currentHint = options.initialHint;
+  if (options.initialHint && !options.turn.hints.includes(options.initialHint)) {
+    options.turn.hints.push(options.initialHint);
+  }
+  options.turn.text = '';
+  let hadProposal = false;
+  let aborted = false;
+  let succeeded = false;
+
+  try {
+    await streamFinderChat(
+      {
+        session_id: sessionId.value ?? undefined,
+        message: options.prompt,
+        display_message: options.displayMessage,
+      },
+      event => {
+        if (disposed) return;
+        if (event.type === 'session') {
+          sessionId.value = event.data.session_id;
+        } else if (event.type === 'status_hint') {
+          const clean = sanitizeFinderHint(event.data.text);
+          if (clean) {
+            options.turn.currentHint = clean;
+            if (options.turn.hints[options.turn.hints.length - 1] !== clean) {
+              options.turn.hints.push(clean);
+            }
+          }
+        } else if (event.type === 'text_delta') {
+          if (event.data.delta) {
+            options.turn.text += event.data.delta;
+            scrollToBottom();
+          }
+        } else if (event.type === 'cards') {
+          options.turn.cards = [...options.turn.cards, ...event.data.cards];
+          scrollToBottom();
+        } else if (event.type === 'action_proposal') {
+          hadProposal = true;
+          options.turn.proposals = [...options.turn.proposals, event.data];
+          scrollToBottom();
+        } else if (event.type === 'done') {
+          succeeded = true;
+          if (event.data.session_id) sessionId.value = event.data.session_id;
+          if (!options.turn.text && event.data.message) {
+            options.turn.text = event.data.message;
+          }
+          if (typeof event.data.status_summary === 'string' && event.data.status_summary) {
+            options.turn.statusSummary = sanitizeFinderHint(event.data.status_summary);
+          }
+        } else if (event.type === 'error') {
+          bannerError.value = sanitizeFinderError(event.data.reason);
+        }
+      },
+      controller.signal,
+    );
+  } catch (err) {
+    if (!disposed) {
+      if (err instanceof ApiError && err.code === 'Aborted') {
+        aborted = true;
+      } else {
+        bannerError.value = formatError(err);
+      }
+    }
+  } finally {
+    if (!disposed) {
+      options.turn.streaming = false;
+      options.turn.currentHint = '';
+      if (!options.turn.statusSummary) {
+        options.turn.statusSummary = options.turn.hints.length
+          ? `${options.fallbackSummary} · ${options.turn.hints.length} 步`
+          : options.fallbackSummary;
+      }
+      if (!options.turn.text) {
+        options.turn.text = aborted ? '已停止后续处理。' : options.fallbackText;
+      }
+      streaming.value = false;
+      if (chatAbort === controller) chatAbort = null;
+      scrollToBottom();
+    }
+  }
+
+  return { ok: succeeded, aborted, hadProposal };
+}
+
+function buildDownloadHandoffPrompt(
+  handoff: PendingDownloadHandoff,
+  dl: FinderDownloadProgress,
+  errorText?: string,
+): { prompt: string; displayMessage: string } {
+  const metaParts = [
+    `音色名称：${handoff.title}`,
+    handoff.sourceId ? `来源站点：${handoff.sourceId}` : (handoff.source ? `来源站点：${handoff.source}` : ''),
+    handoff.repoId ? `仓库：${handoff.repoId}` : '',
+    handoff.pageUrl ? `来源页面：${handoff.pageUrl}` : '',
+    handoff.license ? `协议：${handoff.license}` : '',
+    handoff.summary ? `简介：${handoff.summary}` : '',
+  ].filter(Boolean);
+
+  if (errorText) {
+    return {
+      displayMessage: `下载未完成：${handoff.title}`,
+      prompt: [
+        `用户刚刚在卡片上选择了「${handoff.title}」并启动后台下载，但下载失败了。`,
+        ...metaParts,
+        `失败信息：${errorText}`,
+        '请用自然简洁的中文纯文本（不要 Markdown 符号）向用户解释原因，并主动检索是否有可用的替代公开源或同类候选音色；找到合适替代时再通过 present_cards 推送。',
+      ].join('\n'),
+    };
+  }
+
+  const fileList = dl.downloaded_files.length
+    ? dl.downloaded_files.join('、')
+    : `downloads/${handoff.candidateId}`;
+  const goal = handoff.mode === 'download_and_install'
+    ? '用户已在下载前确认来源合规与停服安装。请按顺序执行：1）用 ws_inspect 检查刚下载的原始文件与兼容性预检；2）如果没有合适栅格头像，优先从已启用的公开图源搜索并拉取一张方形人物头像；3）调用 ws_curate 整理出一个标准待安装条目（给出干净的小写英文 model_id、自然中文 display_name、合适标签、简介、来源链接与协议）。不要调用 propose_action 重复让用户二次确认；若预检兼容，简明用纯文本汇报已核对的采样率/特征库/头像情况，并说明即将自动暂停语音服务开始本机适配；若预检不兼容或压缩包内有多个版本需用户挑选，不要硬装，直接说明情况并询问用户或帮忙找替代源。'
+    : '用户选择的是「先存权重库」。请按顺序执行：1）用 ws_inspect 检查刚下载的原始文件与兼容性预检；2）如果没有合适栅格头像，优先从已启用的公开图源搜索并拉取一张方形人物头像；3）调用 ws_curate 整理入库（干净的小写英文 model_id、自然中文 display_name、标签、简介、来源与协议）；4）用简洁纯文本汇报预检与头像情况，若预检兼容，可顺手调用 propose_action（install_models）给出待确认安装卡方便用户一键安装。';
+
+  return {
+    displayMessage: handoff.mode === 'download_and_install'
+      ? `下载完成，交由 AI 核验整理并安装：${handoff.title}`
+      : `下载完成，交由 AI 核验整理入库：${handoff.title}`,
+    prompt: [
+      `后台下载已完成，请立即接手继续处理以下原料文件：${fileList}`,
+      ...metaParts,
+      goal,
+    ].join('\n'),
+  };
+}
+
+async function handoffAfterDownload(
+  handoff: PendingDownloadHandoff,
+  dl: FinderDownloadProgress,
+  errorText?: string,
+) {
+  const turn = findActiveTaskTurn() ?? appendAssistantStatusTurn('', '下载完成，AI 正在接手检查与整理…');
+  activeTaskTurnId.value = turn.id;
+  const { prompt, displayMessage } = buildDownloadHandoffPrompt(handoff, dl, errorText);
+  const { ok, aborted, hadProposal } = await runAgentContinuation({
+    turn,
+    prompt,
+    displayMessage,
+    initialHint: errorText ? '下载遇到问题，AI 正在分析原因并寻找替代方案…' : '下载完成，AI 正在检查兼容性、补配头像并整理…',
+    fallbackText: errorText
+      ? `「${handoff.title}」下载未能完成：${errorText}`
+      : `「${handoff.title}」已下载完成，可在权重库查看或继续操作。`,
+    fallbackSummary: errorText ? '下载未完成' : '已完成下载后检查与整理',
+  });
+  if (disposed) return;
+
+  if (errorText || aborted) {
+    if (handoff.candidateId && submittedCandidates.value[handoff.candidateId]) {
+      submittedCandidates.value[handoff.candidateId] = {
+        ...submittedCandidates.value[handoff.candidateId],
+        state: 'failed',
+      };
+    }
+    clearActiveTaskTracking();
+    return;
+  }
+
+  // 拉取最新权重库，找出 AI 刚刚整理出来的新条目
+  let latestItems = staging.value.items;
+  try {
+    const fresh = await client.finderStaging();
+    if (disposed) return;
+    staging.value = fresh;
+    latestItems = fresh.items;
+  } catch {
+    // 保留已有 staging 快照
+  }
+
+  const newlyCreated = latestItems.filter(item => !handoff.prevItemIds.has(item.item_id));
+  const compatibleNew = [...newlyCreated]
+    .reverse()
+    .find(item => item.preflight === 'ok' || item.preflight_ok === true);
+
+  if (handoff.mode === 'download_and_install' && ok && compatibleNew) {
+    lastInstalledItemId.value = compatibleNew.item_id;
+    dismissedImportJobId.value = null;
+    submittedCandidates.value[handoff.candidateId] = {
+      mode: 'download_and_install',
+      state: 'installing',
+      itemId: compatibleNew.item_id,
+      title: compatibleNew.display_name || handoff.title,
+    };
+    const installTurn = appendAssistantStatusTurn(
+      `已自动衔接停服安装「${compatibleNew.display_name || handoff.title}」，实时语音服务会短暂暂停并在完成后自动恢复。`,
+      '正在暂停语音服务并启动本机适配…',
+    );
+    activeTaskTurnId.value = installTurn.id;
+    activeTaskMode.value = 'install_staging';
+    activeTaskTitle.value = compatibleNew.display_name || handoff.title;
+    pendingDownloadHandoff.value = null;
+    try {
+      await client.finderInstallStaging(compatibleNew.item_id, {
+        confirm_stop_services: true,
+        confirm_compliance: true,
+      });
+      if (disposed) return;
+      stopDownloadPolling();
+      finderBusyForImport.value = true;
+      showNotice(`「${compatibleNew.display_name || handoff.title}」已开始本机适配安装。`);
+    } catch (err) {
+      if (!disposed) {
+        const msg = formatError(err);
+        bannerError.value = msg;
+        installTurn.streaming = false;
+        installTurn.currentHint = '';
+        installTurn.statusSummary = '启动安装失败';
+        installTurn.text = `启动安装未能成功：${msg}`;
+        installTurn.followup = {
+          kind: 'saved',
+          title: compatibleNew.display_name || handoff.title,
+          itemId: compatibleNew.item_id,
+        };
+        clearActiveTaskTracking();
+      }
+    }
+    return;
+  }
+
+  if (compatibleNew) {
+    submittedCandidates.value[handoff.candidateId] = {
+      mode: 'download_only',
+      state: 'saved',
+      itemId: compatibleNew.item_id,
+      title: compatibleNew.display_name || handoff.title,
+    };
+    completedDownload.value = {
+      itemId: compatibleNew.item_id,
+      title: compatibleNew.display_name || handoff.title,
+    };
+    if (!hadProposal) {
+      turn.followup = {
+        kind: 'saved',
+        title: compatibleNew.display_name || handoff.title,
+        itemId: compatibleNew.item_id,
+      };
+    }
+    showNotice(`「${compatibleNew.display_name || handoff.title}」已完成核验并存入权重库。`);
+  }
+  clearActiveTaskTracking();
+}
+
+async function handoffAfterInstall(imp: ModelImportStatus, label: string) {
+  const isCompleted = imp.state === 'completed';
+  const targetModelId = isCompleted ? completedModelId.value : null;
+  const guidance = !isCompleted ? importFailureGuidance.value : null;
+  const failureDetail = !isCompleted ? (importFailureDetail.value || '未知错误') : '';
+  const itemId = lastInstalledItemId.value;
+
+  const turn = findActiveTaskTurn() ?? appendAssistantStatusTurn('', isCompleted ? '安装已完成，AI 正在收尾汇总…' : '安装遇到问题，AI 正在分析原因…');
+  const fallbackText = isCompleted
+    ? `「${label}」已经安装并载入设备，实时语音服务已恢复。现在就可以直接切换过去，或去 5 秒试音校准。`
+    : guidance
+      ? `「${label}」未能完成安装（${guidance.title}）：${guidance.advice}`
+      : `「${label}」未能完成安装：${failureDetail}`;
+
+  const prompt = isCompleted
+    ? [
+        `本机音色适配安装已完成并自动重新载入设备（展示名：${label}${targetModelId ? `，模型 ID：${targetModelId}` : ''}），实时语音服务已恢复正常。`,
+        '请用 2～3 句简洁自然的中文纯文本（不要 Markdown 符号、不要调写工具）告知用户已经安装就绪，提醒可以直接点击下方按钮一键切换或去 5 秒试音校准，并顺带说明原料区原始权重已保留，如需释放空间可以随时让助手清理。',
+      ].join('\n')
+    : [
+        `本机音色适配安装未能完成（展示名：${label}，归因：${guidance ? `${guidance.title}（${guidance.advice}）` : failureDetail}${itemId ? `，对应权重库条目 ID：${itemId}` : ''}），实时语音服务已按原状恢复。`,
+        '请用简洁自然的中文纯文本（不要 Markdown 符号）解释原因并给出下一步建议；如果属于显存吃紧且有条目 ID，请直接调用 propose_action（action_type 为 install_models，tier 选 balanced）生成轻量档位重试确认卡；如果权重不兼容，可主动检索替代候选。',
+      ].join('\n');
+
+  const displayMessage = isCompleted
+    ? `已完成本机适配安装：${label}`
+    : `本机适配安装未完成：${label}`;
+
+  clearActiveTaskTracking();
+  const { hadProposal } = await runAgentContinuation({
+    turn,
+    prompt,
+    displayMessage,
+    initialHint: isCompleted ? '本机适配完成，AI 正在收尾汇总…' : '安装未完成，AI 正在分析归因并准备建议…',
+    fallbackText,
+    fallbackSummary: isCompleted ? '已完成本机适配并热重载' : '本机适配未完成',
+  });
+  if (disposed) return;
+
+  if (isCompleted && targetModelId) {
+    turn.followup = { kind: 'installed', title: label, modelId: targetModelId };
+  } else if (!isCompleted && !hadProposal && guidance?.canLowerTier && itemId) {
+    turn.followup = { kind: 'install_failed', title: label, itemId, canLowerTier: true };
+  }
+  scrollToBottom();
 }
 
 function appendTaskTurn(
@@ -483,6 +834,20 @@ async function refreshStaging(fromPoll = false) {
     } else {
       stopDownloadPolling();
       if (trackingDownload && dl) {
+        const dlKey = dl.download_id || `${dl.candidate_id ?? ''}:${dl.stage ?? ''}:${dl.error ?? ''}`;
+        const pendingHandoff = pendingDownloadHandoff.value;
+        if (
+          pendingHandoff
+          && !handledDownloadHandoffs.has(dlKey)
+          && (dl.stage === 'downloaded' || (Boolean(dl.error) && dl.stage !== 'cancelled'))
+        ) {
+          handledDownloadHandoffs.add(dlKey);
+          pendingDownloadHandoff.value = null;
+          const cleanErr = dl.error ? sanitizeFinderError(dl.error) : undefined;
+          if (cleanErr) bannerError.value = cleanErr;
+          void handoffAfterDownload(pendingHandoff, dl, cleanErr);
+          return;
+        }
         if (dl.error) {
           const cleanErr = sanitizeFinderError(dl.error);
           bannerError.value = cleanErr;
@@ -845,7 +1210,11 @@ function openCardConfirm(card: FinderCard, mode: 'download_and_install' | 'downl
     mode,
     title: card.title,
     source: card.source_name || card.source_id,
+    sourceId: card.source_id,
+    repoId: typeof card.repo_id === 'string' ? card.repo_id : null,
+    pageUrl: card.page_url,
     license: card.license,
+    summary: card.summary,
     sizeBytes: card.size_bytes,
     candidateId: card.candidate_id ?? undefined,
     itemId: card.item_id ?? undefined,
@@ -891,10 +1260,13 @@ async function executeConfirmedAction() {
     if (action.mode === 'download_and_install' || action.mode === 'download_only') {
       if (!action.candidateId) throw new ApiError('缺少候选令牌', 'BadRequest');
       const isAutoInstall = action.mode === 'download_and_install';
+      const useHandoff = llmReady.value && !finderDisabled.value;
+      const prevItemIds = new Set(staging.value.items.map(item => item.item_id));
       const res = await client.finderDownload({
         candidate_id: action.candidateId,
         auto_install: isAutoInstall,
         confirm_stop_services: isAutoInstall,
+        handoff_to_agent: useHandoff,
         confirm_compliance: true,
       });
       if (disposed) return;
@@ -907,17 +1279,31 @@ async function executeConfirmedAction() {
         title: action.title,
       };
       confirmAction.value = null;
+      pendingDownloadHandoff.value = useHandoff
+        ? {
+            mode: action.mode,
+            title: action.title,
+            candidateId: action.candidateId,
+            source: action.source,
+            sourceId: action.sourceId,
+            repoId: action.repoId,
+            pageUrl: action.pageUrl,
+            license: action.license,
+            summary: action.summary,
+            prevItemIds,
+          }
+        : null;
       appendTaskTurn(
         isAutoInstall ? `下载并安装：${action.title}` : `保存到权重库：${action.title}`,
         isAutoInstall
-          ? `好的，开始为你下载「${action.title}」，下载后会自动核验兼容性并衔接停服适配安装，全程进度会在上方和这里实时更新。`
-          : `好的，开始为你将「${action.title}」下载并整理到权重库，不会中断当前实时语音服务。`,
+          ? `好的，开始为你下载「${action.title}」。下载完成后 AI 会自动接手检查兼容性、补配头像并衔接本机适配安装。`
+          : `好的，开始为你下载「${action.title}」。下载完成后 AI 会自动接手检查文件、补配头像并整理入库。`,
         '正在从公开社区拉取权重文件…',
         action.mode,
         action.title,
         action.candidateId,
       );
-      showNotice(isAutoInstall ? `已开始下载「${action.title}」，完成后将自动衔接安装。` : `已开始下载「${action.title}」到权重库。`);
+      showNotice(isAutoInstall ? `已开始下载「${action.title}」，完成后将自动由 AI 检查并衔接安装。` : `已开始下载「${action.title}」，完成后将自动由 AI 核验入库。`);
       await refreshStaging(true);
     } else if (action.mode === 'install_staging') {
       if (!action.itemId) throw new ApiError('缺少权重条目编号', 'BadRequest');
@@ -1204,30 +1590,12 @@ watch(() => props.modelImport, imp => {
       : '';
     turn.streaming = true;
     turn.currentHint = `${batchPrefix}${activeImportStageLabel(imp.stage)}（${imp.percent}%）`;
-  } else if (imp.state === 'completed') {
-    turn.streaming = false;
-    turn.currentHint = '';
-    turn.statusSummary = '已完成本机适配并热重载';
-    turn.text = `「${label}」已经安装并载入设备，实时语音服务已恢复。现在就可以直接切换过去，或去 5 秒试音校准。`;
-    const targetModelId = completedModelId.value;
-    turn.followup = targetModelId
-      ? { kind: 'installed', title: label, modelId: targetModelId }
-      : null;
-    clearActiveTaskTracking();
-    scrollToBottom();
-  } else if (imp.state === 'failed') {
-    const guidance = importFailureGuidance.value;
-    turn.streaming = false;
-    turn.currentHint = '';
-    turn.statusSummary = '本机适配未完成';
-    turn.text = guidance
-      ? `「${label}」未能完成安装（${guidance.title}）：${guidance.advice}`
-      : `「${label}」未能完成安装：${importFailureDetail.value || '请稍后重试。'}`;
-    turn.followup = guidance?.canLowerTier && lastInstalledItemId.value
-      ? { kind: 'install_failed', title: label, itemId: lastInstalledItemId.value, canLowerTier: true }
-      : null;
-    clearActiveTaskTracking();
-    scrollToBottom();
+  } else if (imp.state === 'completed' || imp.state === 'failed') {
+    const key = importJobKey.value || `${imp.state}:${label}`;
+    if (handledImportHandoffs.has(key)) return;
+    handledImportHandoffs.add(key);
+    finderBusyForImport.value = false;
+    void handoffAfterInstall(imp, label);
   } else if (imp.state === 'cancelled') {
     turn.streaming = false;
     turn.currentHint = '';
