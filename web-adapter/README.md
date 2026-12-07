@@ -1,6 +1,6 @@
 # HTTP 适配器
 
-`mozart-web-adapter` 经 HTTP/SSE 托管前端静态文件、REST、服务器发送事件（SSE）和文件上传下载，在配置 `[web]` 时由 `daemon` 统一监管。全部控制操作（包括对应业务子服务组启停的 `system/up` 和 `system/down`）均经 `daemon.sock` 中继，不调起 `mozart-ctl` 子进程。接口契约和命令面欠账见 [SPEC-06](../docs/SPEC/SPEC-06-web.md)。
+`mozart-web-adapter` 经 HTTP/SSE 托管前端静态文件、REST、服务器发送事件（SSE）和文件上传下载，在配置 `[web]` 时由 `daemon` 统一监管。全部控制操作（包括对应业务子服务组启停的 `system/up` 和 `system/down`）均经 `daemon.sock` 中继，不调起 `mozart-ctl` 子进程；`/api/v1/finder/*` 请求按需经 `daemon` 唤醒 `mozart-finder` 后透明代理到 `finder.sock`。接口契约和命令面欠账见 [SPEC-06](../docs/SPEC/SPEC-06-web.md)、[SPEC-13](../docs/SPEC/SPEC-13-model-management.md) 与 [SPEC-14](../docs/SPEC/SPEC-14-weight-finder.md)。
 
 ## 运行与配置
 

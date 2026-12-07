@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-08。
 
 ## 边界
 
@@ -89,7 +89,7 @@
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:116-129@e032718`、`rvc/control/stream_session.cpp`、`rvc/main.cpp:100-101@02eaeb7`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）、`UnloadModel`（`RVC_UNLOAD_MODEL`，`0x030B`）。不提供 `Shutdown` 命令；退出用 SIGTERM。（`core/src/ctl.rs:181-199@ab3ae70`、`rvc/control/stream_session.cpp:159-205@ab3ae70`、`rvc/main.cpp`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体（错误响应遵循 `core/src/ctl/schema.rs`，`data` 恒为 `null`，数值诊断写入 `reason`）。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
@@ -258,7 +258,7 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 **Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），5.0 s 干声单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），加上 5.0 s 采音总耗时仍远低于 `daemon` `15,000 ms` 内部调用超时预算。
 
 - [x] `RVC_CALIBRATE`（`0x030A`）主机验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`（见 `tests/test_rvc_calibrate.cpp`、`tests/test_rvc_control.cpp`）。
-- [ ] `RVC_CALIBRATE`（`0x030A`）板端验收：Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。阻塞原因：尚未部署至 Jetson 实机跑闭环测时；解除条件：部署后在板端实测并记录结果。
+- [ ] `RVC_CALIBRATE`（`0x030A`）板端在线闭环验收：Jetson 板端离线 C++ 单测 `rvc_calibrate` 已随 [pipeline-optimization-20261206](../../reports/pipeline-optimization-20261206/RESULTS.md) 通过，但在线 `Broadcast` 模式经 `DAEMON_RVC_CALIBRATE` 的 5.0 s 实机连采音与推理耗时 `< 3.5 s` 尚未完成闭环测时（预算上限 `15 s`）。阻塞原因：缺少板端在线真人干声闭环实测记录；解除条件：切入 `Broadcast` 后实测 `POST /api/v1/rvc/calibrate` 并记录分段耗时。
 
 ## 改进点
 

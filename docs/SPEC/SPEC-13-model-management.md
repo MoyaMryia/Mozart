@@ -1,6 +1,6 @@
 # 模型资产管理（元数据、导入与热重载）
 
-状态：已实现（主机验证与 Jetson 板端实机验收均通过）。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
+状态：已实现（主机验证与 Jetson 板端实机验收均通过）。2026-12-04 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-08。
 
 ## 目的与范围
 
@@ -150,7 +150,7 @@
 | --- | --- | --- | --- |
 | `DAEMON_MODEL_META_GET` | `0x0126` | `{"model_id"}` | `{"model_id","meta":{...}}` |
 | `DAEMON_MODEL_META_SET` | `0x0127` | `{"model_id","display_name"?,"tags"?,"note"?,"voice_hint"?,"source"?,"avatar_path"?,"clear_avatar"?}` | `{"model_id","meta":{...}}` |
-| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"meta"?,"avatar_path"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
+| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"meta"?,"avatar_path"?,"tier"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
 | `DAEMON_MODEL_IMPORT_STATUS` | `0x0129` | `{}` | `ModelImportStatus` |
 | `DAEMON_MODEL_IMPORT_CANCEL` | `0x012A` | `{"job_id"?}` | `{"job_id","state"}` |
 | `DAEMON_MODEL_REMOVE` | `0x012B` | `{"model_id"}` | `{"model_id","deleted_files":bool}` |
@@ -166,7 +166,7 @@
 mozart-ctl model import <pth或zip路径> [--index <路径>] [--id <model_id>] \
     [--name <展示名>] [--tag <标签>]... [--note <备注>] \
     [--voice-hint <female|male|child|neutral>] [--source <来源>] \
-    [--avatar <图片路径>] [--yes]
+    [--avatar <图片路径>] [--tier <compact|balanced|large|max>] [--yes]
 mozart-ctl model import-status
 mozart-ctl model import-cancel
 mozart-ctl model meta get <model_id>

@@ -1,6 +1,6 @@
 # environment：环境管理（模型资产与工具链）
 
-状态：讨论中。最后更新：2026-12-04。待办记法见 [SPEC.md](SPEC.md)。
+状态：讨论中。最后更新：2026-12-08。待办记法见 [SPEC.md](SPEC.md)。
 
 ## 目的
 
@@ -29,7 +29,7 @@
 - 原料层 `~/rvc-pth/`：原始权重与下载后待本地处理的内容，按 `<id>.pth` 命名，可选配 `<id>.index`。
 - 成品层 `~/mozart-assets/models/rvc/<id>/`：目录名 = 模型 id = 文件前缀，不带 `-run` 后缀。
 - 成品目录契约：`config.json` + `<id>.onnx`/`.engine`（离线生成器）+ `<id>-front.*`/`<id>-decoder.*`（实时，可选）+ `<id>.index`（可选）+ `presets/default.toml`（daemon 写入，可选）+ `meta/`（展示元数据与头像，daemon 写入，可选，见 [SPEC-13](SPEC-13-model-management.md)）。加载器按 `<id>` 前缀找生成器和索引（`rvc/src/rvc/model_loader.cpp`）。可选 Sculptor 资产见 [SPEC-03](SPEC-03-rvc.md#塑形与备用手动调参)。
-- 资产树默认只读；`presets/`（SPEC-11）与 `meta/`（SPEC-13）是受管可写例外，由 daemon 原子写入。首次加载模型时自动创建 `presets/default.toml`。
+- 资产树默认只读；`presets/`（SPEC-11）与 `meta/`（SPEC-13）由 daemon 原子写入，`models/rvc/<id>/` 随模型导入/删除受管增删（SPEC-13），`finder/skills/` 与 `finder/staging/` 由检索服务管理（SPEC-14），以上均为受管可写例外。首次加载模型时自动创建 `presets/default.toml`。
 - 引擎优先：同名 `.engine` 存在则优先于 `.onnx`。
 - 共享特征引擎（HuBERT/RMVPE）放一处，各模型引用，不每份复制；`[rvc]` 全局路径显式指向共享目录（`rvc/config/rvc_config.cpp:112-116@5c302cf`）。
 - 成品层资产自包含，不依赖旧仓库符号链接。

@@ -16,10 +16,12 @@
 
 | 功能 | 需要的配置段 | 额外依赖 |
 | --- | --- | --- |
-| 基础直出（降噪 → 播放） | `[daemon]` `[process]` `[pre]`（`[pre.dsp]` 可选） | 无 |
+| 基础直出（降噪 → 播放） | `[daemon]` `[process]` `[pre]`（`[pre.dsp]`、`[pre.aec]` 可选） | 无 |
 | 实时变声 | 基础 + `[[models]]` `[rvc]` | 变声模型 |
 | 离线文件变声 | 实时变声 + `[file]` | `ffmpeg` |
 | 字幕 + 翻译 + 播报 | 基础 + `[process.env]` `[asr]` `[tts]` `[bridge]` | sherpa 库、识别/合成/翻译模型、`llama-server` |
+| 本地模型导入（可选） | `[model_import]` | 离线导出 Python 环境、`trtexec` |
+| AI 权重检索（可选） | `[finder]` | 云端 LLM API 密钥（BYOK，独立存放在 `secrets_path`） |
 
 ## 二、启动与状态
 
@@ -56,6 +58,13 @@ mozart-ctl config set pre.aec.enabled false  # 关闭
 ```
 
 默认关闭。网页设备面板有「回声消除 (AEC)」开关，并显示延时估计、回声衰减（ERLE）与参考丢帧。构建未链接 AEC3 库时开关置灰并显示「未链接」。
+
+采集调校支持软件数字前级增益与同层降噪切换（即时生效）：
+
+```bash
+mozart-ctl config set pre.capture_gain_db -3.0    # 软件前级增益（-24.0..=24.0 dB）
+mozart-ctl config set pre.dsp.denoise_mode wola   # 降噪模式：off / wola / ulunas
+```
 
 ## 四、实时变声
 
@@ -109,16 +118,32 @@ mozart-ctl speech clear       # 清空待播队列并中止在途播报，保持
 
 ```bash
 mozart-ctl model list [--available]                # 查看已注册模型与加载状态；--available 只列资产存在的模型
-mozart-ctl preset list                              # 查看当前模型预设、live 参数与差异
-mozart-ctl preset save                              # 把当前调参保存为该模型的 default 预设
-mozart-ctl preset use                               # 重新载入当前模型的 default 预设
-mozart-ctl config get <键>                          # 读取配置基线
+mozart-ctl model import <pth或zip> [--tier <compact|balanced|large|max>] [--yes]  # 导入并编译本地模型（期间自动停服并在完成后恢复，需确认或 --yes）
+mozart-ctl model import-status                     # 查看导入任务状态与进度
+mozart-ctl model import-cancel                     # 取消进行中的模型导入
+mozart-ctl model meta get <模型id>                 # 读取模型展示元数据
+mozart-ctl model meta set <模型id> [--name <名>]   # 更新展示名、标签、备注等元数据
+mozart-ctl model avatar set <模型id> <图片路径>    # 设置模型头像
+mozart-ctl model avatar clear <模型id>             # 清除模型头像
+mozart-ctl model remove <模型id> [--yes]           # 删除空闲模型（摘除注册表与受管目录）
+mozart-ctl model reload                            # 重读注册表并热重载 rvc 模型清单
+mozart-ctl preset list                             # 查看当前模型预设、live 参数与差异
+mozart-ctl preset save                             # 把当前调参保存为该模型的 default 预设
+mozart-ctl preset use                              # 重新载入当前模型的 default 预设
+mozart-ctl finder status                           # 查看 AI 权重检索配置与原料工作区摘要
+mozart-ctl finder sources list                     # 列出已加载的数据源与头像源 Skill
+mozart-ctl finder sources reload                   # 热重载数据源与头像源 Skill
+mozart-ctl finder ask "<检索需求>" [--session-id <id>]  # 发起或延续自然语言检索
+mozart-ctl finder staging list                     # 列出待安装原料条目
+mozart-ctl finder staging install <条目id>... [--tier <compact|balanced|large|max>] [--yes]  # 提交整理后的原料进入编译安装
+mozart-ctl finder staging remove <条目id> [--yes]  # 删除待安装原料条目释放配额
+mozart-ctl config get <键>                         # 读取配置基线
 mozart-ctl restart <pre|enhance|rvc|asr|tts|bridge|llama|web>  # 重启单个服务
 ```
 
 `config get` 读基线值。键尚未重启生效时，值后追加一行 `pending` 提示，重启对应服务后消失。
 
-`config set` 支持设备键、daemon/file 运行时键、RVC 会话参数与 `[rvc.realtime]` 旋钮；完整键表见 [config.md](config.md)。
+`config set` 支持设备键、daemon/file 运行时键、RVC 会话参数、`[rvc.realtime]` 旋钮、`pre` 运行时键（`pre.dsp.*`、`pre.aec.enabled`、`pre.capture_gain_db`）与 `enhance.*` / `process.enhance_bin`；完整键表见 [config.md](config.md)。
 实时旋钮中只有启动缓冲 `startup_delay_ms` 与静音跳过 `skip_silence` 可调。淡化与 SOLA 搜索是定值（合计 60 ms），写入其他值会被拒绝。
 变声默认使用自动塑形或中性基线。需要手动调参时，在网页展开「手动调参（备用）」，或执行 `mozart-ctl config set rvc.manual_params true`。用 `false` 切回自动模式。
 

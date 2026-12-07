@@ -1,7 +1,7 @@
 # Web 控制台
 
 Vue 3 + TypeScript + Vite。沿用旧控制台的亮暗主题与分栏布局，按新接口拆分组件。
-业务请求统一使用 [SPEC-06](../docs/SPEC/SPEC-06-web.md) 的 `/api/v1`，不直接控制子进程或播放设备。
+业务请求统一使用 [SPEC-06](../docs/SPEC/SPEC-06-web.md)、[SPEC-13](../docs/SPEC/SPEC-13-model-management.md) 与 [SPEC-14](../docs/SPEC/SPEC-14-weight-finder.md) 的 `/api/v1`，不直接控制子进程或播放设备。
 实现范围与验证记录见 [前端报告](../reports/web-console-20261116/RESULTS.md)。
 
 ## 开发
@@ -44,11 +44,12 @@ MOZART_WEB_BROWSER=1 tools/ci-local.sh web
 
 ## 代码
 
-- `src/contracts.ts`：消费字段的类型与 HTTP/SSE 入口校验。
-- `src/api.ts`：请求、错误信封、文件上传下载。
+- `src/contracts.ts`：消费字段的类型与 HTTP/SSE 入口校验（含模型管理与 Finder 契约）。
+- `src/api.ts`：请求、错误信封、文件上传下载、模型/头像接口与 Finder REST/SSE 客户端。
 - `src/streams.ts`：命名 SSE、修订合并与内存游标恢复。
 - `src/useConsole.ts`：查询、操作状态与组件接线。
-- `src/components/`：不直接联网的展示组件。
+- `src/models.ts` / `src/rvcParams.ts` / `src/denoise.ts` / `src/inputs.ts` / `src/messages.ts` / `src/system.ts`：模型校验与格式化、RVC 参数元数据、降噪选项、原生控件回滚、文案与系统状态派生。
+- `src/components/`：不直接联网的控制台分区组件与模型/检索工作区（含 `ModelsWorkspace.vue`、`ModelImportTab.vue`、`ModelMetaEditor.vue`、`ActiveModelCard.vue`、`WeightFinderTab.vue` 等）。
 
 设备和参数草稿不会被后台状态覆盖。配置响应保留待重启提示，不自动重启。
 当前页面保留写请求断连后的未知结果与文件选择，不自动重发；取得新的队列快照并明确确认后才允许再次提交。

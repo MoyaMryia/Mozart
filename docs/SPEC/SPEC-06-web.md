@@ -13,7 +13,7 @@
 - Rust crate `mozart-web-adapter` 位于 `web-adapter/`，二进制同名。
 - 适配器同时托管静态文件、REST API、服务器发送事件（SSE）和文件上传下载。
 - 适配器复用 `mozart-core` 的控制协议，连接 daemon；daemon 自身不起 HTTP。
-- 生命周期与控制权分离：进程监管按方案 1 归 `daemon`（与业务子进程同级，见 [SPEC-04](SPEC-04-daemon.md)）；控制面角色与 `mozart-ctl` 同级，一切控制读写均经 `daemon.sock` 由 `daemon` 仲裁并下发，不直连 `pre`、`enhance`、`rvc`、`asr`、`bridge`、`tts` 控制 socket（仅字幕 SSE 只读 `subtitles.jsonl` 为例外，清空等写动作仍须经 `daemon`）。
+- 生命周期与控制权分离：进程监管按方案 1 归 `daemon`（与业务子进程同级，见 [SPEC-04](SPEC-04-daemon.md)）；控制面角色与 `mozart-ctl` 同级，业务控制读写均经 `daemon.sock` 由 `daemon` 仲裁并下发，不直连 `pre`、`enhance`、`rvc`、`asr`、`bridge`、`tts` 控制 socket（例外：字幕 SSE 只读 `subtitles.jsonl`，清空等写动作仍须经 `daemon`；`/api/v1/finder/*` 请求按需唤醒并代理透传至独立子进程 `finder.sock`，见 [SPEC-14](SPEC-14-weight-finder.md)）。
 - 音频帧继续走已有数据面；本文不定义网络音频上传流、WebSocket 或远程麦克风协议。
 - llama-server 的 `/v1/chat/completions` 是内部翻译接口，不转发为公共端点。
 
@@ -113,6 +113,7 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `GET /models` | 无 | `DAEMON_MODEL_LIST`，`{"models":[...]}` |
 | `GET /devices` | 可选 `all=true/false`，默认 false | `DAEMON_DEVICE_LIST`，`{"devices":[...]}` |
 | `PUT /devices/use` | `{"kind":"capture"\|"playback","device":"..."}` | `DAEMON_DEVICE_USE`（`0x0121`）；热切换运行中声卡，不重启 `pre` 且不改写 `mozart.toml` 基线，返回 `{"kind","device","previous_device"}` |
+| `PUT /devices/capture-mixer` | `{"volume_percent"?:0..=100,"agc_enabled"?:bool}` | `DAEMON_MIC_MIXER_SET`（`0x0125`）；调节当前采集卡硬件混音器（不写 TOML） |
 | `GET /logs` | 查询参数 `name=<服务>`（白名单） | 只读返回 `run/logs` 下该服务日志末尾定长片段，`{"name","tail"}` |
 | `GET /config` | 可选查询参数 `key` | `DAEMON_CONFIG_GET`，`{"value":...}`；读取 TOML 基线 |
 | `PUT /config` | `{"key":"rvc.pitch_shift","value":"3"}` | `DAEMON_CONFIG_SET`；value 必须是字符串 |
@@ -126,6 +127,8 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `POST /files/pause` | `{}` | `DAEMON_FILE_PAUSE` |
 | `POST /files/resume` | `{}` | `DAEMON_FILE_RESUME` |
 | `GET /files/{job_id}/result` | 无 | `DAEMON_FILE_FETCH` 后流式返回 WAV，见下节 |
+
+模型元信息/导入管理（`/models/*`）与 AI 权重检索（`/finder/*`）扩展路由分别定义在 [SPEC-13](SPEC-13-model-management.md) 与 [SPEC-14](SPEC-14-weight-finder.md)。
 
 `health.data` 固定包含 `adapter="running"` 和
 `uploads={"active":0,"retained":0,"reasons":[]}`。active 是正在接收或等待提交应答的数量，

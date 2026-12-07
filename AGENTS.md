@@ -58,17 +58,24 @@ Mozart 是面向 NVIDIA Jetson Orin Nano Super 8 GB 的本地语音处理系统�
 
 | 目录 | 内容 | 构建 |
 | --- | --- | --- |
-| `core/` | 帧契约 C 头（单一来源）、Rust 镜像、传输、环形队列 | Cargo `mozart-core` + CMake INTERFACE `mozart_core` |
-| `pre/` | 音频进程：采集、DSP、播放、分发 | Cargo `mozart-pre` |
+| `core/` | 帧契约 C 头（单一来源）、Rust 镜像、传输、环形队列、配置解析 | Cargo `mozart-core` + CMake INTERFACE `mozart_core` |
+| `dsp/` | 48 kHz 高通、WOLA 降噪、整形级与 3:1 FIR 降采样（pre 与文件降噪共用） | Cargo `mozart-dsp` |
+| `pre/` | 音频进程：采集、DSP、AEC、播放、分发 | Cargo `mozart-pre` |
+| `aec3/` | WebRTC AEC3 薄 C++ 封装，供 `pre` 链接 | CMake `mozart_aec3` |
 | `enhance/` | pre 的可选 C++ 增强工作进程；daemon 监管 | CMake `mozart-enhance` |
-| `daemon/` | 控制进程：生命周期、控制命令、模式/路由策略 | Cargo `mozart-daemon` |
-| `rvc/` | C++ 推理进程：StreamSession、旧 rvc-backend | CMake `mozart-rvc` |
+| `daemon/` | 控制进程：生命周期、控制命令、模式/路由策略、文件链与模型导入编排 | Cargo `mozart-daemon` |
+| `ctl/` | 控制面 CLI 瘦客户端 | Cargo `mozart-ctl` |
+| `rvc/` | C++ 推理进程：StreamSession、RVC / Sculptor 推理 | CMake `mozart-rvc` |
+| `asr/` | 流式语音识别（Zipformer）、SAVA/Smart Turn 断句与 SenseVoice 复核 | Cargo `mozart-asr` |
+| `tts/` | 语音合成进程（PocketTTS / MOSS-TTS-Nano） | Cargo `mozart-tts` |
+| `bridge/` | 字幕桥：同音纠错、翻译调度、质检、字幕落盘与播报投递 | Cargo `mozart-bridge` |
+| `finder/` | 按需 AI 权重检索与原料工作区子进程（基于 `rig-core`） | Cargo `mozart-finder` |
 | `web/` | Vue/TypeScript 控制台，使用 HTTP/SSE 适配器接口 | npm |
-| `web-adapter/` | 独立 HTTP/SSE 适配器，连接 daemon 控制面 | Cargo `mozart-web-adapter` |
+| `web-adapter/` | 独立 HTTP/SSE 适配器，连接 daemon 与按需代理 finder | Cargo `mozart-web-adapter` |
 | `tests/` | 跨组件 C++ 测试与小型夹具 | CTest |
 | `cmake/` | CMake 模块 | — |
-| `deploy/` | 设备运维服务模板（如 `deploy/systemd/` 开机定频与自启单元） | — |
-| `tools/` | 构建、检查、部署脚本 | — |
+| `deploy/` | 设备运维服务模板（如 `deploy/systemd/` 与 `deploy/wireplumber/`） | — |
+| `tools/` | 构建、检查、部署与实测脚本 | — |
 | `docs/` | 长期文档；`docs/SETUP.md` 设备目录与部署；`docs/SPEC/` 模块规格；`docs/architecture/` 架构图；`docs/FUTURE.md` | — |
 | `reports/` | 带日期的实测记录，只跟踪 Markdown | — |
 | `.claude/`、`CLAUDE.md` | 拒绝在 Claude Code 下工作的阻断配置与声明 | — |

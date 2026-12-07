@@ -1,6 +1,6 @@
 # AI 权重检索与原料工作区（Weight Finder）
 
-状态：本机实现与协议桩端到端验收通过，待补充配置文档与板端实测。2026-12-06 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
+状态：本机实现与协议桩端到端验收通过，待板端实测。2026-12-06 起为待办清单，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-08。
 
 ## 目的、范围与合规边界
 
@@ -147,7 +147,7 @@ rate_limit_rpm: 60
 
 ### 凭据隔离（BYOK）
 
-- **配置与密钥分离**：非敏感配置写入 `mozart.toml` 的 `[finder]` 段（`enabled`、`idle_timeout_secs`、`llm_base_url`、`llm_model`、`max_staging_bytes`、`max_tool_steps`、`enabled_sources`）；敏感凭据（云端大模型 `api_key` 与可选站点只读 Token）独立存放在 `~/.local/state/mozart/finder-secrets.json`，文件权限强制 `0600`（仅运行用户读写），**严禁写入 `mozart.toml`**。
+- **配置与密钥分离**：非敏感配置写入 `mozart.toml` 的 `[finder]` 段（共 14 项：`enabled`、`socket`、`idle_timeout_secs`、`builtin_skills_dir`、`user_skills_dir`、`staging_dir`、`sessions_dir`、`secrets_path`、`max_staging_bytes`、`max_tool_steps`、`max_sessions`、`llm_base_url`、`llm_model`、`enabled_sources`，完整定义见 [config.md](../config.md#finder可选)）；敏感凭据（云端大模型 `api_key` 与可选站点只读 Token）独立存放在 `~/.local/state/mozart/finder-secrets.json`（由 `secrets_path` 配置），文件权限强制 `0600`（仅运行用户读写），**严禁写入 `mozart.toml`**。
 - **只写不回读，绝不进上下文**：配置写入接口接受更新或清除密钥；配置查询接口永不返回明文密钥，只返回已配置状态与尾号脱敏提示（如 `sk-...8a2f`）。凭据仅在宿主发 HTTP 请求时注入请求头，绝不进入 LLM 对话上下文、日志、`GetStatus` 或 `manifest.json`。
 
 ### 历史对话落盘策略
@@ -183,8 +183,9 @@ rate_limit_rpm: 60
 
 | 方法与路径 | 说明 |
 | --- | --- |
+| `GET /finder/health` | 查询 `mozart-finder` 子进程健康状态与基础就绪信息 |
 | `GET /finder/config` | 读取非敏感配置与密钥配置态/脱敏尾号（不返回明文密钥） |
-| `PUT /finder/config` | 更新模型接口 `base_url`、模型名、启用源、更新或清除密钥 |
+| `PUT /finder/config` | 更新模型接口 `base_url`、模型名、启用源、`idle_timeout_secs`、`max_tool_steps` 与密钥（写 `0600` 凭据文件） |
 | `GET /finder/sources` | 列出已加载的权重源与头像源 Skill 摘要及启用状态 |
 | `POST /finder/sources/reload` | 重新扫描受管 Skill 目录并重建 `DomainPolicy` |
 | `POST /finder/chat` | 发送自然语言消息，返回 SSE 流，推送 `text_delta`、`status_hint`、`cards`、`action_proposal`、`done`、`error` |
@@ -195,7 +196,8 @@ rate_limit_rpm: 60
 | `POST /finder/staging/download` | 按服务端签发的 `candidate_id` 下载到原料工作区（可选 `auto_install` 完成后衔接安装确认） |
 | `POST /finder/staging/cancel` | 取消进行中的下载任务 |
 | `GET /finder/staging/{item_id}/avatar` | 流式返回工作区已校验预览头像，带 `Content-Type` |
-| `POST /finder/staging/{item_id}/install` | 提交单条或多条已整理原料走 `daemon` 安装（需带 `confirm_stop_services: true`） |
+| `POST /finder/staging/{item_id}/install` | 提交单条已整理原料走 `daemon` 安装（需带 `confirm_stop_services: true`） |
+| `POST /finder/staging/install-batch` | 批量提交多条已整理原料走 `daemon` 单次停服顺次编译安装（需带 `confirm_stop_services: true`） |
 | `DELETE /finder/staging/{item_id}` | 删除指定原始权重条目释放空间 |
 | `POST /finder/proposals/{proposal_id}/confirm` | 用户确认执行 3 级动作提案（安装 / 清理 / 二期子服务控制） |
 | `POST /finder/proposals/{proposal_id}/reject` | 拒绝或取消 3 级动作提案 |
@@ -208,9 +210,9 @@ rate_limit_rpm: 60
 mozart-ctl finder status
 mozart-ctl finder sources list
 mozart-ctl finder sources reload
-mozart-ctl finder ask "<自然语言检索需求>"
+mozart-ctl finder ask "<自然语言检索需求>" [--session-id <id>]
 mozart-ctl finder staging list
-mozart-ctl finder staging install <item_id>... [--tier <compact|balanced|large>] [--yes]
+mozart-ctl finder staging install <item_id>... [--tier <compact|balanced|large|max>] [--yes]
 mozart-ctl finder staging remove <item_id> [--yes]
 ```
 
@@ -232,7 +234,7 @@ mozart-ctl finder staging remove <item_id> [--yes]
 
 ### 1. 核心配置、域名策略与单文件 Skill 引擎（`core` / `finder`）
 - [x] 在 `core/src/config.rs` 与 `core/include/mozart/ctl.h` 补充 `[finder]` 非敏感配置解析、批编译与可选 `tier` 控制面契约。（`core/src/config.rs`、`core/include/mozart/ctl.h`、`core/src/ctl.rs`、`core/src/ctl/schema.rs`、`tests/test_control_contract.cpp`）
-- [ ] 在 `docs/config.md` 补充 `[finder]` 配置段说明。
+- [x] 在 `docs/config.md` 补充 `[finder]` 配置段说明。
 - [x] 实现受管 Skill 扫描器与不可变 `DomainPolicy` 编译器（仅解析 YAML Frontmatter，拒绝任意脚本，支持多镜像与通配符 CDN 下载域），内置首批 3 个权重源 Skill（Hugging Face、ModelScope、GitHub）与首批头像源 Skill（Bangumi 优先 `images.grid` 方形人脸裁切、Wikimedia、AniList），补主机单元测试。（`finder/src/skills.rs`、`finder/tests/skills_and_policy.rs`）
 
 ### 2. `rig-core` 独立子进程与 7 个正交工具（`mozart-finder`）

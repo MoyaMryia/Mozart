@@ -1,6 +1,6 @@
 # core：契约与传输
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-08。
 
 ## 职责
 
@@ -18,7 +18,7 @@
 - 环形队列：满时丢最旧并计数，空时消费者等待。（`core/src/ring.rs:44-84@7bce34f`）
 - [ ] 环形队列日志限频：满丢最旧时无日志，仅 `dropped` 计数。（`core/src/ring.rs:93-95@7bce34f`，依赖中亦无日志库）机制：实时热路径不打日志（禁分配与阻塞），由持有方非热路径线程（如 GetStatus 处理侧）发现计数增量时限频记录，带时间与增量。
 - [x] 数据面：Unix `SOCK_DGRAM`，一帧一条消息；控制面：Unix `SOCK_SEQPACKET`，定长头 + JSON 体。（`core/src/dgram.rs:136-147@72f2655`、`core/src/ctl.rs:241-254@f2f6be2`）
-- [x] 控制信封：16 B 小端定长头（magic `'MCTL'`、version、type、request_id、body_len），体为 JSON，上限 64 KiB；命令号按平面分段：daemon `0x01xx`、pre `0x02xx`、rvc `0x03xx`、asr `0x04xx`、bridge `0x05xx`、tts `0x06xx`。（`core/src/ctl.rs:20,241-254@f2f6be2`）
+- [x] 控制信封：16 B 小端定长头（magic `'MCTL'`、version、type、request_id、body_len），体为 JSON，上限 64 KiB；命令号按平面分段：daemon `0x01xx`、pre `0x02xx`、rvc `0x03xx`、asr `0x04xx`、bridge `0x05xx`、tts `0x06xx`、enhance `0x07xx`。（`core/src/ctl.rs:20,241-254@f2f6be2`、`core/include/mozart/ctl.h`）
 - [x] 响应契约统一：响应 type 回显、体固定 `status` / `code` / `reason` / `data`。TTS 任务应答已对齐：type 回显请求号（SUBMIT→0x0610、STOP→0x0612），`utterance_id` 放 `data`，受理三态映射 ok/Ok（submitted）、error/Busy（队满 skipped）、error（failed）。（`tts/src/jobs.rs`、`bridge/src/speech.rs`）
 - [x] 识别事件流（识别服务 → 字幕桥）：Unix `SOCK_SEQPACKET`，一条消息一个 JSON 事件，无定长头；socket 默认 `asr-events.sock`（run_dir 下）；事件契约见 SPEC-05。（`core/src/ctl.rs:549-581@4518efb`、`core/src/config.rs:543,561,1160-1161@7b83c7d`）
 - [x] 线包：4 B 魔数 + 16 B 元数据 + PCM。输入 1300 B；输出 3868 B，元数据后插两个 u32 字段。（`core/include/mozart/frame.h:86-91@4518efb`、`core/src/lib.rs:83-84@4518efb` 编译期断言）

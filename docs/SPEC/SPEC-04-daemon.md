@@ -1,6 +1,6 @@
 # daemon：入口与控制面
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-07。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-08。
 
 ## 职责
 
@@ -33,12 +33,12 @@
 - 启动方式：CLI 直接 spawn 控制 daemon；daemon 拉起并监管 pre、rvc 等服务进程。不依赖 systemd，systemd 部署留到流水线阶段再议。daemon spawn 子进程时传 `--socket`（控制面）与 `--config`（同一 TOML），子进程各读自己的配置段。（`daemon/src/supervisor.rs`）
 - `--config` 传的是 daemon 自己解析出的 TOML 路径；内置默认启动（无配置文件）时不传，子进程按同一解析顺序得到同一默认值。（`daemon/src/supervisor.rs:350-354@de99e3c`）
 - 部署布局：所有运行时二进制安装到 `~/mozart-runtime/bin`，daemon 按自身可执行文件同目录解析 pre/rvc（`process.*_bin` 为裸名时）；rvc 的 CMake 产物复制到同一目录，或用 `MOZART_RVC_BIN` 指绝对路径。目录规范见 [SETUP.md](../SETUP.md)。（`core/src/config.rs:211@81300ac`）
-- 控制 socket 固定在 `run_dir`（默认 `/run/mozart`）：`daemon.sock`、`pre.sock`、`rvc.sock`、`asr.sock`、`bridge.sock`、`tts.sock`；daemon 用 `daemon.lock` 独占实例。运行目录与 `run_dir/logs` 统一由 `ctl` 与 `daemon` 经共用入口收敛为 `0700`，避免默认 `umask 0002` 放宽目录权限。（`core/src/config.rs`）
+- 控制与内部 socket 固定在 `run_dir`（默认 `/run/mozart`）：`daemon.sock`、`pre.sock`、`rvc.sock`、`asr.sock`、`bridge.sock`、`tts.sock`、`llama.sock`，以及按配置/按需启用的 `enhance.sock`、`enhance-audio.sock`、`finder.sock`；daemon 用 `daemon.lock` 独占实例。运行目录与 `run_dir/logs` 统一由 `ctl` 与 `daemon` 经共用入口收敛为 `0700`，避免默认 `umask 0002` 放宽目录权限。（`core/src/config.rs`）
 - daemon 平面命令：`Hello`、`GetStatus`、`RouteSet`、`MuteSet`、`Shutdown`。配置读 TOML：`--config` > `MOZART_CONFIG` > `./mozart.toml` > 内置默认；`MOZART_RUN_DIR`、`MOZART_PRE_BIN`、`MOZART_RVC_BIN`、`MOZART_DAEMON_BIN`、`MOZART_POLL_INTERVAL_MS` 覆盖。（`daemon/src/server.rs`）
 - 配置持久化（模型甲）：TOML 是持久基线，运行时改动不自动写 TOML；只有显式写回动作（`config set` / `config save`）写 TOML，原子写。用户手改 TOML 随意，不做防冲突保护；手改在重启时被读取。（toml_edit 原子写）
 - 运行时状态文件：daemon 在持久数据目录（默认 `~/.local/state/mozart/`，`MOZART_STATE_DIR` 可覆盖）维护 `state.json`，当前记录字幕开关的运行时覆盖（`bridge.translate_enabled` / `bridge.speech_enabled`）；`config set rvc.*` 与 `preset use` 直接写 TOML 基线并经 `SetParams`（或旋钮变化时 `StopStream`→`StartStream`）下发，不进 `state.json`。每次改动先更新内存覆盖再原子写盘（临时文件 + rename）；写盘失败只记 `degraded` 不阻断命令，桥重启仍由内存覆盖恢复，仅 daemon 自身重启失去未落盘更改。启动时读 TOML 基线叠加运行时状态，得到生效配置再拉起服务下发（字幕开关覆盖待桥就绪后下发一次；`Poller` 在桥进程重启且 pid 变化时重新从内存状态覆盖下发）。运行时状态文件是存档快照，不是第二份活权威；活权威在各服务，启动与桥重启恢复，运行时不对账。桥已不再自写 `bridge-state.json`。（`daemon/src/state_file.rs`、`daemon/src/poller.rs`、`daemon/src/server.rs`）
 - 配置写回动作（均经 daemon，原子写 TOML）：`config set <键> <值>` 改单个键的持久基线（设备两键 + daemon/file 运行时键 + RVC 会话参数）；`config save` 把状态文件的全部运行时覆盖批量写进 TOML 成基线，随后清空状态文件覆盖，不改生效值、无需重启（`ctl/src/main.rs` ConfigAction::Save、`daemon/src/server.rs` config_save_reply、命令号 0x011C）。
-- config set 实现范围：重启类设备键 `pre.capture_device` / `pre.playback_device`——原子写基线（toml_edit 保留注释）、对照当前设备清单校验存在（防呆，设备级；子设备号范围由 pre 打开时验证）、回 `restart_required` + `affected`；设备键分类单一来源 `core::config::device_key_kind`。daemon/file 运行时键写基线后清该键状态覆盖并即时下发（见下条分类）。RVC 参数写基线后由 daemon 按变更键编排（见下文）。当前支持设备键、daemon/file 运行时键、RVC 会话参数、`[rvc.realtime]` 四键与 pre 运行时键（`pre.dsp.*` 经 `SetDsp`、`pre.aec.enabled` 经 `SetAec`，下发失败保留 TOML 基线与生效值不变）；bridge 运行时键的对端下发未接入，`config set` 明确拒绝。`config get` 读 TOML 基线（不含环境变量覆盖与运行时状态）。（`core/src/config.rs` set_key、`daemon/src/server.rs` config_set_reply）
+- config set 实现范围：重启类设备键 `pre.capture_device` / `pre.playback_device`——原子写基线（toml_edit 保留注释）、对照当前设备清单校验存在（防呆，设备级；子设备号范围由 pre 打开时验证）、回 `restart_required` + `affected`；设备键分类单一来源 `core::config::device_key_kind`。daemon/file 运行时键写基线后清该键状态覆盖并即时下发（见下条分类）。RVC 参数写基线后由 daemon 按变更键编排（见下文）。当前支持设备键、`enhance.*`、`process.enhance_bin`、`[rvc.realtime]` 四键、daemon/file 运行时键、RVC 会话参数与 pre 运行时键（`pre.dsp.{denoise,gate,agc,limiter}` 经 `SetDsp`、`pre.dsp.{backend,denoise_mode}` 经 `SetDenoise`、`pre.aec.enabled` 经 `SetAec`、`pre.capture_gain_db` 经 `SetCaptureGain`，下发失败保留 TOML 基线与生效值不变）；bridge 运行时键的对端下发未接入，`config set` 明确拒绝。`config get` 读 TOML 基线（不含环境变量覆盖与运行时状态）。（`core/src/config.rs` set_key、`daemon/src/server.rs` config_set_reply）
 - 配置键分类按机制 + 切换成本，能即时生效就归运行时：键值每次操作才读（阈值/上限/开关/超时）或 owning 服务有运行中应用命令 → 运行时；启动时固化进长活结构（打开的设备、绑定的 socket、预分配的环、加载的模型、spawn 的二进制、存储目录）→ 重启。`config set` 运行时键：写 TOML 基线、清该键状态覆盖、立即下发生效；重启键：只写 TOML、不动运行进程、返回需重启提示。逐键分类与机制依据见 [docs/config.md](../config.md)。（分类已定稿入库；daemon/file 运行时键的下发已实现：写基线后重建生效配置共享句柄，服务侧每次操作读最新快照；RVC 参数由 daemon 编排，成功后才替换生效配置（见下文）；pre 运行时键已接入（见上条），bridge 运行时键的对端下发命令未接入，`config set` 明确拒绝）
 - `config set rvc.*` 写本次键的 TOML 基线；`preset use` 写预设五键。实时流在跑时，决定流缓冲结构的 `[rvc.realtime]` 旋钮变更经 `StopStream`→`StartStream` 应用，失败用旧参恢复。`manual_params`、`pitch_shift`、`index_rate`、`f0_method`、`realtime.skip_silence` 变化经 `SetParams`（`0x0308`）在下一推理块边界生效。开启手动调参时，`protect`、`rms_mix_rate` 也走 `SetParams`；平时只暂存。值未变化且参数已确认时不下发。判据见 `realtime_restart_changed` 与 `realtime_hot_params_changed`（`daemon/src/services.rs`）。
 - `SetParams` 失败时返回错误，保留旧生效配置，TOML 保留新基线。传输失败且执行结果不确定时，在 `degraded` 记录未确认原因。下一次写 RVC 参数携带新的完整快照，即使写回旧值也重新下发。应答成功或确认旧流结束后清除未确认原因。实时路由下无法联系 rvc 时，手动开关同样返回错误，不确认生效；rvc 恢复后可用同键重试。其他键写入或载入预设不会应用待生效的手动开关。非开关参数沿用降级行为：rvc 不可达时只更新生效配置并记录 `rvc session params: rvc status unavailable; config updated, stream not verified`。结构旋钮的新 `StartStream` 丢失应答且未确认恢复旧参时，标记重建未确认。下一次写 RVC 参数执行停流和起流对账，不能用 `SetParams` 修复流缓冲结构。明确拒绝后的恢复若遇 Busy，也记录原因。
@@ -51,7 +51,7 @@
 - 写重启键后 `status` 的待重启显示：daemon 维护 `pending_restart` 集合（写重启键加入、`restart` 该服务受理后清除），`GetStatus` 应答带 `pending_restart` 字段，CLI 人读输出显示待重启提示（`daemon/src/state.rs`、`core/src/ctl/schema.rs` Status）。同一分歧另记键级 `pending_restart_keys`（键 → 尚未重启的受影响服务集合），`GetStatus` 与 `config get` 应答都带该键名数组（无则空数组）；`restart` 某服务只从键的服务集合里去掉它，全部受影响服务都重启后才删键。`config get` 人读输出在值后列出待重启键，单键查询在该键待重启时提示，按段查询（如 `config get pre`）在该段下有待重启键时提示。受影响服务取 `core::config::set_key` 的 `affected`，daemon 不重新推导。
 - 重启两粒度：`restart <service>` 重启单个服务（小模块）；整栈重启（大模块）用 `down`/`up`。`restart <service>` 重读 TOML 后重起该服务（应用 spawn 期键），但不更新 daemon 生效配置；手改的 RVC 会话参数仍需 daemon `down`/`up` 或下一次 `config set` 同键才生效。
 - 控制连接由独立线程处理，空闲 30 s 断开，慢客户端不阻塞其他命令；daemon 退出时先向子进程发 SIGTERM，2 s 后 SIGKILL。
-- `mozart-ctl` v1 命令：`up`、`down`、`status`、`route set <direct|rvc>`、`mute on|off`、`config get|set|save`、`preset save|use|list`、`restart <service>`、`translate on|off`、`speech on|off|stop|clear`、`file submit <path> [--model <id>]`、`file pause`、`file resume`、`file cancel <job_id>`、`file fetch <job_id> [-o path]`、`file status <job_id>`、`file list`、`model list`、`model use <id>`、`device list`；`--json` 输出稳定数据；退出码：0 成功、1 其他错误、2 参数错、3 daemon 不可达、4 请求被拒、5 超时。`DAEMON_RVC_CALIBRATE`（`0x012E`）主要供网页适配器（`POST /api/v1/rvc/calibrate`）经 `daemon.sock` 调用，若后续暴露于 `mozart-ctl`（如 `rvc calibrate`），共用同一 `core::ctl::request_timeout_ms` 超时预算。（`ctl/src/main.rs`）
+- `mozart-ctl` v1 命令：`up`、`down`、`status`、`mode <direct|rvc|broadcast>`、`route set <direct|rvc>`、`mute on|off`、`services start|stop`、`translate on|off`、`speech on|off|stop|clear`、`file submit <path> [--model <id>]`、`file pause`、`file resume`、`file cancel <job_id>`、`file fetch <job_id> [-o path]`、`file status <job_id>`、`file list`、`model list`、`model use <id>`、`model import / import-status / import-cancel / meta / avatar / remove / reload`（SPEC-13）、`finder status / sources / ask / staging`（SPEC-14）、`device list`、`device use <capture|playback> <设备名>`、`config validate|get|set|save`、`preset save|use|list`、`restart <service>`；`--json` 输出稳定数据；退出码：0 成功、1 其他错误、2 参数错、3 daemon 不可达、4 请求被拒、5 超时。`DAEMON_RVC_CALIBRATE`（`0x012E`）主要供网页适配器（`POST /api/v1/rvc/calibrate`）经 `daemon.sock` 调用，若后续暴露于 `mozart-ctl`（如 `rvc calibrate`），共用同一 `core::ctl::request_timeout_ms` 超时预算。（`ctl/src/main.rs`、`ctl/src/finder.rs`）
 - 控制面命令覆盖字幕链路：字幕开关命令经 daemon 转发到桥执行，命令契约见 SPEC-05。daemon 不持有桥的活状态，只转发命令并轮询汇总。（`daemon/tests/language.rs`）
 - 模式建模用资源仲裁，不用大模式枚举：资源为 GPU 与扬声器；活动（实时变声、文件转换、翻译播报、直出）声明占用，daemon 仲裁，冲突按裁决判据处理；mode 是派生状态。继承旧原则：控制面不碰音频、GPU 互斥、文件队列串行加取消检查点、上限 50。（`daemon/src/file/arbitrate.rs`、`daemon/src/services.rs`）
 - v1 资源仲裁范围：GPU 仲裁（实时 / 文件互斥）+ 扬声器分时（播报时静音实时、播完恢复，沿用旧实现）；播报经变声占 GPU 的仲裁与混音见 [FUTURE.md](../FUTURE.md)。
@@ -92,17 +92,16 @@ HTTP 方法、路径、上传下载和 SSE 契约归 [SPEC-06](SPEC-06-web.md)�
 CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信封。
 `up` / `down` 是 CLI 的生命周期组合操作，不对应新的控制命令号。
 
-### 程序集成待实现补充
+### 程序集成补充契约
 
-- `GetStatus.data` 增加 `file_limits: {"max_upload_bytes": <整数>}`。
-  从 daemon 当前生效配置取得，不从磁盘 TOML 单独重读；配置即时更新后下次查询应反映新值。
+- [x] `GetStatus.data` 增加 `file_limits: {"max_upload_bytes": <整数>}`（`daemon/src/server.rs`、`core/src/ctl/schema.rs`）。
+  从 daemon 当前生效配置取得，不从磁盘 TOML 单独重读；配置即时更新后下次查询反映新值。
   旧响应缺少此字段时，HTTP 上传返回 `Unsupported`，不得使用默认常量替代。
   此字段只供传输入口提前限流；最终准入仍由文件队列入口按当时生效限制裁定。
-- `GetStatus.data.daemon` 增加生效 `poll_interval_ms`，供状态 SSE 共享轮询使用。
+- [x] `GetStatus.data.daemon` 增加生效 `poll_interval_ms`，供状态 SSE 共享轮询使用（`daemon/src/server.rs`）。
   旧响应缺少此字段时，状态 SSE 返回 `Unsupported`，普通 `/status` 查询仍可透传。
-- `FileFetch` 结果缺失时，错误 `reason` 使用 job_id 和失败原因，不包含受管文件绝对路径。
+- [x] `FileFetch` 结果缺失时，错误 `reason` 使用 job_id 和失败原因，不包含受管文件绝对路径，并在 `GetStatus.data.api_capabilities` 声明 `file_fetch_safe_errors_v1`（`daemon/src/server.rs`）。
   路径只记 daemon 日志；成功响应的 `output_path` 仍供同机适配器打开，不作为 HTTP JSON 发布。
-  完成此修改后，`GetStatus.data.api_capabilities` 数组才可声明 `file_fetch_safe_errors_v1`。
   字段缺失按空能力列表处理；适配器仅在同一 daemon 连接上确认该能力后开放下载。
 - [ ] glossary 编辑和 subtitle clear 的提供方命令另行补齐；实时模型选择已有 `ModelUse`，Web 映射已接入。
   在提供方契约确定前，适配器不得直接向 RVC 发 `LoadModel` 或自行截断字幕文件。
@@ -159,7 +158,7 @@ CLI 的 `--json` 输出通常为响应的 `data`，不是完整 socket 响应信
 - [ ] 优雅关停与停机超时加固：关停标志置位后 `poller` 立即提前退出、不再继续对已停子服务做轮询等待；`mozart-ctl down` 停机等待时限与 `start_timeout_ms` 解耦并给足缓冲（至少 `10–15 s`），避免满载停栈误超时。
 - [x] 模型展示元数据、本地导入托管与注册表热重载（`0x0126`–`0x012D`）：统一管理 `meta/` 读写与头像校验、单实例串行 `.pth`/`.zip` 导入编排（停服前预检、自动停服腾内存与按原状恢复、取消清理与原子发布）、空闲模型删除及经 `RVC_RELOAD_REGISTRY` 热刷新，并补齐对应 CLI 子命令；详契约见 [SPEC-13](SPEC-13-model-management.md)。（`daemon/src/model_meta.rs`、`daemon/src/model_import.rs`、`ctl/src/main.rs`、`daemon/tests/model_import.rs`）
 - [x] 真实 USB 音频设备热插拔自动切换与回切：在 `PreStatus` 暴露 `capture_active` / `playback_active`（旧快照缺省 `true`）；`daemon` 每轮轮询按 `/proc/asound/cards` 的 `USB-Audio` 驱动筛选实际可用的 USB 采/播设备（排掉 `Loopback`、板载 `APE`/`HDA` 与 `default`），按以下规则经 `PRE_SET_DEVICE` 临时热切换（不写回 `mozart.toml`，崩溃重启经 `--effective-*-device` 沿用）：① 开机优先使用配置基线，首轮只建立基线不误切；② 某侧缺设备待机满 `5 s` 后，若期望主设备在线则先尝试唤醒恢复，否则按「同名 `_<数字>` 后缀 USB 设备 → 纯 USB 麦（仅采集）→ 其他在线 USB 设备」自动降级切换并记录降级；③ 运行中新插真实 USB 设备直接切换（输出直接切；输入在原期望设备插回、新插纯 USB 麦、或当前待机/降级时切，当前正常独立麦不被新插二合一 USB 声卡抢占；降级态下备用设备本身闪断重插保持降级不覆写原期望主设备；首次热插打开失败 `2 s` 后单次短重试覆盖 udev 权限竞态，再次失败按归一化键 `10 s` 冷却并保留失败原因）；④ 降级态下原期望设备重新插回即自动切回并清降级；⑤ 手动 `device use` 更新期望主设备，`restart pre` / `services start`（有 TOML 路径时）重读 TOML 恢复设备基线并隔离重启过渡期旧快照；待机、降级与自动切换失败原因统一汇入顶层 `degraded`。（`core/src/ctl/schema.rs`、`pre/src/state.rs`、`daemon/src/device.rs`、`daemon/src/services.rs`、`daemon/src/server.rs`、`daemon/src/model_import.rs`）
-- [ ] 真实 USB 音频设备热插拔自动切换的板端验收：全栈部署至 Jetson 后，实测拔插 `HK MIC` 与 `USB PnP Sound Device` 验证待机 5 s 降级切换、插回主麦自动切回、以及拔插二合一音箱不抢占独立麦（阻塞原因：当前并行的 `web-adapter` 改动尚未完成，未安排全栈部署窗口；解除条件：全栈部署至 Jetson 后按上述场景实测验证）。
+- [ ] 真实 USB 音频设备热插拔自动切换的板端验收：全栈部署至 Jetson 后，实测拔插 `HK MIC` 与 `USB PnP Sound Device` 验证待机 5 s 降级切换、插回主麦自动切回、以及拔插二合一音箱不抢占独立麦（阻塞原因：尚未在连接双 USB 真实声卡时安排物理插拔回归测试；解除条件：连接 `HK MIC` 与 `USB PnP Sound Device` 后按上述场景实测验证）。
 - [x] 8 GB 显存互斥生命周期与文件/校准仲裁：
   - 新增控制命令号 `RVC_UNLOAD_MODEL`（`0x030B`）、`TTS_LOAD_MODEL`（`0x0603`）与 `TTS_UNLOAD_MODEL`（`0x0604`），`request_timeout_ms` 为 `TTS_LOAD_MODEL` 与 `RVC_LOAD_MODEL` 分配 `>= 30_000 ms` 超时预算。（`core/include/mozart/ctl.h`、`core/src/ctl.rs`）
   - `supervisor` 每次启动/重启 `Role::Tts` 时经 `State::should_defer_tts_load()` 动态判定是否传入 `--defer-load`：仅当前请求模式为 `Broadcast` 且 RVC 处于空闲直通态（`route_active == Direct`、无 GPU 占用/归还待决且 `rvc.state == "idle"`）时省略 `--defer-load`，其余情况均延迟加载以避免 8 GB 双模型显存并存。（`daemon/src/supervisor.rs`、`daemon/src/state.rs`）
