@@ -177,7 +177,7 @@ const toasts = computed<ToastItem[]>(() => {
       message: manualPending.value ? '正在开启手动调参…' : '正在切换为自动模式…',
     });
   }
-  if (modelImportActive.value && !(view.value === 'models' && modelTab.value === 'import')) {
+  if (modelImportActive.value && !(view.value === 'models' && (modelTab.value === 'import' || modelTab.value === 'finder'))) {
     const percent = modelImport.value?.percent ?? 0;
     const stage = activeImportStageLabel(modelImport.value?.stage);
     list.push({
@@ -309,6 +309,11 @@ function toggleTheme() {
   }
 }
 
+const scrolledPastHeader = ref(false);
+function syncHeaderScroll() {
+  scrolledPastHeader.value = typeof window !== 'undefined' && window.scrollY > 120;
+}
+
 let sectionObserver: IntersectionObserver | undefined;
 function connectSectionObserver() {
   sectionObserver?.disconnect();
@@ -331,6 +336,7 @@ function connectSectionObserver() {
 }
 watch(view, () => {
   connectSectionObserver();
+  syncHeaderScroll();
 }, { flush: 'post' });
 onMounted(() => {
   try {
@@ -348,11 +354,14 @@ onMounted(() => {
     ui.setError('theme', '浏览器拒绝读取主题设置。');
   }
   applyTheme();
+  syncHeaderScroll();
+  window.addEventListener('scroll', syncHeaderScroll, { passive: true });
   window.addEventListener('hashchange', syncFromHash);
   window.addEventListener('popstate', syncFromHash);
   connectSectionObserver();
 });
 onUnmounted(() => {
+  window.removeEventListener('scroll', syncHeaderScroll);
   window.removeEventListener('hashchange', syncFromHash);
   window.removeEventListener('popstate', syncFromHash);
   sectionObserver?.disconnect();
@@ -449,6 +458,7 @@ onUnmounted(() => {
       @reload-models="() => void ui.reloadModels()"
       @refresh-status="ui.reload()"
       @go-calibrate="modelId => void goCalibrate(modelId)"
+      @notify="ui.setNotice"
       @acknowledge-import="ui.acknowledge('modelImport')"
       @dismiss-switch-error="dismissErrorGroup('voiceSwitch')"
       @dismiss-meta-error="ui.dismissError('modelMeta')"
@@ -581,7 +591,7 @@ onUnmounted(() => {
     </aside>
   </main>
 
-  <ToastStack :items="toasts" @dismiss="dismissToast" @action="onToastAction" @pause="onToastPause" @resume="onToastResume" />
+  <ToastStack :items="toasts" :below-header="!scrolledPastHeader" @dismiss="dismissToast" @action="onToastAction" @pause="onToastPause" @resume="onToastResume" />
   <MobileNav v-if="view === 'console'" :active="activeSection" :alerts="sectionAlerts" :has-subtitles="records.length > 0 && subtitleState === 'online'" @select="jumpSection" />
   </div>
 </template>

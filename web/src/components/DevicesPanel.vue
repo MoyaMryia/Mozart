@@ -391,7 +391,7 @@ function nudgeSwGain(delta: number) {
         </div>
 
         <div>
-          <details class="denoise-details rounded-xl border border-edge px-3 py-2 mb-3">
+          <details class="denoise-details rounded-xl bg-subtle px-3 py-2 mb-3">
             <summary class="denoise-summary flex items-center gap-2 cursor-pointer select-none text-xs md:text-micro font-bold text-ink-2">
               <svg class="console-chevron w-3.5 h-3.5 shrink-0 text-ink-3" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
               <span class="shrink-0">降噪模型</span>

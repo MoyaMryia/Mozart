@@ -1,4 +1,4 @@
-import type { ModelEntry, ModelImportFailureClass, ModelImportStage, ModelImportState, VoiceHint } from './contracts';
+import type { ModelEntry, ModelImportFailureClass, ModelImportStage, VoiceHint } from './contracts';
 
 // 与 core/src/model_meta.rs 保持一致的单一前端常量源；组件仅引用此处定义，不重复写死。
 export const MODEL_ID_MAX_LEN = 64;
@@ -49,15 +49,6 @@ export const MODEL_IMPORT_STAGE_LABELS: Record<ModelImportStage, string> = {
   compiling_file: '正在优化离线文件适配',
   publishing: '正在载入角色并登记',
   restoring_services: '正在恢复音频与语音服务',
-};
-
-export const MODEL_IMPORT_STATE_LABELS: Record<ModelImportState, string> = {
-  idle: '空闲',
-  running: '导入中',
-  cancelling: '正在取消',
-  completed: '导入完成',
-  failed: '导入失败',
-  cancelled: '已取消',
 };
 
 export function activeImportStageLabel(stage?: ModelImportStage | null): string {

@@ -385,7 +385,17 @@ try {
   const homeAvatarBox = await homeVoiceCard.locator('.model-avatar.model-avatar-lg').boundingBox();
   assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 116 && Math.round(homeAvatarBox.height) === 116, `主页头像尺寸应为 116px：${JSON.stringify(homeAvatarBox)}`);
   const homeChips = await homeVoiceCard.locator('.chip').allTextContents();
-  assert.deepEqual(homeChips.map(text => text.trim()), ['当前']);
+  assert.deepEqual(homeChips.map(text => text.trim()), []);
+  // Toast 挂载在 body 顶层且 z-index 高于弹窗遮罩层（60 > 50）。
+  const toastLayerCheck = await page.evaluate(() => {
+    const stack = document.querySelector('.toast-stack');
+    return {
+      onBody: stack?.parentElement === document.body,
+      zIndex: stack ? Number(getComputedStyle(stack).zIndex) : 0,
+    };
+  });
+  assert.equal(toastLayerCheck.onBody, true, 'ToastStack 应 Teleport 挂载至 document.body');
+  assert.ok(toastLayerCheck.zIndex >= 60, `ToastStack z-index 应高于弹窗遮罩层(50)，实际：${toastLayerCheck.zIndex}`);
   const homeCardText = await homeVoiceCard.innerText();
   assert.doesNotMatch(homeCardText, /48k|自动塑形|动漫/);
   assert.equal(await page.locator('[data-model-id]').count(), 0);
@@ -448,7 +458,7 @@ try {
 
   const writesBeforeDemo = writes.length;
   await homeVoiceCard.getByRole('button', { name: '定制训练', exact: true }).click();
-  await modelsPage.getByText('演示预览', { exact: true }).waitFor();
+  await modelsPage.getByText('演示预览 · 私密音色定制流程', { exact: true }).waitFor();
   assert.equal(await page.locator('aside.right-sidebar').count(), 0);
   await modelsPage.getByRole('button', { name: '载入示例干声', exact: true }).click();
   await modelsPage.locator('input[type="checkbox"]').check();
@@ -580,6 +590,20 @@ try {
   await page.screenshot({ path: join(evidence, 'desktop.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const mobileToastAvoidance = await page.evaluate(() => {
+    const header = document.querySelector('header.app-header');
+    const stack = document.querySelector('.toast-stack');
+    if (!header || !stack) return { ok: false };
+    const hRect = header.getBoundingClientRect();
+    const sRect = stack.getBoundingClientRect();
+    return {
+      ok: stack.classList.contains('is-below-header') && sRect.top >= hRect.bottom - 4,
+      headerBottom: Math.round(hRect.bottom),
+      toastTop: Math.round(sRect.top),
+    };
+  });
+  assert.equal(mobileToastAvoidance.ok, true, `移动端顶部 Toast 应避让三行顶栏：${JSON.stringify(mobileToastAvoidance)}`);
   await page.screenshot({ path: join(evidence, 'mobile.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.locator('nav.mobile-nav').count(), 1);

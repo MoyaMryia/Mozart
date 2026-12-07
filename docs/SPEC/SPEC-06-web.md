@@ -1,6 +1,6 @@
 # web：控制台与 HTTP API
 
-状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-07。
+状态：v1 首批 HTTP/SSE 接口已实现，完整命令面和设备验收待完成。最后更新：2026-12-08。
 
 适配器作为独立进程连接 daemon 控制 socket；本机入口仍包括
 `mozart-ctl`，见 [SPEC-04](SPEC-04-daemon.md#本机程序集成)。
@@ -377,6 +377,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - [x] 修复手动调参开关未启用态外观与主页模型舞台交互升级：为 `ParamsPanel` 的「手动调参（备用）」补齐明确的开关轨道、边框与底色；在主页 `ActiveModelCard` 增加「快速切换」弹窗实现主页直接换模，并放大主页与模型页头像及角色名称强化舞台层次感。（`web/src/components/ParamsPanel.vue`、`web/src/components/ActiveModelCard.vue`、`web/src/components/ModelsWorkspace.vue`、`web/src/App.vue`、`web/src/styles.css`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 - [x] 精简控制台冗余小字与技术标签：移除「变声参数」卡重复模型徽章、双层标题与底部音高提取说明，移除「设备」卡 `REALTIME`/`UNKNOWN` 徽章与常驻「实际/基线」ALSA 路径小字（仅在临时生效或未应用时提示），将 AEC、增强后端与 GPU 占用等工程遥测统一收拢至可折叠 `INFO` 面板，仅在路由过渡/不一致时显示实际模式标签，并移除文件区空状态/0 项计数、播报零计数、文件队列内部阶段名与 `L2 已就绪` 等内部/占位文案。（`web/src/App.vue`、`web/src/components/ParamsPanel.vue`、`web/src/components/DevicesPanel.vue`、`web/src/components/SystemPanel.vue`、`web/src/components/ConnectionLog.vue`、`web/src/components/FilesPanel.vue`、`web/src/components/BroadcastPanel.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 - [x] 优化控制台提示体系、文案与 Material Design 3 风格统一：集中清洗错误码前缀与底层技术术语，去掉有即时状态反馈操作的冗余成功提示与下载提示；将离线、状态读取失败、推送降级与保留上传等常驻异常抽离到顶栏下系统状态横幅（附重试入口）；将模式切换、系统启停、服务重启、角色切换、调参模式切换与后台导入等过程性提示统一改为带 M3 线形进度条的 Snackbar（高对比反色表面，桌面端右下角停靠、移动端避让顶栏首行与底栏，支持悬停/聚焦独立暂停倒计时）；操作类报错不再定时自动消失，待核对结果提示补充「立即刷新」按钮，并统一全站告警横幅与线形进度条样式。（`web/src/messages.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/styles.css`、`web/src/components/{AlertBanner,PendingResult,ToastStack,SystemBanner,ProgressBar,ActiveModelCard,ModelsWorkspace,DevicesPanel,ParamsPanel,FilesPanel,LogTail,ModelMetaEditor,ModelImportTab,TrainingDemoTab}.vue`、`web/tests/{console.test.ts,streams.test.ts,browser.mjs}`）
+- [x] 精简冗余 `.chip` 状态块、全站提示实心化、内嵌填充框去边框、Toast 最顶层与移动端触控/手势补强：移除进度条/候选卡/设置/演示页等处重复 `.chip` 徽章并将 `WeightFinderTab` 进度条与通知收口到全局 `ProgressBar` 与 `ToastStack`；所有 Toast 与告警横幅统一改为无亮色边框的高对比实心表面，去掉快速试音校准区、参数数值胶囊、降噪折叠块、各类浅色填充内嵌块及选项激活态的多余边框；`ToastStack` 经 `<Teleport to="body">` 提至 `z-index: 60` 压过模态弹窗，移动端按滚动位置避开顶部启停按钮、放大关闭/操作热区并支持滑动关闭手势。（`web/src/App.vue`、`web/src/models.ts`、`web/src/styles.css`、`web/src/components/{ToastStack,ActiveModelCard,DevicesPanel,ModelsWorkspace,ModelImportTab,ModelMetaEditor,TrainingDemoTab,WeightFinderTab}.vue`、`web/tests/{console.test.ts,browser.mjs}`）
 
 当前主线迁移和控制台复核记录见[2026-11-22 报告](../../reports/web-console-20261122/RESULTS.md)。
 

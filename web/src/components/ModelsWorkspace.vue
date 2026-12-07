@@ -56,6 +56,7 @@ const emit = defineEmits<{
   reloadModels: [];
   refreshStatus: [];
   goCalibrate: [modelId?: string];
+  notify: [message: string];
   acknowledgeImport: [];
   dismissSwitchError: [];
   dismissMetaError: [];
@@ -343,6 +344,7 @@ onUnmounted(() => {
         @cancel-import="jobId => emit('cancelImport', jobId)"
         @reload-models="emit('reloadModels')"
         @go-calibrate="modelId => emit('goCalibrate', modelId)"
+        @notify="message => emit('notify', message)"
       />
     </div>
 

@@ -8,7 +8,6 @@ import {
   MODEL_DISPLAY_NAME_MAX_CHARS,
   MODEL_ID_MAX_LEN,
   MODEL_IMPORT_STAGE_LABELS,
-  MODEL_IMPORT_STATE_LABELS,
   MODEL_IMPORT_UNAVAILABLE_MESSAGE,
   MODEL_INDEX_ACCEPT,
   MODEL_NOTE_MAX_CHARS,
@@ -85,11 +84,13 @@ const isAvailable = computed(() => props.modelImport?.available !== false);
 const isRunning = computed(() => props.modelImport?.state === 'running' || props.modelImport?.state === 'cancelling');
 const showProgressCard = computed(() => !!props.modelImport && props.modelImport.state !== 'idle');
 const stageLabel = computed(() => {
+  const state = props.modelImport?.state;
+  if (state === 'completed') return '导入完成，角色已载入列表';
+  if (state === 'cancelling') return '正在取消导入，等待音频与语音服务恢复';
+  if (state === 'cancelled') return '导入已取消，音频与语音服务已恢复';
+  if (state === 'failed') return '导入未完成，音频与语音服务已按原状恢复';
   const stage = props.modelImport?.stage;
   if (stage && stage in MODEL_IMPORT_STAGE_LABELS) return MODEL_IMPORT_STAGE_LABELS[stage];
-  if (props.modelImport?.state === 'completed') return '角色已完成本机适配并载入列表';
-  if (props.modelImport?.state === 'cancelled') return '导入已取消，音频与语音服务已恢复';
-  if (props.modelImport?.state === 'failed') return '本次导入未完成，音频与语音服务已按原状恢复';
   return '正在准备导入任务';
 });
 // status.model_import.error 直接来自状态快照入口，在此单点清洗；props.error 已在 useConsole 入口清洗，不再二次清洗。
@@ -300,21 +301,11 @@ function isModelActive(item: ModelEntry) {
     <AlertBanner :message="formError" dismissible @dismiss="formError = ''" />
 
     <!-- 导入任务进度与结果卡 -->
-    <div v-if="showProgressCard && modelImport" class="model-import-status p-3.5 rounded-xl border border-edge bg-surface space-y-2.5">
+    <div v-if="showProgressCard && modelImport" class="model-import-status p-3.5 rounded-xl bg-subtle space-y-2.5">
       <div class="flex items-center justify-between gap-2 min-w-0">
         <div class="min-w-0">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm font-extrabold text-ink truncate">{{ modelImport.display_name || modelImport.model_id || '新角色' }}</span>
-            <span
-              :class="[
-                'chip shrink-0',
-                modelImport.state === 'completed' ? 'chip-ok'
-                  : modelImport.state === 'failed' ? 'chip-err'
-                    : modelImport.state === 'cancelled' ? 'chip-muted' : 'chip-warn',
-              ]"
-            >
-              {{ MODEL_IMPORT_STATE_LABELS[modelImport.state] }}
-            </span>
           </div>
           <p class="text-xs text-ink-2 mt-0.5">{{ stageLabel }}</p>
         </div>
@@ -390,7 +381,7 @@ function isModelActive(item: ModelEntry) {
 
       <!-- 可选附件：索引文件 + 角色头像 -->
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div class="p-3 rounded-xl border border-edge bg-surface/70 space-y-1.5">
+        <div class="p-3 rounded-xl bg-subtle space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-bold text-ink">可选索引文件（.index）</span>
             <button v-if="indexFile" type="button" class="link-muted text-micro" :disabled="uploadDisabled" @click="indexFile = null">清除</button>
@@ -402,7 +393,7 @@ function isModelActive(item: ModelEntry) {
           </button>
         </div>
 
-        <div class="p-3 rounded-xl border border-edge bg-surface/70 flex items-center gap-3">
+        <div class="p-3 rounded-xl bg-subtle flex items-center gap-3">
           <ModelAvatar
             :model-id="modelId || 'new'"
             :display-name="displayName || modelId || '新角色'"
@@ -494,7 +485,7 @@ function isModelActive(item: ModelEntry) {
       </div>
 
       <!-- 折叠高级选项：模型标识（自动生成） -->
-      <div class="rounded-xl border border-edge bg-surface/60">
+      <div class="rounded-xl bg-subtle">
         <button
           type="button"
           class="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-bold text-ink-2"
@@ -583,7 +574,7 @@ function isModelActive(item: ModelEntry) {
               导入并适配本机需要暂停实时音频、变声与语音服务数分钟，完成后自动恢复。
             </p>
           </div>
-          <dl class="rounded-xl bg-subtle/70 border border-edge p-3 text-xs space-y-1.5">
+          <dl class="rounded-xl bg-subtle p-3 text-xs space-y-1.5">
             <div class="flex justify-between gap-2">
               <dt class="text-ink-3 shrink-0">模型文件</dt>
               <dd class="font-mono text-ink truncate">{{ packageFile?.name }}</dd>

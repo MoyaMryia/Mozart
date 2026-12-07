@@ -54,12 +54,12 @@
   --ok-text: #047857;
   --warn-bg: #FFFBEB;
   --warn-text: #92400E;
-  --warn-border: #FDE68A;
+  --warn-solid-bg: #854409;
+  --warn-solid-text: #FFFBEB;
   --err-bg: #FAF1EE;
   --err-text: #943627;
-  --err-border: #E8C5BC;
-  --info-bg: #EFF6FF;
-  --info-text: #1D4ED8;
+  --err-solid-bg: #9B3325;
+  --err-solid-text: #FFF8F6;
   --snackbar-bg: #1A2420;
   --snackbar-text: #F2F7F4;
   --snackbar-action: #6EE7B7;
@@ -120,12 +120,12 @@
   --ok-text: #34D399;
   --warn-bg: rgba(251, 191, 36, 0.12);
   --warn-text: #FBBF24;
-  --warn-border: rgba(251, 191, 36, 0.35);
+  --warn-solid-bg: #733B0A;
+  --warn-solid-text: #FEF3C7;
   --err-bg: rgba(220, 123, 104, 0.14);
   --err-text: #DC7B68;
-  --err-border: rgba(220, 123, 104, 0.35);
-  --info-bg: rgba(96, 165, 250, 0.14);
-  --info-text: #60A5FA;
+  --err-solid-bg: #8A2B1F;
+  --err-solid-text: #FDECE9;
   --snackbar-bg: #E6EFEA;
   --snackbar-text: #111815;
   --snackbar-action: #047857;
@@ -361,12 +361,12 @@ select.field, .log-select { font-weight: 700; }
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
 }
 .manual-switch.is-active {
-  border-color: var(--state-ok);
+  border-color: transparent;
   background: var(--ok-bg);
   color: var(--ok-text);
 }
 .manual-switch.is-active:hover:not(:disabled) {
-  border-color: var(--ok-text);
+  border-color: transparent;
   background: color-mix(in srgb, var(--state-ok) 16%, var(--surface));
 }
 .manual-switch.is-active .manual-switch-track {
@@ -469,7 +469,6 @@ select.field, .log-select { font-weight: 700; }
   justify-content: center;
   min-width: 3.75rem;
   padding: 0.175rem 0.5rem;
-  border: 1px solid var(--edge);
   border-radius: 999px;
   background: var(--subtle);
   text-align: center;
@@ -518,9 +517,8 @@ select.field, .log-select { font-weight: 700; }
 /* 一键试音校准区域与推荐参数预览卡 */
 .calibrate-box {
   padding: 0.75rem 0.85rem;
-  border: 1px solid var(--edge);
   border-radius: 0.875rem;
-  background: color-mix(in srgb, var(--subtle) 65%, transparent);
+  background: var(--subtle);
 }
 .calibrate-header {
   display: flex;
@@ -531,7 +529,6 @@ select.field, .log-select { font-weight: 700; }
 }
 .calibrate-status {
   padding: 0.65rem 0.75rem;
-  border: 1px solid var(--edge);
   border-radius: 0.75rem;
   background: var(--surface);
 }
@@ -556,7 +553,6 @@ select.field, .log-select { font-weight: 700; }
 }
 .calibrate-preview {
   padding: 0.75rem;
-  border: 1px solid var(--edge);
   border-radius: 0.75rem;
   background: var(--surface);
   box-shadow: var(--card-shadow);
@@ -569,9 +565,8 @@ select.field, .log-select { font-weight: 700; }
 }
 .calibrate-param-tile {
   padding: 0.5rem 0.6rem;
-  border: 1px solid var(--edge-soft);
   border-radius: 0.625rem;
-  background: color-mix(in srgb, var(--subtle) 70%, transparent);
+  background: var(--subtle);
   min-width: 0;
 }
 .calibrate-param-tile dt,
@@ -700,10 +695,9 @@ select.field, .log-select { font-weight: 700; }
 .chip-ok { background: var(--ok-bg); color: var(--ok-text); }
 .chip-warn { background: var(--warn-bg); color: var(--warn-text); }
 .chip-err { background: var(--err-bg); color: var(--err-text); }
-.chip-info { background: var(--info-bg); color: var(--info-text); }
 .chip-muted { background: var(--subtle); color: var(--ink-3); }
 
-/* ---------- 统一告警与系统横幅（M3 Tonal Container） ---------- */
+/* ---------- 统一告警与系统横幅（高对比实心表面） ---------- */
 .system-banner-stack:empty {
   display: none;
 }
@@ -713,17 +707,15 @@ select.field, .log-select { font-weight: 700; }
   gap: 0.625rem;
   border-radius: 0.75rem;
   padding: 0.625rem 0.75rem;
-  border: 1px solid transparent;
+  border: 0;
 }
 .alert-box-error {
-  background: var(--err-bg);
-  border-color: var(--err-border);
-  color: var(--err-text);
+  background: var(--err-solid-bg);
+  color: var(--err-solid-text);
 }
 .alert-box-warn {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn-text);
+  background: var(--warn-solid-bg);
+  color: var(--warn-solid-text);
 }
 .alert-icon {
   width: 16px;
@@ -766,22 +758,22 @@ select.field, .log-select { font-weight: 700; }
   transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
 .alert-action-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, currentColor 12%, transparent);
+  background: rgba(255, 255, 255, 0.16);
 }
 .alert-action-btn:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 1px;
 }
 .alert-action-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 .alert-action-btn-strong {
-  border-color: color-mix(in srgb, currentColor 38%, transparent);
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.14);
 }
 .alert-action-btn-strong:hover:not(:disabled) {
-  background: color-mix(in srgb, currentColor 16%, transparent);
+  background: rgba(255, 255, 255, 0.2);
 }
 .alert-close {
   display: inline-flex;
@@ -795,11 +787,11 @@ select.field, .log-select { font-weight: 700; }
   border-radius: 999px;
   background: transparent;
   color: currentColor;
-  opacity: 0.7;
+  opacity: 0.82;
   cursor: pointer;
   transition: opacity 140ms ease, background-color 140ms ease;
 }
-.alert-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 12%, transparent); }
+.alert-close:hover { opacity: 1; background: rgba(255, 255, 255, 0.16); }
 .alert-close:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 
 /* 横幅显隐动效 */
@@ -807,12 +799,12 @@ select.field, .log-select { font-weight: 700; }
 .alert-fade-leave-active { transition: opacity 140ms ease-in, transform 140ms ease-in; }
 .alert-fade-enter-from, .alert-fade-leave-to { opacity: 0; transform: translateY(-4px); }
 
-/* ---------- 全局悬浮通知（M3 Snackbar：移动端避让顶栏首行与底栏，桌面端右下角停靠） ---------- */
+/* ---------- 全局悬浮通知（M3 Snackbar，挂载于 body 顶层；移动端滚顶避让三行顶栏，桌面端右下角停靠） ---------- */
 .toast-stack {
   position: fixed;
   left: 50%;
-  top: calc(4rem + env(safe-area-inset-top));
-  z-index: 45;
+  top: calc(0.75rem + env(safe-area-inset-top));
+  z-index: 60;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -820,9 +812,14 @@ select.field, .log-select { font-weight: 700; }
   width: min(calc(100vw - 1.5rem), 420px);
   transform: translateX(-50%);
   pointer-events: none;
+  transition: top 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.toast-stack.is-below-header {
+  top: calc(13rem + env(safe-area-inset-top));
 }
 @media (min-width: 768px) {
-  .toast-stack {
+  .toast-stack,
+  .toast-stack.is-below-header {
     top: auto;
     left: auto;
     right: 1.5rem;
@@ -841,13 +838,21 @@ select.field, .log-select { font-weight: 700; }
   flex-direction: column;
   width: 100%;
   overflow: hidden;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: 0.625rem;
   box-shadow: var(--toast-shadow);
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
   white-space: pre-line;
+  touch-action: pan-y;
+}
+.toast-dismissible {
+  touch-action: none;
+}
+.toast-dragging {
+  transition: none;
+  user-select: none;
 }
 .toast-passive {
   pointer-events: none;
@@ -865,21 +870,18 @@ select.field, .log-select { font-weight: 700; }
 .toast-progress {
   background: var(--snackbar-bg);
   color: var(--snackbar-text);
-  border-color: color-mix(in srgb, var(--snackbar-text) 10%, transparent);
 }
 .toast-info .toast-icon,
 .toast-progress .toast-icon {
   color: var(--snackbar-action);
 }
 .toast-error {
-  border-color: var(--err-border);
-  background: color-mix(in srgb, var(--state-err) 14%, var(--panel));
-  color: var(--err-text);
+  background: var(--err-solid-bg);
+  color: var(--err-solid-text);
 }
 .toast-warn {
-  border-color: var(--warn-border);
-  background: color-mix(in srgb, var(--state-warn) 14%, var(--panel));
-  color: var(--warn-text);
+  background: var(--warn-solid-bg);
+  color: var(--warn-solid-text);
 }
 .toast-icon { width: 16px; height: 16px; flex: none; }
 .toast-text { flex: 1 1 auto; min-width: 0; font-weight: 600; }
@@ -900,8 +902,12 @@ select.field, .log-select { font-weight: 700; }
   cursor: pointer;
   transition: background-color 140ms ease;
 }
-.toast-action:hover { background: color-mix(in srgb, var(--snackbar-action) 16%, transparent); }
-.toast-action:focus-visible { outline: 2px solid var(--snackbar-action); outline-offset: 1px; }
+.toast-error .toast-action,
+.toast-warn .toast-action {
+  color: currentColor;
+}
+.toast-action:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
+.toast-action:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 .toast-close {
   display: inline-flex;
   align-items: center;
@@ -914,12 +920,24 @@ select.field, .log-select { font-weight: 700; }
   border-radius: 999px;
   background: transparent;
   color: currentColor;
-  opacity: 0.7;
+  opacity: 0.82;
   cursor: pointer;
   transition: opacity 140ms ease, background-color 140ms ease;
 }
-.toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
+.toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
 .toast-close:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+@media (max-width: 767px) {
+  .toast-close,
+  .alert-close {
+    width: 2.25rem;
+    height: 2.25rem;
+  }
+  .toast-action,
+  .alert-action-btn {
+    min-height: 2.25rem;
+    padding: 0 0.875rem;
+  }
+}
 
 /* 悬浮提示动效 */
 .toast-slide-enter-active { transition: opacity 220ms ease-out, transform 220ms cubic-bezier(0.22, 1, 0.36, 1); }
@@ -1198,7 +1216,7 @@ select.field, .log-select { font-weight: 700; }
 .denoise-option-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .denoise-option-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .denoise-option-btn.is-active {
-  border-color: var(--state-ok);
+  border-color: transparent;
   color: var(--ok-text);
   background: var(--ok-bg);
 }
@@ -1495,7 +1513,7 @@ button, a, input, select { touch-action: manipulation; }
 .voice-picker-item:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .voice-picker-item:disabled { cursor: not-allowed; }
 .voice-picker-item.is-active {
-  border-color: var(--state-ok);
+  border-color: transparent;
   background: var(--ok-bg);
 }
 .voice-picker-item.is-missing {
@@ -1588,7 +1606,7 @@ button, a, input, select { touch-action: manipulation; }
 .demo-option-card:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .demo-option-card:disabled { opacity: 0.55; cursor: not-allowed; }
 .demo-option-card.is-active {
-  border-color: var(--state-ok);
+  border-color: transparent;
   background: var(--ok-bg);
 }
 
@@ -1728,9 +1746,9 @@ button, a, input, select { touch-action: manipulation; }
   justify-content: space-between;
   gap: 0.5rem 0.75rem;
   padding: 0.6rem 0.95rem;
-  border-bottom: 1px solid var(--warn-border);
-  background: var(--warn-bg);
-  color: var(--warn-text);
+  border-bottom: 1px solid var(--edge);
+  background: var(--subtle);
+  color: var(--ink);
   font-size: 13px;
 }
 
@@ -1896,7 +1914,6 @@ button, a, input, select { touch-action: manipulation; }
   align-self: flex-start;
   max-width: 100%;
   padding: 0.45rem 0.9rem;
-  border: 1px solid var(--finder-glass-border);
   border-radius: 999px;
   background: var(--finder-shimmer-base);
   color: var(--ok-text);
@@ -1920,16 +1937,16 @@ button, a, input, select { touch-action: manipulation; }
   gap: 0.45rem;
   align-self: flex-start;
   padding: 0.3rem 0.75rem;
-  border: 1px solid var(--edge);
+  border: 0;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--subtle) 75%, transparent);
+  background: var(--subtle);
   color: var(--ink-3);
   font-size: 12.5px;
   font-weight: 700;
   cursor: pointer;
-  transition: border-color 150ms ease, color 150ms ease;
+  transition: color 150ms ease, background-color 150ms ease;
 }
-.finder-summary-pill:hover { border-color: var(--ink-4); color: var(--ink-2); }
+.finder-summary-pill:hover { color: var(--ink-2); }
 .finder-summary-pill:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* 磨砂微光候选音色卡片 */
@@ -1963,8 +1980,7 @@ button, a, input, select { touch-action: manipulation; }
   width: 3.5rem;
   height: 3.5rem;
   border-radius: 0.85rem;
-  border: 1px solid var(--finder-glass-border);
-  background: color-mix(in srgb, var(--subtle) 80%, transparent);
+  background: var(--subtle);
   overflow: hidden;
   flex: none;
   display: inline-flex;
@@ -1987,7 +2003,7 @@ button, a, input, select { touch-action: manipulation; }
   transform: scale(0.98);
 }
 
-/* 内嵌流动进度光带（下载 → 编译 → 装后切换与试音校准） */
+/* 内嵌状态与进度停靠条（下载 → 编译 → 装后切换与试音校准） */
 .finder-ribbon {
   border: 1px solid var(--finder-glass-border);
   border-radius: 1rem;
@@ -2001,51 +2017,17 @@ button, a, input, select { touch-action: manipulation; }
   gap: 0.55rem;
 }
 .finder-ribbon.is-error {
-  border-color: var(--err-border);
-  background: color-mix(in srgb, var(--err-bg) 80%, var(--surface));
-}
-.finder-ribbon-track {
-  position: relative;
-  width: 100%;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--subtle);
-  overflow: hidden;
-}
-.finder-ribbon-fill {
-  position: relative;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--finder-cta-from), var(--finder-cta-mid), var(--state-ok));
-  transition: width 260ms ease-out;
-  overflow: hidden;
-}
-.finder-ribbon-fill::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 45%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
-  transform: translateX(-120%);
-  animation: finder-shimmer-sweep 1.6s linear infinite;
-}
-.finder-ribbon-indeterminate {
-  position: absolute;
-  inset: 0;
-  width: 42%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, transparent, var(--finder-cta-mid), transparent);
-  animation: finder-indeterminate 1.5s ease-in-out infinite;
+  border-color: var(--edge);
+  background: var(--surface);
 }
 
 /* 三级写动作提案确认卡片 */
 .finder-proposal-card {
-  border: 1px solid var(--warn-border);
-  border-left-width: 3px;
-  border-left-color: var(--state-warn);
+  border: 1.5px solid var(--edge);
   border-radius: 0.95rem;
   padding: 0.85rem 0.95rem;
-  background: color-mix(in srgb, var(--warn-bg) 72%, var(--surface));
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
@@ -2143,10 +2125,6 @@ button, a, input, select { touch-action: manipulation; }
   0% { transform: translateX(-120%); }
   100% { transform: translateX(260%); }
 }
-@keyframes finder-indeterminate {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(280%); }
-}
 @keyframes finder-drawer-in {
   from { opacity: 0.5; transform: translateX(20px); }
   to { opacity: 1; transform: none; }
@@ -2157,13 +2135,10 @@ button, a, input, select { touch-action: manipulation; }
   .finder-orb-aura,
   .finder-orb-ring,
   .finder-wave-bar,
-  .finder-shimmer-strip::after,
-  .finder-ribbon-fill::after,
-  .finder-ribbon-indeterminate {
+  .finder-shimmer-strip::after {
     animation: none !important;
   }
-  .finder-shimmer-strip::after,
-  .finder-ribbon-fill::after {
+  .finder-shimmer-strip::after {
     display: none;
   }
   .finder-orb-aura { opacity: 0.85; transform: none; }

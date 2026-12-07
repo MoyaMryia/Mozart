@@ -61,11 +61,10 @@ const emptySubtext = computed(() => {
   if (!props.ready) return '等待设备状态连接';
   return props.activeModelId || '点击右侧入口快速切换或导入本地模型';
 });
-const statusChip = computed(() => {
-  if (!props.ready) return { text: '未知', cls: 'chip-muted' };
+const statusAlert = computed(() => {
+  if (!props.ready) return { text: '未连接', cls: 'chip-muted' };
   if (currentModel.value && !currentModel.value.exists) return { text: '缺失', cls: 'chip-err' };
-  if (currentModel.value || props.activeModelId) return { text: '当前', cls: 'chip-ok' };
-  return { text: '未加载', cls: 'chip-muted' };
+  return null;
 });
 const canOpenPicker = computed(() => props.ready && props.modelsFresh && !props.modelImportActive && props.models.length > 0);
 const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
@@ -121,7 +120,7 @@ onUnmounted(() => {
     <div class="relative z-[1] flex items-center justify-between gap-2 min-w-0">
       <div class="flex items-center gap-2 min-w-0">
         <h2 class="text-xs font-extrabold tracking-widest text-ink-3 uppercase section-title shrink-0">变声音色</h2>
-        <span :class="['chip shrink-0', statusChip.cls]">{{ statusChip.text }}</span>
+        <span v-if="statusAlert" :class="['chip shrink-0', statusAlert.cls]">{{ statusAlert.text }}</span>
       </div>
       <span v-if="ready && modelsFresh && models.length" class="text-micro font-mono text-ink-3 tabular-nums shrink-0">
         共 {{ models.length }} 个角色
@@ -221,7 +220,7 @@ onUnmounted(() => {
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
               <h3 class="text-base font-extrabold text-ink truncate">快速切换角色</h3>
-              <span class="chip chip-muted tabular-nums shrink-0">{{ models.length }} 个</span>
+              <span class="text-micro font-mono text-ink-3 tabular-nums shrink-0">{{ models.length }} 个</span>
             </div>
             <button
               type="button"

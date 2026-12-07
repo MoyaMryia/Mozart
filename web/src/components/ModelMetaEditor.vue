@@ -274,7 +274,7 @@ function onSubmit() {
       <AlertBanner :message="localError" dismissible @dismiss="localError = ''" />
 
       <form class="space-y-3.5" @submit.prevent="onSubmit">
-        <div class="flex items-center gap-3.5 p-3 rounded-xl bg-subtle/60 border border-edge">
+        <div class="flex items-center gap-3.5 p-3 rounded-xl bg-subtle">
           <ModelAvatar
             :model-id="model.id"
             :display-name="previewDisplayName"

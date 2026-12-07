@@ -30,6 +30,7 @@ import {
   sanitizeFinderHint,
 } from '../models';
 import AlertBanner from './AlertBanner.vue';
+import ProgressBar from './ProgressBar.vue';
 import RefreshIcon from './RefreshIcon.vue';
 
 const props = defineProps<{
@@ -46,6 +47,7 @@ const emit = defineEmits<{
   cancelImport: [jobId?: string];
   reloadModels: [];
   goCalibrate: [modelId?: string];
+  notify: [message: string];
 }>();
 
 interface TaskFollowup {
@@ -136,7 +138,6 @@ const messages = ref<ChatTurn[]>([]);
 const draft = ref('');
 const streaming = ref(false);
 const bannerError = ref('');
-const noticeText = ref('');
 
 const activeOverlay = ref<'staging' | 'history' | 'settings' | null>(null);
 const overlayError = ref('');
@@ -177,7 +178,6 @@ const confirmDialogRef = ref<HTMLElement | null>(null);
 let disposed = false;
 let chatAbort: AbortController | null = null;
 let downloadPollTimer: ReturnType<typeof setTimeout> | undefined;
-let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 let turnCounter = 0;
 const handledDownloadHandoffs = new Set<string>();
 const handledImportHandoffs = new Set<string>();
@@ -188,15 +188,7 @@ function nextTurnId() {
 }
 
 function showNotice(text: string) {
-  clearTimeout(noticeTimer);
-  noticeTimer = undefined;
-  noticeText.value = text;
-  if (text && !disposed) {
-    noticeTimer = setTimeout(() => {
-      noticeText.value = '';
-      noticeTimer = undefined;
-    }, 4500);
-  }
+  if (text && !disposed) emit('notify', text);
 }
 
 const currentModelId = computed(() => resolveCurrentModelId(props.models, props.activeModelId));
@@ -296,7 +288,6 @@ const showImportRibbon = computed(() => {
 const hasDockContent = computed(() =>
   finderDisabled.value
   || Boolean(bannerError.value)
-  || Boolean(noticeText.value)
   || Boolean(activeDownload.value)
   || Boolean(completedDownload.value)
   || Boolean(showImportRibbon.value && props.modelImport),
@@ -692,6 +683,7 @@ const importStageText = computed(() => {
   const imp = props.modelImport;
   if (!imp) return '';
   if (imp.state === 'completed') return '已完成本机适配并热重载，可直接切换试音';
+  if (imp.state === 'cancelling') return '正在取消安装，等待语音服务恢复';
   if (imp.state === 'cancelled') return '安装已取消，语音服务已恢复';
   if (imp.state === 'failed') return '本次安装未能完成，语音服务已按原状恢复';
   return activeImportStageLabel(imp.stage);
@@ -1192,15 +1184,15 @@ function markAvatarFailed(key: string) {
   failedAvatars.value[key] = true;
 }
 
-function stagingItemPreflightBadge(item: FinderStagingItem): { text: string; cls: string } {
-  if (item.preflight === 'ok' || item.preflight_ok === true) return { text: '可用', cls: 'chip-ok' };
-  if (item.preflight === 'incompatible' || item.preflight_ok === false) return { text: '不兼容', cls: 'chip-err' };
-  if (item.preflight === 'pending') return { text: '检测中', cls: 'chip-warn' };
-  return { text: '待检测', cls: 'chip-muted' };
-}
-
 function isStagingItemIncompatible(item: FinderStagingItem): boolean {
   return item.preflight === 'incompatible' || item.preflight_ok === false;
+}
+
+function stagingItemPreflightStatus(item: FinderStagingItem): { text: string; cls: string } {
+  if (item.preflight === 'ok' || item.preflight_ok === true) return { text: '可用', cls: 'text-micro font-bold state-ok' };
+  if (isStagingItemIncompatible(item)) return { text: '不兼容', cls: 'chip chip-err' };
+  if (item.preflight === 'pending') return { text: '检测中', cls: 'text-micro font-bold state-warn' };
+  return { text: '待检测', cls: 'text-micro text-ink-3' };
 }
 
 function openCardConfirm(card: FinderCard, mode: 'download_and_install' | 'download_only' | 'install_staging') {
@@ -1622,7 +1614,6 @@ onUnmounted(() => {
   disposed = true;
   window.removeEventListener('keydown', onGlobalKeydown);
   stopDownloadPolling();
-  clearTimeout(noticeTimer);
   stopStreaming();
 });
 </script>
@@ -1695,14 +1686,6 @@ onUnmounted(() => {
         dismissible
         @dismiss="bannerError = ''"
       />
-      <div
-        v-if="noticeText"
-        class="rounded-xl border border-[color:var(--finder-glass-border)] bg-[color:var(--ok-bg)] text-[color:var(--ok-text)] px-3.5 py-2 text-sm font-bold flex items-center justify-between gap-2"
-        role="status"
-      >
-        <span>{{ noticeText }}</span>
-        <button type="button" class="link-muted text-xs shrink-0" @click="noticeText = ''">知道了</button>
-      </div>
 
       <!-- 内嵌流动进度光带：下载中 / 校验整理 / 存入完成 / 编译适配 / 装后闭环 -->
       <div v-if="activeDownload" class="finder-ribbon" role="status" aria-label="权重下载进度">
@@ -1723,14 +1706,11 @@ onUnmounted(() => {
             <button type="button" class="btn btn-outline btn-sm" @click="cancelActiveDownload">取消下载</button>
           </div>
         </div>
-        <div class="finder-ribbon-track">
-          <div
-            v-if="activeDownload.percent != null"
-            class="finder-ribbon-fill"
-            :style="{ width: `${Math.max(4, Math.min(100, activeDownload.percent))}%` }"
-          ></div>
-          <div v-else class="finder-ribbon-indeterminate"></div>
-        </div>
+        <ProgressBar
+          :value="activeDownload.percent ?? undefined"
+          :indeterminate="activeDownload.percent == null"
+          :label="`${downloadStageText(activeDownload)}：${activeDownload.title || '候选音色权重'}`"
+        />
       </div>
 
       <div v-if="completedDownload && !activeDownload && !modelImportActive" class="finder-ribbon" role="status" aria-label="权重保存完成">
@@ -1765,30 +1745,15 @@ onUnmounted(() => {
       >
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
               <span class="text-sm font-extrabold text-ink truncate">
                 {{ modelImport.display_name || modelImport.model_id || '新音色' }}
               </span>
               <span
                 v-if="modelImport.batch_total && modelImport.batch_total > 1"
-                class="chip chip-info shrink-0"
+                class="text-xs font-mono text-ink-3 shrink-0"
               >
                 第 {{ modelImport.batch_index ?? 1 }} / {{ modelImport.batch_total }} 个
-              </span>
-              <span
-                :class="[
-                  'chip shrink-0',
-                  modelImport.state === 'completed' ? 'chip-ok'
-                    : modelImport.state === 'failed' ? 'chip-err'
-                      : modelImport.state === 'cancelled' ? 'chip-muted' : 'chip-warn',
-                ]"
-              >
-                {{
-                  modelImport.state === 'completed' ? '已完成'
-                    : modelImport.state === 'failed' ? '未完成'
-                      : modelImport.state === 'cancelled' ? '已取消'
-                        : modelImport.state === 'cancelling' ? '取消中' : '安装中'
-                }}
               </span>
             </div>
             <p class="text-xs text-ink-2 mt-0.5">{{ importStageText }}</p>
@@ -1818,16 +1783,19 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="modelImportActive" class="finder-ribbon-track">
-          <div class="finder-ribbon-fill" :style="{ width: `${Math.max(4, Math.min(100, modelImport.percent))}%` }"></div>
-        </div>
+        <ProgressBar
+          v-if="modelImportActive"
+          :value="modelImport.percent"
+          :indeterminate="modelImport.state === 'cancelling'"
+          :label="`${modelImport.display_name || modelImport.model_id || '新音色'} ${importStageText}`"
+        />
 
         <!-- 批安装单项结果摘要 -->
-        <div v-if="modelImport.batch_results.length > 1" class="flex flex-wrap gap-1.5">
+        <div v-if="modelImport.batch_results.length > 1" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <span
             v-for="item in modelImport.batch_results"
             :key="item.model_id"
-            :class="['chip', item.state === 'completed' ? 'chip-ok' : item.state === 'failed' ? 'chip-err' : 'chip-muted']"
+            :class="item.state === 'completed' ? 'state-ok font-bold' : item.state === 'failed' ? 'state-err font-bold' : 'text-ink-3'"
           >
             {{ item.display_name || item.model_id }} · {{ item.state === 'completed' ? '成功' : item.state === 'failed' ? '失败' : '已取消' }}
           </span>
@@ -1857,7 +1825,7 @@ onUnmounted(() => {
           >
             立即切换此音色
           </button>
-          <span v-else class="chip chip-ok">已切换为当前音色</span>
+          <span v-else class="text-xs font-bold state-ok">已切换为当前音色</span>
           <button
             type="button"
             class="btn btn-outline btn-sm"
@@ -1971,7 +1939,7 @@ onUnmounted(() => {
                 >
                   立即切换此音色
                 </button>
-                <span v-else class="chip chip-ok">已切换为当前音色</span>
+                <span v-else class="text-xs font-bold state-ok">已切换为当前音色</span>
                 <button
                   type="button"
                   class="btn btn-outline btn-sm"
@@ -2020,19 +1988,16 @@ onUnmounted(() => {
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex items-start justify-between gap-2">
                       <h4 class="text-[15px] font-extrabold text-ink leading-snug break-words">{{ card.title }}</h4>
-                      <span v-if="card.installed" class="chip chip-info shrink-0">已安装</span>
+                      <span v-if="card.installed" class="text-micro font-bold state-ok shrink-0">已安装</span>
                     </div>
 
-                    <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span v-if="card.source_name || card.source_id" class="chip chip-muted">
-                        {{ card.source_name || card.source_id }}
-                      </span>
-                      <span v-if="card.license" class="chip chip-muted">{{ card.license }}</span>
-                      <span v-if="card.size_bytes != null && card.size_bytes > 0" class="font-mono text-ink-3">
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
+                      <span v-if="card.source_name || card.source_id">{{ card.source_name || card.source_id }}</span>
+                      <span v-if="card.license">{{ card.license }}</span>
+                      <span v-if="card.size_bytes != null && card.size_bytes > 0" class="font-mono">
                         {{ formatBytes(card.size_bytes) }}
                       </span>
-                      <span v-if="card.preflight_ok === true" class="chip chip-ok">可用</span>
-                      <span v-else-if="card.preflight_ok === false" class="chip chip-err">不兼容</span>
+                      <span v-if="card.preflight_ok === false" class="chip chip-err">不兼容</span>
                       <a
                         v-if="isSafeExternalUrl(card.page_url)"
                         :href="card.page_url!"
@@ -2132,9 +2097,9 @@ onUnmounted(() => {
                 <span class="text-sm font-extrabold text-ink">请确认操作</span>
                 <span
                   :class="[
-                    'chip',
-                    proposal.status === 'confirmed' || proposal.status === 'executed' ? 'chip-ok'
-                      : proposal.status === 'rejected' ? 'chip-muted' : 'chip-warn',
+                    'text-xs font-bold shrink-0',
+                    proposal.status === 'confirmed' || proposal.status === 'executed' ? 'state-ok'
+                      : proposal.status === 'rejected' ? 'text-ink-3' : 'state-warn',
                   ]"
                 >
                   {{
@@ -2274,9 +2239,7 @@ onUnmounted(() => {
                     <template v-if="staging.max_bytes > 0"> / {{ formatBytes(staging.max_bytes) }}</template>
                   </span>
                 </div>
-                <div class="finder-ribbon-track">
-                  <div class="finder-ribbon-fill" :style="{ width: `${quotaPercent}%` }"></div>
-                </div>
+                <ProgressBar :value="quotaPercent" label="权重库已用配额" />
                 <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
                     type="button"
@@ -2327,10 +2290,10 @@ onUnmounted(() => {
                     <div class="min-w-0 flex-1 space-y-1">
                       <div class="flex items-center gap-1.5 min-w-0">
                         <span class="text-xs font-extrabold text-ink truncate">{{ item.display_name }}</span>
-                        <span :class="['chip shrink-0', stagingItemPreflightBadge(item).cls]">
-                          {{ stagingItemPreflightBadge(item).text }}
+                        <span :class="['shrink-0', stagingItemPreflightStatus(item).cls]">
+                          {{ stagingItemPreflightStatus(item).text }}
                         </span>
-                        <span v-if="item.installed" class="chip chip-info shrink-0">已安装</span>
+                        <span v-if="item.installed" class="text-micro font-bold state-ok shrink-0">已安装</span>
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5 text-micro text-ink-3">
                         <span v-if="item.source_name || item.source_id">{{ item.source_name || item.source_id }}</span>
@@ -2429,7 +2392,7 @@ onUnmounted(() => {
                     <div class="flex items-center justify-between gap-2 mb-1">
                       <label for="finder-api-key" class="form-label">API Key</label>
                       <div v-if="config?.api_key_configured && !settingsClearApiKey" class="flex items-center gap-1.5">
-                        <span class="chip chip-ok">{{ config.api_key_hint || '已配置' }}</span>
+                        <span class="text-micro font-mono font-bold state-ok">{{ config.api_key_hint || '已配置' }}</span>
                         <button
                           type="button"
                           class="link-muted text-micro"
@@ -2438,7 +2401,7 @@ onUnmounted(() => {
                           清除密钥
                         </button>
                       </div>
-                      <span v-else-if="settingsClearApiKey" class="chip chip-warn">保存后将清除</span>
+                      <span v-else-if="settingsClearApiKey" class="text-micro font-bold state-warn">保存后将清除</span>
                     </div>
                     <input
                       id="finder-api-key"
@@ -2458,7 +2421,7 @@ onUnmounted(() => {
                     <div class="flex items-center justify-between gap-2">
                       <label :for="`finder-token-${slot.slot}`" class="form-label">{{ slot.label }}</label>
                       <div v-if="config?.token_slots?.[slot.slot]?.configured && !settingsTokenClears[slot.slot]" class="flex items-center gap-1.5">
-                        <span class="chip chip-ok">{{ config.token_slots[slot.slot].hint || '已配置' }}</span>
+                        <span class="text-micro font-mono font-bold state-ok">{{ config.token_slots[slot.slot].hint || '已配置' }}</span>
                         <button
                           type="button"
                           class="link-muted text-micro"
@@ -2467,7 +2430,7 @@ onUnmounted(() => {
                           清除
                         </button>
                       </div>
-                      <span v-else-if="settingsTokenClears[slot.slot]" class="chip chip-warn">保存后清除</span>
+                      <span v-else-if="settingsTokenClears[slot.slot]" class="text-micro font-bold state-warn">保存后清除</span>
                     </div>
                     <input
                       :id="`finder-token-${slot.slot}`"
@@ -2510,7 +2473,7 @@ onUnmounted(() => {
                         >
                         <span class="truncate">{{ src.display_name }}</span>
                       </label>
-                      <span class="chip chip-muted shrink-0">{{ sourceKindLabel(src.asset_kinds) }}</span>
+                      <span class="text-micro text-ink-3 shrink-0">{{ sourceKindLabel(src.asset_kinds) }}</span>
                     </li>
                   </ul>
                 </div>
@@ -2563,7 +2526,7 @@ onUnmounted(() => {
             </p>
           </div>
 
-          <dl class="rounded-xl bg-subtle/70 border border-edge p-3 text-xs space-y-1.5">
+          <dl class="rounded-xl bg-subtle p-3 text-xs space-y-1.5">
             <div class="flex justify-between gap-2">
               <dt class="text-ink-3 shrink-0">音色名称</dt>
               <dd class="font-bold text-ink truncate">{{ confirmAction.title }}</dd>
