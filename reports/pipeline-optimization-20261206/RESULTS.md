@@ -3,7 +3,7 @@
 - 日期：2026-12-07
 - 工作分支：`feat/pipeline-opt`（终版提交 `0769ef9`，基线起点 `b7717a2`；合入 `feat/m2-asr-frontend` @ `90b5fbb` 与 `feat/m3-seg-bridge-vram` @ `096cdd8`）
 - 目标设备：NVIDIA Jetson Orin Nano Super（`8 GB` 统一内存，`MemTotal = 7546.1 MiB`，ARM64，JetPack 6）
-- 本地仓外实测产物根路径：`/home/seeck/Projects/MozartfromSeeck/assets/out/`（具体各轮目录下的 report.md 与 metrics.json，均留在仓外未入库）
+- 本地仓外实测产物根路径：外层工作区 assets/out/（具体各轮目录下的 report.md 与 metrics.json，均留在仓外未入库）
 
 ## 核心结论
 
@@ -74,9 +74,9 @@ Mozart 实时语音管线由 9 个协同进程组成（`pre`、`enhance`、`rvc`
 ## 四、Phase 1 声学实测对比（23:30 前）
 
 本地仓外产物路径分别为：
-- `phase1_baseline`（`b7717a2`）：/home/seeck/Projects/MozartfromSeeck/assets/out/20261206-213139_phase1-acoustic_phase1_baseline/{report.md,metrics.json}（`2026-12-06T13:31:39Z`）
-- `phase1_opt_r1`（`d0b47da`）：/home/seeck/Projects/MozartfromSeeck/assets/out/20261206-145730_phase1-acoustic_phase1_opt_r1/{report.md,metrics.json}（`2026-12-06T14:57:30Z`）
-- `phase1_opt_r2`（`0b17beb`）：/home/seeck/Projects/MozartfromSeeck/assets/out/20261206-152710_phase1-acoustic_phase1_opt_r2/{report.md,metrics.json}（`2026-12-06T15:27:10Z`，2 用例焦点复测）
+- `phase1_baseline`（`b7717a2`）：外层工作区 assets/out/20261206-213139_phase1-acoustic_phase1_baseline/{report.md,metrics.json}（`2026-12-06T13:31:39Z`）
+- `phase1_opt_r1`（`d0b47da`）：外层工作区 assets/out/20261206-145730_phase1-acoustic_phase1_opt_r1/{report.md,metrics.json}（`2026-12-06T14:57:30Z`）
+- `phase1_opt_r2`（`0b17beb`）：外层工作区 assets/out/20261206-152710_phase1-acoustic_phase1_opt_r2/{report.md,metrics.json}（`2026-12-06T15:27:10Z`，2 用例焦点复测）
 
 ### 1. 全集指标与系统余量对比
 
@@ -101,8 +101,8 @@ Mozart 实时语音管线由 9 个协同进程组成（`pre`、`enhance`、`rvc`
 ## 五、Phase 2 回环演进与最终实测（23:30 起）
 
 本地仓外产物路径分别为：
-- `scheduled_2330`（`0b17beb`）：/home/seeck/Projects/MozartfromSeeck/assets/out/20261206-233000_phase2-loopback_scheduled_2330/{report.md,metrics.json}（`2026-12-06T15:30:03Z` — `15:48:26Z`）
-- `phase2_opt_final`（`0769ef9`）：/home/seeck/Projects/MozartfromSeeck/assets/out/20261207-020751_phase2-loopback_phase2_opt_final/{report.md,metrics.json}（`2026-12-07T02:07:51Z` — `02:27:10Z`）
+- `scheduled_2330`（`0b17beb`）：外层工作区 assets/out/20261206-233000_phase2-loopback_scheduled_2330/{report.md,metrics.json}（`2026-12-06T15:30:03Z` — `15:48:26Z`）
+- `phase2_opt_final`（`0769ef9`）：外层工作区 assets/out/20261207-020751_phase2-loopback_phase2_opt_final/{report.md,metrics.json}（`2026-12-07T02:07:51Z` — `02:27:10Z`）
 
 ### 1. `scheduled_2330` 诊断与 `phase2_opt_final` 演进
 
