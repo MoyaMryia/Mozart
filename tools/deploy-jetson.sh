@@ -297,7 +297,7 @@ case "$svc_state" in
 esac
 # 停栈后留短暂收割缓冲（最多 3 s），避免 systemd/子进程退出竞态误报残留；
 # 只检查实际进程名，不匹配包含命令文本的 ssh/bash 进程；Linux comm 限 15 字节，mozart-web-adapter 截断为 mozart-web-adap。
-process_names=(mozart-daemon mozart-pre mozart-enhance mozart-rvc mozart-asr mozart-tts mozart-bridge mozart-web-adap llama-server)
+process_names=(mozart-daemon mozart-pre mozart-enhance mozart-rvc mozart-asr mozart-tts mozart-bridge mozart-web-adap mozart-finder llama-server)
 for _wait in 1 2 3 4 5 6; do
   lingering=""
   for name in "${process_names[@]}"; do
@@ -354,7 +354,7 @@ echo '== 4/5 安装并启动 =='
 set -euo pipefail
 read -r root < "$TRANSACTION/runtime"
 cd "$HOME/Mozart"
-for name in ctl daemon pre enhance rvc asr tts bridge web-adapter; do
+for name in ctl daemon pre enhance rvc asr tts bridge web-adapter finder; do
   [ -x "target/debug/mozart-$name" ] || { echo "缺少 mozart-$name" >&2; exit 1; }
 done
 [ -x target/debug/examples/rvc_stub ]
@@ -382,7 +382,7 @@ install_binary() {
   install -m 755 "$1" "$2.new"
   mv -f "$2.new" "$2"
 }
-for name in ctl daemon pre enhance rvc asr tts bridge web-adapter; do
+for name in ctl daemon pre enhance rvc asr tts bridge web-adapter finder; do
   install_binary "target/debug/mozart-$name" "$root/bin/mozart-$name"
 done
 mkdir -p "$root/bin/examples" "$root/web/dist"
