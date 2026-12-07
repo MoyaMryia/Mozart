@@ -318,12 +318,21 @@ fn stub_review_enabled_emits_refined_failed() {
         get_status(&control)["bridge_connected"] == true
     });
 
-    let sender = FrameSocket::<InputFrame>::connect(&dir.join("asr-in.sock"), 8).unwrap();
-    // partial 节流窗口 100 ms 自解码器构造起算：等窗口过后再喂首帧。
+    let sender = FrameSocket::<InputFrame>::connect(&dir.join("asr-in.sock"), 32).unwrap();
+    // partial 节流窗口 100 ms 自解码器构造起算：等窗口过后再喂足 25 帧（0.50 s = 8000 样本）进入离线复核。
     std::thread::sleep(Duration::from_millis(150));
-    sender.send(&frame(0)).unwrap();
+    for idx in 0..25 {
+        sender.send(&frame(idx)).unwrap();
+        if idx % 4 == 3 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     let partial = read_event(&events);
     assert_eq!(partial["type"], "partial");
+    wait_until("收齐 25 帧", Duration::from_secs(2), || {
+        get_status(&control)["frames_received"].as_u64().unwrap_or(0) >= 25
+    });
+    std::thread::sleep(Duration::from_millis(50));
 
     sigterm(&child.0);
     let final_event = read_event(&events);

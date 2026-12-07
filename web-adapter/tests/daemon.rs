@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{Duration, Instant},
@@ -15,7 +14,7 @@ struct Harness {
     dir: tempfile::TempDir,
     config_path: PathBuf,
     models_dir: PathBuf,
-    wrapper: PathBuf,
+    bin: PathBuf,
     port: u16,
 }
 
@@ -34,7 +33,6 @@ impl Harness {
         let bin = Path::new(env!("CARGO_BIN_EXE_mozart-web-adapter"))
             .parent()
             .unwrap();
-        assert!(!root.to_string_lossy().contains('\'') && !bin.to_string_lossy().contains('\''));
         for name in [
             "mozart-daemon",
             "mozart-ctl",
@@ -92,34 +90,43 @@ impl Harness {
         }
         std::fs::write(&config, toml).unwrap();
 
-        let wrapper = root.join("ctl");
-        let script = format!(
-            "#!/bin/sh\nexec env -i PATH=/usr/bin:/bin HOME='{root}' MOZART_STATE_DIR='{root}/state' MOZART_DAEMON_BIN='{bin}/mozart-daemon' MOZART_WEB_BIN='{bin}/mozart-web-adapter' MOZART_PRE_BIN='{bin}/examples/pre_stub' MOZART_RVC_BIN='{bin}/examples/rvc_stub' MOZART_ASR_BIN='{bin}/examples/asr_stub' MOZART_TTS_BIN='{bin}/examples/tts_stub' MOZART_BRIDGE_BIN='{bin}/examples/bridge_stub' MOZART_LLAMA_BIN='{bin}/examples/llama_stub' '{bin}/mozart-ctl' --config '{config}' \"$@\"\n",
-            config = config.display(),
-            root = root.display(),
-            bin = bin.display(),
-        );
-        std::fs::write(&wrapper, script).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             dir,
             config_path: config,
             models_dir,
-            wrapper,
+            bin: bin.to_path_buf(),
             port,
         }
     }
 
+    fn ctl_cmd(&self) -> Command {
+        let root = self.dir.path();
+        let mut cmd = Command::new(self.bin.join("mozart-ctl"));
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("MOZART_STATE_DIR", root.join("state"))
+            .env("MOZART_DAEMON_BIN", self.bin.join("mozart-daemon"))
+            .env("MOZART_WEB_BIN", self.bin.join("mozart-web-adapter"))
+            .env("MOZART_PRE_BIN", self.bin.join("examples/pre_stub"))
+            .env("MOZART_RVC_BIN", self.bin.join("examples/rvc_stub"))
+            .env("MOZART_ASR_BIN", self.bin.join("examples/asr_stub"))
+            .env("MOZART_TTS_BIN", self.bin.join("examples/tts_stub"))
+            .env("MOZART_BRIDGE_BIN", self.bin.join("examples/bridge_stub"))
+            .env("MOZART_LLAMA_BIN", self.bin.join("examples/llama_stub"))
+            .arg("--config")
+            .arg(&self.config_path);
+        cmd
+    }
+
     fn ctl(&self, args: &[&str]) -> Output {
-        Command::new(&self.wrapper).args(args).output().unwrap()
+        self.ctl_cmd().args(args).output().unwrap()
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = Command::new(&self.wrapper)
-            .args(["down", "--json"])
-            .output();
+        let _ = self.ctl_cmd().args(["down", "--json"]).output();
     }
 }
 

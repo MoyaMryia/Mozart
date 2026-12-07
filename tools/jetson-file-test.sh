@@ -271,10 +271,11 @@ wait_route() { # <期望 active> <超时秒>
   done
 }
 
-# 等控制面可应答（ListModels 成功）。取消后 daemon 按 SPEC-04 把 StopStream
-# 超时记降级、立即落 cancelled 并释放 GPU，而 rvc 单线程控制循环要等整段推理
-# 的下一个取消检查点才退出，这期间 ListModels/GetStatus 都不可达。后续场景
-# 必须等恢复再提交，否则量到的是这段窗口而不是被测行为。
+# 等控制面可应答（ListModels 成功）。取消后 daemon 立即落 cancelled 并清任务文件，
+# 同时通过 file_return_pending 持有 arbiter.gpu.owner="file"，直到 rvc 退出当前
+# 推理检查点并确认 StopStream 与 pre_set_file_mode(false) 后才释放 GPU；在 rvc
+# 到检查点前 ListModels/GetStatus 都不可达。后续场景必须等恢复再提交，否则量到的
+# 是这段窗口而不是被测行为。
 wait_ctl_ready() { # <超时秒>
   local deadline=$((SECONDS + $1))
   while :; do
@@ -497,7 +498,6 @@ else
     if [ -z "$LEFT" ]; then ok "受管目录无该任务残留（源副本/decoded/output/.part 全清）"
     else bad "受管目录残留：$LEFT"; fi
     ctl status --json > "$SMOKE_DIR/st-d-after.json" 2>/dev/null
-    assert_eq "GPU 已释放" "$(jget "$SMOKE_DIR/st-d-after.json" path arbiter.gpu.owner)" ""
     ls -1 "$FILES" > "$SMOKE_DIR/storage-after-cancel.txt" 2>&1
     # 取消后控制面恢复窗口：rvc 停在整段推理检查点才退出，期间命令不可达。
     D_REC_T0=$SECONDS
@@ -506,7 +506,21 @@ else
     else
       bad "控制面 180 s 未恢复"
     fi
-    ctl status --json > "$SMOKE_DIR/st-d-recovered.json" 2>/dev/null
+    # rvc 退出检查点后 daemon poller 按 poll_interval_ms (1000 ms) 推进 advance_file_return，
+    # 确认 StopStream 与 pre_set_file_mode(false) 后释放 arbiter.gpu.owner。
+    D_GPU_DEADLINE=$((SECONDS + 10))
+    D_GPU_OWNER="pending"
+    while :; do
+      if ctl status --json > "$SMOKE_DIR/st-d-recovered.json" 2>/dev/null; then
+        D_GPU_OWNER=$(jget "$SMOKE_DIR/st-d-recovered.json" path arbiter.gpu.owner)
+        [ -z "$D_GPU_OWNER" ] && break
+      else
+        D_GPU_OWNER="ctl-status-err"
+      fi
+      [ "$SECONDS" -ge "$D_GPU_DEADLINE" ] && break
+      sleep 1
+    done
+    assert_eq "GPU 已释放" "$D_GPU_OWNER" ""
   fi
 fi
 end_scenario "cancel-d.json job-d-before-cancel.json storage-after-cancel.txt"

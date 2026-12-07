@@ -437,6 +437,7 @@ fn open_cuda_session(
         .and_then(|b| b.with_intra_threads(1))
         .and_then(|b| b.with_log_level(LogLevel::Error))
         .and_then(|b| b.with_config_entry("session.disable_cpu_ep_fallback", "1"))
+        .and_then(|b| b.with_config_entry("session.enable_mem_pattern", "0"))
         .map_err(|err| format!("CUDA SessionBuilder {}：{err}", path.display()))?;
     append_cuda_ep_with_stream(&mut builder, stream, capture)
         .map_err(|err| format!("CUDA EP {}：{err}", path.display()))?;
@@ -458,6 +459,7 @@ pub(crate) fn open_cuda_codec_session(path: &std::path::Path) -> Result<Session,
         .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
         .and_then(|b| b.with_intra_threads(1))
         .and_then(|b| b.with_log_level(LogLevel::Error))
+        .and_then(|b| b.with_config_entry("session.enable_mem_pattern", "0"))
         .and_then(|b| b.with_execution_providers([ep]))
         .and_then(|b| b.commit_from_file(path.display().to_string()))
         .map_err(|err| format!("CUDA 加载 {}：{err}", path.display()))

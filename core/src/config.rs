@@ -286,12 +286,37 @@ pub struct PreConfig {
     pub aec: PreAecConfig,
 }
 
+/// 物理声卡 USB DAC/ADC 与声学传播固有延时默认补偿（ms）。
+pub const DEFAULT_PHYSICAL_ACOUSTIC_DELAY_MS: u16 = 72;
+/// `[pre.aec].acoustic_delay_ms` 允许的最大手工覆盖值（ms）。
+pub const ACOUSTIC_DELAY_MS_MAX: u16 = 400;
+
 /// 回声消除配置（[pre.aec]，SPEC-02）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PreAecConfig {
     /// 是否启用实时声学回声消除（默认 false，可运行时通过 PRE_SET_AEC 切换）。
     pub enabled: bool,
+    /// 硬件播放/采集链路与声学传播固有延时补偿（ms）。
+    /// `None` 表示按设备自动解析：Loopback 或文件采集为 0 ms，物理 ALSA 设备默认 72 ms；
+    /// `Some(v)` 允许 0..=400。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_delay_ms: Option<u16>,
+    /// 是否启用严格门控的闭环延时微调（默认 true，仅物理声卡生效）。
+    pub closed_loop_delay: bool,
+    /// 是否启用启动/重置收敛期保护与 Broadcast 播报期残余回声软抑制（默认 true）。
+    pub convergence_guard: bool,
+}
+
+impl Default for PreAecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            acoustic_delay_ms: None,
+            closed_loop_delay: true,
+            convergence_guard: true,
+        }
+    }
 }
 
 /// 输入支路消费者声明（[[pre.consumers]]，SPEC-02 分发）：一个消费者一个
@@ -1373,6 +1398,13 @@ impl Config {
             ));
         }
         validate_capture_gain_db(self.pre.capture_gain_db)?;
+        if let Some(delay_ms) = self.pre.aec.acoustic_delay_ms {
+            if delay_ms > ACOUSTIC_DELAY_MS_MAX {
+                return Err(ConfigError::Invalid(format!(
+                    "pre.aec.acoustic_delay_ms must be <= {ACOUSTIC_DELAY_MS_MAX}"
+                )));
+            }
+        }
         if let Some(consumers) = &self.pre.consumers {
             let mut names = std::collections::HashSet::new();
             let mut sockets = std::collections::HashSet::new();
@@ -4233,6 +4265,42 @@ mod tests {
             assert_eq!(parsed.models[0].id, "m1");
             assert_eq!(parsed.models[0].model_type, "rvc");
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pre_aec_config_preserves_legacy_toml_and_validates_delay() {
+        let dir = temp_config_dir("pre-aec-compat");
+        let path = dir.join("mozart.toml");
+
+        // Legacy [pre.aec] with only `enabled` parses cleanly with safe defaults.
+        std::fs::write(&path, "[pre.aec]\nenabled = true\n").unwrap();
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        assert!(cfg.pre.aec.enabled);
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, None);
+        assert!(cfg.pre.aec.closed_loop_delay);
+        assert!(cfg.pre.aec.convergence_guard);
+
+        // Valid explicit override <= 400 ms succeeds.
+        std::fs::write(
+            &path,
+            "[pre.aec]\nenabled = true\nacoustic_delay_ms = 400\nclosed_loop_delay = false\nconvergence_guard = false\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, Some(400));
+        assert!(!cfg.pre.aec.closed_loop_delay);
+        assert!(!cfg.pre.aec.convergence_guard);
+
+        // Out-of-range acoustic_delay_ms (> 400) is rejected.
+        std::fs::write(&path, "[pre.aec]\nacoustic_delay_ms = 401\n").unwrap();
+        assert!(Config::load_from(Some(&path)).is_err());
+
+        // AecSetRequest serializes as {"enabled": bool} only (backward compatible with pre control).
+        let req = crate::ctl::schema::AecSetRequest { enabled: true };
+        let val = serde_json::to_value(req).unwrap();
+        assert_eq!(val, serde_json::json!({"enabled": true}));
 
         let _ = std::fs::remove_dir_all(dir);
     }

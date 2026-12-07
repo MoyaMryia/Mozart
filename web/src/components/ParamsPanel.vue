@@ -178,9 +178,9 @@ onUnmounted(stopTimers);
 </script>
 
 <template>
-  <section :class="embedded ? 'border-t border-edge-soft pt-4 md:pt-3 mt-4 md:mt-3' : 'card p-5 md:p-3'" :aria-label="embedded ? undefined : '变声参数'">
+  <component :is="embedded ? 'div' : 'section'" :class="embedded ? '' : 'card p-5 md:p-3'" :aria-label="embedded ? undefined : '变声参数'">
     <div class="flex items-center gap-2 mb-2.5 md:mb-2 min-w-0">
-      <h2 class="text-sm font-extrabold tracking-wider text-ink uppercase section-title shrink-0">参数</h2>
+      <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声参数</h2>
       <!-- 与 default 预设不同时才出现：保存为默认、恢复默认。 -->
       <div v-if="manual" class="preset-actions" :class="{ 'is-visible': presetDirty }" :aria-hidden="!presetDirty">
         <button type="button" class="icon-button icon-button-accent" aria-label="保存为 default 预设" title="把当前参数保存为 default 预设" :disabled="!presetDirty || presetBusy || pending || inputsBlocked || !ready" @click="emit('save')">
@@ -190,13 +190,24 @@ onUnmounted(stopTimers);
           <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
         </button>
       </div>
-      <span v-if="!embedded" class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-1 max-w-[60%] truncate ml-auto shrink-0" translate="no">{{ modelId ?? '未加载模型' }}</span>
     </div>
+    <slot name="alerts" />
     <div class="flex flex-wrap items-center justify-between gap-2 mb-3 md:mb-2.5">
-      <button type="button" role="switch" :aria-checked="manual" class="btn btn-sm" :class="{ 'btn-accent': manual }" :disabled="!ready || inputsBlocked || presetBusy" @click="toggleManual">
-        手动调参（备用）
+      <button
+        type="button"
+        role="switch"
+        :aria-checked="manual"
+        class="manual-switch"
+        :class="{ 'is-active': manual }"
+        :disabled="!ready || inputsBlocked || presetBusy"
+        @click="toggleManual"
+      >
+        <span class="manual-switch-track" aria-hidden="true">
+          <span class="manual-switch-thumb" />
+        </span>
+        <span>手动调参（备用）</span>
       </button>
-      <span class="text-xs text-ink-3">{{ manualPending !== null ? '切换中…' : !ready ? '状态未知' : manual ? '手动调参已开启' : sculptor ? '自动塑形 · L2 已就绪' : '默认基线' }}</span>
+      <span class="text-xs text-ink-3">{{ manualPending !== null ? '切换中…' : !ready ? '状态未知' : manual ? '手动调参已开启' : sculptor ? '自动塑形' : '默认基线' }}</span>
     </div>
     <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
     <div class="calibrate-box mb-3 md:mb-2.5">
@@ -318,7 +329,6 @@ onUnmounted(stopTimers);
           >
         </div>
       </div>
-      <p class="text-micro text-ink-3 mt-2.5 text-right">音高提取：{{ params?.f0_method ?? '未知' }}</p>
     </template>
-  </section>
+  </component>
 </template>

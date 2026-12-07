@@ -60,7 +60,7 @@ function onDrop(event: DragEvent) {
         <path d="M5 16h2v2h10v-2h2v2.25A2.75 2.75 0 0 1 16.25 21h-8.5A2.75 2.75 0 0 1 5 18.25V16Zm7-13a1 1 0 0 1 1 1v8.59l2.29-2.3 1.42 1.42-4.42 4.42-4.42-4.42 1.42-1.42 2.29 2.3V4a1 1 0 0 1 1-1Z"/>
       </svg>
       <span class="block text-xs font-bold text-ink mb-1 text-center">点击或拖拽音频文件开始转换</span>
-      <span class="block text-tiny text-ink-3 max-w-full truncate">{{ dropped || '未选择文件' }}</span>
+      <span v-if="dropped" class="block text-tiny text-ink-3 max-w-full truncate">{{ dropped }}</span>
     </label>
     <div>
       <div class="flex items-center justify-between gap-2 mb-2">
@@ -68,7 +68,7 @@ function onDrop(event: DragEvent) {
           <h3 class="text-xs font-extrabold tracking-wider text-ink uppercase section-title">处理队列</h3>
           <span v-if="paused" class="chip chip-warn">已暂停</span>
         </div>
-        <span class="text-micro font-mono text-ink-3 tabular-nums">{{ jobs.length }} 项</span>
+        <span v-if="jobs.length" class="text-micro font-mono text-ink-3 tabular-nums">{{ jobs.length }} 项</span>
       </div>
       <ul class="bg-surface border-2 border-[color:var(--edge)] rounded-xl card-shadow overflow-hidden max-h-[280px] overflow-y-auto list-none">
         <li v-if="!jobs.length" class="px-3 py-6 text-center text-xs text-ink-3">暂无任务</li>
@@ -77,7 +77,7 @@ function onDrop(event: DragEvent) {
             <div class="flex items-center gap-2.5 md:gap-3">
               <div class="min-w-0 flex-1">
                 <div class="text-sm font-bold text-ink truncate">{{ job.name }}</div>
-                <div class="text-micro text-ink-3 tabular-nums mt-0.5 truncate"><span>模型 {{ job.model_id }}</span> · {{ job.progress.stage }} · {{ job.progress.percent }}%<template v-if="job.progress.blocks_done !== null && job.progress.blocks_total !== null"> · {{ job.progress.blocks_done }}/{{ job.progress.blocks_total }}</template></div>
+                <div class="text-micro text-ink-3 tabular-nums mt-0.5 truncate"><span>模型 {{ job.model_id }}</span><template v-if="job.state === 'processing'"> · {{ job.progress.percent }}%</template></div>
               </div>
               <span :class="['text-xs font-bold shrink-0 min-w-[3.25rem] text-right', tone[job.state]]">{{ labels[job.state] }}</span>
               <span class="flex w-10 md:w-8 shrink-0 items-center justify-center">

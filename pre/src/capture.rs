@@ -100,6 +100,7 @@ fn install_capture_pcm(
     shared.bump_capture_epoch();
     shared.clear_startup_open_error_if_ready();
     shared.refresh_capture_mixer(pcm.as_ref(), target);
+    shared.refresh_aec_device_delay();
 }
 
 /// 采集线程主体：攒满 960 样本即组装 RawFrame 入队。
@@ -112,6 +113,7 @@ pub fn run(
     stop: &'static AtomicBool,
     mut probe: Option<crate::aec_probe::Stream>,
 ) -> Result<(), String> {
+    crate::enable_realtime_scheduling("capture", &shared);
     let mut stereo = [0i16; PERIOD_FRAMES * 2];
     let mut block = [0f32; RAW_SAMPLES];
     let mut filled = 0usize;

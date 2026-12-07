@@ -11,7 +11,8 @@ use crate::events::{Event, EventKind};
 use crate::preprocess;
 use crate::quality::content_char_count;
 use crate::state::{unix_ms, Queues, Shared, SpeechGeneration, TranslateJob};
-use serde::{Deserialize, Serialize};
+use mozart_core::config::TargetLanguage;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -24,10 +25,11 @@ use std::time::{Duration, Instant};
 
 /// 记录表轮询步长：让停止标志在宽限期内生效。
 const RECV_POLL: Duration = Duration::from_millis(100);
-const REFINEMENT_DEADLINE: Duration = Duration::from_secs(30);
+const REFINEMENT_DEADLINE: Duration = Duration::from_secs(5);
 const RECOVERY_TAIL_BYTES: u64 = 1024 * 1024;
 const REVIEW_TIMEOUT: &str = "refinement timeout";
 const REVIEW_INTERRUPTED: &str = "refinement interrupted by bridge restart";
+const REVIEW_ASR_RESTARTED: &str = "refinement interrupted by asr restart";
 const DEGRADED_RECOVERY: &str = "subtitle recovery skipped invalid journal records";
 
 /// 内存记录表上限（旧 latest 128）；超限按最久未用淘汰，在途句受保护。
@@ -128,6 +130,36 @@ pub struct SubtitleRecord {
     pub translated_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub translate_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub translated_text: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        serialize_with = "serialize_opt_target_language"
+    )]
+    pub target_language: Option<TargetLanguage>,
+}
+
+fn serialize_opt_target_language<S: Serializer>(
+    value: &Option<TargetLanguage>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(TargetLanguage::En) => serializer.serialize_some("en"),
+        Some(TargetLanguage::Zh) => serializer.serialize_some("zh"),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn sync_target_fields(record: &mut SubtitleRecord, target_language: TargetLanguage) {
+    if target_language == TargetLanguage::En {
+        return;
+    }
+    record.source_text = Some(record.zh.clone());
+    record.translated_text = (!record.en.is_empty()).then(|| record.en.clone());
+    record.target_language = Some(target_language);
 }
 
 /// 带 LRU 淘汰的记录表：按最久未用淘汰，保护在途翻译句（pending/recognizing），
@@ -323,6 +355,9 @@ pub fn apply(
                 translation_error: None,
                 translated_at: None,
                 translate_ms: None,
+                source_text: None,
+                translated_text: None,
+                target_language: None,
             };
             table.insert(event.utterance_id.clone(), record.clone());
             Some(record)
@@ -371,7 +406,10 @@ pub fn apply(
 }
 
 fn sealed_refinement(record: &SubtitleRecord) -> bool {
-    matches!(record.refinement_error.as_deref(), Some(REVIEW_TIMEOUT | REVIEW_INTERRUPTED))
+    matches!(
+        record.refinement_error.as_deref(),
+        Some(REVIEW_TIMEOUT | REVIEW_INTERRUPTED | REVIEW_ASR_RESTARTED)
+    )
 }
 
 fn seal_refinement(record: &mut SubtitleRecord, reason: &str) {
@@ -529,7 +567,7 @@ impl SubtitleStore {
         let was_pending_review = records.peek(&event.utterance_id).is_some_and(|record| {
             record.is_final && record.refinement_status.as_deref() == Some(REFINEMENT_PENDING)
         });
-        let Some(record) = apply(
+        let Some(mut record) = apply(
             &mut records,
             event,
             now,
@@ -539,6 +577,12 @@ impl SubtitleStore {
         ) else {
             return Ok(None);
         };
+        if shared.target_language != TargetLanguage::En {
+            if let Some((stored, _)) = records.entries.get_mut(&event.utterance_id) {
+                sync_target_fields(stored, shared.target_language);
+                record = stored.clone();
+            }
+        }
         self.write_locked(&record)?;
         if created {
             shared.add_published();
@@ -593,6 +637,36 @@ impl SubtitleStore {
         Ok(expired)
     }
 
+    pub fn seal_stale_refinements(
+        &self,
+        active_startup_id: &str,
+        shared: &Shared,
+    ) -> Result<Vec<SubtitleRecord>, String> {
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sealed = Vec::new();
+        for (record, _) in records.entries.values_mut() {
+            let stale_startup = record
+                .utterance_id
+                .rsplit_once(':')
+                .is_none_or(|(sid, _)| sid != active_startup_id);
+            if record.is_final
+                && record.refinement_status.as_deref() == Some(REFINEMENT_PENDING)
+                && stale_startup
+            {
+                seal_refinement(record, REVIEW_ASR_RESTARTED);
+                self.write_locked(record)?;
+                sealed.push(record.clone());
+            }
+        }
+        if !sealed.is_empty() {
+            shared.set_last_write_unix_ms(unix_ms());
+        }
+        Ok(sealed)
+    }
+
     /// 译文合格：更新记录并追加一行修订（先于播报投递落盘，SPEC-05）。
     /// 记录必然存在：final 先入表落盘才入待翻译队列，在途句受淘汰保护。
     pub fn publish_translation(
@@ -611,6 +685,7 @@ impl SubtitleStore {
             .get_mut(utterance_id)
             .expect("translate job enqueued after record insert");
         record.en = translation.to_string();
+        sync_target_fields(record, shared.target_language);
         record.translation_status = TranslationStatus::Completed;
         record.translation_error = None;
         record.translated_at = Some(now as f64 / 1000.0);
@@ -732,6 +807,7 @@ impl SubtitleStore {
             record.en.push(' ');
             record.en.push_str(fragment);
         }
+        sync_target_fields(record, shared.target_language);
         record.translation_status = TranslationStatus::Provisional;
         record.translation_error = None;
         record.revision += 1;
@@ -765,6 +841,7 @@ impl SubtitleStore {
             return Ok(());
         }
         record.en = translation.to_string();
+        sync_target_fields(record, shared.target_language);
         record.translation_status = TranslationStatus::Provisional;
         record.translation_error = None;
         record.revision += 1;
@@ -810,6 +887,12 @@ impl SubtitleStore {
     }
 }
 
+#[derive(Default)]
+struct StartupTracker {
+    active_startup_id: Option<String>,
+    retired_startup_ids: HashSet<String>,
+}
+
 /// 字幕线程：消费事件队列，合并记录表、逐行落盘、final 入待翻译队列。
 /// 停止标志置位后不再处理新事件；存档已逐行 flush，不受收尾影响。
 pub fn run(
@@ -822,6 +905,7 @@ pub fn run(
     for record in store.recover(&shared)? {
         dispatch_fallback(record, &store, &queues, &shared)?;
     }
+    let mut startup = StartupTracker::default();
     let mut next_expiry = Instant::now();
     while !stop.load(Relaxed) {
         let now = Instant::now();
@@ -837,7 +921,7 @@ pub fn run(
             // 事件线程已退出。
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        process(event, &store, &queues, &shared)?;
+        process(event, &mut startup, &store, &queues, &shared)?;
     }
     Ok(())
 }
@@ -893,10 +977,21 @@ fn dispatch_fallback(record: SubtitleRecord, store: &SubtitleStore, queues: &Que
 
 fn process(
     event: Event,
+    startup: &mut StartupTracker,
     store: &SubtitleStore,
     queues: &Queues,
     shared: &Shared,
 ) -> Result<(), String> {
+    if startup.active_startup_id.as_deref() != Some(event.startup_id.as_str())
+        && !startup.retired_startup_ids.contains(&event.startup_id)
+    {
+        for record in store.seal_stale_refinements(&event.startup_id, shared)? {
+            dispatch_fallback(record, store, queues, shared)?;
+        }
+        if let Some(prev) = startup.active_startup_id.replace(event.startup_id.clone()) {
+            startup.retired_startup_ids.insert(prev);
+        }
+    }
     let Some((record, ready_to_translate)) = store.apply_for_dispatch(&event, shared)? else {
         return Ok(());
     };
@@ -1270,8 +1365,16 @@ mod tests {
         );
         let queues = Queues::new(4, 4);
 
+        let mut startup = StartupTracker::default();
         for (seq, text) in [(1u64, "＋"), (2u64, "。")] {
-            process(event(EventKind::Final, seq, text), &store, &queues, &shared).unwrap();
+            process(
+                event(EventKind::Final, seq, text),
+                &mut startup,
+                &store,
+                &queues,
+                &shared,
+            )
+            .unwrap();
         }
         assert_eq!(queues.translate_depth(), 0, "无字母数字终句不得入翻译队列");
 
@@ -1836,5 +1939,263 @@ mod tests {
             Some("复核未返回有效文本")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refinement_deadline_is_five_seconds_and_stale_startup_seals_pending() {
+        use crate::state::{Shared, Switches};
+
+        assert_eq!(REFINEMENT_DEADLINE, Duration::from_secs(5));
+        let dir = crate::testutil::temp_dir("stale-startup-seal");
+        let path = dir.join("subtitles.jsonl");
+        let shared = Shared::new(
+            Switches {
+                translate_enabled: true,
+                speech_enabled: true,
+            },
+            path.clone(),
+        );
+        let store = SubtitleStore::new(
+            JsonlWriter::open(&path).unwrap(),
+            path.clone(),
+            no_corrections(),
+        );
+        let queues = Queues::new(4, 4);
+        let mut startup = StartupTracker::default();
+
+        let pending_s1 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "final",
+                "startup_id": "s1",
+                "utterance_id": "s1:1",
+                "seq": 1,
+                "text": "旧会话在线原文",
+                "refinement_status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(pending_s1, &mut startup, &store, &queues, &shared).unwrap();
+        assert_eq!(queues.translate_depth(), 0, "pending final 不应立即入翻译队列");
+
+        let next_s2 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "final",
+                "startup_id": "s2",
+                "utterance_id": "s2:1",
+                "seq": 1,
+                "text": "新会话句",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(next_s2, &mut startup, &store, &queues, &shared).unwrap();
+
+        let job1 = queues.recv_translate(Duration::ZERO).unwrap();
+        assert_eq!(job1.utterance_id, "s1:1");
+        assert_eq!(job1.text, "旧会话在线原文");
+        assert!(job1.speech_generation.is_none());
+
+        let job2 = queues.recv_translate(Duration::ZERO).unwrap();
+        assert_eq!(job2.utterance_id, "s2:1");
+
+        // 迟到 s1:1 refined 应被忽略，不再落盘。
+        let late_s1 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "refined",
+                "startup_id": "s1",
+                "utterance_id": "s1:1",
+                "seq": 1,
+                "text": "旧会话在线原文",
+                "refined_text": "迟到复核",
+                "refinement_status": "completed",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(store.apply_for_dispatch(&late_s1, &shared).unwrap().is_none());
+
+        let lines: Vec<Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let sealed = lines
+            .iter()
+            .find(|l| l["utterance_id"] == "s1:1" && l["revision"] == 1)
+            .unwrap();
+        assert_eq!(sealed["refinement_status"], "skipped");
+        assert_eq!(sealed["refinement_error"], REVIEW_ASR_RESTARTED);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_refined_from_retired_startup_does_not_seal_active_pending() {
+        use crate::state::{Shared, Switches};
+
+        let dir = crate::testutil::temp_dir("retired-startup-late-refined");
+        let path = dir.join("subtitles.jsonl");
+        let shared = Shared::new(
+            Switches {
+                translate_enabled: true,
+                speech_enabled: true,
+            },
+            path.clone(),
+        );
+        let store = SubtitleStore::new(
+            JsonlWriter::open(&path).unwrap(),
+            path.clone(),
+            no_corrections(),
+        );
+        let queues = Queues::new(4, 4);
+        let mut startup = StartupTracker::default();
+
+        let pending_s1 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "final",
+                "startup_id": "s1",
+                "utterance_id": "s1:1",
+                "seq": 1,
+                "text": "旧会话待复核原文",
+                "refinement_status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(pending_s1, &mut startup, &store, &queues, &shared).unwrap();
+        assert_eq!(queues.translate_depth(), 0);
+
+        let pending_s2 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "final",
+                "startup_id": "s2",
+                "utterance_id": "s2:1",
+                "seq": 1,
+                "text": "新会话待复核原文",
+                "refinement_status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(pending_s2, &mut startup, &store, &queues, &shared).unwrap();
+
+        // s1:1 因 s2 启动被兜底封口并入队，s2:1 保持 pending。
+        let job1 = queues.recv_translate(Duration::ZERO).unwrap();
+        assert_eq!(job1.utterance_id, "s1:1");
+        assert!(job1.speech_generation.is_none());
+        assert_eq!(queues.translate_depth(), 0);
+
+        // s1:1 的迟到 refined 不得把 active_startup_id 倒退回 s1 或封口 s2:1。
+        let late_s1 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "refined",
+                "startup_id": "s1",
+                "utterance_id": "s1:1",
+                "seq": 1,
+                "text": "旧会话待复核原文",
+                "refined_text": "迟到复核文本",
+                "refinement_status": "completed",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(late_s1, &mut startup, &store, &queues, &shared).unwrap();
+
+        assert_eq!(startup.active_startup_id.as_deref(), Some("s2"));
+        assert!(startup.retired_startup_ids.contains("s1"));
+        assert_eq!(queues.translate_depth(), 0, "迟到 s1 事件不得触发 s2:1 兜底入队");
+
+        {
+            let records = store.records.lock().unwrap();
+            let s2_rec = records.peek("s2:1").unwrap();
+            assert_eq!(s2_rec.refinement_status.as_deref(), Some("pending"));
+            assert_eq!(s2_rec.refinement_error, None);
+            assert_eq!(s2_rec.translation_status, TranslationStatus::Pending);
+        }
+
+        // s2:1 随后正常收到 refined，应保留完整播报代际入队。
+        let refined_s2 = parse(
+            &serde_json::to_vec(&json!({
+                "type": "refined",
+                "startup_id": "s2",
+                "utterance_id": "s2:1",
+                "seq": 1,
+                "text": "新会话待复核原文",
+                "refined_text": "新会话复核文本",
+                "refinement_status": "completed",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        process(refined_s2, &mut startup, &store, &queues, &shared).unwrap();
+
+        let job2 = queues.recv_translate(Duration::ZERO).unwrap();
+        assert_eq!(job2.utterance_id, "s2:1");
+        assert_eq!(job2.text, "新会话复核文本");
+        assert!(job2.speech_generation.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_en_target_language_populates_semantic_fields_and_preserves_legacy_keys() {
+        use crate::state::{Shared, Switches};
+
+        let dir = crate::testutil::temp_dir("zh-target-fields");
+        let path = dir.join("subtitles.jsonl");
+        let shared = Shared::for_target(
+            Switches {
+                translate_enabled: true,
+                speech_enabled: false,
+            },
+            path.clone(),
+            TargetLanguage::Zh,
+        );
+        let store = SubtitleStore::new(
+            JsonlWriter::open(&path).unwrap(),
+            path.clone(),
+            no_corrections(),
+        );
+        let ev = parse(
+            &serde_json::to_vec(&json!({
+                "type": "final",
+                "startup_id": "s",
+                "utterance_id": "s:1",
+                "seq": 1,
+                "text": "Hello.",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let (rec, ready) = store.apply_for_dispatch(&ev, &shared).unwrap().unwrap();
+        assert!(ready);
+        assert_eq!(rec.zh, "Hello.");
+        assert_eq!(rec.source_text.as_deref(), Some("Hello."));
+        assert_eq!(rec.translated_text, None);
+        assert_eq!(rec.target_language, Some(TargetLanguage::Zh));
+
+        store.publish_translation("s:1", "你好。", 4, &shared).unwrap();
+        let last: Value = serde_json::from_str(
+            fs::read_to_string(&path).unwrap().lines().last().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["zh"], "Hello.");
+        assert_eq!(last["en"], "你好。");
+        assert_eq!(last["source_text"], "Hello.");
+        assert_eq!(last["translated_text"], "你好。");
+        assert_eq!(last["target_language"], "zh");
+        let back: SubtitleRecord = serde_json::from_value(last).unwrap();
+        assert_eq!(back.target_language, Some(TargetLanguage::Zh));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,12 +7,13 @@
 #   MOZART_JETSON=<SSH目标> tools/jetson-aec-acoustic.sh [选项]
 #
 # 选项：
-#   --duration <秒>       单轮播录时长（默认 12）
-#   --capture-dev <设备>  采集 ALSA 设备（默认读取板端 mozart.toml）
-#   --playback-dev <设备> 播放 ALSA 设备（默认读取板端 mozart.toml）
-#   --wav <板端路径>      远端参考语音 WAV（默认使用板端 TTS 测试语音）
-#   --out <本地目录>      保存输出 WAV 与 report.json 的目录
-#   --with-denoise        开启 WOLA 降噪一并测试（默认关闭，仅测纯 AEC3）
+#   --duration <秒>            单轮播录时长（默认 12）
+#   --capture-dev <设备>       采集 ALSA 设备（默认读取板端 mozart.toml）
+#   --playback-dev <设备>      播放 ALSA 设备（默认读取板端 mozart.toml）
+#   --wav <板端路径>           远端参考语音 WAV（默认使用板端 TTS 测试语音）
+#   --out <本地目录>           保存输出 WAV 与 report.json 的目录
+#   --with-denoise             开启 WOLA 降噪一并测试（默认关闭，仅测纯 AEC3）
+#   --mic-volume-percent <N>   测试期间强制设置硬件采集增益百分比（0..=100），结束自动恢复
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,9 +24,10 @@ PLAYBACK_DEV=""
 REMOTE_WAV=""
 OUT_DIR=""
 WITH_DENOISE=0
+MIC_VOLUME_PCT=""
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2
 }
 
 while [ $# -gt 0 ]; do
@@ -37,12 +39,24 @@ while [ $# -gt 0 ]; do
     --wav) REMOTE_WAV=${2:?缺少 --wav 参数}; shift 2 ;;
     --out) OUT_DIR=${2:?缺少 --out 参数}; shift 2 ;;
     --with-denoise) WITH_DENOISE=1; shift ;;
+    --mic-volume-percent) MIC_VOLUME_PCT=${2:?缺少 --mic-volume-percent 参数}; shift 2 ;;
+    --mic-volume-percent=*) MIC_VOLUME_PCT=${1#*=}; shift ;;
     -*) echo "未知参数：$1" >&2; usage; exit 2 ;;
     *)
       [ -z "$TARGET" ] || [ "$TARGET" = "${MOZART_JETSON:-}" ] || { echo "只能指定一个 SSH 目标" >&2; exit 2; }
       TARGET=$1; shift ;;
   esac
 done
+
+if [ -n "$MIC_VOLUME_PCT" ]; then
+  case "$MIC_VOLUME_PCT" in
+    *[!0-9]*) echo "--mic-volume-percent 必须是 0..=100 整数：$MIC_VOLUME_PCT" >&2; exit 2 ;;
+  esac
+  if [ "$MIC_VOLUME_PCT" -lt 0 ] || [ "$MIC_VOLUME_PCT" -gt 100 ]; then
+    echo "--mic-volume-percent 必须在 0..=100 之间：$MIC_VOLUME_PCT" >&2
+    exit 2
+  fi
+fi
 
 [ -n "$TARGET" ] || { echo "请提供 SSH 目标或设置 MOZART_JETSON" >&2; usage; exit 2; }
 for tool in ssh scp python3; do
@@ -64,7 +78,7 @@ SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3
 
 echo "== Jetson 声学 AEC 实测：$TARGET（每轮 ${DURATION}s，输出 -> $OUT_DIR）=="
 ssh "${SSH_OPTS[@]}" "$TARGET" \
-  "DURATION=$(printf %q "$DURATION") CAPTURE_DEV=$(printf %q "$CAPTURE_DEV") PLAYBACK_DEV=$(printf %q "$PLAYBACK_DEV") REMOTE_WAV=$(printf %q "$REMOTE_WAV") REMOTE_OUT=$(printf %q "$REMOTE_OUT") WITH_DENOISE=$(printf %q "$WITH_DENOISE") bash -s" <<'REMOTE'
+  "DURATION=$(printf %q "$DURATION") CAPTURE_DEV=$(printf %q "$CAPTURE_DEV") PLAYBACK_DEV=$(printf %q "$PLAYBACK_DEV") REMOTE_WAV=$(printf %q "$REMOTE_WAV") REMOTE_OUT=$(printf %q "$REMOTE_OUT") WITH_DENOISE=$(printf %q "$WITH_DENOISE") MIC_VOLUME_PCT=$(printf %q "$MIC_VOLUME_PCT") bash -s" <<'REMOTE'
 set -euo pipefail
 
 RUNTIME_DIR=${MOZART_RUNTIME_DIR:-$HOME/mozart-runtime}
@@ -100,6 +114,15 @@ restore() {
   rc=$?
   set +e
   pkill -f "$REMOTE_OUT/run/pre.sock" 2>/dev/null || true
+  if [ -f "$REMOTE_OUT/orig_amixer.state" ] && [ ! -f "$REMOTE_OUT/mixer_restored" ]; then
+    orig_card=""
+    orig_selem=""
+    orig_raw=""
+    IFS=$'\t' read -r orig_card orig_selem orig_raw < "$REMOTE_OUT/orig_amixer.state" || true
+    if [ -n "$orig_card" ] && [ -n "$orig_selem" ] && [ -n "$orig_raw" ] && command -v amixer >/dev/null 2>&1; then
+      amixer -c "$orig_card" sset "$orig_selem" "$orig_raw" >/dev/null 2>&1 || echo "警告：amixer 兜底恢复采集增益失败" >&2
+    fi
+  fi
   if [ "$STOPPED" -eq 1 ]; then
     sleep 0.3
     if [ "$SYSTEMD_MANAGED" -eq 1 ]; then
@@ -126,7 +149,39 @@ done
 
 mkdir -p "$REMOTE_OUT/run"
 
-python3 - "$CFG" "$WAV_PATH" "$REMOTE_OUT" "$DURATION" "$CAPTURE_DEV" "$PLAYBACK_DEV" "$WITH_DENOISE" "$PRE_BIN" "$ASSETS_DIR/lib" "$ALIGN_PY" <<'PY'
+if [ -n "$MIC_VOLUME_PCT" ] && command -v amixer >/dev/null 2>&1; then
+  EFF_CAP_DEV="$CAPTURE_DEV"
+  if [ -z "$EFF_CAP_DEV" ]; then
+    EFF_CAP_DEV=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["pre"]["capture_device"])' "$CFG")
+  fi
+  AMIXER_CARD=""
+  case "$EFF_CAP_DEV" in
+    *CARD=*)
+      AMIXER_CARD=${EFF_CAP_DEV#*CARD=}
+      AMIXER_CARD=${AMIXER_CARD%%[,:]*}
+      ;;
+    hw:*|plughw:*)
+      AMIXER_CARD=${EFF_CAP_DEV#*:}
+      AMIXER_CARD=${AMIXER_CARD%%,*}
+      case "$AMIXER_CARD" in
+        ''|*[!0-9]*) AMIXER_CARD="" ;;
+      esac
+      ;;
+  esac
+  if [ -n "$AMIXER_CARD" ]; then
+    for cand in "Mic" "Capture" "Internal Mic" "Headset Mic" "Digital"; do
+      if sget_out=$(amixer -c "$AMIXER_CARD" sget "$cand" 2>/dev/null) && printf '%s\n' "$sget_out" | grep -q 'cvolume'; then
+        raw_vals=$(printf '%s\n' "$sget_out" | sed -n 's/.*Capture \([0-9][0-9]*\) \[.*/\1/p' | paste -sd, -)
+        if [ -n "$raw_vals" ]; then
+          printf '%s\t%s\t%s\n' "$AMIXER_CARD" "$cand" "$raw_vals" > "$REMOTE_OUT/orig_amixer.state"
+          break
+        fi
+      fi
+    done
+  fi
+fi
+
+python3 - "$CFG" "$WAV_PATH" "$REMOTE_OUT" "$DURATION" "$CAPTURE_DEV" "$PLAYBACK_DEV" "$WITH_DENOISE" "$PRE_BIN" "$ASSETS_DIR/lib" "$ALIGN_PY" "$MIC_VOLUME_PCT" <<'PY'
 import json
 import os
 import socket
@@ -139,9 +194,10 @@ import tomllib
 import wave
 import numpy as np
 
-cfg_file, wav_path, out_dir, dur_s, cap_override, pb_override, denoise_flag, pre_bin, lib_dir, align_py = sys.argv[1:]
+cfg_file, wav_path, out_dir, dur_s, cap_override, pb_override, denoise_flag, pre_bin, lib_dir, align_py, mic_vol_arg = sys.argv[1:]
 duration = float(dur_s)
 with_denoise = denoise_flag == "1"
+mic_vol_pct = int(mic_vol_arg) if mic_vol_arg != "" else None
 
 with open(cfg_file, "rb") as f:
     toml_cfg = tomllib.load(f)
@@ -154,6 +210,7 @@ PRE_HELLO = 0x0201
 PRE_GET_STATUS = 0x0204
 PRE_SET_PLAYOUT = 0x0209
 PRE_SET_AEC = 0x020A
+PRE_SET_MIC_MIXER = 0x020C
 SPEECH_MAGIC = 0x50535A4D
 INPUT_MAGIC = 0x4D5A5254
 
@@ -278,6 +335,33 @@ proc = subprocess.Popen(
 
 try:
     wait_sock(pre_sock)
+    st_init = ctl_call(pre_sock, PRE_GET_STATUS, {}, req_id=10)
+    orig_mixer = st_init.get("mic_mixer")
+    mixer_restored_flag = os.path.join(out_dir, "mixer_restored")
+
+    def restore_mixer():
+        if mic_vol_pct is None or not orig_mixer or orig_mixer.get("volume_percent") is None:
+            return
+        if os.path.exists(mixer_restored_flag):
+            return
+        if proc.poll() is None:
+            restored = ctl_call(
+                pre_sock,
+                PRE_SET_MIC_MIXER,
+                {"volume_percent": orig_mixer["volume_percent"]},
+                req_id=998,
+            )
+            if restored.get("volume_percent") == orig_mixer["volume_percent"]:
+                with open(mixer_restored_flag, "w") as rf:
+                    rf.write("ok\n")
+
+    if mic_vol_pct is not None:
+        if not orig_mixer or not orig_mixer.get("supported"):
+            raise RuntimeError(f"当前采集设备不支持硬件混音器，无法设置 --mic-volume-percent={mic_vol_pct}: {orig_mixer}")
+        applied_mixer = ctl_call(pre_sock, PRE_SET_MIC_MIXER, {"volume_percent": mic_vol_pct}, req_id=11)
+        if applied_mixer.get("volume_percent") != mic_vol_pct:
+            raise RuntimeError(f"设置硬件采集增益失败：请求 {mic_vol_pct}%，实际 {applied_mixer}")
+
     ctl_call(pre_sock, PRE_SET_PLAYOUT, {"policy": "broadcast_only", "route": "direct", "mute": False})
     tts_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     tts_sock.connect(os.path.join(run_dir, "tts-out.sock"))
@@ -314,9 +398,12 @@ try:
             audio = np.concatenate(rec_buf) if rec_buf else np.zeros(1, dtype=np.float32)
         return audio, snaps, end_st
 
-    audio_off, snaps_off, st_off = run_round(False, "2/4 录制 AEC 关闭基线")
-    time.sleep(0.6)
-    audio_on, snaps_on, st_on = run_round(True, "3/4 录制 AEC 开启消回声")
+    try:
+        audio_off, snaps_off, st_off = run_round(False, "2/4 录制 AEC 关闭基线")
+        time.sleep(0.6)
+        audio_on, snaps_on, st_on = run_round(True, "3/4 录制 AEC 开启消回声")
+    finally:
+        restore_mixer()
     tts_sock.close()
 
     proc.terminate()
@@ -362,6 +449,10 @@ try:
         "playback_device": playback_dev,
         "duration_s": duration,
         "with_denoise": with_denoise,
+        "mic_volume_percent_requested": mic_vol_pct,
+        "mic_mixer_initial": orig_mixer,
+        "mic_mixer": st_on.get("mic_mixer"),
+        "mic_mixer_off": st_off.get("mic_mixer"),
         "rms_off_4s_end": round(rms_off, 6),
         "rms_on_4s_end": round(rms_on, 6),
         "measured_acoustic_erle_db": round(acoustic_erle_db, 2),

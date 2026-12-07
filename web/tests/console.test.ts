@@ -444,9 +444,10 @@ describe('控制台', () => {
   });
   it('根据生效开关显示手动参数，不把开关计入预设差异', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const manual = button(panel, '手动调参（备用）');
-    expect(panel.textContent).toContain('自动塑形 · L2 已就绪');
+    expect(panel.textContent).toContain('自动塑形');
+    expect(panel.textContent).not.toContain('L2 已就绪');
     expect(manual.getAttribute('aria-checked')).toBe('false');
     expect(panel.querySelector('input')).toBeNull();
     expect(panel.querySelector('.preset-actions')).toBeNull();
@@ -469,7 +470,7 @@ describe('控制台', () => {
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
       ? Promise.resolve(errorResponse('InferenceFailed', '切换失败', 500)) : original(path, init));
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const manual = button(panel, '手动调参（备用）');
     manual.click(); await flush();
     expect(manual.getAttribute('aria-checked')).toBe('false');
@@ -486,7 +487,7 @@ describe('控制台', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const manual = button(panel, '手动调参（备用）');
     const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     const confirmed = pitch.value;
@@ -517,7 +518,7 @@ describe('控制台', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     pitch.value = '8'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
     const manual = button(panel, '手动调参（备用）');
@@ -554,13 +555,14 @@ describe('控制台', () => {
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/preset/use')).toBe(true);
     expect(actions().classList.contains('is-visible')).toBe(false);
   });
-  it('显示增强状态并请求重启增强进程', async () => {
+  it('显示增强故障并请求重启增强进程，工程遥测收拢至 INFO 面板', async () => {
     const restart = vi.fn();
     const base = statusFixture();
     const status = statusSchema.parse({ ...base, processes: { ...base.processes, enhance: { ...base.processes.pre, state: 'running' } }, enhance: { backend: 'test', frames_in: 3, frames_out: 2, sessions: 1, algorithm_delay_samples: 64, last_error: '故障' } });
     const root = mount(defineComponent({ render: () => h(SystemPanel, { status, connected: true, busy: false, onRestart: restart }) }));
-    expect(root.textContent).toContain('增强后端：test');
     expect(root.textContent).toContain('故障');
+    expect(root.textContent).not.toContain('增强后端：');
+    expect(root.textContent).not.toContain('GPU 占用：');
     root.querySelector<HTMLButtonElement>('[aria-label="重启 enhance"]')!.click();
     expect(restart).toHaveBeenCalledWith('enhance');
   });
@@ -800,7 +802,7 @@ describe('控制台', () => {
     index.value = '90'; index.dispatchEvent(new Event('input', { bubbles: true }));
     // 只让音高那次写入发生并被拒绝；索引比例仍在挂起，错误横幅可见。
     await vi.advanceTimersByTimeAsync(130); await flush();
-    expect(section(root, '参数').textContent).toContain('InvalidArgument：音高超出范围');
+    expect(section(root, '变声参数').textContent).toContain('InvalidArgument：音高超出范围');
     expect(pitch.value).toBe('0');
     expect(index.value).toBe('90');
     await vi.advanceTimersByTimeAsync(150); await flush();
@@ -818,7 +820,9 @@ describe('控制台', () => {
     expect(backend.fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/v1/devices/use', '/api/v1/health', '/api/v1/status']);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(false);
     expect(root.textContent).toContain('已热切当前输入声卡：mic-b');
-    expect(panel.textContent).toContain('实际：mic-b · 基线：mic-a');
+    expect(panel.textContent).toContain('当前仅临时生效');
+    expect(panel.textContent).not.toContain('REALTIME');
+    expect(panel.textContent).not.toContain('实际：');
     // 2. 与已保存基线不同，显示「设为默认」按钮；点击后写 PUT /api/v1/config 保存基线并按 restart_required 重启 pre。
     const saveDefault = button(panel, '设为默认');
     backend.fetcher.mockClear();
@@ -829,7 +833,7 @@ describe('控制台', () => {
     )).toBe(true);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(true);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/devices' || path === '/api/v1/models')).toBe(false);
-    expect(panel.textContent).toContain('实际：mic-b · 基线：mic-b');
+    expect(panel.textContent).not.toContain('当前仅临时生效');
     expect(panel.textContent).toContain('待重启');
     expect([...panel.querySelectorAll('button')].some(item => item.textContent?.trim() === '设为默认')).toBe(false);
   });
@@ -881,13 +885,13 @@ describe('控制台', () => {
     input.value = '4'; input.dispatchEvent(new Event('input', { bubbles: true }));
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(false);
-    button(section(root, '参数'), '+12').click();
+    button(section(root, '变声参数'), '+12').click();
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(12);
   });
   it('参数滑块使用正百分比与半音边界，快捷按钮合并防抖写回', async () => {
     const backend = mockBackend(true); const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
     const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
@@ -2127,7 +2131,7 @@ describe('模型管理、导入与定制训练演示', () => {
 
   it('正向百分比滑块将 protect、rms_mix_rate 与 index_rate 准确转换为后端极性与精度', async () => {
     const backend = mockBackend(true); const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
@@ -2201,7 +2205,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     expect(protect.value).toBe('34');
 
@@ -2236,7 +2240,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
 
     // 1. 先拖到 99%（0.005）并等待 200ms 发出在途请求。
@@ -2269,7 +2273,7 @@ describe('模型管理、导入与定制训练演示', () => {
   it('防抖窗口内 SSE 断连（ready=false, params=null）后重连，脏草稿重新调度发送而不永久滞留', async () => {
     const backend = mockBackend(true);
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
     const puts = () => backend.fetcher.mock.calls
       .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
@@ -2362,7 +2366,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const backend = mockBackend(false);
     backend.snapshot.rvc!.capabilities = ['realtime', 'file'];
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const calBtn = button(panel, '一键试音校准');
     expect(calBtn.disabled).toBe(false);
     expect(panel.textContent).toContain('点击后自然说话或唱歌约 5 秒，无需固定念词。');
@@ -2390,7 +2394,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const routeSelect = root.querySelector<HTMLSelectElement>('#system-route')!;
     const manualBtn = button(panel, '手动调参（备用）');
     const pitchSlider = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
@@ -2413,11 +2417,11 @@ describe('模型管理、导入与定制训练演示', () => {
 
     // 倒计时 5 -> 4 -> 3 -> 2 -> 1 -> 分析中…
     await vi.advanceTimersByTimeAsync(1000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('采音倒计时 4 s');
+    expect(section(root, '变声参数').textContent).toContain('采音倒计时 4 s');
     await vi.advanceTimersByTimeAsync(3000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('采音倒计时 1 s');
+    expect(section(root, '变声参数').textContent).toContain('采音倒计时 1 s');
     await vi.advanceTimersByTimeAsync(1000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('正在闭环分析评分');
+    expect(section(root, '变声参数').textContent).toContain('正在闭环分析评分');
 
     resolveCalibrate(jsonResponse({
       pitch_shift: -3,
@@ -2437,7 +2441,7 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    const updatedPanel = section(root, '变声参数');
     expect(updatedPanel.textContent).toContain('校准推荐参数');
     expect(updatedPanel.textContent).toContain('-3 半音');
     expect(updatedPanel.textContent).toContain('0%');
@@ -2461,7 +2465,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const backend = mockBackend(true);
     backend.snapshot.rvc_params!.pitch_shift = 2;
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     // 先拖动滑块留下未到期的 200 ms 防抖草稿
     const indexSlider = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
@@ -2501,7 +2505,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return origA(path, init);
     });
     const rootA = mount(); await flush();
-    const panelA = section(rootA, '参数');
+    const panelA = section(rootA, '变声参数');
     button(panelA, '一键试音校准').click(); await flush();
     expect(panelA.textContent).toContain('当前模型缺少目标音高配置（sculptor.json）');
     expect(panelA.textContent).not.toContain('NotReady：');
@@ -2521,7 +2525,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     const rootB = mount(); await flush();
     const voiceCardB = section(rootB, '变声参数');
-    const panelB = section(rootB, '参数');
+    const panelB = section(rootB, '变声参数');
     button(panelB, '一键试音校准').click(); await flush();
     expect(voiceCardB.textContent).toContain('执行结果未知');
     expect(button(panelB, '一键试音校准').disabled).toBe(true);
@@ -2545,7 +2549,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return origC(path, init);
     });
     const rootC = mount(); await flush();
-    const panelC = section(rootC, '参数');
+    const panelC = section(rootC, '变声参数');
     button(panelC, '一键试音校准').click(); await flush();
     button(panelC, '应用推荐参数').click(); await flush();
     const putsC1 = backendC.fetcher.mock.calls
@@ -2577,7 +2581,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     const rootD = mount(); await flush();
     const voiceCardD = section(rootD, '变声参数');
-    const panelD = section(rootD, '参数');
+    const panelD = section(rootD, '变声参数');
     button(panelD, '一键试音校准').click(); await flush();
     button(panelD, '应用推荐参数').click(); await flush();
     await vi.advanceTimersByTimeAsync(500); await flush();
@@ -2596,14 +2600,14 @@ describe('模型管理、导入与定制训练演示', () => {
   it('预览期间切换模型自动清除旧模型的校准推荐结果', async () => {
     const backend = mockBackend(false);
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     button(panel, '一键试音校准').click(); await flush();
     expect(panel.textContent).toContain('校准推荐参数');
 
     openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
     button(root, '返回控制台').click(); await nextTick();
-    expect(section(root, '参数').textContent).not.toContain('校准推荐参数');
+    expect(section(root, '变声参数').textContent).not.toContain('校准推荐参数');
   });
 
   it('校准在途收到 SSE 切换模型推送时丢弃过期结果、不打开预览且零参数写回', async () => {
@@ -2617,7 +2621,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     button(panel, '一键试音校准').click(); await nextTick();
     expect(panel.textContent).toContain('采音倒计时 5 s');
@@ -2646,7 +2650,7 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    const updatedPanel = section(root, '变声参数');
     expect(updatedPanel.textContent).not.toContain('校准推荐参数');
     expect(updatedPanel.querySelectorAll('button').length).toBeGreaterThan(0);
     expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
@@ -2666,7 +2670,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     button(panel, '一键试音校准').click(); await nextTick();
 
@@ -2694,7 +2698,7 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    const updatedPanel = section(root, '变声参数');
     expect(updatedPanel.textContent).not.toContain('校准推荐参数');
     expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
     expect(updatedPanel.textContent).toContain('当前模型已变更，请重新试音校准。');
@@ -2773,7 +2777,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return orig(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     button(panel, '一键试音校准').click(); await flush();
     expect(panel.textContent).toContain('有效人声不足');
     expect(panel.textContent).not.toContain('InvalidArgument');
@@ -2793,7 +2797,7 @@ describe('模型管理、导入与定制训练演示', () => {
       });
       const root = mount();
       await vi.advanceTimersByTimeAsync(0);
-      const panel = section(root, '参数');
+      const panel = section(root, '变声参数');
       button(panel, '一键试音校准').click();
       await vi.advanceTimersByTimeAsync(0);
       expect(panel.textContent).toContain('有效人声不足');
@@ -3036,13 +3040,13 @@ describe('模型管理、导入与定制训练演示', () => {
     playback.value = 'speaker-b'; playback.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     iconButton(panel, '设置输出设备').click(); await flush();
     expect(root.textContent).toContain('已热切当前输出声卡：speaker-b');
-    expect(panel.textContent).toContain('实际：speaker-b · 基线：speaker-a');
+    expect(panel.textContent).toContain('当前仅临时生效');
 
     backend.fetcher.mockClear();
     button(panel, '设为默认').click(); await flush();
     expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/services/pre/restart')).toBe(false);
     expect(root.textContent).toContain('已将输出设备设为默认：speaker-b');
-    expect(panel.textContent).toContain('实际：speaker-b · 基线：speaker-b');
+    expect(panel.textContent).not.toContain('当前仅临时生效');
     expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
   });
 
@@ -3091,7 +3095,7 @@ describe('模型管理、导入与定制训练演示', () => {
       p === '/api/v1/config' && init?.method === 'PUT'
       && init.body === JSON.stringify({ key: 'pre.capture_device', value: 'mic-b' }),
     )).toBe(true);
-    expect(panel.textContent).toContain('实际：未知 · 基线：mic-b');
+    expect(capture.value).toBe('mic-b');
     expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
   });
 
@@ -3135,6 +3139,102 @@ describe('模型管理、导入与定制训练演示', () => {
     backend.fetcher.mockClear();
     iconButton(section(root, '服务'), '重启 pre').click(); await flush();
     expect(paths()).toEqual(['/api/v1/services/pre/restart', '/api/v1/health', '/api/v1/status']);
+  });
+
+  it('手动调参开关未启用态具备明确开关轨道与样式，启用后切为激活态', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    const panel = section(root, '变声参数');
+    const manual = button(panel, '手动调参（备用）');
+    expect(manual.classList.contains('manual-switch')).toBe(true);
+    expect(manual.classList.contains('is-active')).toBe(false);
+    expect(manual.querySelector('.manual-switch-track')).not.toBeNull();
+    expect(manual.querySelector('.manual-switch-thumb')).not.toBeNull();
+    manual.click(); await flush();
+    expect(manual.classList.contains('is-active')).toBe(true);
+  });
+
+  it('主页快速切换弹窗支持搜索、直接切换模型、Escape 关闭与跳转到管理页', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const card = section(root, '变声音色');
+    const quickBtn = button(card, '快速切换');
+    expect(quickBtn.disabled).toBe(false);
+
+    // 1. 打开弹窗、按关键词搜索并直接切换到 model-b
+    quickBtn.click(); await nextTick();
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="快速切换角色"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelectorAll('[data-quick-model-id]')).toHaveLength(2);
+    expect(iconButton(dialog, '快速切换模型 model-a').disabled).toBe(true);
+    expect(iconButton(dialog, '快速切换模型 model-b').disabled).toBe(false);
+
+    const search = dialog.querySelector<HTMLInputElement>('#quick-model-search')!;
+    search.value = '晴空'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(dialog.querySelectorAll('[data-quick-model-id]')).toHaveLength(1);
+    iconButton(dialog, '快速切换模型 model-b').click(); await flush();
+
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+    expect(card.textContent).toContain('晴空男声');
+    expect(backend.snapshot.rvc?.model_id).toBe('model-b');
+
+    // 2. 再次打开后按 Escape 关闭
+    quickBtn.click(); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+
+    // 3. 点击「管理全部角色」关闭弹窗并进入独立模型管理页
+    quickBtn.click(); await nextTick();
+    button(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')!, '管理全部角色').click(); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+    expect(window.location.hash).toBe('#models/switch');
+  });
+
+  it('导入进行中或状态未就绪时主页快速切换按钮禁用', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'running', job_id: 'imp-lock', model_id: 'new-voice', display_name: '导入中角色', stage: 'exporting', percent: 25,
+    });
+    const root = mount(); await flush();
+    const card = section(root, '变声音色');
+    expect(button(card, '快速切换').disabled).toBe(true);
+  });
+
+  it('主页精简冗余小字与技术徽章，变声参数、设备、服务与文件卡片不堆砌工程遥测（诊断收拢至 INFO）', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.pre!.aec = {
+      enabled: true, backend: 'webrtc-aec3', active: true, delay_ms: 96, erle_db: 0.2,
+      erl_db: 20, divergent_fraction: 0, ref_dropped: 2, ref_underruns: 0, resets: 0, capture_clips: 0, last_error: null,
+    };
+    backend.snapshot.enhance = {
+      backend: 'ulunas', frames_in: 100, frames_out: 100, sessions: 1, algorithm_delay_samples: 640, last_error: null,
+    };
+    const root = mount(); await flush();
+    const paramsCard = section(root, '变声参数');
+    expect(paramsCard.textContent).not.toContain('星野示例');
+    expect(paramsCard.textContent).not.toContain('未加载');
+    expect(paramsCard.textContent).not.toContain('音高提取');
+
+    const devicesCard = section(root, '设备');
+    expect(devicesCard.textContent).not.toContain('REALTIME');
+    expect(devicesCard.textContent).not.toContain('实际：');
+    expect(devicesCard.textContent).not.toContain('无硬件混音');
+    expect(devicesCard.textContent).not.toContain('webrtc-aec3');
+    expect(devicesCard.textContent).not.toContain('ERLE');
+
+    const systemCard = section(root, '服务');
+    expect(systemCard.textContent).not.toContain('增强后端');
+    expect(systemCard.textContent).not.toContain('算法延迟');
+    expect(systemCard.textContent).not.toContain('GPU 占用');
+
+    const filesCard = section(root, '文件转换');
+    expect(filesCard.textContent).not.toContain('未选择文件');
+    expect(filesCard.textContent).not.toContain('0 项');
+
+    const infoDrawer = root.querySelector('details.console-log')!;
+    expect(infoDrawer.textContent).toContain('增强后端：ulunas');
+    expect(infoDrawer.textContent).toContain('AEC webrtc-aec3');
   });
 });
 

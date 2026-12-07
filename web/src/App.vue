@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { client } from './api';
 import { useConsole } from './useConsole';
 import { requestSelect } from './inputs';
-import { findCurrentModel, modelDisplayName, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
+import { findCurrentModel, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
 import { systemActivity } from './system';
 import RefreshIcon from './components/RefreshIcon.vue';
 import ResourceStats from './components/ResourceStats.vue';
@@ -50,12 +50,6 @@ const { status, health, ready, adapterOnline, busy, writing, reloading, notice, 
   calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
   modelImport, modelImportActive } = ui;
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
-const activeModelBadge = computed(() => {
-  if (!ready.value) return '未知';
-  const entry = findCurrentModel(models.value, activeModelId.value);
-  if (entry) return modelDisplayName(entry);
-  return status.value?.rvc?.model_id ?? '未加载';
-});
 const theme = ref<'light' | 'dark'>('light');
 const activeSection = ref<MobileSection>('live');
 const initialHashTab = typeof window !== 'undefined' ? parseModelsHash(window.location.hash) : null;
@@ -68,14 +62,15 @@ const modeValue = computed<OutputMode | ''>(() => {
   return status.value.bridge?.speech_enabled ? 'broadcast' : status.value.route.desired;
 });
 const modeActual = computed(() => {
-  if (!ready.value || !status.value) return { text: '实际：未知', transitioning: false };
+  if (!ready.value || !status.value) return { text: '实际：未知', transitioning: false, visible: true };
   const om = status.value.output_mode;
   if (om) {
-    if (om.applied) return { text: `实际：${MODE_LABELS[om.applied]}`, transitioning: false };
-    return { text: om.phase === 'applied' ? '同步中' : PHASE_LABELS[om.phase], transitioning: true };
+    if (om.applied) return { text: `实际：${MODE_LABELS[om.applied]}`, transitioning: false, visible: om.applied !== om.requested };
+    return { text: om.phase === 'applied' ? '同步中' : PHASE_LABELS[om.phase], transitioning: true, visible: true };
   }
   const base = `实际：${MODE_LABELS[status.value.route.active]}`;
-  return { text: status.value.bridge?.speech_enabled ? `${base} + 播报` : base, transitioning: false };
+  const text = status.value.bridge?.speech_enabled ? `${base} + 播报` : base;
+  return { text, transitioning: false, visible: status.value.route.active !== status.value.route.desired };
 });
 const translateEnabled = computed(() => ready.value && !!status.value?.bridge?.translate_enabled);
 const broadcastVisible = computed(() => ready.value && !!status.value && (
@@ -363,12 +358,16 @@ onUnmounted(() => {
         :model-import-active="modelImportActive"
         :ready="ready"
         :models-fresh="modelsFresh"
+        :system-blocked="systemBlocked"
+        :busy-switch="busy.model || calibrationBusy"
         :error="activeCardError"
         :unknowns="unknowns.modelOps"
         :import-unknowns="unknowns.modelImport"
+        :system-unknowns="unknowns.system"
         :ack-import-ready="ui.canAcknowledge('modelImport')"
         :manual-import-ack="ui.needsManualAck('modelImport')"
         :busy-import="busy.modelImport"
+        @use-model="ui.useModel"
         @open-models="openModels"
         @acknowledge-import="ui.acknowledge('modelImport')"
         @dismiss-error="dismissErrorGroup('activeCard')"
@@ -391,7 +390,7 @@ onUnmounted(() => {
         <section class="card p-5 md:p-3" aria-label="路由切换">
           <div class="flex items-center justify-between gap-2 mb-3 md:mb-2 min-w-0">
             <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">路由</h2>
-            <span :class="['text-micro font-mono truncate', modeActual.transitioning ? 'state-warn font-bold' : 'text-ink-3']">{{ modeActual.text }}</span>
+            <span v-if="modeActual.visible" :class="['text-micro font-mono truncate', modeActual.transitioning ? 'state-warn font-bold' : 'text-ink-3']">{{ modeActual.text }}</span>
           </div>
           <AlertBanner :message="errors.route" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('route')" />
           <AlertBanner :message="errors.translate" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('translate')" />
@@ -442,14 +441,8 @@ onUnmounted(() => {
           @dismiss-error="dismissErrorGroup('devices')" />
       </div>
 
-      <!-- 变声参数：当前角色展示名 + default 预设与手动参数 -->
+      <!-- 变声参数：default 预设与手动参数 -->
       <section class="card p-5 md:p-3 order-3 md:order-none" aria-label="变声参数">
-        <div class="flex items-center gap-2 min-w-0">
-          <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声参数</h2>
-          <span class="text-micro font-mono font-bold text-ink-2 bg-surface border border-edge rounded-md px-2 py-0.5 max-w-[55%] truncate ml-auto shrink-0" :title="activeModelBadge">{{ activeModelBadge }}</span>
-        </div>
-        <AlertBanner :message="errors.preset" dismissible class="mt-3 md:mt-2.5" @dismiss="ui.dismissError('preset')" />
-        <PendingResult class="mt-3 md:mt-2.5" :messages="unknowns.params" :manual="false" />
         <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy" :error="errors.params"
           :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
           :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || calibrationBusy || !!unknowns.system.length || !!unknowns.params.length"
@@ -461,7 +454,12 @@ onUnmounted(() => {
           @dismiss-calibration="ui.dismissCalibration"
           @save="ui.perform('model', client.savePreset, { context: '保存预设' })"
           @restore="ui.perform('model', client.usePreset, { context: '使用预设' })"
-          @dismiss-error="ui.dismissError('params')" />
+          @dismiss-error="ui.dismissError('params')">
+          <template #alerts>
+            <AlertBanner :message="errors.preset" dismissible class="mb-2.5" @dismiss="ui.dismissError('preset')" />
+            <PendingResult class="mb-2.5" :messages="unknowns.params" :manual="false" />
+          </template>
+        </ParamsPanel>
       </section>
 
       <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length || modelImportActive" :error="errors.system"

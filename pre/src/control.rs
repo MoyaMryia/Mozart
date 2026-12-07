@@ -31,6 +31,8 @@ const DEVICE_SWITCH_TIMEOUT_MARGIN_MS: u64 = 200;
 const DEVICE_SWITCH_TIMEOUT_FLOOR_MS: u64 = 200;
 /// 环丢帧日志的最小间隔（SPEC-01 限频）：窗口内的增量并入下一条。
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// 采集卡硬件混音器外部漂移巡检最小间隔（非实时控制线程执行）。
+const MIXER_DRIFT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 环丢帧限频上报（SPEC-01）：实时热路径只计数不打日志，控制线程在
 /// GetStatus 发现增量时记录。距上次日志不足 DROP_LOG_INTERVAL 时不推进
@@ -40,6 +42,7 @@ struct DropLog {
     /// 上次写入日志的各环累计值，顺序与 report 的环列表一致。
     last: [u64; 4],
     last_log: Option<Instant>,
+    last_mixer_check: Option<Instant>,
     /// 尺寸不符原因已记录：只记首次，之后计数仍经 consumer_drops 可查。
     frame_size_mismatch_logged: bool,
 }
@@ -49,8 +52,20 @@ impl DropLog {
         Self {
             last: [0; 4],
             last_log: None,
+            last_mixer_check: None,
             frame_size_mismatch_logged: false,
         }
+    }
+
+    fn check_mixer_drift(&mut self, shared: &Shared) {
+        let now = Instant::now();
+        if let Some(last) = self.last_mixer_check {
+            if now.duration_since(last) < MIXER_DRIFT_POLL_INTERVAL {
+                return;
+            }
+        }
+        self.last_mixer_check = Some(now);
+        shared.check_capture_mixer_drift();
     }
 
     /// `rings` 为（环名, 当前累计）。只在控制线程调用，允许分配与阻塞。
@@ -476,6 +491,7 @@ fn dispatch_with_stop(
                 ("tts", tts_dropped),
             ]);
             drop_log.report_frame_size_mismatch(shared);
+            drop_log.check_mixer_drift(shared);
             let readout = QueueReadout {
                 depth: capture_ring.depth() as u64,
                 dropped: capture_dropped + trunk_dropped,

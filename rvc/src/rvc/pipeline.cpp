@@ -104,7 +104,8 @@ RealRVCPipeline::RealRVCPipeline(
         : std::make_shared<FeatureExtractor>(
             hubert_path, rmvpe_path, device, half, mock_.hubert, mock_.rmvpe,
             realtime_hubert_path, realtime_rmvpe_path,
-            realtime_hubert_path.has_value() && realtime_rmvpe_path.has_value()
+            /*defer_quality=*/true,
+            /*defer_realtime=*/true
         );
     rebuild_inferencer_locked();
 }
@@ -156,12 +157,25 @@ void RealRVCPipeline::release_inferencer() {
     inferencer_.reset();
 }
 
+void RealRVCPipeline::unload_all() {
+    release_inferencer();
+    if (model_manager_) {
+        model_manager_->unload_all();
+    }
+    if (feature_extractor_) {
+        feature_extractor_->release_all_engines();
+    }
+}
+
 bool RealRVCPipeline::switch_model(const std::string& model_id) {
     // 已在目标模型上：保持现有 inferencer（含实时 pitch 缓存与随机状态）。
     // shared_ptr 必须在本作用域释放，否则旧模型 use_count > 1，加载前无法淘汰。
     {
         const auto current = model_manager_->current_model();
         if (current && current->loaded() && current->id() == model_id) {
+            if (feature_extractor_) {
+                feature_extractor_->ensure_realtime_engines();
+            }
             return true;
         }
     }
@@ -169,6 +183,9 @@ bool RealRVCPipeline::switch_model(const std::string& model_id) {
     // 流活动时不释放，进行中的推理与新模型换入保持旧原子语义。
     const bool success = model_manager_->load_model(model_id);
     if (success) {
+        if (feature_extractor_) {
+            feature_extractor_->ensure_realtime_engines();
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         rebuild_inferencer_locked();
     }

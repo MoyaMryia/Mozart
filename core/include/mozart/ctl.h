@@ -127,6 +127,8 @@ enum {
     MOZART_CTL_RVC_RELOAD_REGISTRY = 0x0309,
     // 体 {}（空），直采 rvc-in.sock 250 帧干声并闭环评分，返回推荐四参数与 8 项 diagnostics（SPEC-03）。
     MOZART_CTL_RVC_CALIBRATE       = 0x030A,
+    // 体 {}（空），停流门控后释放当前 RVC 模型、inferencer 与共享特征引擎，状态回 idle。
+    MOZART_CTL_RVC_UNLOAD_MODEL    = 0x030B,
 
     MOZART_CTL_ASR_HELLO      = 0x0401,
     MOZART_CTL_ASR_GET_STATUS = 0x0402,
@@ -138,8 +140,10 @@ enum {
     MOZART_CTL_BRIDGE_SPEECH_STOP   = 0x0505,  // 体 {}（空）
     MOZART_CTL_BRIDGE_SPEECH_CLEAR  = 0x0506,  // 体 {}（空）或 {"fenced":true}；清队列、保持开关不变
 
-    MOZART_CTL_TTS_HELLO      = 0x0601,
-    MOZART_CTL_TTS_GET_STATUS = 0x0602,
+    MOZART_CTL_TTS_HELLO        = 0x0601,
+    MOZART_CTL_TTS_GET_STATUS   = 0x0602,
+    MOZART_CTL_TTS_LOAD_MODEL   = 0x0603,
+    MOZART_CTL_TTS_UNLOAD_MODEL = 0x0604,
     // 任务面（tts-jobs.sock，标准信封：响应 type 回显请求号，体 {"status","code","reason","data"}）：
     MOZART_CTL_TTS_JOB_SUBMIT = 0x0610,  // 桥→TTS，体 {"text","utterance_id","voice_params"?}；受理应答 data {"utterance_id"}
     MOZART_CTL_TTS_JOB_REPLY  = 0x0611,  // 受理应答：submitted→ok/Ok、队满→error/Busy、无效→error；type 回显请求号（0x0610/0x0612）

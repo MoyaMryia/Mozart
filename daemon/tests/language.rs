@@ -659,3 +659,195 @@ fn speech_clear_fence_reconciles_when_tts_recovers() {
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn vram_mutual_exclusion_across_direct_rvc_broadcast_and_startup_defer_load() {
+    use mozart_core::ctl::schema::{OutputMode, OutputPhase};
+
+    let root = std::env::temp_dir().join(format!("mozart-vram-mutex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let log = root.join("stub.log");
+    let window = Duration::from_secs(5);
+
+    // 1. Direct 启动时 tts 带 --defer-load：model_loaded == false 且 rvc == idle。
+    let daemon = DaemonProcess::start_file(
+        "vram-mutex-direct",
+        &root.join("files-direct"),
+        "",
+        true,
+        &[
+            ("MOZART_STARTUP_MODE", "direct".into()),
+            ("MOZART_STUB_LOG", log.display().to_string()),
+        ],
+    );
+    let conn = daemon.connect();
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode
+                .is_some_and(|m| m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Direct))
+                && view.tts.is_some()
+                && view.rvc.is_some()
+        }),
+        "direct startup did not converge"
+    );
+    let s = status(&conn);
+    assert_eq!(s.tts.as_ref().unwrap().model_loaded, false);
+    assert_eq!(s.rvc.as_ref().unwrap().state, "idle");
+
+    // 2. Direct -> Rvc：rvc 变为 streaming，tts.model_loaded 保持 false。
+    output_mode(&conn, "rvc");
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode
+                .is_some_and(|m| m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Rvc))
+                && view.rvc.as_ref().is_some_and(|r| r.state == "streaming")
+        }),
+        "rvc mode did not apply"
+    );
+    assert_eq!(status(&conn).tts.unwrap().model_loaded, false);
+
+    // 3. Rvc -> Broadcast：rvc 必须先卸载为 idle，再加载 tts（model_loaded == true）。
+    std::fs::write(&log, "").unwrap();
+    output_mode(&conn, "broadcast");
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Broadcast)
+            }) && view.tts.as_ref().is_some_and(|t| t.model_loaded)
+                && view.rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "broadcast mode did not enforce mutual exclusion: {:?}",
+        status(&conn)
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let pos_rvc_unload = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("mozart-rvc-stub {} ", ctl::RVC_UNLOAD_MODEL)))
+        .expect("Rvc->Broadcast 必须发送 RVC_UNLOAD_MODEL");
+    let pos_tts_load = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("mozart-tts-stub {} ", ctl::TTS_LOAD_MODEL)))
+        .expect("Rvc->Broadcast 必须发送 TTS_LOAD_MODEL");
+    assert!(
+        pos_rvc_unload < pos_tts_load,
+        "RVC 卸载必须早于 TTS 加载：{lines:?}"
+    );
+
+    // 4. Broadcast -> Direct：tts 与 rvc 同时回归未加载空闲态。
+    output_mode(&conn, "direct");
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Direct)
+            }) && view.tts.as_ref().is_some_and(|t| !t.model_loaded)
+                && view.rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "direct mode did not unload tts and rvc: {:?}",
+        status(&conn)
+    );
+    drop(daemon);
+
+    // 5. Broadcast 启动模式不传 --defer-load：tts 初始即加载，rvc 保持 idle。
+    let bcast_daemon = DaemonProcess::start_file(
+        "vram-mutex-bcast",
+        &root.join("files-bcast"),
+        "",
+        true,
+        &[("MOZART_STARTUP_MODE", "broadcast".into())],
+    );
+    let bcast_conn = bcast_daemon.connect();
+    assert!(
+        wait_until(window, || {
+            let view = status(&bcast_conn);
+            view.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Broadcast)
+            }) && view.tts.as_ref().is_some_and(|t| t.model_loaded)
+                && view.rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "broadcast startup did not keep tts loaded and rvc idle"
+    );
+    drop(bcast_daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tts_respawn_after_switching_from_broadcast_to_rvc_defers_load_without_dual_vram() {
+    use mozart_core::ctl::schema::{OutputMode, OutputPhase};
+
+    let root = std::env::temp_dir().join(format!("mozart-tts-respawn-rvc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let window = Duration::from_secs(5);
+
+    let daemon = DaemonProcess::start_file(
+        "tts-respawn-rvc",
+        &root.join("files"),
+        "",
+        true,
+        &[("MOZART_STARTUP_MODE", "broadcast".into())],
+    );
+    let conn = daemon.connect();
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Broadcast)
+            }) && view.tts.as_ref().is_some_and(|t| t.model_loaded)
+                && view.rvc.as_ref().is_some_and(|r| r.state == "idle")
+        }),
+        "broadcast startup did not converge"
+    );
+
+    output_mode(&conn, "rvc");
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Rvc)
+            }) && view.rvc.as_ref().is_some_and(|r| r.state == "streaming")
+                && view.tts.as_ref().is_some_and(|t| !t.model_loaded)
+        }),
+        "rvc mode did not apply: {:?}",
+        status(&conn)
+    );
+
+    let old_tts_pid = status(&conn).processes.tts.pid.unwrap();
+    // SAFETY: old_tts_pid is the supervised tts_stub child spawned by this test.
+    assert_eq!(unsafe { libc::kill(old_tts_pid as i32, libc::SIGKILL) }, 0);
+
+    assert!(
+        wait_until(window, || {
+            let view = status(&conn);
+            view.processes.tts.restarts >= 1
+                && view.processes.tts.state == ProcessState::Running
+                && view.processes.tts.pid.is_some_and(|pid| pid != old_tts_pid)
+                && view.tts.is_some()
+        }),
+        "tts did not respawn after SIGKILL"
+    );
+
+    let new_tts_pid = status(&conn).processes.tts.pid.unwrap();
+    let cmdline = std::fs::read(format!("/proc/{new_tts_pid}/cmdline")).unwrap();
+    assert!(
+        cmdline.split(|&b| b == 0).any(|arg| arg == b"--defer-load"),
+        "respawned tts in Rvc mode must receive --defer-load: {:?}",
+        String::from_utf8_lossy(&cmdline)
+    );
+
+    std::thread::sleep(Duration::from_millis(250));
+    let view = status(&conn);
+    assert_eq!(view.rvc.as_ref().unwrap().state, "streaming");
+    assert_eq!(view.tts.as_ref().unwrap().model_loaded, false);
+
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}

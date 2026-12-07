@@ -273,6 +273,7 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
         ctl::RVC_SET_PARAMS,
         ctl::RVC_RELOAD_REGISTRY,
         ctl::RVC_CALIBRATE,
+        ctl::RVC_UNLOAD_MODEL,
     ];
     if let Err(reply) = expect_known(msg, &known) {
         return reply;
@@ -306,6 +307,13 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                 "model_handle": 1,
                 "capabilities": ["realtime", "file"]
             }))
+        }
+        ctl::RVC_UNLOAD_MODEL => {
+            if state.streaming {
+                return fail(ctl::CODE_BUSY, "stream already active");
+            }
+            state.model = None;
+            ok(json!({}))
         }
         ctl::RVC_START_STREAM => {
             if state.model.is_none() {

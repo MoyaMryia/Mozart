@@ -450,8 +450,15 @@ mod tests {
     #[test]
     fn same_size_identical_rewrite_resets() {
         let (_dir, path, mut journal) = setup(b"{}\n");
+        // Ensure `std::fs::write` advances `mtime` reliably even on coarse kernel ticks (e.g. 4 ms).
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(1))
+            .unwrap();
         let first = journal.refresh(false).unwrap();
-        std::fs::write(path, b"{}\n").unwrap();
+        std::fs::write(&path, b"{}\n").unwrap();
         assert_ne!(first.generation, journal.refresh(false).unwrap().generation);
     }
 

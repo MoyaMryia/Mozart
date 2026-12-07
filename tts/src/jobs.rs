@@ -178,11 +178,18 @@ fn dispatch_submit(msg: &Message, tasks: &SyncSender<Job>, shared: &Shared) -> V
         Err(reason) => return submit_error(ctl::CODE_INVALID_ARGUMENT, &reason, ""),
     };
     let utterance_id = job.utterance_id.clone();
+    if !shared.model_loaded() {
+        return submit_error(ctl::CODE_NOT_READY, "TTS model not loaded", &utterance_id);
+    }
     if job.issued_ns < shared.cutoff() {
         shared.add_stopped(1);
         return submit_error(ctl::CODE_NOT_READY, "speech generation revoked", &utterance_id);
     }
     shared.queue_push();
+    if !shared.model_loaded() {
+        shared.queue_pop();
+        return submit_error(ctl::CODE_NOT_READY, "TTS model not loaded", &utterance_id);
+    }
     match tasks.try_send(job) {
         Ok(()) => ok_body(json!({ "utterance_id": utterance_id })),
         Err(TrySendError::Full(_)) => {
@@ -254,6 +261,7 @@ mod tests {
     fn submit_reply_is_standard_envelope() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let body = br#"{"text":"Hi","utterance_id":"ab12:1"}"#;
         let reply = reply_of(&dispatch(&submit(body), &tx, &shared));
         // 体固定 status/code/reason/data，utterance_id 放 data。
@@ -267,6 +275,7 @@ mod tests {
     fn dispatch_submits_and_echoes_utterance() {
         let (tx, rx) = mpsc::sync_channel(2);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let body = br#"{"text":"Hello","utterance_id":"ab12:1"}"#;
         let reply = reply_of(&dispatch(&submit(body), &tx, &shared));
         assert_eq!(reply.status, "ok");
@@ -282,6 +291,7 @@ mod tests {
     fn dispatch_queue_full_replies_skipped_and_counts() {
         let (tx, rx) = mpsc::sync_channel(1);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let body = br#"{"text":"first","utterance_id":"ab12:1"}"#;
         assert_eq!(reply_of(&dispatch(&submit(body), &tx, &shared)).status, "ok");
         let body = br#"{"text":"second","utterance_id":"ab12:2"}"#;
@@ -303,6 +313,7 @@ mod tests {
     fn dispatch_invalid_body_replies_failed_without_queueing() {
         let (tx, rx) = mpsc::sync_channel(1);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let reply = reply_of(&dispatch(&submit(b"{}"), &tx, &shared));
         assert_eq!(reply.status, "error");
         assert_eq!(reply.code, ctl::CODE_INVALID_ARGUMENT);
@@ -330,6 +341,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         drop(rx);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let body = br#"{"text":"Hello","utterance_id":"ab12:1"}"#;
         let reply = reply_of(&dispatch(&submit(body), &tx, &shared));
         assert_eq!(reply.status, "error");
@@ -337,6 +349,20 @@ mod tests {
         assert_eq!(reply.reason, "synth worker stopped");
         assert_eq!(reply.data["utterance_id"], "ab12:1");
         assert_eq!(shared.status().queue_depth, 0);
+    }
+
+    #[test]
+    fn dispatch_submit_rejects_not_ready_when_unloaded() {
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        let shared = Shared::new();
+        let body = br#"{"text":"Hello","utterance_id":"ab12:1"}"#;
+        let reply = reply_of(&dispatch(&submit(body), &tx, &shared));
+        assert_eq!(reply.status, "error");
+        assert_eq!(reply.code, ctl::CODE_NOT_READY);
+        assert_eq!(reply.reason, "TTS model not loaded");
+        assert_eq!(reply.data["utterance_id"], "ab12:1");
+        assert_eq!(shared.status().queue_depth, 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -358,6 +384,7 @@ mod tests {
     fn typed_stop_rejects_late_old_job_and_does_not_revoke_new_job() {
         let (tx, rx) = mpsc::sync_channel::<Job>(2);
         let shared = Shared::new();
+        shared.set_model_loaded(true);
         let cutoff = mozart_core::speech::monotonic_ns();
         let stop_body = json!({"cutoff_ns": cutoff});
         assert_eq!(reply_of(&dispatch(&stop(stop_body.to_string().as_bytes()), &tx, &shared)).status, "ok");

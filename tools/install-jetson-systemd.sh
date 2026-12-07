@@ -30,7 +30,7 @@ usage() {
   --no-clocks                   不安装 mozart-clocks.service，仅装 mozart.service（已装则移除）
   --no-enable                   只写入服务文件，暂不启用与启动
   --runtime-dir <路径>          运行时目录（默认 $HOME/mozart-runtime）
-  --uninstall                   停用并删除 systemd 单元与部署免密规则
+  --uninstall                   停用并删除 systemd 单元、部署免密与 WirePlumber 隔离规则
   -h, --help                    显示帮助
 HELP
 }
@@ -78,8 +78,10 @@ done
 
 CLOCKS_TPL="$REPO/deploy/systemd/mozart-clocks.service.in"
 MOZART_TPL="$REPO/deploy/systemd/mozart.service.in"
+WP_LUA_SRC="$REPO/deploy/wireplumber/51-mozart-disable-usb-audio.lua"
 if [ "$UNINSTALL" -eq 0 ]; then
   [ -f "$MOZART_TPL" ] || { echo "缺少模板：$MOZART_TPL" >&2; exit 1; }
+  [ -f "$WP_LUA_SRC" ] || { echo "缺少 WirePlumber 规则：$WP_LUA_SRC" >&2; exit 1; }
   if [ "$WITH_CLOCKS" -eq 1 ]; then
     [ -f "$CLOCKS_TPL" ] || { echo "缺少模板：$CLOCKS_TPL" >&2; exit 1; }
   fi
@@ -113,8 +115,10 @@ for unit in mozart.service mozart-clocks.service; do
   sudo rm -f "/etc/systemd/system/$unit"
 done
 sudo rm -f /etc/sudoers.d/mozart-deploy
+sudo rm -f /etc/wireplumber/main.lua.d/51-mozart-disable-usb-audio.lua
+systemctl --user try-restart wireplumber.service 2>/dev/null || true
 sudo systemctl daemon-reload
-echo '已卸载 mozart.service、mozart-clocks.service 与 /etc/sudoers.d/mozart-deploy'
+echo '已卸载 mozart.service、mozart-clocks.service、/etc/sudoers.d/mozart-deploy 与 WirePlumber USB 隔离规则'
 EOS
 )
   run_remote_or_local "$UNINSTALL_SCRIPT"
@@ -126,6 +130,7 @@ if [ "$WITH_CLOCKS" -eq 1 ]; then
   CLOCKS_CONTENT=$(cat "$CLOCKS_TPL")
 fi
 MOZART_CONTENT=$(cat "$MOZART_TPL")
+WP_LUA_CONTENT=$(cat "$WP_LUA_SRC")
 
 INSTALL_SCRIPT=$(cat <<EOS
 set -euo pipefail
@@ -213,6 +218,18 @@ cat > "\$TMPDIR/mozart-deploy.sudoers" <<SUDOERS
 SUDOERS
 sudo visudo -cf "\$TMPDIR/mozart-deploy.sudoers" >/dev/null
 sudo install -m 0440 "\$TMPDIR/mozart-deploy.sudoers" /etc/sudoers.d/mozart-deploy
+
+# WirePlumber 0.4 USB 音频隔离：停服时禁止 PipeWire/WirePlumber 接管 Mozart 专用 USB 声卡并拉满增益。
+if [ -d /usr/share/wireplumber/main.lua.d ]; then
+  cat > "\$TMPDIR/51-mozart-disable-usb-audio.lua" <<'WP_LUA'
+$WP_LUA_CONTENT
+WP_LUA
+  sudo install -d -m 0755 /etc/wireplumber/main.lua.d
+  sudo install -m 0644 "\$TMPDIR/51-mozart-disable-usb-audio.lua" /etc/wireplumber/main.lua.d/51-mozart-disable-usb-audio.lua
+  "\$SYSTEMCTL_BIN" --user try-restart wireplumber.service 2>/dev/null || true
+else
+  echo "未检测到 /usr/share/wireplumber/main.lua.d，跳过 WirePlumber USB 音频隔离规则"
+fi
 
 sudo "\$SYSTEMCTL_BIN" daemon-reload
 

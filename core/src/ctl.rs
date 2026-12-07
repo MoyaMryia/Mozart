@@ -118,6 +118,8 @@ pub const MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS: u64 = 60_000;
 pub const MODEL_IMPORT_SUBMIT_TIMEOUT_MIN_MS: u64 = 90_000;
 /// `DAEMON_RVC_CALIBRATE` 客户端 RPC 最小超时预算（覆盖 5–6 s 采音 + 推理 + 流恢复/静音恢复窗口）。
 pub const RVC_CALIBRATE_TIMEOUT_MIN_MS: u64 = 20_000;
+/// `TTS_LOAD_MODEL` / `RVC_LOAD_MODEL` 最小超时预算（覆盖 Jetson 冷加载与 TRT 引擎反序列化）。
+pub const MODEL_LOAD_TIMEOUT_MIN_MS: u64 = 30_000;
 
 pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
     match command {
@@ -129,6 +131,7 @@ pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
             .saturating_mul(10)
             .max(RVC_CALIBRATE_TIMEOUT_MIN_MS)
             .min(IDLE_TIMEOUT_MS - 1_000),
+        TTS_LOAD_MODEL | RVC_LOAD_MODEL => rpc_timeout_ms.max(MODEL_LOAD_TIMEOUT_MIN_MS),
         DAEMON_CONFIG_SET
         | DAEMON_FILE_SUBMIT
         | DAEMON_PRESET_SAVE
@@ -192,6 +195,8 @@ pub const RVC_RELOAD_REGISTRY: u16 = 0x0309;
 /// 体：schema::RvcCalibrateRequest {}（空）；直采 rvc-in.sock 250 帧干声并闭环评分，
 /// 返回 schema::RvcCalibrateData（SPEC-03）。
 pub const RVC_CALIBRATE: u16 = 0x030A;
+/// 体：{}（空）；停流门控后释放模型与共享特征引擎，状态回 idle。
+pub const RVC_UNLOAD_MODEL: u16 = 0x030B;
 
 pub const ASR_HELLO: u16 = 0x0401;
 pub const ASR_GET_STATUS: u16 = 0x0402;
@@ -209,6 +214,10 @@ pub const BRIDGE_SPEECH_CLEAR: u16 = 0x0506;
 
 pub const TTS_HELLO: u16 = 0x0601;
 pub const TTS_GET_STATUS: u16 = 0x0602;
+/// 体：{}（空）；加载 MOSS-TTS-Nano / 合成引擎。
+pub const TTS_LOAD_MODEL: u16 = 0x0603;
+/// 体：{}（空）；卸载 TTS 模型以释放 GPU/统一内存。
+pub const TTS_UNLOAD_MODEL: u16 = 0x0604;
 /// 任务面（tts-jobs.sock，桥连接）：体 {"text","utterance_id","voice_params"?}。
 /// 标准信封：响应 type 回显请求号，体 {"status","code","reason","data"}。
 pub const TTS_JOB_SUBMIT: u16 = 0x0610;
@@ -772,6 +781,8 @@ mod tests {
         assert_eq!(BRIDGE_SPEECH_CLEAR, 0x0506);
         assert_eq!(TTS_HELLO, 0x0601);
         assert_eq!(TTS_GET_STATUS, 0x0602);
+        assert_eq!(TTS_LOAD_MODEL, 0x0603);
+        assert_eq!(TTS_UNLOAD_MODEL, 0x0604);
         assert_eq!(TTS_JOB_SUBMIT, 0x0610);
         assert_eq!(TTS_JOB_REPLY, 0x0611);
         assert_eq!(TTS_JOB_STOP, 0x0612);
@@ -814,6 +825,7 @@ mod tests {
         assert_eq!(RVC_SET_PARAMS, 0x0308);
         assert_eq!(RVC_RELOAD_REGISTRY, 0x0309);
         assert_eq!(RVC_CALIBRATE, 0x030A);
+        assert_eq!(RVC_UNLOAD_MODEL, 0x030B);
         assert_eq!(PRE_SET_FILE_MODE, 0x0206);
         assert_eq!(PRE_SET_DSP, 0x0207);
         assert_eq!(PRE_SET_DEVICE, 0x0208);
@@ -896,6 +908,7 @@ mod tests {
         ("RVC_SET_PARAMS", RVC_SET_PARAMS),
         ("RVC_RELOAD_REGISTRY", RVC_RELOAD_REGISTRY),
         ("RVC_CALIBRATE", RVC_CALIBRATE),
+        ("RVC_UNLOAD_MODEL", RVC_UNLOAD_MODEL),
         ("ASR_HELLO", ASR_HELLO),
         ("ASR_GET_STATUS", ASR_GET_STATUS),
         ("BRIDGE_HELLO", BRIDGE_HELLO),
@@ -906,6 +919,8 @@ mod tests {
         ("BRIDGE_SPEECH_CLEAR", BRIDGE_SPEECH_CLEAR),
         ("TTS_HELLO", TTS_HELLO),
         ("TTS_GET_STATUS", TTS_GET_STATUS),
+        ("TTS_LOAD_MODEL", TTS_LOAD_MODEL),
+        ("TTS_UNLOAD_MODEL", TTS_UNLOAD_MODEL),
         ("TTS_JOB_SUBMIT", TTS_JOB_SUBMIT),
         ("TTS_JOB_REPLY", TTS_JOB_REPLY),
         ("TTS_JOB_STOP", TTS_JOB_STOP),
@@ -1202,5 +1217,10 @@ mod tests {
         assert_eq!(request_timeout_ms(2000, DAEMON_SERVICES_START), 15_000);
         assert_eq!(request_timeout_ms(2000, DAEMON_SERVICES_STOP), 15_000);
         assert_eq!(request_timeout_ms(3000, DAEMON_SERVICES_STOP), 18_000);
+        for command in [TTS_LOAD_MODEL, RVC_LOAD_MODEL] {
+            assert!(request_timeout_ms(0, command) >= 30_000);
+            assert_eq!(request_timeout_ms(1000, command), 30_000);
+            assert_eq!(request_timeout_ms(35_000, command), 35_000);
+        }
     }
 }

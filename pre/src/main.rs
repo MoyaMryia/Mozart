@@ -49,6 +49,47 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const TRUNK_QUEUE_FRAMES: usize = 8;
 /// 处理线程出队等待步长：超时后检查停止标志。
 const PROCESS_POLL: Duration = Duration::from_millis(100);
+/// 采播线程实时调度优先级（SCHED_FIFO 10；systemd 需配 LimitRTPRIO=50）。
+const RT_SCHED_PRIORITY: libc::c_int = 10;
+
+fn try_set_realtime_fifo(priority: libc::c_int) -> io::Result<()> {
+    // SAFETY: sched_param 零初始化并写入优先级；pthread_self() 返回当前调用线程句柄。
+    unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = priority;
+        let rc = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+        if rc == 0 {
+            Ok(())
+        } else {
+            // POSIX pthread_setschedparam 直接返回 errno，而非写入 thread-local errno。
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+}
+
+fn enable_realtime_scheduling_with(
+    role: &str,
+    shared: &Shared,
+    set_fifo: impl FnOnce() -> io::Result<()>,
+) {
+    if let Err(err) = set_fifo() {
+        let msg = format!(
+            "{role} realtime scheduling (SCHED_FIFO prio {RT_SCHED_PRIORITY}) unavailable: {err}; continuing with default scheduling"
+        );
+        eprintln!("mozart-pre: {msg}");
+        if shared
+            .status(crate::state::QueueReadout::default())
+            .last_error
+            .is_none()
+        {
+            shared.set_last_error(&msg);
+        }
+    }
+}
+
+pub(crate) fn enable_realtime_scheduling(role: &str, shared: &Shared) {
+    enable_realtime_scheduling_with(role, shared, || try_set_realtime_fifo(RT_SCHED_PRIORITY));
+}
 
 /// 停止标志：信号处理器与各线程共用。
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -91,7 +132,7 @@ struct Args {
     effective_enhance: Option<Option<mozart_core::config::EnhanceConfig>>,
     effective_dsp: Option<mozart_core::config::PreDspConfig>,
     effective_denoise_backend: Option<mozart_core::denoise::DenoiseBackend>,
-    effective_aec: Option<mozart_core::config::PreAecConfig>,
+    effective_aec: Option<bool>,
     effective_capture_gain_db: Option<f32>,
     effective_capture_device: Option<String>,
     effective_playback_device: Option<String>,
@@ -132,9 +173,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                 let json = args.next().ok_or("--effective-aec needs JSON")?;
                 let aec: mozart_core::ctl::schema::AecSetRequest =
                     serde_json::from_str(&json).map_err(|err| format!("--effective-aec: {err}"))?;
-                effective_aec = Some(mozart_core::config::PreAecConfig {
-                    enabled: aec.enabled,
-                });
+                effective_aec = Some(aec.enabled);
             }
             "--effective-capture-gain-db" => {
                 let raw = args
@@ -207,6 +246,65 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct AecFrameContext {
+    playback_active: bool,
+    hw_delay_ms: u16,
+    is_physical_audio: bool,
+    tts_playing_active: bool,
+    force_bypass_suppressor: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_captured_frame(
+    pipeline: &mut mozart_dsp::TrunkProcessor,
+    denoiser: &mut denoise::DenoiseProcessor,
+    aec: &mut aec::AecProcessor,
+    frame: &mut RawFrame,
+    effective_cap_epoch: u64,
+    gain_epoch: u64,
+    gain_db: f32,
+    cap_start_ns: u64,
+    aec_ctx: AecFrameContext,
+    aec_on: bool,
+) -> Option<f32> {
+    let mut raw_pcm = frame.pcm;
+    let raw_clipped = raw_pcm.iter().any(|&s| s.abs() >= aec::CLIP_THRESHOLD);
+    if gain_db.abs() > 1e-4 {
+        let gain = mixer::linear_gain(gain_db);
+        for sample in &mut raw_pcm {
+            *sample *= gain;
+        }
+        frame.pcm = raw_pcm;
+    }
+    let aec_meta = aec::CaptureFrameMeta {
+        capture_epoch: effective_cap_epoch,
+        gain_epoch,
+        cap_start_ns,
+        raw_clipped,
+        playback_active: aec_ctx.playback_active,
+        hw_delay_ms: aec_ctx.hw_delay_ms,
+        is_physical_audio: aec_ctx.is_physical_audio,
+        tts_playing_active: aec_ctx.tts_playing_active,
+        force_bypass_suppressor: aec_ctx.force_bypass_suppressor,
+    };
+    let conf = denoiser.process_trunk_frame(pipeline, frame, |pcm| {
+        aec.process_capture(pcm, aec_meta, aec_on, |err| {
+            eprintln!("mozart-pre: {err}");
+        });
+    });
+    // 钳位后移至 AEC 与降噪之后，保留线性余量给高通与 AEC，防止正增益削波非线性失真破坏 AEC3 收敛。
+    let mut out_pcm = frame.pcm;
+    for sample in &mut out_pcm {
+        *sample = sample.clamp(
+            -mozart_core::INPUT_PCM_ABS_MAX,
+            mozart_core::INPUT_PCM_ABS_MAX,
+        );
+    }
+    frame.pcm = out_pcm;
+    conf
+}
+
 /// 处理线程：采集环 → DSP 全链 → 主干环 + 16 kHz 打包恒定发送。
 /// DSP 在采集环之后、direct 分支之前——direct 取的 48 kHz 主干含 DSP，
 /// 与旧实现一致。发送不随路由停发（旧 main.c L11）；同一 InputFrame 恒发到
@@ -234,7 +332,12 @@ fn process_thread(
     let mut denoiser = denoise::DenoiseProcessor::new(
         mozart_core::denoise::DenoiseMode::from_parts(switches.denoise, backend),
     );
-    let mut aec = aec::AecProcessor::new(aec::default_backend(), ref_rx, shared.aec_telemetry());
+    let mut aec = aec::AecProcessor::with_policy(
+        aec::default_backend(),
+        ref_rx,
+        shared.aec_telemetry(),
+        shared.aec_policy(),
+    );
     let mut last_capture_epoch = 0u64;
     let mut last_capture_idx: Option<u32> = None;
     let mut local_capture_bump = 0u64;
@@ -271,31 +374,31 @@ fn process_thread(
                 ),
                 effective_cap_epoch,
             );
-            let mut raw_pcm = frame.pcm;
-            let raw_clipped = raw_pcm.iter().any(|&s| s.abs() >= aec::CLIP_THRESHOLD);
             let aec_on = shared.aec_enabled();
             // 先读 gain_epoch 再读 capture_gain_db，与 apply_capture_gain_db 的写序对称。
             let gain_epoch = shared.aec_gain_epoch();
             let gain_db = shared.capture_gain_db();
-            if gain_db.abs() > 1e-4 {
-                let gain = mixer::linear_gain(gain_db);
-                for sample in &mut raw_pcm {
-                    *sample = (*sample * gain).clamp(-1.0, 1.0);
-                }
-                frame.pcm = raw_pcm;
-            }
-            let aec_meta = aec::CaptureFrameMeta {
-                capture_epoch: effective_cap_epoch,
-                gain_epoch,
-                cap_start_ns: captured.cap_start_ns,
-                raw_clipped,
+            let (hw_delay_ms, is_physical_audio) = shared.aec_device_delay();
+            let aec_ctx = AecFrameContext {
                 playback_active: shared.is_playback_active(),
+                hw_delay_ms,
+                is_physical_audio,
+                tts_playing_active: shared.is_tts_playing_active(crate::capture::now_ns()),
+                force_bypass_suppressor: shared.playout_policy()
+                    == mozart_core::ctl::schema::PlayoutPolicy::RealtimeOnly,
             };
-            let conf = denoiser.process_trunk_frame(&mut pipeline, &mut frame, |pcm| {
-                aec.process_capture(pcm, aec_meta, aec_on, |err| {
-                    eprintln!("mozart-pre: {err}");
-                });
-            });
+            let conf = process_captured_frame(
+                &mut pipeline,
+                &mut denoiser,
+                &mut aec,
+                &mut frame,
+                effective_cap_epoch,
+                gain_epoch,
+                gain_db,
+                captured.cap_start_ns,
+                aec_ctx,
+                aec_on,
+            );
             let input_frame = pipeline.pack_frame(&frame, conf);
             trunk.push(frame);
             // 受文件接管影响的消费者仅在 daemon 已断言实时态时发送
@@ -382,8 +485,8 @@ fn main() -> ExitCode {
             config.pre.dsp.backend = Some(backend);
         }
         config.validate_denoise_backend(config.pre.dsp.backend, config.enhance.as_ref())?;
-        if let Some(effective) = args.effective_aec {
-            config.pre.aec = effective;
+        if let Some(enabled) = args.effective_aec {
+            config.pre.aec.enabled = enabled;
         }
         if let Some(db) = args.effective_capture_gain_db {
             config.pre.capture_gain_db = db;
@@ -436,6 +539,7 @@ fn main() -> ExitCode {
         state::DspSwitches::from_config(&config.pre.dsp),
     );
     shared.set_aec_enabled(config.pre.aec.enabled);
+    shared.init_aec_config(&config.pre.aec, config.pre.capture_file.is_some());
     shared.set_capture_gain_db(config.pre.capture_gain_db);
     if std::env::var_os(mozart_core::ctl::schema::SUPERVISED_PLAYOUT_ENV).is_some() {
         shared.set_playout_policy(mozart_core::ctl::schema::PlayoutPolicy::Silent);
@@ -777,16 +881,18 @@ mod tests {
             )
         };
         assert!(parse(&[]).unwrap().effective_aec.is_none());
-        assert!(parse(&["--effective-aec", r#"{"enabled":true}"#])
-            .unwrap()
-            .effective_aec
-            .unwrap()
-            .enabled);
-        assert!(!parse(&["--effective-aec", r#"{"enabled":false}"#])
-            .unwrap()
-            .effective_aec
-            .unwrap()
-            .enabled);
+        assert_eq!(
+            parse(&["--effective-aec", r#"{"enabled":true}"#])
+                .unwrap()
+                .effective_aec,
+            Some(true)
+        );
+        assert_eq!(
+            parse(&["--effective-aec", r#"{"enabled":false}"#])
+                .unwrap()
+                .effective_aec,
+            Some(false)
+        );
         for invalid in [
             "{}",
             "null",
@@ -796,6 +902,27 @@ mod tests {
             assert!(parse(&["--effective-aec", invalid]).is_err());
         }
         assert!(parse(&["--effective-aec"]).is_err());
+
+        // --effective-aec only toggles enabled and preserves TOML [pre.aec] fields.
+        let dir = std::env::temp_dir().join(format!("mozart-pre-eff-aec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mozart.toml");
+        std::fs::write(
+            &cfg_path,
+            "[pre.aec]\nenabled = true\nacoustic_delay_ms = 90\nclosed_loop_delay = false\nconvergence_guard = false\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(Some(&cfg_path)).unwrap();
+        let parsed = parse(&["--effective-aec", r#"{"enabled":false}"#]).unwrap();
+        if let Some(enabled) = parsed.effective_aec {
+            cfg.pre.aec.enabled = enabled;
+        }
+        assert!(!cfg.pre.aec.enabled);
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, Some(90));
+        assert!(!cfg.pre.aec.closed_loop_delay);
+        assert!(!cfg.pre.aec.convergence_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1138,5 +1265,205 @@ mod tests {
         worker.join().unwrap().unwrap();
         STOP.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realtime_scheduling_fallback_preserves_existing_open_errors() {
+        // 1. 正常状态（last_error 为 None）时，EPERM 降级原因写入 last_error。
+        let shared = state::test_shared("cap", "play", "startup");
+        enable_realtime_scheduling_with("capture", &shared, || {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        let err = shared
+            .status(state::QueueReadout::default())
+            .last_error
+            .expect("无前置错误时应记录实时调度降级原因");
+        assert!(
+            err.contains("capture realtime scheduling (SCHED_FIFO prio 10) unavailable"),
+            "{err}"
+        );
+
+        // 2. 启动设备打开失败已写入 last_error 时，EPERM 不覆盖，且设备恢复后仍可清零。
+        let standby = state::test_shared("cap", "play", "startup");
+        standby.capture_switch.mark_standby();
+        standby.playback_switch.mark_standby();
+        standby.set_last_error("playback open (hw:9): No such device; capture open (hw:9): No such device");
+        enable_realtime_scheduling_with("capture", &standby, || {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        let preserved = standby
+            .status(state::QueueReadout::default())
+            .last_error
+            .unwrap();
+        assert!(preserved.starts_with("playback open (hw:9)"), "{preserved}");
+        // 双侧激活后 clear_startup_open_error_if_ready 正常清零。
+        assert!(standby.capture_switch.try_reconnect_standby(
+            |_| Ok::<_, String>(()),
+            |_, _| {},
+            |_, _| {},
+        ));
+        assert!(standby.playback_switch.try_reconnect_standby(
+            |_| Ok::<_, String>(()),
+            |_, _| {},
+            |_, _| {},
+        ));
+        standby.clear_startup_open_error_if_ready();
+        assert_eq!(
+            standby.status(state::QueueReadout::default()).last_error,
+            None
+        );
+
+        // 3. 真实系统调用兜底不崩溃（非特权环境回退或特权环境成功均安全）。
+        let live = state::test_shared("cap", "play", "startup");
+        enable_realtime_scheduling("capture", &live);
+        assert!(try_set_realtime_fifo(0).is_err());
+    }
+
+    #[test]
+    fn process_captured_frame_preserves_headroom_before_aec_and_clamps_after() {
+        struct RecordingAecBackend {
+            seen_peak: Arc<std::sync::Mutex<f32>>,
+        }
+        impl aec::AecBackend for RecordingAecBackend {
+            fn backend_name(&self) -> &'static str {
+                "recording-fake"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn reset(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn process_reverse(&mut self, _pcm: &[f32; mozart_core::RAW_SAMPLES]) -> Result<(), String> {
+                Ok(())
+            }
+            fn process_capture(
+                &mut self,
+                pcm: &mut [f32; mozart_core::RAW_SAMPLES],
+                _delay_ms: i32,
+            ) -> Result<(), String> {
+                let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+                *self.seen_peak.lock().unwrap() = peak;
+                Ok(())
+            }
+            fn stats(&self) -> aec::BackendStats {
+                aec::BackendStats::default()
+            }
+        }
+
+        let make_frame = |amp: f32| {
+            let mut pcm = [0.0f32; mozart_core::RAW_SAMPLES];
+            for (i, slot) in pcm.iter_mut().enumerate() {
+                *slot = amp * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            }
+            RawFrame {
+                meta: mozart_core::FrameMeta {
+                    pts_ns: 0,
+                    frame_idx: 0,
+                    vad_flag: 0,
+                    energy_db: 0,
+                    conf: 0,
+                    segment_id: 0,
+                },
+                pcm,
+            }
+        };
+
+        // 1. +6 dB 增益 + 0.6 幅值正弦：AEC 前保留线性余量（峰值 > 1.0），AEC 后输出钳到 ±1.0。
+        let seen_peak = Arc::new(std::sync::Mutex::new(0.0f32));
+        let telemetry = Arc::new(aec::AecTelemetry::new("recording-fake"));
+        let (_tx, rx) = aec::channel(&telemetry);
+        let mut aec_proc = aec::AecProcessor::new(
+            Box::new(RecordingAecBackend {
+                seen_peak: seen_peak.clone(),
+            }),
+            rx,
+            telemetry.clone(),
+        );
+        let mut pipeline = mozart_dsp::TrunkProcessor::new(false, false, false);
+        let mut denoiser = denoise::DenoiseProcessor::new(mozart_core::denoise::DenoiseMode::Off);
+        let mut frame = make_frame(0.6);
+        process_captured_frame(
+            &mut pipeline,
+            &mut denoiser,
+            &mut aec_proc,
+            &mut frame,
+            0,
+            0,
+            6.0,
+            0,
+            AecFrameContext::default(),
+            true,
+        );
+        let peak_at_aec = *seen_peak.lock().unwrap();
+        assert!(
+            peak_at_aec > 1.05,
+            "AEC 前不应预钳位，实际峰值 {peak_at_aec}"
+        );
+        let out_pcm = frame.pcm;
+        assert!(
+            out_pcm.iter().all(|&s| (-1.0..=1.0).contains(&s)),
+            "AEC 与降噪之后必须钳位到 ±1.0"
+        );
+        assert_eq!(telemetry.status(true).capture_clips, 1);
+
+        // 2. 0.0 dB 增益逐位直通：与不增益直接跑 Highpass80 + AEC 一致。
+        let mut frame_zero = make_frame(0.4);
+        let mut expected_frame = frame_zero;
+        let mut p1 = mozart_dsp::TrunkProcessor::new(false, false, false);
+        let mut d1 = denoise::DenoiseProcessor::new(mozart_core::denoise::DenoiseMode::Off);
+        let mut p2 = mozart_dsp::TrunkProcessor::new(false, false, false);
+        let mut d2 = denoise::DenoiseProcessor::new(mozart_core::denoise::DenoiseMode::Off);
+        let t2 = Arc::new(aec::AecTelemetry::new("recording-fake"));
+        let (_tx2, rx2) = aec::channel(&t2);
+        let mut aec_zero = aec::AecProcessor::new(
+            Box::new(RecordingAecBackend {
+                seen_peak: Arc::new(std::sync::Mutex::new(0.0)),
+            }),
+            rx2,
+            t2,
+        );
+        process_captured_frame(
+            &mut p1,
+            &mut d1,
+            &mut aec_zero,
+            &mut frame_zero,
+            0,
+            0,
+            0.0,
+            0,
+            AecFrameContext::default(),
+            false,
+        );
+        d2.process_trunk_frame(&mut p2, &mut expected_frame, |_| {});
+        let (actual_pcm, expected_pcm) = (frame_zero.pcm, expected_frame.pcm);
+        assert_eq!(actual_pcm, expected_pcm);
+
+        // 3. 原始 ADC 削波（0.995）即使经过 -6 dB 衰减仍计入 capture_clips。
+        let t3 = Arc::new(aec::AecTelemetry::new("recording-fake"));
+        let (_tx3, rx3) = aec::channel(&t3);
+        let mut aec_clip = aec::AecProcessor::new(
+            Box::new(RecordingAecBackend {
+                seen_peak: Arc::new(std::sync::Mutex::new(0.0)),
+            }),
+            rx3,
+            t3.clone(),
+        );
+        let mut p3 = mozart_dsp::TrunkProcessor::new(false, false, false);
+        let mut d3 = denoise::DenoiseProcessor::new(mozart_core::denoise::DenoiseMode::Off);
+        let mut frame_clip = make_frame(0.995);
+        process_captured_frame(
+            &mut p3,
+            &mut d3,
+            &mut aec_clip,
+            &mut frame_clip,
+            0,
+            0,
+            -6.0,
+            0,
+            AecFrameContext::default(),
+            true,
+        );
+        assert_eq!(t3.status(true).capture_clips, 1);
     }
 }
