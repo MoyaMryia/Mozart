@@ -968,8 +968,38 @@ pub struct ModelImportStatus {
     pub batch_results: Vec<ModelImportBatchItemResult>,
 }
 
+/// Sculptor 音色塑形与 5 s 快速校准所需的四维韵律目标参数（SPEC-03 / SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SculptorParamsInput {
+    pub gender: i32,
+    pub target_f0: f64,
+    pub target_f0_std: f64,
+    pub softness: f64,
+}
+
+impl SculptorParamsInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.gender != 1 && self.gender != -1 {
+            return Err("sculptor_params.gender must be +1 or -1".to_string());
+        }
+        if !self.target_f0.is_finite() || self.target_f0 <= 0.0 {
+            return Err("sculptor_params.target_f0 must be finite and > 0".to_string());
+        }
+        if !self.target_f0_std.is_finite() || self.target_f0_std < 0.0 {
+            return Err("sculptor_params.target_f0_std must be finite and >= 0".to_string());
+        }
+        if !self.softness.is_finite() || !(0.0..=1.0).contains(&self.softness) {
+            return Err(
+                "sculptor_params.softness must be finite and within [0.0, 1.0]".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13 / SPEC-14）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelImportSubmitRequest {
     pub source_path: String,
@@ -985,6 +1015,8 @@ pub struct ModelImportSubmitRequest {
     pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sculptor_params: Option<SculptorParamsInput>,
     pub confirm_stop_services: bool,
 }
 
@@ -1158,7 +1190,7 @@ pub struct ModelImportSubmitData {
 }
 
 /// DAEMON_MODEL_IMPORT_BATCH_SUBMIT 请求体（SPEC-14）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelImportBatchSubmitRequest {
     pub items: Vec<ModelImportSubmitRequest>,
@@ -2379,5 +2411,72 @@ mod tests {
             sanitize_diagnostic_paths("unsupported RVC version 'v1'; Mozart requires 'v2'"),
             "unsupported RVC version 'v1'; Mozart requires 'v2'"
         );
+    }
+
+    #[test]
+    fn sculptor_params_input_validates_bounds_and_round_trips() {
+        let valid = SculptorParamsInput {
+            gender: 1,
+            target_f0: 244.0,
+            target_f0_std: 3.0,
+            softness: 0.68,
+        };
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            SculptorParamsInput {
+                gender: -1,
+                target_f0: 100.0,
+                target_f0_std: 0.0,
+                softness: 0.0,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(SculptorParamsInput {
+            gender: 1,
+            target_f0: 260.0,
+            target_f0_std: 2.5,
+            softness: 1.0,
+        }
+        .validate()
+        .is_ok());
+
+        for bad in [
+            SculptorParamsInput { gender: 0, ..valid },
+            SculptorParamsInput { gender: 2, ..valid },
+            SculptorParamsInput { target_f0: 0.0, ..valid },
+            SculptorParamsInput { target_f0: -10.0, ..valid },
+            SculptorParamsInput { target_f0: f64::NAN, ..valid },
+            SculptorParamsInput { target_f0: f64::INFINITY, ..valid },
+            SculptorParamsInput { target_f0_std: -0.1, ..valid },
+            SculptorParamsInput { target_f0_std: f64::NAN, ..valid },
+            SculptorParamsInput { softness: -0.01, ..valid },
+            SculptorParamsInput { softness: 1.01, ..valid },
+            SculptorParamsInput { softness: f64::INFINITY, ..valid },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        // Backwards compatible when omitted; round-trips cleanly when set; rejects unknown keys.
+        let omitted: ModelImportSubmitRequest =
+            serde_json::from_str(r#"{"source_path":"/tmp/a.pth","confirm_stop_services":true}"#)
+                .unwrap();
+        assert_eq!(omitted.sculptor_params, None);
+        let omitted_wire = serde_json::to_value(&omitted).unwrap();
+        assert!(omitted_wire.get("sculptor_params").is_none());
+
+        let with_sculptor: ModelImportSubmitRequest = serde_json::from_str(
+            r#"{"source_path":"/tmp/a.pth","sculptor_params":{"gender":1,"target_f0":244.0,"target_f0_std":3.0,"softness":0.68},"confirm_stop_services":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_sculptor.sculptor_params, Some(valid));
+        let wire = round_trip(&with_sculptor);
+        assert_eq!(wire["sculptor_params"]["gender"], 1);
+        assert_eq!(wire["sculptor_params"]["target_f0"], 244.0);
+
+        assert!(serde_json::from_str::<SculptorParamsInput>(
+            r#"{"gender":1,"target_f0":220.0,"target_f0_std":2.5,"softness":0.5,"extra":1}"#
+        )
+        .is_err());
     }
 }

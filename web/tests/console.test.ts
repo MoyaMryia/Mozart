@@ -1560,6 +1560,11 @@ describe('模型管理、导入与定制训练演示', () => {
     pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
 
     expect(voice.querySelector<HTMLInputElement>('#import-display-name')!.value).toBe('星尘角色');
+    const voiceHintSelect = voice.querySelector<HTMLSelectElement>('#import-voice-hint')!;
+    expect(voiceHintSelect).not.toBeNull();
+    expect(voice.querySelector('#import-voice-hint-help')?.textContent).toContain('自动配置 Sculptor 自动塑形与试音校准参数');
+    voiceHintSelect.value = 'female';
+    voiceHintSelect.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     expect(voice.querySelector('#import-model-id')).toBeNull();
     const advBtn = [...voice.querySelectorAll('button')].find(el => el.textContent?.includes('模型标识（自动生成）'))!;
     expect(advBtn.textContent).toMatch(/voice-\d{8}-[a-z0-9]{4}/);
@@ -1587,6 +1592,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const form = submitCall![1]!.body as FormData;
     expect(form.get('file')).toBe(pth);
     expect(form.get('model_id')).toBe('stardust-40k');
+    expect(form.get('voice_hint')).toBe('female');
     expect(form.get('confirm_stop_services')).toBe('true');
 
     // 推送各阶段人话进度并验证取消按钮与不泄露工具链词。

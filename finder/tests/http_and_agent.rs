@@ -2,11 +2,13 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use mozart_core::config::{Config, FinderConfig, ModelImportConfig};
-use mozart_core::ctl::{self, Seqpacket};
+use mozart_core::ctl::{self, schema::SculptorParamsInput, Seqpacket};
+use mozart_core::model_meta::VoiceHint;
 use mozart_finder::agent::{
     build_chat_history, build_system_preamble, http_read_parameters_schema,
     load_persisted_registries, run_agent_turn_with_transport, AgentEvent, AgentTurnParams,
     CancelToken, HttpReadArgs, HttpReadTool, ProposalActionType, RegisteredCandidate, ToolRuntime,
+    WsCurateArgs, WsUpdateMetaArgs,
 };
 use mozart_finder::server::{
     build_router, curate_fetched_and_maybe_install, spawn_session_run_with_transport,
@@ -15,13 +17,13 @@ use mozart_finder::server::{
 use mozart_finder::sessions::{now_unix_ms, SessionMessage, SessionRecord};
 use mozart_finder::workspace::{
     classify_download_kind, derive_best_model_id, finalize_image_filename, AllowedFileKind,
-    CurateRequest, FetchTarget, FetchedFile, InspectResult,
+    CurateRequest, FetchTarget, FetchedFile, InspectResult, UpdateItemMetaRequest,
 };
 use rig_core::http_client::{
     self as rig_http, BoxedStream, Bytes, HttpClientExt, LazyBody, MultipartForm,
     Request as RigRequest, Response as RigResponse, StreamingResponse,
 };
-use rig_core::tool::tool_definition;
+use rig_core::tool::{args_schema, tool_definition};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -2736,4 +2738,401 @@ async fn handoff_failure_propagates_to_download_progress_mozart_status_and_chat_
         .expect("item_id must be recorded on DownloadProgress after ws_curate");
     let items = body2["data"]["items"].as_array().unwrap();
     assert!(items.iter().any(|i| i["item_id"] == curated_id));
+}
+
+#[tokio::test]
+async fn sculptor_params_curate_update_validation_and_daemon_forwarding() {
+    // 1. Tool JSON Schemas for ws_curate and ws_update_meta cleanly declare sculptor_params properties
+    for schema in [
+        args_schema::<WsCurateArgs>(),
+        args_schema::<WsUpdateMetaArgs>(),
+    ] {
+        let sp = &schema["properties"]["sculptor_params"];
+        assert!(
+            sp.is_object(),
+            "tool schema must declare sculptor_params: {schema}"
+        );
+        let sp_str = serde_json::to_string(sp).unwrap();
+        for key in ["gender", "target_f0", "target_f0_std", "softness"] {
+            assert!(
+                sp_str.contains(key),
+                "sculptor_params schema must include '{key}': {sp_str}"
+            );
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    state.workspace.ensure_layout().unwrap();
+    let router = build_router(state.clone());
+
+    let skills = state.skills_snapshot();
+    let preamble = build_system_preamble(&skills);
+    assert!(
+        preamble.contains("sculptor_params") && preamble.contains("voice_hint"),
+        "system preamble must instruct Agent to fill voice_hint and sculptor_params"
+    );
+
+    // 2. Direct Workspace validation rejects invalid sculptor_params on curate & update_item_meta
+    let raw_pth = dir.path().join("staging/downloads/cand_sp/voice.pth");
+    fs::create_dir_all(raw_pth.parent().unwrap()).unwrap();
+    fs::write(&raw_pth, b"SCULPTOR_WEIGHT_BYTES").unwrap();
+
+    for bad in [
+        SculptorParamsInput {
+            gender: 0,
+            target_f0: 240.0,
+            target_f0_std: 2.5,
+            softness: 0.7,
+        },
+        SculptorParamsInput {
+            gender: 1,
+            target_f0: 0.0,
+            target_f0_std: 2.5,
+            softness: 0.7,
+        },
+        SculptorParamsInput {
+            gender: 1,
+            target_f0: 240.0,
+            target_f0_std: -0.1,
+            softness: 0.7,
+        },
+        SculptorParamsInput {
+            gender: -1,
+            target_f0: 120.0,
+            target_f0_std: 2.5,
+            softness: 1.05,
+        },
+    ] {
+        assert!(
+            state
+                .workspace
+                .curate(
+                    CurateRequest {
+                        source_path: "downloads/cand_sp/voice.pth".to_string(),
+                        sculptor_params: Some(bad),
+                        ..CurateRequest::default()
+                    },
+                    &[],
+                )
+                .await
+                .is_err(),
+            "curate must reject invalid sculptor_params: {bad:?}"
+        );
+    }
+    assert!(state.workspace.list_items().unwrap().is_empty());
+
+    // 3. Agent tools: ws_curate rejects invalid sculptor_params, accepts valid, and ws_update_meta preserves/updates
+    let t1_bad_curate = make_tool_calls_sse(
+        "sp1",
+        &[(
+            "call_curate_bad",
+            "ws_curate",
+            json!({
+                "source_path": "downloads/cand_sp/voice.pth",
+                "display_name": "非法参数测试",
+                "voice_hint": "female",
+                "sculptor_params": {
+                    "gender": 2,
+                    "target_f0": 244.0,
+                    "target_f0_std": 3.0,
+                    "softness": 0.68
+                }
+            })
+            .to_string(),
+        )],
+    );
+    let t2_good_curate = make_tool_calls_sse(
+        "sp2",
+        &[(
+            "call_curate_ok",
+            "ws_curate",
+            json!({
+                "source_path": "downloads/cand_sp/voice.pth",
+                "model_id": "yanami-sculptor",
+                "display_name": "八奈见杏菜",
+                "voice_hint": "female",
+                "sculptor_params": {
+                    "gender": 1,
+                    "target_f0": 244.0,
+                    "target_f0_std": 3.0,
+                    "softness": 0.68
+                }
+            })
+            .to_string(),
+        )],
+    );
+    let t3_done = make_text_sse("sp3", "已完成整理并配置自动塑形参数。");
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let rt = ToolRuntime {
+        http: state.http.clone(),
+        policy: Arc::new(skills.policy.clone()),
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tx,
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: Some("sess_sculptor".to_string()),
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+    let turn = run_agent_turn_with_transport(
+        AgentTurnParams {
+            llm_base_url: "https://api.openai.com/v1".to_string(),
+            llm_model: "mock-model".to_string(),
+            llm_api_key: "sk-sculptor-test".to_string(),
+            max_tool_steps: 0,
+            preamble: preamble.clone(),
+            history: vec![],
+            user_message: "整理音色并填写自动塑形参数".to_string(),
+            runtime: rt,
+            cancel: CancelToken::new(),
+        },
+        MockOpenAiTransport {
+            call_index: Arc::new(AtomicUsize::new(0)),
+            responses: Arc::new(vec![t1_bad_curate, t2_good_curate, t3_done]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn.curated_item_ids.len(), 1);
+    let item_id = turn.curated_item_ids[0].clone();
+
+    let (st1, body1, _) =
+        send_json(&router, Method::GET, "/api/v1/finder/staging", None).await;
+    assert_eq!(st1, StatusCode::OK);
+    let item_view = body1["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_id"] == item_id)
+        .expect("curated item must appear in staging list");
+    assert_eq!(item_view["voice_hint"], "female");
+    assert_eq!(item_view["sculptor_params"]["gender"], 1);
+    assert_eq!(item_view["sculptor_params"]["target_f0"], 244.0);
+    assert_eq!(item_view["sculptor_params"]["target_f0_std"], 3.0);
+    assert_eq!(item_view["sculptor_params"]["softness"], 0.68);
+
+    // 4. ws_update_meta: omitting sculptor_params preserves existing; invalid rejected; valid updates
+    assert!(state
+        .workspace
+        .update_item_meta(UpdateItemMetaRequest {
+            item_id: item_id.clone(),
+            sculptor_params: Some(SculptorParamsInput {
+                gender: 1,
+                target_f0: 240.0,
+                target_f0_std: 2.5,
+                softness: -0.2,
+            }),
+            ..UpdateItemMetaRequest::default()
+        })
+        .is_err());
+
+    let u1_keep = make_tool_calls_sse(
+        "up1",
+        &[(
+            "call_meta_keep",
+            "ws_update_meta",
+            json!({
+                "item_id": item_id,
+                "display_name": "八奈见杏菜（元气）"
+            })
+            .to_string(),
+        )],
+    );
+    let u2_update = make_tool_calls_sse(
+        "up2",
+        &[(
+            "call_meta_sp",
+            "ws_update_meta",
+            json!({
+                "item_id": item_id,
+                "sculptor_params": {
+                    "gender": 1,
+                    "target_f0": 248.0,
+                    "target_f0_std": 2.8,
+                    "softness": 0.72
+                }
+            })
+            .to_string(),
+        )],
+    );
+    let u3_done = make_text_sse("up3", "已更新展示名与自动塑形参数。");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let rt2 = ToolRuntime {
+        http: state.http.clone(),
+        policy: Arc::new(skills.policy.clone()),
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tx2,
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: Some("sess_sculptor".to_string()),
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+    run_agent_turn_with_transport(
+        AgentTurnParams {
+            llm_base_url: "https://api.openai.com/v1".to_string(),
+            llm_model: "mock-model".to_string(),
+            llm_api_key: "sk-sculptor-test".to_string(),
+            max_tool_steps: 0,
+            preamble,
+            history: vec![],
+            user_message: "微调名称和塑形参数".to_string(),
+            runtime: rt2,
+            cancel: CancelToken::new(),
+        },
+        MockOpenAiTransport {
+            call_index: Arc::new(AtomicUsize::new(0)),
+            responses: Arc::new(vec![u1_keep, u2_update, u3_done]),
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = state.workspace.get_item(&item_id).unwrap();
+    assert_eq!(updated.display_name, "八奈见杏菜（元气）");
+    assert_eq!(
+        updated.sculptor_params,
+        Some(SculptorParamsInput {
+            gender: 1,
+            target_f0: 248.0,
+            target_f0_std: 2.8,
+            softness: 0.72,
+        })
+    );
+
+    // 5. Submit install forwards sculptor_params to daemon in ModelImportSubmitRequest,
+    //    and curate_fetched_and_maybe_install preserves voice_hint with sculptor_params = None.
+    let daemon_sock = dir.path().join("daemon.sock");
+    let listener = Seqpacket::bind(&daemon_sock).unwrap();
+    listener.listen(8).unwrap();
+    let seen_submit_1 = Arc::new(Mutex::new(None::<Value>));
+    let seen_submit_2 = Arc::new(Mutex::new(None::<Value>));
+    let seen_1_clone = seen_submit_1.clone();
+    let seen_2_clone = seen_submit_2.clone();
+    let daemon_thread = std::thread::spawn(move || {
+        // Call 1: DAEMON_MODEL_IMPORT_SUBMIT from POST /staging/{item_id}/install
+        let c1 = listener.accept().unwrap();
+        let r1 = c1.recv(Some(Duration::from_secs(3))).unwrap();
+        let r1_type = r1.header.type_;
+        assert_eq!(r1_type, ctl::DAEMON_MODEL_IMPORT_SUBMIT);
+        let body1: Value = serde_json::from_slice(&r1.body).unwrap();
+        *seen_1_clone.lock().unwrap() = Some(body1);
+        c1.send(
+            r1_type,
+            r1.header.request_id,
+            &serde_json::to_vec(&json!({
+                "status": "ok", "code": "Ok", "reason": "",
+                "data": { "job_id": "imp_sp_1", "model_id": "yanami-sculptor", "state": "running" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Call 2: DAEMON_MODEL_LIST from curate_fetched_and_maybe_install
+        // Call 3: DAEMON_MODEL_IMPORT_SUBMIT from curate_fetched_and_maybe_install (auto_install = true)
+        // Note: background watcher from call 1 may also poll DAEMON_MODEL_IMPORT_STATUS, so dispatch by req_type
+        // until both submit #2 is observed.
+        while seen_2_clone.lock().unwrap().is_none() {
+            let conn = listener.accept().unwrap();
+            let req = conn.recv(Some(Duration::from_secs(3))).unwrap();
+            let req_type = req.header.type_;
+            let reply = match req_type {
+                ctl::DAEMON_MODEL_LIST => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": { "models": [] }
+                }),
+                ctl::DAEMON_MODEL_IMPORT_STATUS => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": { "available": true, "state": "completed", "job_id": "imp_sp_1", "model_id": "yanami-sculptor" }
+                }),
+                ctl::DAEMON_MODEL_IMPORT_SUBMIT => {
+                    let b: Value = serde_json::from_slice(&req.body).unwrap();
+                    *seen_2_clone.lock().unwrap() = Some(b);
+                    json!({
+                        "status": "ok", "code": "Ok", "reason": "",
+                        "data": { "job_id": "imp_sp_2", "model_id": "male-fallback", "state": "running" }
+                    })
+                }
+                other => panic!("unexpected daemon rpc 0x{other:04x}"),
+            };
+            conn.send(
+                req_type,
+                req.header.request_id,
+                &serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+        }
+    });
+
+    let (inst_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/finder/staging/{item_id}/install"),
+        Some(json!({ "confirm_stop_services": true })),
+    )
+    .await;
+    assert_eq!(inst_st, StatusCode::OK);
+
+    // Unfreeze downloads for the second direct curation test
+    state.workspace.set_downloads_frozen(false);
+    let male_pth = dir.path().join("staging/downloads/cand_male/male.pth");
+    fs::create_dir_all(male_pth.parent().unwrap()).unwrap();
+    fs::write(&male_pth, b"MALE_WEIGHT").unwrap();
+    let dl_guard = state
+        .workspace
+        .try_begin_download(Some("男声示例".to_string()), Some("cand_male".to_string()), 1)
+        .unwrap();
+    let male_cand = RegisteredCandidate {
+        candidate_id: "cand_male".to_string(),
+        display_name: "男声示例".to_string(),
+        summary: Some("低沉男声".to_string()),
+        source_id: Some("modelscope".to_string()),
+        repo_id: Some("owner/male-fallback".to_string()),
+        page_url: None,
+        license: Some("MIT".to_string()),
+        author: None,
+        tags: vec!["男声".to_string()],
+        voice_hint: Some(VoiceHint::Male),
+        size_bytes: Some(11),
+        download_urls: vec![],
+        avatar_url: None,
+        session_id: None,
+        created_unix_ms: now_unix_ms(),
+    };
+    let fetched = vec![FetchedFile {
+        rel_path: "downloads/cand_male/male.pth".to_string(),
+        bytes: 11,
+        sha256: "00".to_string(),
+        kind: "pth".to_string(),
+    }];
+    curate_fetched_and_maybe_install(&state, &male_cand, &fetched, None, &dl_guard, true, None)
+        .await;
+    drop(dl_guard);
+
+    daemon_thread.join().unwrap();
+
+    let submit1 = seen_submit_1.lock().unwrap().clone().unwrap();
+    assert_eq!(submit1["item_id"], item_id);
+    assert_eq!(submit1["meta"]["voice_hint"], "female");
+    assert_eq!(submit1["sculptor_params"]["gender"], 1);
+    assert_eq!(submit1["sculptor_params"]["target_f0"], 248.0);
+    assert_eq!(submit1["sculptor_params"]["target_f0_std"], 2.8);
+    assert_eq!(submit1["sculptor_params"]["softness"], 0.72);
+
+    let submit2 = seen_submit_2.lock().unwrap().clone().unwrap();
+    assert_eq!(submit2["meta"]["voice_hint"], "male");
+    assert!(
+        submit2.get("sculptor_params").is_none() || submit2["sculptor_params"].is_null(),
+        "curate_fetched_and_maybe_install should omit sculptor_params so daemon derives from voice_hint: {submit2}"
+    );
 }

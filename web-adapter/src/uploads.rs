@@ -920,6 +920,7 @@ impl UploadStore {
                 avatar_path: avatar_path.as_deref().map(path_to_utf8_string).transpose()?,
                 tier: None,
                 item_id: None,
+                sculptor_params: None,
                 confirm_stop_services,
             };
             let body = serde_json::to_value(payload).map_err(internal)?;

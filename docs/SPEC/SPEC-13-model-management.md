@@ -103,8 +103,17 @@
 1. 由 `.pth` 自动推导生成 `config.json`（含 `sampling_rate`、`emb_channels`、`spk.id`、`f0`、`version`）。
 2. 调用现有导出逻辑生成离线动态 `<id>.onnx` 与实时固定形状 `<id>-front.onnx`、`<id>-decoder.onnx`（严格引用 `tools/model/realtime_chain_params.json` 单一来源）。
 3. 调用本机 `trtexec` 编译离线动态 `<id>.engine`（按 `file_chain_tiers.json` 默认档）与实时 `<id>-front.engine`、`<id>-decoder.engine`（不重编共享 HuBERT / RMVPE 引擎）。
-4. 复制可选 `<id>.index`、可选已校验的 `sculptor.*`，生成 `meta/info.json` 与可选头像。
+4. 复制可选 `<id>.index`、处理 Sculptor 资产（见下条自动装配策略），并生成 `meta/info.json` 与可选头像。
 5. 全步通过后原子 `rename` 到成品目录 `~/mozart-assets/models/rvc/<id>/`，再由 `daemon` 在 `toml_lock` 下追加 `[[models]]` 并完成注册表生效；任一步失败或取消，彻底删除暂存目录，不留脏目录。
+
+**Sculptor 自动装配策略（零额外 GPU 编译，遵守 [SPEC-03](SPEC-03-rvc.md) 不静默猜参不变量）**：
+
+1. **自带成对优先**：若上传压缩包已成对内置合法的 `sculptor.onnx` 与 `sculptor.json`，原样保留不覆盖。
+2. **显式参数或声线基线派生**：若未自带成对资产，则按以下顺序决定是否生成 `sculptor.json`：
+   - `ModelImportSubmitRequest` 携带可选 `sculptor_params`（`gender ∈ {+1, -1}`、`target_f0 > 0`、`target_f0_std ≥ 0`、`softness ∈ [0, 1]`，均为有限数，入口严格校验）时，原子写入对应 `sculptor.json`。
+   - 否则若提供 `meta.voice_hint`（`female` / `male` / `child` / `neutral`），由 `tools/model/import_model.py` 单一来源基线表 `VOICE_HINT_SCULPTOR_DEFAULTS` 派生并写入 `sculptor.json`：`female`（`+1`、`230.0`、`2.6`、`0.70`）、`male`（`-1`、`122.0`、`2.5`、`0.35`）、`child`（`+1`、`265.0`、`2.8`、`0.78`）、`neutral`（`+1`、`175.0`、`2.4`、`0.55`）。
+   - 两者均未提供时，**不编造** `sculptor.json`，也不链接引擎（保留 [SPEC-03](SPEC-03-rvc.md) 缺失报错语义）。
+3. **共享引擎相对符号链接**：凡自动生成 `sculptor.json` 时，`tools/model/import_model.py` 按序扫描兼容的共享 `sculptor.onnx`——优先检查 `<models_dir>/_shared/sculptor.onnx`（及 `<models_dir>/sculptor.onnx`），其次按字典序扫描 `<models_dir>` 下普通非符号链接同级模型目录，并校验固定输入形状与当前 `front_frames` / `emb_channels` 一致。命中兼容源后，以 `--final-dir`（目标成品目录 `models_dir/<model_id>`）为基准计算并在暂存目录创建相对符号链接 `sculptor.onnx`（若源目录存在同级普通非符号链接 `sculptor.engine`，一并创建相对符号链接），确保暂存区原子 `rename` 到成品目录后符号链接持续有效且零额外 GPU 编译耗时；若未找到兼容共享源，不阻断模型导入，已写入的 `sculptor.json` 仍可立即支持 `5 s` `RVC_CALIBRATE`。
 
 ### 8 GB 内存仲裁、进度、取消与历史
 
@@ -154,7 +163,7 @@
 | --- | --- | --- | --- |
 | `DAEMON_MODEL_META_GET` | `0x0126` | `{"model_id"}` | `{"model_id","meta":{...}}` |
 | `DAEMON_MODEL_META_SET` | `0x0127` | `{"model_id","display_name"?,"tags"?,"note"?,"voice_hint"?,"source"?,"avatar_path"?,"clear_avatar"?}` | `{"model_id","meta":{...}}` |
-| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"item_id"?,"meta"?,"avatar_path"?,"tier"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
+| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"item_id"?,"meta"?,"avatar_path"?,"tier"?,"sculptor_params"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
 | `DAEMON_MODEL_IMPORT_STATUS` | `0x0129` | `{}` | `ModelImportStatus` |
 | `DAEMON_MODEL_IMPORT_CANCEL` | `0x012A` | `{"job_id"?}` | `{"job_id","state"}` |
 | `DAEMON_MODEL_REMOVE` | `0x012B` | `{"model_id"}` | `{"model_id","deleted_files":bool}` |
@@ -252,3 +261,7 @@ mozart-ctl model reload
 - [x] 导入编译期间保留 `mozart-finder` 在线：仅停止重型业务子服务（`pre`、`enhance`、`rvc`、`asr`、`tts`、`bridge`、`llama-server`），`daemon` 不阻塞 `DAEMON_FINDER_WAKE`（`0x012F`），由 `mozart-finder` 冻结新下载与并发安装提交。（`daemon/src/finder.rs`、`daemon/src/model_import.rs`、`daemon/src/server.rs`、`daemon/tests/finder_and_batch.rs`；注：已通过板端集成测试，真实 GPU 编译装机未在本次线上实测中重跑以免改动在用模型）
 - [x] 持久化有界模型导入历史：`core/include/mozart/ctl.h`、`core/src/ctl.rs` 与 `core/src/ctl/schema.rs` 新增 `DAEMON_MODEL_IMPORT_HISTORY`（`0x0131`）及 `ModelImportSubmitRequest.item_id`；`daemon/src/model_import.rs` 原子落盘最近 `50` 条终态记录（含脱敏 `log_tail` 与时间戳）并在重启后恢复；`web-adapter/src/routes.rs` 暴露 `GET /api/v1/models/import/history`（支持 `?limit=N`），`ctl/src/main.rs` 补齐 `model import-history`。（`daemon/tests/model_import.rs`、`web-adapter/tests/finder.rs`、`ctl/tests/cli.rs`）
 - [x] 修复装后 `rvc` 就绪核验与前端模型刷新：装后恢复/热重载阶段充分等待 `rvc` 引擎就绪（`≥ 30 000 ms`）并核验目标 `model_id` 出现在 `rvc` 清单中再标记 `completed`；前端在导入完成后对 `refreshModels()` 做短退避重试，并在进入「角色切换」时按需刷新。（`daemon/src/model_import.rs`、`daemon/tests/model_import.rs`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`；注：`rvc` 装后核验已通过板端集成测试，真实 GPU 编译装机未在本次线上实测中重跑以免改动在用模型）
+
+### 7. Sculptor 自动装配（Automatic Sculptor Provisioning）
+- [x] 在 `core/src/ctl/schema.rs` 新增 `SculptorParamsInput` 校验结构（`gender: +1|-1`、`target_f0 > 0`、`target_f0_std ≥ 0`、`softness ∈ [0, 1]`）并扩展 `ModelImportSubmitRequest.sculptor_params`；`daemon/src/model_import.rs` 入口校验并向 `tools/model/import_model.py` 透传 `--sculptor-json-data`、`--voice-hint`、`--shared-sculptor-dir` 与 `--final-dir`；`tools/model/import_model.py` 实现三分支优先级（自带成对保留 → `sculptor_params` 或 `VOICE_HINT_SCULPTOR_DEFAULTS` 四声线基线派生 `sculptor.json` 并按 `--final-dir` 基准相对符号链接兼容共享 `sculptor.onnx`/`sculptor.engine` 保证原子 `rename` 后持续有效 → 均缺省时不编造），补齐 Python 与 Rust 单测。（`core/src/ctl/schema.rs`、`tools/model/import_model.py`、`tools/model/test_import_model.py`、`daemon/src/model_import.rs`、`daemon/tests/model_import.rs`）
+- [x] 前端本地导入页在「基础资料」主区展示音域提示选择器并补充一行辅助说明（“选择声线后将自动配置 Sculptor 自动塑形与试音校准参数”），引导手动上传 `.pth` 时自动装配 Sculptor 与 `5 s` 试音校准参数。（`web/src/components/ModelImportTab.vue`、`web/tests/console.test.ts`）

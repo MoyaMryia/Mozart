@@ -1803,7 +1803,7 @@ async fn handle_staging_download(
                 };
                 let prompt = format!(
                     "【系统通知】候选音色「{}」（source_id={}，repo_id={}，license={}，page_url={}）的原始文件已下载至原料工作区：{}。\
-                     请立即依次执行：1) 调用 ws_inspect 检查下载文件结构与兼容性；2) {} 3) 调用 ws_curate 整理为标准待安装条目（保留完整元数据）；4) {}",
+                     请立即依次执行：1) 调用 ws_inspect 检查下载文件结构与兼容性；2) {} 3) 调用 ws_curate 整理为标准待安装条目（保留完整元数据，并按角色声线填写 voice_hint 与 sculptor_params）；4) {}",
                     candidate.display_name,
                     candidate.source_id.as_deref().unwrap_or("unknown"),
                     candidate.repo_id.as_deref().unwrap_or("unknown"),
@@ -1912,6 +1912,7 @@ pub async fn curate_fetched_and_maybe_install(
                 tags: candidate.tags.clone(),
                 note: candidate.summary.clone(),
                 voice_hint: candidate.voice_hint,
+                sculptor_params: None,
                 source_id: candidate.source_id.clone(),
                 repo_id: candidate.repo_id.clone(),
                 page_url: candidate.page_url.clone(),
@@ -2391,6 +2392,7 @@ async fn submit_install_items(
                 .map(|p| p.to_string_lossy().into_owned()),
             tier: tier.clone(),
             item_id: Some(item_id.clone()),
+            sculptor_params: manifest.sculptor_params,
             confirm_stop_services: true,
         });
     }

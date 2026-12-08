@@ -1387,5 +1387,385 @@ class EndToEndOrchestrationTest(unittest.TestCase):
             self.assertIn("trtexec-noisy-stderr", log_text)
 
 
+class AutomaticSculptorProvisioningTest(unittest.TestCase):
+    def _run_mocked_import(
+        self,
+        argv: list[str],
+        *,
+        rvc_src: Path,
+        validate_sculptor_side_effect=None,
+    ) -> tuple[int, list[dict], str]:
+        fake_info = import_model.CheckpointInfo("v2", True, 40000, 768, 1)
+
+        def fake_run_subproc(command, step_name, timeout=1800):
+            script_name = Path(command[1]).name
+            if script_name == "export_generator_onnx.py":
+                Path(command[command.index("--output") + 1]).write_bytes(b"dyn-onnx")
+            elif script_name == "export_generator_split_onnx.py":
+                Path(command[command.index("--front-output") + 1]).write_bytes(b"front-onnx")
+                Path(command[command.index("--decoder-output") + 1]).write_bytes(b"dec-onnx")
+            elif script_name == "build_dynamic_engines.py":
+                Path(command[command.index("--generator-engine") + 1]).write_bytes(b"dyn-eng")
+            else:
+                raise AssertionError(f"unexpected subprocess: {command}")
+
+        def fake_rt_build(trtexec, model_path, engine_path, extra, log_stream=None):
+            engine_path.write_bytes(b"rt-eng")
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with patch.dict(os.environ, {"RVC_SOURCE": str(rvc_src)}), \
+                patch.object(import_model, "probe_checkpoint", return_value=fake_info), \
+                patch.object(
+                    import_model,
+                    "validate_sculptor_onnx",
+                    side_effect=validate_sculptor_side_effect,
+                ), \
+                patch.object(import_model, "resolve_trtexec", return_value="/usr/bin/trtexec"), \
+                patch.object(import_model, "run_logged_subprocess", side_effect=fake_run_subproc), \
+                patch.object(import_model, "validate_fixed_shapes"), \
+                patch.object(import_model, "build_realtime_engine", side_effect=fake_rt_build), \
+                redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            rc = import_model.main(argv)
+        return rc, _parse_json_lines(stdout_buf.getvalue()), stderr_buf.getvalue()
+
+    def test_bundled_sculptor_pair_preserved_over_cli_override_and_voice_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rvc_src = root / "RVC"
+            rvc_src.mkdir()
+            models_dir = root / "models"
+            shared = models_dir / "_shared"
+            shared.mkdir(parents=True)
+            (shared / "sculptor.onnx").write_bytes(b"shared-onnx")
+            (shared / "sculptor.engine").write_bytes(b"shared-engine")
+
+            bundled_json = {
+                "gender": 1,
+                "target_f0": 255.0,
+                "target_f0_std": 2.9,
+                "softness": 0.62,
+            }
+            archive = root / "bundled.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("voice.pth", b"pth")
+                zf.writestr("sculptor.onnx", b"bundled-onnx")
+                zf.writestr("sculptor.json", json.dumps(bundled_json))
+
+            out_dir = models_dir / "bundled-voice"
+            rc, events, _ = self._run_mocked_import(
+                [
+                    "--source",
+                    str(archive),
+                    "--model-id",
+                    "bundled-voice",
+                    "--output-dir",
+                    str(out_dir),
+                    "--sculptor-json-data",
+                    json.dumps({
+                        "gender": -1,
+                        "target_f0": 120.0,
+                        "target_f0_std": 2.0,
+                        "softness": 0.25,
+                    }),
+                    "--voice-hint",
+                    "male",
+                ],
+                rvc_src=rvc_src,
+            )
+            self.assertEqual(rc, import_model.EXIT_OK)
+            done = events[-1]
+            self.assertTrue(done["has_sculptor"])
+            self.assertTrue(done["has_sculptor_json"])
+            self.assertFalse((out_dir / "sculptor.onnx").is_symlink())
+            self.assertEqual((out_dir / "sculptor.onnx").read_bytes(), b"bundled-onnx")
+            self.assertEqual(
+                json.loads((out_dir / "sculptor.json").read_text(encoding="utf-8")),
+                bundled_json,
+            )
+            self.assertFalse((out_dir / "sculptor.engine").exists())
+
+    def test_sculptor_json_data_links_shared_precedence_and_survives_staging_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rvc_src = root / "RVC"
+            rvc_src.mkdir()
+            pth = root / "voice.pth"
+            pth.write_bytes(b"pth")
+
+            models_dir = root / "models"
+            shared_dir = models_dir / "_shared"
+            sibling_dir = models_dir / "aaa-sibling"
+            shared_dir.mkdir(parents=True)
+            sibling_dir.mkdir(parents=True)
+            (shared_dir / "sculptor.onnx").write_bytes(b"shared-onnx")
+            (shared_dir / "sculptor.engine").write_bytes(b"shared-engine")
+            (sibling_dir / "sculptor.onnx").write_bytes(b"sibling-onnx")
+            (sibling_dir / "sculptor.engine").write_bytes(b"sibling-engine")
+
+            # Simulate daemon staging dir renamed to models_dir/<model_id> on publish.
+            staging_out = models_dir / ".import-staging" / "job-1" / "out"
+            final_dir = models_dir / "auto-voice"
+            params = {
+                "gender": 1,
+                "target_f0": 244.0,
+                "target_f0_std": 3.0,
+                "softness": 0.68,
+            }
+            rc, events, _ = self._run_mocked_import(
+                [
+                    "--source",
+                    str(pth),
+                    "--model-id",
+                    "auto-voice",
+                    "--output-dir",
+                    str(staging_out),
+                    "--shared-sculptor-dir",
+                    str(models_dir),
+                    "--final-dir",
+                    str(final_dir),
+                    "--sculptor-json-data",
+                    json.dumps(params),
+                    "--voice-hint",
+                    "male",
+                ],
+                rvc_src=rvc_src,
+            )
+            self.assertEqual(rc, import_model.EXIT_OK)
+            done = events[-1]
+            self.assertTrue(done["has_sculptor"])
+            self.assertTrue(done["has_sculptor_json"])
+            self.assertEqual(
+                json.loads((staging_out / "sculptor.json").read_text(encoding="utf-8")),
+                params,
+            )
+            self.assertTrue((staging_out / "sculptor.onnx").is_symlink())
+            self.assertTrue((staging_out / "sculptor.engine").is_symlink())
+            self.assertEqual(
+                os.readlink(staging_out / "sculptor.onnx"),
+                "../_shared/sculptor.onnx",
+            )
+            self.assertEqual(
+                os.readlink(staging_out / "sculptor.engine"),
+                "../_shared/sculptor.engine",
+            )
+
+            # Atomic rename to final_dir makes both relative symlinks resolve cleanly.
+            staging_out.rename(final_dir)
+            self.assertEqual((final_dir / "sculptor.onnx").read_bytes(), b"shared-onnx")
+            self.assertEqual((final_dir / "sculptor.engine").read_bytes(), b"shared-engine")
+
+    def test_voice_hint_presets_cover_all_four_variants_and_skip_symlink_donors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rvc_src = root / "RVC"
+            rvc_src.mkdir()
+            pth = root / "voice.pth"
+            pth.write_bytes(b"pth")
+
+            models_dir = root / "models"
+            real_donor = models_dir / "zzz-real"
+            link_donor = models_dir / "aaa-symlinked"
+            real_donor.mkdir(parents=True)
+            link_donor.mkdir(parents=True)
+            (real_donor / "sculptor.onnx").write_bytes(b"real-donor-onnx")
+            os.symlink("../zzz-real/sculptor.onnx", link_donor / "sculptor.onnx")
+
+            for hint, expected in import_model.VOICE_HINT_SCULPTOR_DEFAULTS.items():
+                with self.subTest(voice_hint=hint):
+                    out_dir = models_dir / f"voice-{hint}"
+                    rc, events, _ = self._run_mocked_import(
+                        [
+                            "--source",
+                            str(pth),
+                            "--model-id",
+                            f"voice-{hint}",
+                            "--output-dir",
+                            str(out_dir),
+                            "--voice-hint",
+                            hint,
+                        ],
+                        rvc_src=rvc_src,
+                    )
+                    self.assertEqual(rc, import_model.EXIT_OK)
+                    done = events[-1]
+                    self.assertTrue(done["has_sculptor"])
+                    self.assertTrue(done["has_sculptor_json"])
+                    self.assertEqual(
+                        json.loads((out_dir / "sculptor.json").read_text(encoding="utf-8")),
+                        expected,
+                    )
+                    # Symlinked donor aaa-symlinked must be skipped in favor of real zzz-real.
+                    self.assertEqual(
+                        os.readlink(out_dir / "sculptor.onnx"),
+                        "../zzz-real/sculptor.onnx",
+                    )
+                    self.assertFalse((out_dir / "sculptor.engine").exists())
+
+    def test_incompatible_donors_skipped_safely_while_keeping_sculptor_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rvc_src = root / "RVC"
+            rvc_src.mkdir()
+            pth = root / "voice.pth"
+            pth.write_bytes(b"pth")
+
+            models_dir = root / "models"
+            bad_donor = models_dir / "a-bad"
+            good_donor = models_dir / "b-good"
+            bad_donor.mkdir(parents=True)
+            good_donor.mkdir(parents=True)
+            (bad_donor / "sculptor.onnx").write_bytes(b"bad-onnx")
+            (good_donor / "sculptor.onnx").write_bytes(b"good-onnx")
+            (good_donor / "sculptor.engine").write_bytes(b"good-engine")
+
+            # 1) First donor incompatible -> skip and link second compatible donor.
+            def reject_bad(model_path: Path, front_frames: int, emb_channels: int):
+                if model_path.parent.name == "a-bad":
+                    raise import_model.ValidationError("shape mismatch")
+
+            out_skip = models_dir / "voice-skip"
+            rc, events, stderr_text = self._run_mocked_import(
+                [
+                    "--source",
+                    str(pth),
+                    "--model-id",
+                    "voice-skip",
+                    "--output-dir",
+                    str(out_skip),
+                    "--voice-hint",
+                    "female",
+                ],
+                rvc_src=rvc_src,
+                validate_sculptor_side_effect=reject_bad,
+            )
+            self.assertEqual(rc, import_model.EXIT_OK)
+            self.assertTrue(events[-1]["has_sculptor"])
+            self.assertEqual(os.readlink(out_skip / "sculptor.onnx"), "../b-good/sculptor.onnx")
+            self.assertEqual(os.readlink(out_skip / "sculptor.engine"), "../b-good/sculptor.engine")
+            self.assertIn("skipping incompatible donor", stderr_text)
+
+            # 2) All donors incompatible -> import still succeeds with sculptor.json only.
+            def reject_all(model_path: Path, front_frames: int, emb_channels: int):
+                raise import_model.ValidationError("incompatible shape")
+
+            out_none = models_dir / "voice-json-only"
+            rc2, events2, _ = self._run_mocked_import(
+                [
+                    "--source",
+                    str(pth),
+                    "--model-id",
+                    "voice-json-only",
+                    "--output-dir",
+                    str(out_none),
+                    "--voice-hint",
+                    "neutral",
+                ],
+                rvc_src=rvc_src,
+                validate_sculptor_side_effect=reject_all,
+            )
+            self.assertEqual(rc2, import_model.EXIT_OK)
+            self.assertFalse(events2[-1]["has_sculptor"])
+            self.assertTrue(events2[-1]["has_sculptor_json"])
+            self.assertTrue((out_none / "sculptor.json").is_file())
+            self.assertFalse((out_none / "sculptor.onnx").exists())
+            self.assertFalse((out_none / "sculptor.onnx").is_symlink())
+
+    def test_bare_pth_without_sculptor_or_voice_hint_does_not_fabricate_sculptor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rvc_src = root / "RVC"
+            rvc_src.mkdir()
+            pth = root / "voice.pth"
+            pth.write_bytes(b"pth")
+
+            models_dir = root / "models"
+            shared = models_dir / "_shared"
+            shared.mkdir(parents=True)
+            (shared / "sculptor.onnx").write_bytes(b"shared-onnx")
+
+            out_dir = models_dir / "bare-voice"
+            rc, events, _ = self._run_mocked_import(
+                [
+                    "--source",
+                    str(pth),
+                    "--model-id",
+                    "bare-voice",
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                rvc_src=rvc_src,
+            )
+            self.assertEqual(rc, import_model.EXIT_OK)
+            self.assertFalse(events[-1]["has_sculptor"])
+            self.assertFalse(events[-1]["has_sculptor_json"])
+            self.assertFalse((out_dir / "sculptor.json").exists())
+            self.assertFalse((out_dir / "sculptor.onnx").exists())
+            self.assertFalse((out_dir / "sculptor.onnx").is_symlink())
+
+    def test_invalid_sculptor_json_data_rejected_before_build(self):
+        bad_payloads = (
+            "{not-json",
+            "[]",
+            json.dumps({
+                "gender": True,
+                "target_f0": 230.0,
+                "target_f0_std": 2.6,
+                "softness": 0.7,
+            }),
+            json.dumps({
+                "gender": 0,
+                "target_f0": 230.0,
+                "target_f0_std": 2.6,
+                "softness": 0.7,
+            }),
+            json.dumps({
+                "gender": 1,
+                "target_f0": 0.0,
+                "target_f0_std": 2.6,
+                "softness": 0.7,
+            }),
+            json.dumps({
+                "gender": 1,
+                "target_f0": 230.0,
+                "target_f0_std": -0.1,
+                "softness": 0.7,
+            }),
+            json.dumps({
+                "gender": 1,
+                "target_f0": 230.0,
+                "target_f0_std": 2.6,
+                "softness": 1.2,
+            }),
+            json.dumps({
+                "gender": 1,
+                "target_f0": 230.0,
+                "target_f0_std": 2.6,
+                "softness": 0.7,
+                "extra": 1,
+            }),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pth = Path(tmp) / "voice.pth"
+            pth.write_bytes(b"pth")
+            for raw in bad_payloads:
+                with self.subTest(raw=raw):
+                    stdout_buf = io.StringIO()
+                    with redirect_stdout(stdout_buf):
+                        rc = import_model.main([
+                            "--source",
+                            str(pth),
+                            "--model-id",
+                            "bad-sculptor",
+                            "--sculptor-json-data",
+                            raw,
+                            "--check-only",
+                        ])
+                    self.assertEqual(rc, import_model.EXIT_INVALID_ARGUMENT)
+                    err = _parse_json_lines(stdout_buf.getvalue())[-1]
+                    self.assertEqual(err["event"], "error")
+                    self.assertEqual(err["code"], "InvalidArgument")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -144,8 +144,8 @@ rate_limit_rpm: 60
 | 远端只读 | `http_read` | `method`（`GET`/`POST`/`PUT`）、`url`、可选 `headers` / `json_body`（兼容 `body` 别名及字符串化 JSON 自动解析） | HTTP 状态码 + 截断正文（JSON ≤ `64 KB`、纯文本 ≤ `8 KB`，包在不可信数据隔离块） | 1 级；显式输出合法 OpenAI 兼容 JSON Schema；域名须命中 `DomainPolicy.api_hosts`；禁私网 IP；按 `token_slot` 自动注头并按源策略自动附加浏览器 `User-Agent` |
 | 工作区入库 | `ws_fetch` | `url`（单个或同批文件列表）、目标子目录 | 落盘相对路径、字节数、`sha256` | 2 级；首跳与每跳重定向均校验 `download_hosts` + 禁私网 IP；权重限 `.pth`/`.index`/`.zip`，头像按响应 `Content-Type` 与魔数校验（不再受 URL 扩展名限制）；单条 ≤ `512 MiB`、工作区 ≤ `2 GiB` |
 | 工作区解析 | `ws_inspect` | 工作区相对路径 `path` | 自动按类型返回：① 目录文件与体积；② 压缩包内部文件树与解压总字节（只读不落盘）；③ `.pth` 探针结果（`version`/`f0`/`sample_rate`/是否兼容）或图片魔数校验结果 | 1 级；路径锁死在原料工作区内，拒绝 `..` 与符号链接；`.pth` 强制经 `tools/model/import_model.py --check-only` 低权限子进程解析 |
-| 工作区整理 | `ws_curate` | 选定源路径或包内路径（1 `.pth`、可选 `≤ 1` `.index`、可选头像）+ 建议元数据（`model_id`、`display_name`、`tags`、`note`、`voice_hint`、`source`、`license`） | 标准化待安装条目 `item_id` 与预检就绪状态 | 2 级；按指定内部路径安全提取（防路径穿越与压缩包炸弹），优先采用硬链接或原子移动避免约 `300 MB` 文件双倍复制并在成功后清理源下载目录；改进 `model_id` slug 生成避免无意义回退名并自动避重 |
-| 工作区元信息修改 | `ws_update_meta` | `item_id` + 可选 `display_name`、`tags`、`note`、`voice_hint`、`avatar_path` | 更新后的条目元数据摘要 | 2 级；就地原子更新 `manifest.json` 与已校验头像，不重拆权重包、不触碰工作区外路径 |
+| 工作区整理 | `ws_curate` | 选定源路径或包内路径（1 `.pth`、可选 `≤ 1` `.index`、可选头像）+ 建议元数据（`model_id`、`display_name`、`tags`、`note`、`voice_hint`、`source`、`license`）+ 可选四维 `sculptor_params` | 标准化待安装条目 `item_id` 与预检就绪状态 | 2 级；按指定内部路径安全提取（防路径穿越与压缩包炸弹），优先采用硬链接或原子移动避免约 `300 MB` 文件双倍复制并在成功后清理源下载目录；校验可选 `sculptor_params` 并由 Agent 结合角色声线与 `voice_hint` 一并填写；改进 `model_id` slug 生成避免无意义回退名并自动避重 |
+| 工作区元信息修改 | `ws_update_meta` | `item_id` + 可选 `display_name`、`tags`、`note`、`voice_hint`、`avatar_path`、`sculptor_params` | 更新后的条目元数据摘要 | 2 级；就地原子更新 `manifest.json`（含校验后的 `sculptor_params`）与已校验头像，不重拆权重包、不触碰工作区外路径 |
 | 本机感知 | `mozart_status` | 可选查询范围 | 整机运行态、当前安装进度与结构化失败归因、最近持久化安装历史（经 `DAEMON_MODEL_IMPORT_HISTORY`）、已装模型清单、动态对账后的原料区状态（含 `downloads/` 下未整理 `raw_files` 与带 `handoff_status`/`handoff_error` 的下载进度）与磁盘余量 | 1 级；经 `daemon.sock` 读取只读快照，不暴露密钥与本机绝对路径 |
 | 前端呈现 | `present_cards` | 远端候选列表或工作区已整理条目（含来源页、协议、体积、预览图引用） | 渲染到前端主交互区的结构化卡片 | 1 级；远端下载链接须命中 `download_hosts`，服务端签发并持久化绑定 `session_id` 的 `candidate_id` |
 | 唯一写闸门 | `propose_action` | `action_type`、目标参数、自然语言影响摘要 | 一次性持久化 `proposal_id`（绑定 `session_id`）与确认卡片（不直接执行） | 3 级；首版支持 `install_models`（单条或批安装，带可选 `tier`）与 `delete_staging`；二期预留 `service_control` |
@@ -183,7 +183,7 @@ rate_limit_rpm: 60
 ### 原料工作区契约
 
 - 位置：`~/mozart-assets/finder/staging/`，区分下载缓存 `downloads/` 与经 `ws_curate` 整理的标准化待安装条目 `~/mozart-assets/finder/staging/items/<item_id>/`。
-- 每条整理后的条目目录自包含目标文件（1 个 `.pth` + 至多 1 个 `.index` + 可选预览头像）与原子写入的 `manifest.json`（记录 `item_id`、建议 `model_id`、`display_name`、`source_id`、`repo_id`、`page_url`、`license`、文件清单与 `sha256`、总字节数、预检状态、已安装标志、下载时间）。
+- 每条整理后的条目目录自包含目标文件（1 个 `.pth` + 至多 1 个 `.index` + 可选预览头像）与原子写入的 `manifest.json`（记录 `item_id`、建议 `model_id`、`display_name`、`source_id`、`repo_id`、`page_url`、`license`、可选四维 `sculptor_params`、文件清单与 `sha256`、总字节数、预检状态、已安装标志、下载时间）。
 - **无重复拷贝与孤儿下载清理**：`ws_curate` 优先采用硬链接或原子移动将下载件移入条目目录，避免约 `300 MB` 权重文件双倍占盘，并在整理成功后清理源 `downloads/` 子目录；删除工作区条目同步清理匹配下载缓存；`GET /api/v1/finder/staging` 上报 `orphan_download_bytes`、`import_active` 与 `active_session_id`，并提供 `POST /api/v1/finder/staging/cleanup-orphans` 清理不属于活跃下载任务的孤儿缓存目录。
 - **移除过早 `installed = true` 与动态对账**：提交安装时不再提前标记 `installed = true`；仅当导入任务进入 `completed` 且经 `daemon` 核验目标 `model_id` 确实存在于已装模型清单时才置为已安装；每次查询 `GET /api/v1/finder/staging` 时对照 `daemon` 真实已装模型列表动态对账 `installed` / `installed_model_id` 并修正陈旧清单。
 - 容量防爆盘：工作区总配额由 `[finder].max_staging_bytes` 控制（默认 `2 GiB`）；资产目标盘剩余空间 `< 2 GiB` 时拒绝新下载。
@@ -201,7 +201,7 @@ rate_limit_rpm: 60
 
 全部停服编译与注册表发布继续收口到 `daemon` 的 `ModelImportManager`（`daemon/src/model_import.rs`），在 [SPEC-13](SPEC-13-model-management.md) 基础上补齐 5 项增量能力：
 
-1. **受管原料来源信任与 `item_id` 关联**：允许 `DAEMON_MODEL_IMPORT_SUBMIT`（`0x0128`）直接接收位于 `~/mozart-assets/finder/staging/` 内的已整理条目路径（入口严格校验规范化路径、拒绝符号链接与穿越）及可选 `item_id`，自动把来源站点、仓库与协议写入 `meta.source`。
+1. **受管原料来源信任、`item_id` 与 `sculptor_params` 透传**：允许 `DAEMON_MODEL_IMPORT_SUBMIT`（`0x0128`）直接接收位于 `~/mozart-assets/finder/staging/` 内的已整理条目路径（入口严格校验规范化路径、拒绝符号链接与穿越）及可选 `item_id` 与 `sculptor_params`，自动把来源站点、仓库与协议写入 `meta.source`，并按 [SPEC-13](SPEC-13-model-management.md) 自动装配 `sculptor.json` 与共享 `sculptor.onnx`/`sculptor.engine` 相对符号链接（未显式填写 `sculptor_params` 时由 `daemon` 按 `voice_hint` 派生）。
 2. **可选文件链编译档位（`tier`）**：扩展导入请求支持可选 `tier` 参数（合法值唯一引用 `tools/model/file_chain_tiers.json`，省略时默认 `large`）；平时对普通用户隐藏，仅在显存吃紧失败后由 AI 引导降档（如 `balanced` / `compact`）重装时使用。
 3. **单次停服顺序批编译队列（保留 `mozart-finder` 在线）**：支持一次提交 `1` 个或多个已整理原料条目；用户确认停服 `1` 次后，`daemon` 仅停止重型推理与音频业务服务并按序逐个导出、编译、原子发布与追加注册表（单项失败记录原因并清其构建临时目录，不影响队列前后已成功或待编译模型），整批结束后统一按原状恢复 `1` 次业务服务并完成 `rvc` 就绪与目标 `model_id` 存在性核验。
 4. **持久化导入历史（`DAEMON_MODEL_IMPORT_HISTORY`，`0x0131`）**：每个终态导入任务（含批编译逐项）均落盘保留最近 `50` 条记录与脱敏 `log_tail`，供 `mozart_status` 与前端「最近安装记录」跨重启查询。
@@ -307,3 +307,6 @@ mozart-ctl finder staging remove <item_id> [--yes]
 - [x] 后端驱动卡片确认续跑、工作区去重与 `ws_update_meta`：下载/安装/提案确认与拒绝绑定 `session_id`、持久化卡片/提案状态并在终态自动触发后端 Agent 续跑；移除安装提交时过早 `installed = true` 并对账 `daemon` 真实已装模型；新增 `ws_update_meta` 工具；头像下载改以 `Content-Type` + 魔数校验（放行无扩展名图床）；整理优先硬链接/移动替代大文件复制并新增 `POST /api/v1/finder/staging/cleanup-orphans`；改进 `model_id` slug 生成；非敏感 `[finder]` 配置改经 `DAEMON_FINDER_CONFIG_SET`（`0x0132`）落盘。（`finder/src/{agent,server,workspace,daemon_client}.rs`、`finder/tests/http_and_agent.rs`）
 - [x] 前端无断连状态提升、自动恢复活跃会话与体验升级：将找音色状态与 SSE 订阅抽离出组件生命周期，切换分页/视图/端口不中断后端运行并自动恢复活跃会话与重挂实时流（保留「新对话」）；编译期间保持对话、历史与设置可用；支持安全 Markdown 渲染、`max_tool_steps` 与国内外数据源设置、孤儿下载缓存清理及最近安装记录展示，补单测与构建验证。（`web/src/{api,contracts,models,useConsole,useFinder,markdown}.ts`、`web/src/components/{ModelsWorkspace,WeightFinderTab}.vue`、`web/tests/{api,console,finder,markdown}.test.ts`）
 - [x] 下载后自动衔接结果追踪、真实状态上下文与条件雾色舞台：`DownloadProgress` 新增 `handoff_status` / `handoff_error` 并与 `ws_curate` 成功整理状态联动；`mozart_status` 暴露 `downloads/` 下未整理 `raw_files` 与衔接状态；`build_chat_history` 对空正文 `failed`/`cancelled`/遗留 `running` 助手轮次注入明确状态摘要；前端主舞台仅在活跃对话/整理中（`.is-conversing`）淡入动态雾色背景，底部停靠栏展示整理进度与衔接失败一键「重新检查并整理」入口，且失败助手轮次内联渲染紧凑错误提示。（`finder/src/{workspace,server,agent}.rs`、`finder/tests/http_and_agent.rs`、`web/src/{contracts,useFinder}.ts`、`web/src/components/WeightFinderTab.vue`、`web/src/styles.css`、`web/tests/{finder,console}.test.ts`）
+
+### 9. Sculptor 自动装配与韵律参数贯通
+- [x] `StagingManifest`、`ws_curate` 与 `ws_update_meta` 接受并校验可选四维 `sculptor_params`（`gender` / `target_f0` / `target_f0_std` / `softness`）；系统提示词引导 Agent 整理音色时按角色声线填写 `voice_hint` 与 `sculptor_params`，并在安装提交时透传至 `daemon` 的 `ModelImportSubmitRequest.sculptor_params`，补全主机单测。（`finder/src/{workspace,agent,server}.rs`、`finder/tests/http_and_agent.rs`）

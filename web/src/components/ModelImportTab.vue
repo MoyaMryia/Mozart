@@ -431,10 +431,11 @@ function isModelActive(item: ModelEntry) {
         </div>
         <div>
           <label for="import-voice-hint" class="form-label mb-1">音域提示</label>
-          <select id="import-voice-hint" v-model="voiceHint" class="field w-full px-3 py-2 text-xs" :disabled="uploadDisabled">
+          <select id="import-voice-hint" v-model="voiceHint" aria-describedby="import-voice-hint-help" class="field w-full px-3 py-2 text-xs" :disabled="uploadDisabled">
             <option value="">未标注</option>
             <option v-for="opt in VOICE_HINT_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
+          <p id="import-voice-hint-help" class="text-micro text-ink-3 mt-1">选择声线后将自动配置 Sculptor 自动塑形与试音校准参数</p>
         </div>
       </div>
 

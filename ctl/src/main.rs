@@ -1111,6 +1111,7 @@ fn build_import_request(args: ModelImportCliArgs) -> Result<ModelImportSubmitReq
         avatar_path,
         tier: args.tier.map(|tier| tier.as_str().to_string()),
         item_id: None,
+        sculptor_params: None,
         confirm_stop_services: true,
     })
 }

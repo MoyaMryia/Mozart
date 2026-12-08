@@ -57,6 +57,36 @@ MIN_CHECKPOINT_CONFIG_LEN = 18
 SUPPORTED_SAMPLE_RATES = frozenset({32000, 40000, 48000})
 REQUIRED_EMB_CHANNELS = 768
 SUPPORTED_AVATAR_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+SCULPTOR_REQUIRED_KEYS = frozenset({"gender", "target_f0", "target_f0_std", "softness"})
+
+# Single-source baseline Sculptor prosody presets derived from optional voice_hint
+# when neither bundled sculptor assets nor explicit sculptor_params are supplied.
+VOICE_HINT_SCULPTOR_DEFAULTS: dict[str, dict[str, int | float]] = {
+    "female": {
+        "gender": 1,
+        "target_f0": 230.0,
+        "target_f0_std": 2.6,
+        "softness": 0.70,
+    },
+    "male": {
+        "gender": -1,
+        "target_f0": 122.0,
+        "target_f0_std": 2.5,
+        "softness": 0.35,
+    },
+    "child": {
+        "gender": 1,
+        "target_f0": 265.0,
+        "target_f0_std": 2.8,
+        "softness": 0.78,
+    },
+    "neutral": {
+        "gender": 1,
+        "target_f0": 175.0,
+        "target_f0_std": 2.4,
+        "softness": 0.55,
+    },
+}
 
 EXIT_OK = 0
 EXIT_BUILD_ERROR = 1
@@ -138,14 +168,27 @@ def emit_done(
     inputs: PreparedInputs,
     *,
     preserve_avatar: bool,
+    has_sculptor: bool | None = None,
+    has_sculptor_json: bool | None = None,
 ) -> None:
+    effective_has_sculptor = (
+        inputs.sculptor_onnx is not None
+        if has_sculptor is None
+        else has_sculptor
+    )
+    effective_has_sculptor_json = (
+        inputs.sculptor_json is not None
+        if has_sculptor_json is None
+        else has_sculptor_json
+    )
     emit_event({
         "event": "done",
         "model_id": model_id,
         "sample_rate": info.sample_rate,
         "emb_channels": info.emb_channels,
         "has_index": inputs.index_path is not None,
-        "has_sculptor": inputs.sculptor_onnx is not None,
+        "has_sculptor": effective_has_sculptor,
+        "has_sculptor_json": effective_has_sculptor_json,
         "extracted_avatar": (
             str(inputs.extracted_avatar)
             if preserve_avatar and inputs.extracted_avatar is not None
@@ -330,15 +373,18 @@ def _require_finite_number(data: dict, key: str) -> float:
     return result
 
 
-def _validate_sculptor_json(path: Path) -> None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(
-            f"invalid sculptor.json: {_format_error_detail(exc, path)}"
-        ) from exc
+def _validate_sculptor_dict(
+    data: object, *, strict_keys: bool = False
+) -> dict[str, int | float]:
     if not isinstance(data, dict):
         raise ValidationError("sculptor.json must be a JSON object")
+
+    if strict_keys:
+        unknown = sorted(set(data.keys()) - SCULPTOR_REQUIRED_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"sculptor.json contains unknown field(s): {', '.join(unknown)}"
+            )
 
     if "gender" not in data:
         raise ValidationError("sculptor.json missing required field 'gender'")
@@ -357,6 +403,30 @@ def _validate_sculptor_json(path: Path) -> None:
         raise ValidationError(
             "sculptor.json field 'softness' must be within [0.0, 1.0]"
         )
+    return {
+        "gender": gender,
+        "target_f0": target_f0,
+        "target_f0_std": target_f0_std,
+        "softness": softness,
+    }
+
+
+def parse_sculptor_json_data(raw: str) -> dict[str, int | float]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"invalid --sculptor-json-data: {exc.msg}") from exc
+    return _validate_sculptor_dict(data, strict_keys=True)
+
+
+def _validate_sculptor_json(path: Path) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(
+            f"invalid sculptor.json: {_format_error_detail(exc, path)}"
+        ) from exc
+    _validate_sculptor_dict(data)
 
 
 def validate_sculptor_onnx(
@@ -876,6 +946,162 @@ def copy_optional_assets(
         shutil.copy2(inputs.sculptor_json, output_dir / "sculptor.json")
 
 
+def _is_regular_non_symlink_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    text = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _create_relative_symlink(
+    link_path: Path, target_file: Path, link_base_dir: Path
+) -> None:
+    rel_target = os.path.relpath(str(target_file.resolve()), str(link_base_dir))
+    if link_path.is_symlink() or link_path.exists():
+        link_path.unlink()
+    os.symlink(rel_target, link_path)
+
+
+def discover_shared_sculptor_donor(
+    shared_root: Path,
+    front_frames: int,
+    emb_channels: int,
+    *,
+    exclude_dirs: set[Path] | None = None,
+) -> tuple[Path, Path | None] | None:
+    """Find a compatible regular non-symlink sculptor.onnx (and sibling engine).
+
+    Search order:
+    1. `<shared_root>/_shared/sculptor.onnx`
+    2. `<shared_root>/sculptor.onnx`
+    3. Sorted regular non-symlink non-hidden sibling directories under `<shared_root>`
+    """
+    if not shared_root.is_dir():
+        return None
+    excluded = exclude_dirs or set()
+    candidates: list[Path] = [
+        shared_root / "_shared" / "sculptor.onnx",
+        shared_root / "sculptor.onnx",
+    ]
+    try:
+        children = sorted(shared_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    for entry in children:
+        if entry.name == "_shared" or entry.name.startswith("."):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if entry.resolve() in excluded:
+            continue
+        candidates.append(entry / "sculptor.onnx")
+
+    for candidate in candidates:
+        if not _is_regular_non_symlink_file(candidate):
+            continue
+        try:
+            validate_sculptor_onnx(candidate, front_frames, emb_channels)
+        except (ValidationError, BuildError, OSError) as exc:
+            sys.stderr.write(
+                f"[sculptor-donor] skipping incompatible donor {candidate}: {exc}\n"
+            )
+            sys.stderr.flush()
+            continue
+        sibling_engine = candidate.parent / "sculptor.engine"
+        donor_engine = (
+            sibling_engine
+            if _is_regular_non_symlink_file(sibling_engine)
+            else None
+        )
+        return (candidate, donor_engine)
+    return None
+
+
+def provision_sculptor_assets(
+    inputs: PreparedInputs,
+    output_dir: Path,
+    info: CheckpointInfo,
+    *,
+    sculptor_override: dict[str, int | float] | None,
+    voice_hint: str | None,
+    shared_sculptor_dir: Path | None,
+    final_dir: Path | None,
+) -> tuple[bool, bool]:
+    """Provision sculptor.json and shared sculptor.onnx/engine symlinks per SPEC-13.
+
+    Precedence:
+    1. Bundled sculptor.onnx + sculptor.json in archive -> keep untouched.
+    2. Explicit --sculptor-json-data or --voice-hint -> write sculptor.json and
+       create relative symlinks to a compatible shared donor when available.
+    3. Neither -> do not fabricate sculptor.json or link sculptor.onnx.
+    """
+    if inputs.sculptor_onnx is not None and inputs.sculptor_json is not None:
+        return (True, True)
+
+    if sculptor_override is not None:
+        params = dict(sculptor_override)
+    elif voice_hint is not None:
+        params = dict(VOICE_HINT_SCULPTOR_DEFAULTS[voice_hint])
+    else:
+        return (False, False)
+
+    _write_json_atomic(output_dir / "sculptor.json", params)
+
+    shared_root = (
+        shared_sculptor_dir
+        if shared_sculptor_dir is not None
+        else output_dir.parent
+    )
+    if final_dir is not None:
+        link_base = final_dir.parent.resolve() / final_dir.name
+    else:
+        link_base = output_dir.resolve()
+    exclude_dirs = {output_dir.resolve(), link_base}
+
+    rt_geom = derive_geometry(load_params(), output_sample_rate=info.sample_rate)
+    donor = discover_shared_sculptor_donor(
+        shared_root,
+        rt_geom.front_frames,
+        info.emb_channels,
+        exclude_dirs=exclude_dirs,
+    )
+    if donor is None:
+        return (False, True)
+
+    donor_onnx, donor_engine = donor
+    _create_relative_symlink(output_dir / "sculptor.onnx", donor_onnx, link_base)
+    if donor_engine is not None:
+        _create_relative_symlink(
+            output_dir / "sculptor.engine", donor_engine, link_base
+        )
+    return (True, True)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _ImportArgumentParser(description=__doc__)
     parser.add_argument(
@@ -920,6 +1146,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="File-chain dynamic engine tier (default: %(default)s)",
     )
     parser.add_argument(
+        "--sculptor-json-data",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON object with 4 Sculptor params "
+            "(gender, target_f0, target_f0_std, softness)"
+        ),
+    )
+    parser.add_argument(
+        "--voice-hint",
+        choices=sorted(VOICE_HINT_SCULPTOR_DEFAULTS),
+        default=None,
+        help="Optional voice hint fallback used to derive baseline sculptor.json",
+    )
+    parser.add_argument(
+        "--shared-sculptor-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional models root searched for compatible shared sculptor.onnx "
+            "(defaults to --output-dir parent)"
+        ),
+    )
+    parser.add_argument(
+        "--final-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional final installed model directory when --output-dir is a "
+            "staging path renamed on publish (used as relative symlink base)"
+        ),
+    )
+    parser.add_argument(
         "--max-extract-bytes",
         type=int,
         default=DEFAULT_MAX_EXTRACT_BYTES,
@@ -955,6 +1214,11 @@ def run_import(args: argparse.Namespace) -> None:
         raise ValidationError("--max-extract-bytes must be positive")
     if args.max_extract_files <= 0:
         raise ValidationError("--max-extract-files must be positive")
+    sculptor_override = (
+        parse_sculptor_json_data(args.sculptor_json_data)
+        if args.sculptor_json_data is not None
+        else None
+    )
 
     rvc_source: Path | None = None
     output_dir: Path | None = args.output_dir
@@ -1101,8 +1365,24 @@ def run_import(args: argparse.Namespace) -> None:
 
         emit_stage("compiling_file", 95, "Copying optional model assets")
         copy_optional_assets(inputs, output_dir, model_id)
+        has_sculptor, has_sculptor_json = provision_sculptor_assets(
+            inputs,
+            output_dir,
+            info,
+            sculptor_override=sculptor_override,
+            voice_hint=args.voice_hint,
+            shared_sculptor_dir=args.shared_sculptor_dir,
+            final_dir=args.final_dir,
+        )
 
-        emit_done(model_id, info, inputs, preserve_avatar=not auto_work_dir)
+        emit_done(
+            model_id,
+            info,
+            inputs,
+            preserve_avatar=not auto_work_dir,
+            has_sculptor=has_sculptor,
+            has_sculptor_json=has_sculptor_json,
+        )
     finally:
         if auto_work_dir and work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)

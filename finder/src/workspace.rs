@@ -18,7 +18,7 @@ use mozart_core::config::{
     MODEL_IMPORT_MAX_EXTRACT_BYTES_DEFAULT, MODEL_IMPORT_MAX_UPLOAD_BYTES_DEFAULT,
     MODEL_IMPORT_MIN_FREE_DISK_BYTES_DEFAULT,
 };
-use mozart_core::ctl::MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS;
+use mozart_core::ctl::{schema::SculptorParamsInput, MODEL_IMPORT_PREFLIGHT_TIMEOUT_MS};
 use mozart_core::model_meta::{
     validate_model_id, ModelMetaInput, VoiceHint, MODEL_AVATAR_MAX_BYTES, MODEL_AVATAR_MIME_JPEG,
     MODEL_AVATAR_MIME_PNG, MODEL_AVATAR_MIME_WEBP, MODEL_DISPLAY_NAME_MAX_CHARS, MODEL_ID_MAX_LEN,
@@ -322,6 +322,8 @@ pub struct StagingManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_hint: Option<VoiceHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sculptor_params: Option<SculptorParamsInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
@@ -381,6 +383,7 @@ impl StagingManifest {
             "tags": self.tags,
             "note": self.note,
             "voice_hint": self.voice_hint,
+            "sculptor_params": self.sculptor_params,
             "source": self.source,
             "source_id": self.source_id,
             "repo_id": self.repo_id,
@@ -519,6 +522,7 @@ pub struct CurateRequest {
     pub tags: Vec<String>,
     pub note: Option<String>,
     pub voice_hint: Option<VoiceHint>,
+    pub sculptor_params: Option<SculptorParamsInput>,
     pub source: Option<String>,
     pub source_id: Option<String>,
     pub repo_id: Option<String>,
@@ -533,6 +537,7 @@ pub struct UpdateItemMetaRequest {
     pub tags: Option<Vec<String>>,
     pub note: Option<String>,
     pub voice_hint: Option<Option<VoiceHint>>,
+    pub sculptor_params: Option<SculptorParamsInput>,
     pub avatar_path: Option<String>,
 }
 
@@ -1086,6 +1091,9 @@ impl Workspace {
         req: CurateRequest,
         installed_model_ids: &[String],
     ) -> Result<StagingManifest, ApiError> {
+        if let Some(ref sp) = req.sculptor_params {
+            sp.validate().map_err(ApiError::invalid)?;
+        }
         self.ensure_layout()?;
         let source_abs = resolve_within_staging(&self.cfg.staging_dir, &req.source_path, true)?;
         let source_meta = fs::metadata(&source_abs)
@@ -1357,6 +1365,7 @@ impl Workspace {
                 tags: clamped_tags,
                 note: clamped_note,
                 voice_hint: req.voice_hint,
+                sculptor_params: req.sculptor_params,
                 source: clamped_source,
                 source_id: req.source_id,
                 repo_id: req.repo_id,
@@ -1757,6 +1766,10 @@ impl Workspace {
         }
         if let Some(vh) = req.voice_hint {
             manifest.voice_hint = vh;
+        }
+        if let Some(sp) = req.sculptor_params {
+            sp.validate().map_err(ApiError::invalid)?;
+            manifest.sculptor_params = Some(sp);
         }
         if let Some(raw_av) = req.avatar_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let av_abs = resolve_within_staging(&self.cfg.staging_dir, raw_av, true)?;

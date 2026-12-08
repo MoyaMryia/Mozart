@@ -27,10 +27,11 @@ use mozart_core::ctl::schema::{
     ModelImportCancelRequest, ModelImportFailureClass, ModelImportHistoryData,
     ModelImportHistoryRecord, ModelImportStage, ModelImportState, ModelImportStatus,
     ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaInput, ModelMetaSetRequest,
-    ProcessState, MODEL_IMPORT_HISTORY_DEFAULT_LIMIT, MODEL_IMPORT_HISTORY_MAX_RECORDS,
+    ProcessState, SculptorParamsInput, MODEL_IMPORT_HISTORY_DEFAULT_LIMIT,
+    MODEL_IMPORT_HISTORY_MAX_RECORDS,
 };
 use mozart_core::model_meta::{
-    validate_model_id, ModelMetaInfo, MODEL_ID_MAX_LEN, MODEL_SOURCE_MAX_CHARS,
+    validate_model_id, ModelMetaInfo, VoiceHint, MODEL_ID_MAX_LEN, MODEL_SOURCE_MAX_CHARS,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -161,6 +162,8 @@ struct PreparedItem {
     index_copy: Option<PathBuf>,
     avatar_copy: Option<PathBuf>,
     meta: Option<ModelMetaInput>,
+    voice_hint: Option<VoiceHint>,
+    sculptor_json_data: Option<String>,
     tier: Option<String>,
     staging_job_dir: PathBuf,
     staging_out: PathBuf,
@@ -393,6 +396,7 @@ impl ModelImportManager {
             ));
         }
         let tier = validate_tier(request.tier.as_deref())?;
+        validate_optional_sculptor_params(request.sculptor_params)?;
 
         let config = self.config.snapshot();
         let toolchain = probe_toolchain(&config, self.config_path.as_deref())
@@ -445,6 +449,7 @@ impl ModelImportManager {
         let mut explicit_ids = HashSet::new();
         for item in &request.items {
             validated_tiers.push(validate_tier(item.tier.as_deref())?);
+            validate_optional_sculptor_params(item.sculptor_params)?;
             if let Some(id) = item.model_id.as_deref() {
                 if !explicit_ids.insert(id) {
                     return Err((
@@ -530,13 +535,26 @@ impl ModelImportManager {
         let item_id = explicit_item_id.or(resolved.item_id);
 
         let mut display_name_override = None;
+        let mut voice_hint = None;
         if let Some(meta_input) = &resolved.meta {
             let mut probe = ModelMetaInfo::new_empty();
             meta_input
                 .apply_to(&mut probe)
                 .map_err(|reason| (ctl::CODE_INVALID_ARGUMENT.to_string(), reason))?;
             display_name_override = probe.display_name;
+            voice_hint = probe.voice_hint;
         }
+        let sculptor_json_data = request
+            .sculptor_params
+            .map(|params| {
+                serde_json::to_string(&params).map_err(|err| {
+                    (
+                        ctl::CODE_INTERNAL.to_string(),
+                        format!("serialize sculptor_params: {err}"),
+                    )
+                })
+            })
+            .transpose()?;
 
         let source_ext = validate_source_extension(&resolved.source_path)?;
         if let Some(raw_index) = &resolved.index_path {
@@ -647,6 +665,13 @@ impl ModelImportManager {
         if let Some(index) = &index_copy {
             check_cmd.arg("--index").arg(index);
         }
+        append_sculptor_cli_args(
+            &mut check_cmd,
+            sculptor_json_data.as_deref(),
+            voice_hint,
+            None,
+            None,
+        );
 
         let preflight_timeout = Duration::from_millis(
             toolchain
@@ -718,6 +743,8 @@ impl ModelImportManager {
             index_copy,
             avatar_copy,
             meta: resolved.meta,
+            voice_hint,
+            sculptor_json_data,
             tier,
             staging_job_dir,
             staging_out,
@@ -1422,6 +1449,14 @@ impl ModelImportManager {
         if let Some(tier) = &item.tier {
             build_cmd.arg("--tier").arg(tier);
         }
+        let final_dir = batch.models_dir.join(&item.model_id);
+        append_sculptor_cli_args(
+            &mut build_cmd,
+            item.sculptor_json_data.as_deref(),
+            item.voice_hint,
+            Some(&batch.models_dir),
+            Some(&final_dir),
+        );
 
         let progress_target = Arc::clone(self);
         let stage_target = Arc::clone(item_stage);
@@ -1985,6 +2020,38 @@ fn validate_optional_item_id(raw: Option<&str>) -> Result<Option<String>, (Strin
         ));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+fn validate_optional_sculptor_params(
+    params: Option<SculptorParamsInput>,
+) -> Result<(), (String, String)> {
+    if let Some(params) = params {
+        params
+            .validate()
+            .map_err(|reason| (ctl::CODE_INVALID_ARGUMENT.to_string(), reason))?;
+    }
+    Ok(())
+}
+
+fn append_sculptor_cli_args(
+    cmd: &mut Command,
+    sculptor_json_data: Option<&str>,
+    voice_hint: Option<VoiceHint>,
+    shared_sculptor_dir: Option<&Path>,
+    final_dir: Option<&Path>,
+) {
+    if let Some(raw_json) = sculptor_json_data {
+        cmd.arg("--sculptor-json-data").arg(raw_json);
+    }
+    if let Some(hint) = voice_hint {
+        cmd.arg("--voice-hint").arg(hint.as_str());
+    }
+    if let Some(shared_dir) = shared_sculptor_dir {
+        cmd.arg("--shared-sculptor-dir").arg(shared_dir);
+    }
+    if let Some(final_dir) = final_dir {
+        cmd.arg("--final-dir").arg(final_dir);
+    }
 }
 
 const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -3795,6 +3862,7 @@ mod tests {
             avatar_path: None,
             tier: Some("balanced".to_string()),
             item_id: None,
+            sculptor_params: None,
             confirm_stop_services: true,
         };
         let resolved = resolve_and_validate_import_sources(&dir_req, &staging_root).unwrap();
@@ -3824,6 +3892,7 @@ mod tests {
             avatar_path: None,
             tier: None,
             item_id: None,
+            sculptor_params: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&traversal_req, &staging_root)
@@ -3843,6 +3912,7 @@ mod tests {
             avatar_path: None,
             tier: None,
             item_id: None,
+            sculptor_params: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&sym_dir_req, &staging_root)
@@ -3864,6 +3934,7 @@ mod tests {
             avatar_path: None,
             tier: None,
             item_id: None,
+            sculptor_params: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&alias_into_staging_req, &staging_root)
@@ -3881,6 +3952,7 @@ mod tests {
             avatar_path: None,
             tier: None,
             item_id: None,
+            sculptor_params: None,
             confirm_stop_services: true,
         };
         assert_eq!(
@@ -4039,5 +4111,56 @@ mod tests {
             ),
             vec!["ghost".to_string(), "absent".to_string()]
         );
+    }
+
+    #[test]
+    fn sculptor_params_validation_and_cli_arg_forwarding() {
+        let valid = SculptorParamsInput {
+            gender: 1,
+            target_f0: 244.0,
+            target_f0_std: 3.0,
+            softness: 0.68,
+        };
+        assert!(validate_optional_sculptor_params(None).is_ok());
+        assert!(validate_optional_sculptor_params(Some(valid)).is_ok());
+
+        let invalid = SculptorParamsInput {
+            gender: 0,
+            ..valid
+        };
+        let err = validate_optional_sculptor_params(Some(invalid)).unwrap_err();
+        assert_eq!(err.0, ctl::CODE_INVALID_ARGUMENT);
+        assert!(err.1.contains("gender"), "{}", err.1);
+
+        let serialized = serde_json::to_string(&valid).unwrap();
+        let mut cmd = Command::new("/usr/bin/python3");
+        append_sculptor_cli_args(
+            &mut cmd,
+            Some(&serialized),
+            Some(VoiceHint::Female),
+            Some(Path::new("/assets/models/rvc")),
+            Some(Path::new("/assets/models/rvc/demo-voice")),
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--sculptor-json-data".to_string(),
+                serialized,
+                "--voice-hint".to_string(),
+                "female".to_string(),
+                "--shared-sculptor-dir".to_string(),
+                "/assets/models/rvc".to_string(),
+                "--final-dir".to_string(),
+                "/assets/models/rvc/demo-voice".to_string(),
+            ]
+        );
+
+        let mut bare_cmd = Command::new("/usr/bin/python3");
+        append_sculptor_cli_args(&mut bare_cmd, None, None, None, None);
+        assert_eq!(bare_cmd.get_args().count(), 0);
     }
 }
