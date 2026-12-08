@@ -103,14 +103,15 @@ rate_limit_rpm: 60
   - **ModelScope（`modelscope`，国内首选，`priority: 10`，`default_enabled: true`，`region: domestic`）**：使用 `PUT /api/v1/dolphin/models` JSON 请求体搜索（控制 `PageSize ≤ 6` 避免超过 `64 KB` 截断上限）、`Recursive=False` 分层目录钻取与 `*.modelscope.cn` 直接下载，指南同时覆盖中文/英文/罗马音多别名检索与筛除过大未压缩 `.index` / 过早 epoch 权重。
   - **Hugging Face（`huggingface`，`priority: 20`，`default_enabled: true`，`region: domestic` 镜像优先兼顾国际回退）**：以 `hf-mirror.com` 为主站接口、以 `huggingface.co` 为回退，指南强调使用 1–2 个短词查询避免多词 AND 匹配为空；`download_hosts` 覆盖 `hf-mirror.com`、`*.hf-mirror.com`、`huggingface.co`、`*.huggingface.co`、`*.hf.co` 及 `cas-bridge.xethub.hf.co`。
   - **GitHub（`github`，`priority: 30`，`default_enabled: true`，`region: global`）**：支持仓库搜索、Release 附件与标签包探查，覆盖 `objects.githubusercontent.com` 与 `codeload.github.com` 跳转下载，并提示匿名限流与 `github_token` 槽位。
-- **头像来源分级（复用同一套工具与策略，不新增专用工具）**：
-  1. **权重仓库与压缩包自带图片（最优先）**：查文件树或解包时直接发现并提取同源预览/封面图。
-  2. **内置免密钥公开图源 Skill（`asset_kinds: [avatar]`）**：
-     - **萌娘百科（`moegirl`，国内二次元/游戏/虚拟主播首选，`priority: 10`，`default_enabled: true`，`region: domestic`）**：以 `action=opensearch` 加 `action=query&prop=pageimages&pithumbsize=512` 两步取图，下载域覆盖 `storage.moegirl.org.cn`、`img.moegirl.org.cn`、`commons.moegirl.org.cn`，跳过 SVG。
-     - **百度百科（`baike`，国内真人/影视/历史与通用词条首选，`priority: 20`，`default_enabled: true`，`region: domestic`，`user_agent: browser`）**：通过 `BaikeLemmaCardApi` 获取词条主图，下载域覆盖 `bkimg.cdn.bcebos.com` 与 `*.bcebos.com`（URL 无扩展名，由宿主按 `Content-Type` 与魔数校验）。
-     - **AniList（`anilist`，国际二次元回退，`priority: 30`，`default_enabled: true`，`region: global`）**：使用 GraphQL 接口按英文/罗马音检索角色，下载域覆盖 `s4.anilist.co`。
-     - **Bangumi（`bangumi`，`priority: 80`，`default_enabled: false`，`region: global`）** 与 **Wikimedia（`wikimedia`，`priority: 90`，`default_enabled: false`，`region: global`）**：默认关闭，在具备国际网络或代理环境时可在设置中按需启用，提供 Bangumi 角色方图与 Wikipedia / Wikimedia Commons 位图检索。
-  3. **本地手动上传与优雅留空**：沿用 [SPEC-13](SPEC-13-model-management.md) 随时上传/替换本地头像能力，未匹配到合适图片时留空展示无图态。
+- **人物情报与头像源分级（复用同一套工具与策略，不新增专用工具）**：
+  1. **开局轻量人物确认（可与首轮权重检索并行）**：面对具体角色或人物需求，优先利用已启用的免密钥公开百科做 1–2 轮快查，提取标准中文名、外文/罗马音、别名、所属作品、配音（CV）与性别/声线特征，再用于精准检索权重源与后续填写元数据及 `sculptor_params`；远端候选卡片不强求慢等出图，若开局已顺带拿到白名单合规头像则附入候选数据以便下载时一并拉取，最终入库与安装前由 AI 接力兜底补齐。
+  2. **权重仓库与压缩包自带图片（头像最优先）**：查文件树或解包时直接发现并提取同源预览/封面图。
+  3. **内置免密钥公开百科与图源 Skill（`asset_kinds: [avatar]`）**：
+     - **萌娘百科（`moegirl`，国内二次元/游戏/虚拟主播首选，`priority: 10`，`default_enabled: true`，`region: domestic`）**：以 `action=opensearch` 加 `action=query&prop=pageimages|extracts|categories&pithumbsize=512` 两步获取 480–512 px 方形角色图、一句话导语与作品/属性分类（禁用返回 `action-notallowed` 的 `list=search` 与 `prop=revisions`），下载域覆盖 `storage.moegirl.org.cn`、`img.moegirl.org.cn`、`commons.moegirl.org.cn`，跳过 SVG。
+     - **百度百科（`baike`，国内真人/影视/历史及通用人物情报首选，`priority: 20`，`default_enabled: true`，`region: domestic`，`user_agent: browser`）**：通过 `BaikeLemmaCardApi` 一次获取 `title`、`desc`、`abstract`、结构化信息栏 `card[]`（含外文名、别名、性别、配音、登场作品）与词条主图 `image`，下载域覆盖 `bkimg.cdn.bcebos.com` 与 `*.bcebos.com`（URL 无扩展名，由宿主按 `Content-Type` 与魔数校验）。
+     - **AniList（`anilist`，国际二次元人物情报与头像回退，`priority: 30`，`default_enabled: true`，`region: global`）**：使用 GraphQL 接口按英文/罗马音一次获取全名、日文原名、别名、性别、年龄、简介、关联作品名与角色图，下载域覆盖 `s4.anilist.co`。
+     - **Bangumi（`bangumi`，`priority: 80`，`default_enabled: false`，`region: global`）** 与 **Wikimedia（`wikimedia`，`priority: 90`，`default_enabled: false`，`region: global`）**：默认关闭，在具备国际网络或代理环境时可在设置中按需启用，提供 Bangumi 角色 `gender`/`infobox`/简介与方图，以及 Wikipedia 摘要与 Wikimedia Commons 位图检索。
+  4. **本地手动上传与优雅留空**：沿用 [SPEC-13](SPEC-13-model-management.md) 随时上传/替换本地头像能力，未匹配到合适图片时留空展示无图态。
 
 ## 三、六阶段操作范式与 8 个正交 Agent 工具
 
@@ -310,3 +311,6 @@ mozart-ctl finder staging remove <item_id> [--yes]
 
 ### 9. Sculptor 自动装配与韵律参数贯通
 - [x] `StagingManifest`、`ws_curate` 与 `ws_update_meta` 接受并校验可选四维 `sculptor_params`（`gender` / `target_f0` / `target_f0_std` / `softness`）；系统提示词引导 Agent 整理音色时按角色声线填写 `voice_hint` 与 `sculptor_params`，并在安装提交时透传至 `daemon` 的 `ModelImportSubmitRequest.sculptor_params`，补全主机单测。（`finder/src/{workspace,agent,server}.rs`、`finder/tests/http_and_agent.rs`）
+
+### 10. 人物情报前置检索与安装前元数据/头像收口
+- [x] 升级 5 个免密钥百科 `SKILL.md` 为「人物情报与头像源」（`baike` 提取 `desc`/`abstract`/`card[]` 外文名、别名、性别与配音；`moegirl` 升级为 `pageimages|extracts|categories` 并禁 `revisions`；`anilist` 扩展 GraphQL 取原名/别名/性别/作品/简介；`bangumi` 补齐 `gender`/`infobox` 别名与简介字段，`wikimedia` 补齐 `description`/`extract` 摘要字段），优化 `skills.rs` 按已启用源动态生成的分组引导、`agent.rs` 系统提示词与 `status_hint` 及 `server.rs` 下载后接力整理提示词，实现「开局轻量查人物/并行搜权重 → 候选卡不阻塞出图 → 下载整理与安装前自动补齐头像、元数据与 `sculptor_params`」，补全主机单测。（`finder/skills/{baike,moegirl,anilist,bangumi,wikimedia}/SKILL.md`、`finder/src/{skills,agent,server}.rs`、`finder/tests/{skills_and_policy,http_and_agent}.rs`）

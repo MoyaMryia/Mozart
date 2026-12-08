@@ -209,6 +209,8 @@ fn builtin_eight_skills_load_cleanly_in_priority_order_and_compile_default_polic
     let voice_idx = prompt.find("Voice Model Sources").unwrap();
     let avatar_idx = prompt.find("Avatar Image Sources").unwrap();
     assert!(voice_idx < avatar_idx);
+    assert!(prompt.contains("Character Profile & Avatar Image Sources"));
+    assert!(prompt.contains("人物情报快查"));
 
     let ms_idx = prompt.find("### 1. ModelScope (`modelscope`)").unwrap();
     let hf_idx = prompt.find("### 2. Hugging Face (`huggingface`)").unwrap();
@@ -220,8 +222,15 @@ fn builtin_eight_skills_load_cleanly_in_priority_order_and_compile_default_polic
     let ani_idx = prompt.find("### 3. AniList (`anilist`)").unwrap();
     assert!(avatar_idx < moe_idx && moe_idx < baike_idx && baike_idx < ani_idx);
 
+    assert!(prompt.contains("pageimages|extracts|categories"));
+    assert!(prompt.contains("NEVER request `prop=revisions`"));
+    assert!(prompt.contains("card[]") && prompt.contains("外文名"));
+    assert!(prompt.contains("alternative") && prompt.contains("media(perPage: 3"));
+
     assert!(!prompt.contains("(`bangumi`)"));
     assert!(!prompt.contains("(`wikimedia`)"));
+    assert!(!prompt.contains("`bangumi`"));
+    assert!(!prompt.contains("`wikimedia`"));
 }
 
 #[test]
@@ -255,6 +264,15 @@ fn explicit_enabled_sources_activates_optional_global_skills_and_scopes_policies
     let bgm_idx = prompt.find("### 1. Bangumi (`bangumi`)").unwrap();
     let wiki_idx = prompt.find("### 2. Wikimedia / Wikipedia (`wikimedia`)").unwrap();
     assert!(bgm_idx < wiki_idx);
+    assert!(prompt.contains("infobox[]"));
+    assert!(prompt.contains("Read `title`, `description` (one-line identity), `extract`"));
+    // Disabled domestic/default sources must NOT be recommended when only bangumi/wikimedia are enabled
+    let header_before_guides = &prompt[..bgm_idx];
+    assert!(header_before_guides.contains("`bangumi`"));
+    assert!(header_before_guides.contains("`wikimedia`"));
+    assert!(!header_before_guides.contains("`baike`"));
+    assert!(!header_before_guides.contains("`moegirl`"));
+    assert!(!header_before_guides.contains("`anilist`"));
 }
 
 #[test]

@@ -14,9 +14,9 @@ default_enabled: false
 region: global
 ---
 
-# Bangumi Public Avatar Source (Optional / Global Network)
+# Bangumi Public Profile & Avatar Source (Optional / Global Network)
 
-Optional ACGN character and subject avatar source (disabled by default; enable in settings when global network or proxy access to `api.bgm.tv` / `lain.bgm.tv` is available). Use only when the weight repository does not already include a suitable preview image.
+Optional ACGN character profile and avatar source (disabled by default; enable in settings when global network or proxy access to `api.bgm.tv` / `lain.bgm.tv` is available).
 
 ## Search Endpoints
 
@@ -41,7 +41,8 @@ Optional ACGN character and subject avatar source (disabled by default; enable i
 
 - Inspect `data[]`:
   - `id`: numeric entry ID (reference page: `https://bgm.tv/character/{id}` or `https://bgm.tv/subject/{id}`)
-  - `name` and `summary`: confirm match accuracy
+  - `name`, `gender`, and `summary`: original name, gender, and persona summary for identity confirmation and vocal hints
+  - `infobox[]`: structured fields such as `简体中文名`, `别名` (`英文名`/`昵称`), and `性别` for expanding search keywords and filling metadata
   - `images.grid`: preferred square face-cropped avatar URL on `lain.bgm.tv` (always prefer `images.grid` over tall full-body portraits)
   - `images.small` / `images.medium`: fallback URL on `lain.bgm.tv` only when `images.grid` is missing
 - Accept only raster `.jpg`, `.png`, or `.webp` (`<= 2 MiB`; never `.svg`).

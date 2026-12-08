@@ -1790,28 +1790,11 @@ async fn handle_staging_download(
                     "downloaded",
                     None,
                 );
-                let files_joined = rel_paths.join(", ");
-                let avatar_instruction = if optional_avatar.is_some() {
-                    "已附带下载参考头像，整理时请一并传入 avatar_path。"
-                } else {
-                    "当前尚未包含头像文件：若压缩包内没有自带栅格图，请优先从已启用的国内图源（萌娘百科/百度百科，或 AniList 兜底）查找合适角色头像并拉取到 downloads 子目录后再整理；确实无合适图片则留空。"
-                };
-                let install_instruction = if auto_install {
-                    "用户已勾选下载后自动安装：请你完成 ws_inspect、补齐头像、ws_curate 并调用 present_cards 展示 staged_item 卡片；若兼容性预检通过，后端会自动接管提交编译安装（你无需再额外生成 install_models 提案）。"
-                } else {
-                    "请完成 ws_inspect、补齐头像、ws_curate，并调用 present_cards 展示 staged_item 卡片，然后用简洁中文告知整理结果与预检结论。"
-                };
-                let prompt = format!(
-                    "【系统通知】候选音色「{}」（source_id={}，repo_id={}，license={}，page_url={}）的原始文件已下载至原料工作区：{}。\
-                     请立即依次执行：1) 调用 ws_inspect 检查下载文件结构与兼容性；2) {} 3) 调用 ws_curate 整理为标准待安装条目（保留完整元数据，并按角色声线填写 voice_hint 与 sculptor_params）；4) {}",
-                    candidate.display_name,
-                    candidate.source_id.as_deref().unwrap_or("unknown"),
-                    candidate.repo_id.as_deref().unwrap_or("unknown"),
-                    candidate.license.as_deref().unwrap_or("unknown"),
-                    candidate.page_url.as_deref().unwrap_or(""),
-                    files_joined,
-                    avatar_instruction,
-                    install_instruction,
+                let prompt = build_handoff_curation_prompt(
+                    &candidate,
+                    &rel_paths,
+                    optional_avatar.is_some(),
+                    auto_install,
                 );
                 let auto_hook = auto_install.then(|| AutoInstallAfterHandoff {
                     candidate_id: bg_candidate_id.clone(),
@@ -1861,6 +1844,38 @@ async fn handle_staging_download(
         "handoff_to_agent": handoff_to_agent,
         "session_id": effective_session_id,
     })))
+}
+
+/// 构造下载完成后自动交接给 AI 检查、补齐头像/人物资料并整理的续跑提示词。
+pub fn build_handoff_curation_prompt(
+    candidate: &RegisteredCandidate,
+    rel_paths: &[String],
+    has_avatar: bool,
+    auto_install: bool,
+) -> String {
+    let files_joined = rel_paths.join(", ");
+    let avatar_instruction = if has_avatar {
+        "已随权重一并下载参考头像，整理时请直接传入 avatar_path。"
+    } else {
+        "当前尚未包含头像文件：若压缩包内没有自带栅格图，请优先复用前面查人物资料时已获得的合规头像链接直接调用 ws_fetch 拉取；若前面未取得，则按系统提示中已启用的人物情报与头像源规则查询并拉取合适头像到 downloads 子目录后再整理；确实无合适图片再留空。"
+    };
+    let install_instruction = if auto_install {
+        "用户已勾选下载后自动安装：请你完成 ws_inspect、补齐头像与人物资料、ws_curate 并调用 present_cards 展示 staged_item 卡片；若兼容性预检通过，后端会自动接管提交编译安装（你无需再额外生成 install_models 提案）。"
+    } else {
+        "请完成 ws_inspect、补齐头像与人物资料、ws_curate，并调用 present_cards 展示 staged_item 卡片，然后用简洁中文告知整理结果与预检结论。"
+    };
+    format!(
+        "【系统通知】候选音色「{}」（source_id={}，repo_id={}，license={}，page_url={}）的原始文件已下载至原料工作区：{}。\
+         请立即依次执行：1) 调用 ws_inspect 检查下载文件结构与兼容性；2) {} 3) 调用 ws_curate 整理为标准待安装条目（结合本会话已查到的人物资料准确填写 display_name、tags、note、voice_hint 与贴合角色声线的 sculptor_params，并保留完整来源元数据）；4) {}",
+        candidate.display_name,
+        candidate.source_id.as_deref().unwrap_or("unknown"),
+        candidate.repo_id.as_deref().unwrap_or("unknown"),
+        candidate.license.as_deref().unwrap_or("unknown"),
+        candidate.page_url.as_deref().unwrap_or(""),
+        files_joined,
+        avatar_instruction,
+        install_instruction,
+    )
 }
 
 /// 整理已下载的候选文件，并在 `auto_install == true` 时提交给 `daemon` 并挂载安装监视器（不提前置 `installed: true`）。

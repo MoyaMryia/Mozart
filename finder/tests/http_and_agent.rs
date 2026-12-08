@@ -3136,3 +3136,106 @@ async fn sculptor_params_curate_update_validation_and_daemon_forwarding() {
         "curate_fetched_and_maybe_install should omit sculptor_params so daemon derives from voice_hint: {submit2}"
     );
 }
+
+#[test]
+fn system_preamble_guides_upfront_profile_lookup_and_post_download_avatar_curation() {
+    let builtin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let empty_user = tempdir().unwrap();
+    let reg = mozart_finder::skills::SkillRegistry::load(&builtin_dir, empty_user.path(), None);
+    assert!(reg.rejected.is_empty());
+
+    let preamble = build_system_preamble(&reg);
+    assert!(preamble.contains("人物情报前置"));
+    assert!(preamble.contains("1–2 轮"));
+    assert!(preamble.contains("并行"));
+    assert!(preamble.contains("候选出卡与安装前补齐头像分工"));
+    assert!(preamble.contains("avatar_url"));
+    assert!(preamble.contains("ws_curate"));
+    assert!(preamble.contains("sculptor_params"));
+    assert!(preamble.contains("Character Profile & Avatar Image Sources"));
+
+    // Verify status_hint messages for profile & avatar queries across encyclopedia sources
+    let all_enabled = vec![
+        "moegirl".to_string(),
+        "baike".to_string(),
+        "anilist".to_string(),
+        "bangumi".to_string(),
+        "wikimedia".to_string(),
+    ];
+    let all_reg =
+        mozart_finder::skills::SkillRegistry::load(&builtin_dir, empty_user.path(), Some(&all_enabled));
+    assert_eq!(
+        mozart_finder::agent::build_http_read_hint(
+            "https://zh.moegirl.org.cn/api.php?action=opensearch&search=%E8%8A%99%E5%AE%81%E5%A8%9C",
+            None,
+            &all_reg.policy,
+        ),
+        "正在萌娘百科查询「芙宁娜」角色资料与头像…"
+    );
+    assert_eq!(
+        mozart_finder::agent::build_http_read_hint(
+            "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?bk_key=%E5%91%A8%E6%9D%B0%E4%BC%A6",
+            None,
+            &all_reg.policy,
+        ),
+        "正在百度百科查询「周杰伦」人物资料与头像…"
+    );
+    assert_eq!(
+        mozart_finder::agent::build_http_read_hint(
+            "https://graphql.anilist.co",
+            Some(&json!({"variables": {"search": "Frieren"}})),
+            &all_reg.policy,
+        ),
+        "正在 AniList 查询「Frieren」角色资料与头像…"
+    );
+    assert_eq!(
+        mozart_finder::agent::build_http_read_hint(
+            "https://api.bgm.tv/v0/search/characters",
+            None,
+            &all_reg.policy,
+        ),
+        "正在 Bangumi 查询角色资料与头像…"
+    );
+    assert_eq!(
+        mozart_finder::agent::build_http_read_hint(
+            "https://zh.wikipedia.org/api/rest_v1/page/summary/Furina",
+            None,
+            &all_reg.policy,
+        ),
+        "正在维基媒体查询人物资料与头像…"
+    );
+
+    // Verify post-download handoff curation prompt branches (has_avatar x auto_install)
+    let cand = RegisteredCandidate {
+        candidate_id: "cand_prompt_test".to_string(),
+        display_name: "芙宁娜".to_string(),
+        summary: None,
+        source_id: Some("modelscope".to_string()),
+        repo_id: Some("owner/furina-rvc".to_string()),
+        page_url: Some("https://www.modelscope.cn/models/owner/furina-rvc".to_string()),
+        license: Some("MIT".to_string()),
+        author: Some("owner".to_string()),
+        tags: vec![],
+        voice_hint: Some(VoiceHint::Female),
+        size_bytes: Some(1024),
+        download_urls: vec![],
+        avatar_url: None,
+        session_id: Some("sess_1".to_string()),
+        created_unix_ms: now_unix_ms(),
+    };
+    let rels = vec!["downloads/cand_prompt_test/furina.pth".to_string()];
+
+    let no_av_auto = mozart_finder::server::build_handoff_curation_prompt(&cand, &rels, false, true);
+    assert!(no_av_auto.contains("当前尚未包含头像文件"));
+    assert!(no_av_auto.contains("优先复用前面查人物资料时已获得的合规头像链接"));
+    assert!(no_av_auto.contains("已启用的人物情报与头像源规则"));
+    assert!(no_av_auto.contains("结合本会话已查到的人物资料"));
+    assert!(no_av_auto.contains("后端会自动接管提交编译安装"));
+    assert!(!no_av_auto.contains("萌娘百科") && !no_av_auto.contains("百度百科"));
+
+    let with_av_save =
+        mozart_finder::server::build_handoff_curation_prompt(&cand, &rels, true, false);
+    assert!(with_av_save.contains("已随权重一并下载参考头像，整理时请直接传入 avatar_path"));
+    assert!(with_av_save.contains("告知整理结果与预检结论"));
+    assert!(!with_av_save.contains("后端会自动接管提交编译安装"));
+}

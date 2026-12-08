@@ -321,11 +321,19 @@ impl SkillRegistry {
                 .map(|s| format!("{} (`{}`)", s.display_name, s.name))
                 .collect::<Vec<_>>()
                 .join(" -> ");
-            out.push_str("\n## Avatar Image Sources（已启用的公开角色头像图源，按优先级从高到低）\n");
-            out.push_str(&format!("推荐检索顺序：{order}\n"));
+            let enabled_names: HashSet<&str> =
+                avatar_skills.iter().map(|s| s.name.as_str()).collect();
+            let profile_guidance = render_enabled_profile_guidance(&enabled_names);
+            let avatar_guidance = render_enabled_avatar_guidance(&enabled_names);
             out.push_str(
-                "回退规则：优先复用权重仓库或压缩包内自带栅格预览图（PNG/JPG/WEBP，禁 SVG）；若无自带预览图，再按上方顺序查询已启用图源（动漫/游戏/虚拟主播优先国内百科，真人/影视/历史/通用词条优先通用百科，英文/罗马音可用国际图源兜底）；若图源不可达或无图则立即切换，未匹配则优雅留空。\n",
+                "\n## Character Profile & Avatar Image Sources（已启用的公开人物情报与头像源，按配置优先级）\n",
             );
+            out.push_str(&format!("已启用源（按配置优先级）：{order}\n"));
+            out.push_str(&format!(
+                "双用途规则（仅限调用上方已启用源）：\n\
+                 1. 人物情报快查：{profile_guidance}\n\
+                 2. 头像匹配与兜底（整理入库与安装前必查，远端候选卡片不强求慢等）：优先复用权重仓库或压缩包内自带栅格预览图（PNG/JPG/WEBP，禁 SVG）；若无自带预览图，{avatar_guidance}若图源不可达或无图立即切换，未匹配则优雅留空。\n"
+            ));
             append_skill_guides(&mut out, &avatar_skills);
         }
 
@@ -352,6 +360,54 @@ impl SkillRegistry {
                 enabled: s.enabled,
             })
             .collect()
+    }
+}
+
+fn render_enabled_profile_guidance(enabled: &HashSet<&str>) -> String {
+    let mut parts = Vec::new();
+    if enabled.contains("baike") {
+        parts.push("中文人物（含真人与热门二游/动漫角色）优先用 `baike` 一次拿到中文名、外文/罗马音、别名、性别、配音、登场作品与简介");
+    }
+    if enabled.contains("moegirl") {
+        parts.push("二次元/游戏/虚拟主播可结合 `moegirl` 获取作品与性格标签");
+    }
+    if enabled.contains("anilist") {
+        parts.push("英文/罗马音角色可用 `anilist` 补齐原名、别名与作品名");
+    }
+    if enabled.contains("bangumi") {
+        parts.push("二次元中文/日文条目可查 `bangumi` 的 `gender`、`infobox` 别名与简介");
+    }
+    if enabled.contains("wikimedia") {
+        parts.push("通用或国际词条可查 `wikimedia` 摘要与身份说明");
+    }
+    if parts.is_empty() {
+        "按上方已启用源顺序快查人物标准名、外文/罗马音、别名、所属作品与声线特征。".to_string()
+    } else {
+        format!("{}。", parts.join("；"))
+    }
+}
+
+fn render_enabled_avatar_guidance(enabled: &HashSet<&str>) -> String {
+    let mut parts = Vec::new();
+    if enabled.contains("moegirl") {
+        parts.push("二次元/游戏/虚拟主播优先 `moegirl` 方图");
+    }
+    if enabled.contains("baike") {
+        parts.push("真人/影视/历史/通用词条优先 `baike`");
+    }
+    if enabled.contains("anilist") {
+        parts.push("英文/罗马音角色可用 `anilist` 兜底");
+    }
+    if enabled.contains("bangumi") {
+        parts.push("二次元方图可用 `bangumi` 的 `images.grid`");
+    }
+    if enabled.contains("wikimedia") {
+        parts.push("通用人物可用 `wikimedia` 位图缩略图");
+    }
+    if parts.is_empty() {
+        "按上方已启用源顺序匹配合适头像；".to_string()
+    } else {
+        format!("{}；", parts.join("，"))
     }
 }
 

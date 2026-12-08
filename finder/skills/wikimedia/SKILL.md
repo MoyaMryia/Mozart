@@ -15,20 +15,20 @@ default_enabled: false
 region: global
 ---
 
-# Wikimedia / Wikipedia Public Avatar Source (Optional / Global Network)
+# Wikimedia / Wikipedia Public Profile & Avatar Source (Optional / Global Network)
 
-Optional global encyclopedia and openly licensed raster portrait source (disabled by default; enable in settings when global network or proxy access to Wikipedia/Wikimedia is available). Use when the weight repository has no preview image.
+Optional global encyclopedia profile and openly licensed raster portrait source (disabled by default; enable in settings when global network or proxy access to Wikipedia/Wikimedia is available).
 
-## Wikipedia `pageimages` Lookup
+## Wikipedia Summary & `pageimages` Lookup
 
 - **Fast summary** (when exact page title is known):
   - `GET https://zh.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
   - `GET https://en.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
-  - Read `thumbnail.source` (raster `.png`, `.jpg`, `.jpeg`, `.webp`; skip `.svg`) and `content_urls.desktop.page`.
+  - Read `title`, `description` (one-line identity), `extract` (concise biography/summary), `thumbnail.source` (raster `.png`, `.jpg`, `.jpeg`, `.webp`; skip `.svg`), and `content_urls.desktop.page`.
 - **Single-call search + `pageimages`** (when exact title is unknown):
-  - `GET https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=<query>&gsrlimit=5&prop=pageimages&pithumbsize=512&format=json`
+  - `GET https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=<query>&gsrlimit=5&prop=pageimages|extracts&exintro=1&explaintext=1&exchars=300&pithumbsize=512&format=json`
   - (Use `zh.wikipedia.org` for Chinese titles.)
-  - Read `query.pages.*.thumbnail.source` on `upload.wikimedia.org`.
+  - Read `query.pages.*.extract` and `query.pages.*.thumbnail.source` on `upload.wikimedia.org`.
 
 ## Wikimedia Commons `imageinfo` Search (Open Licenses)
 
