@@ -128,7 +128,7 @@ RPC 截止时间复用 CLI 的普通请求、配置写入及启动停止预算�
 | `POST /files/resume` | `{}` | `DAEMON_FILE_RESUME` |
 | `GET /files/{job_id}/result` | 无 | `DAEMON_FILE_FETCH` 后流式返回 WAV，见下节 |
 
-模型元信息/导入管理（`/models/*`）与 AI 权重检索（`/finder/*`）扩展路由分别定义在 [SPEC-13](SPEC-13-model-management.md) 与 [SPEC-14](SPEC-14-weight-finder.md)。
+模型元信息/导入管理（`/models/*`，含新增 `GET /api/v1/models/import/history`）与 AI 权重检索（`/finder/*`，含新增 `GET /api/v1/finder/sessions/{id}/stream`、`POST /api/v1/finder/sessions/{id}/cancel`、`POST /api/v1/finder/staging/cleanup-orphans`）扩展路由分别定义在 [SPEC-13](SPEC-13-model-management.md) 与 [SPEC-14](SPEC-14-weight-finder.md)；其中 `/api/v1/finder/*` SSE 流代理须透传 `Last-Event-ID` / `?after=<seq>` 并禁用缓冲（`Cache-Control: no-store`、`X-Accel-Buffering: no`）。
 
 `health.data` 固定包含 `adapter="running"` 和
 `uploads={"active":0,"retained":0,"reasons":[]}`。active 是正在接收或等待提交应答的数量，
@@ -137,7 +137,7 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 `service` 取值复用 `RestartRequest` 的服务范围。未知查询参数、重复单值参数和非法布尔值返回 `BadRequest`。
 `models` 不按 `exists` 过滤；前端可按该字段筛选，但不得把 `exists=true` 显示为推理已就绪。
 `config set` 的支持键和生效成本归 daemon；不得因为配置表列了某键，就假定写回已经接通。
-变声参数面板以 `status.rvc_manual_params` 显示开关生效值，旧快照省略时按 `false`。关闭时隐藏四个参数调节器和预设操作。此时 `status.rvc.capabilities` 含 `sculptor` 显示「自动塑形」，否则显示「默认基线」。开关通过已有 `PUT /config` 写 `rvc.manual_params`；状态与预设值的五键比较不包含开关。切换在途时锁定参数输入。发起关闭时先取消防抖和未发送的旋钮修改；已发送的请求先收尾。执行结果未知时须刷新核对，明确拒绝时保留最后确认的模式。
+变声参数面板以 `status.rvc_manual_params` 显示开关生效值，旧快照省略时按 `false`。关闭时隐藏四个参数调节器和预设操作。此时 `status.rvc.capabilities` 含 `sculptor` 显示「自动塑形」，否则显示「自动默认」。调参方式通过横向二选一分段栏（`自动塑形`/`自动默认` 与 `手动调参`）经已有 `PUT /config` 写 `rvc.manual_params`；状态与预设值的五键比较不包含开关。切换在途时锁定参数输入。发起关闭时先取消防抖和未发送的旋钮修改；已发送的请求先收尾。执行结果未知时须刷新核对，明确拒绝时保留最后确认的模式。
 设备键写入成功后，前端按 `restart_required`/`affected` 自动调用 `POST /services/{service}/restart` 使基线生效；其余重启类提示与 `status.pending_restart` 原样展示。
 设备面板提供「回声消除 (AEC)」开关，写 `pre.aec.enabled`（R 类，即时生效），`last_error` 以告警条展示；后端为 `unavailable` 时开关置灰并显示「未链接」，后端、延时估计、ERLE 与参考丢帧等工程遥测统一收拢到可折叠的 `INFO` 面板中展示。
 设备面板内嵌可折叠的「麦克风调校」抽屉（默认折叠，出现 `capture_clips > 0` 时在折叠头部与抽屉内提示削波告警）：（1）硬件增益与硬件 AGC 走 `PUT /api/v1/devices/capture-mixer`（映射 `DAEMON_MIC_MIXER_SET` → `PRE_SET_MIC_MIXER`），无硬件混音器控件的设备显式提示不支持；（2）软件前级增益写 `pre.capture_gain_db`（`-24..=24 dB`，R 类即时生效并带一键归零）；（3）嵌套可折叠「降噪模式」横向单选框（以 `关闭` + `status.pre.denoise_backends` 动态渲染 `WOLA`、`UL-UNAS` 及后续扩展模型，不可用模型置灰并显示原因；单次点击写 `pre.dsp.denoise_mode` 实现三选一或 N 选一运行时热切换）；（4）独立前置处理三开关（`音量门` / `软件 AGC` / `防爆限幅`）直接读写既有 `pre.dsp.{gate,agc,limiter}`（R 类）与 `status.pre.dsp` 快照。
@@ -189,8 +189,8 @@ retained 是提交结果未知而保留的数量；reasons 列出保留原因，
 
 3. **前端一键试音校准与「应用推荐参数」交互流程**：
    - **入口可见性**：`"一键试音校准"` 按钮置于 `v-if="manual"` 条件块之外，在 `manual_params === false`（自动塑形 / 默认基线）与 `true` 时均保持可见与可操作；仅在 `!ready || !status.rvc?.model_id || inputsBlocked || presetBusy` 或校准/应用中时禁用（**不以 `capabilities` 是否包含 `sculptor` 隐藏或禁用**，以便模型缺失/损坏 `sculptor.json` 时明确触发并展示 `409 NotReady`）。
-   - **引导与进度展示**：旁注自然发声提示（引导用户点击后自然说几句话或唱几句，约 5 s，不强制固定念词）。点击触发 `POST /api/v1/rvc/calibrate` 期间，界面展示确定性 **5 s 采音倒计时**（并提示扬声器输出已临时静音）与随后的 **闭环分析评分阶段**，同时锁定参数滑块、模型切换与路由切换等冲突控件。
-   - **推荐结果预览卡**：`200 Ok` 后展示以 UI 正向百分比/半音为单位的四项推荐值，并列展示 8 项 `diagnostics` 字段；`has_index === false` 时明确提示已跳过索引与保护搜索并保持默认回退（`0%` / `34%`）。此阶段尚未修改后端参数或 `manual_params`。
+   - **引导与全卡接管进度展示**：闲置态保持单行紧凑入口，不在入口下方常驻发声说明小字。点击触发 `POST /api/v1/rvc/calibrate` 进入采音（`capturing`）或分析（`analyzing`）阶段后，由全卡接管视图（`.calibrate-takeover`）替换整个「变声参数」卡正文，集中展示确定性 **5 s 采音倒计时**、进度条、自然发声提示（引导用户自然说话或唱歌即可）、**扬声器已静音**徽章与随后的**闭环分析评分阶段**，同时锁定参数滑块、模型切换与路由切换等冲突控件。
+   - **精简推荐结果预览卡**：`200 Ok` 后仅展示以 UI 正向百分比/半音为单位的四项推荐参数（不在主卡展开 8 项底层 `diagnostics` 工程遥测明细），并在 `has_index === false` 时明确提示已跳过索引与保护搜索并保持默认回退（`0%` / `34%`）。此阶段尚未修改后端参数或 `manual_params`。
    - **「应用推荐参数」串行写回顺序**：仅在用户显式点击 `"应用推荐参数"` 后执行（**绝不自动调用 `POST /api/v1/preset/save`**），取消未发防抖后按序串行调用 `PUT /api/v1/config`：
      1. `rvc.pitch_shift`
      2. `rvc.index_rate`
@@ -266,6 +266,7 @@ daemon 的受管源副本和结果归 daemon 清理，适配器不修改队列�
 | `GET /api/v1/events/subtitles` | `subtitle` | 一条完整字幕记录，沿用 JSONL 字段 |
 | 同上 | `reset` | `{"generation":"..."}`，要求清空旧字幕读模型 |
 | 同上 | `error` | 四字段错误信封 |
+| `GET /api/v1/finder/sessions/{id}/stream` | `text_delta` / `status_hint` / `cards` / `action_proposal` / `done` / `error` | 代理 `mozart-finder` 会话事件流，事件带 `id: <seq>`，支持 `?after=<seq>` 与 `Last-Event-ID` 断点续流（详契约见 [SPEC-14](SPEC-14-weight-finder.md)） |
 
 响应为 `text/event-stream`，及时 flush，关闭代理缓冲。
 心跳使用 SSE 注释，不占用业务事件 ID；间隔与每客户端缓冲上限见 web 配置。
@@ -335,7 +336,7 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 ## 七、实现与验收待办
 
 - [x] 变声参数正向百分比滑块交互：后端与 `default.toml` 数值契约不变；`pitch_shift`（`-12..+12` 步进 `1` + `-12 / 0 / +12` 快捷按钮）、`index_rate`（`0%–100%` 步进 `1%`）、`protect`（`清辅音保护 0%–100%`，`1 - x/0.5` 步进 `1%` / `0.005`，`toFixed(3)` 精确往返 `0.33 ↔ 34%`、`0.15 ↔ 70%`、`0.0 ↔ 100%`、`0.5 ↔ 0%`、`0.005 ↔ 99%`）、`rms_mix_rate`（`原声响度跟随 0%–100%`，`1 - x` 步进 `1%` / `0.01`）双向转换正确，保留 `200 ms` 防抖、单键回滚及 `unknowns.params` / `manualPending` 锁定语义（在 `web/src/components/ParamsPanel.vue`、`web/tests/console.test.ts` 与 `web/tests/browser.mjs` 覆盖）。
-- [x] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x012E`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、5 s 自然说/唱提示（不强制固定念词）、采音倒计时（提示扬声器静音）与结果/诊断预览卡。
+- [x] `POST /api/v1/rvc/calibrate` 适配器契约与前端闭环试音流程：`web-adapter/src/routes.rs` 校验 `{}`（`deny_unknown_fields`、`application/json`）并透传 `DAEMON_RVC_CALIBRATE`（`0x012E`，`core::ctl::request_timeout_ms >= 20_000 ms`），按 `web-adapter/src/error.rs` 映射 `200` / `400` / `409` / `500` / `502` / `503` / `504`（错误信封保持 `data: null`、数值诊断写入 `reason`）；不自动写回 TOML 或预设。前端在 `manual_params = false/true` 下均提供单行「一键试音校准」入口（不以 `capabilities` 含 `sculptor` 门控）、采音/分析期全卡接管视图（含 `5 s` 倒计时、自然发声提示与扬声器静音徽章）及仅保留 4 项推荐参数与 `has_index === false` 提示的精简预览卡。
 - [x] 试音边界、静音恢复与「应用推荐参数」验收：覆盖 `sculptor.json` 缺失或损坏返回 `409 NotReady`、有效人声不足 / 低信噪比 / 静音 / 削波返回 `400 InvalidArgument`、无 `.index` 回退（`0%` / `34%`）并提示、校准成功/报错/超时后原静音状态与实时流均无条件恢复；仅用户点击「应用推荐参数」后按「四参数先行、`rvc.manual_params = "true"` 最后」顺序串行写 `PUT /api/v1/config`（绝不自动调 `POST /api/v1/preset/save`），更新 `default.toml` dirty 标记并覆盖部分失败保留重试与 `resultUnknown` 锁定；[SPEC-11](SPEC-11-preset.md) 多预设继续作为不阻塞主线的后续项。
 
 - [x] 开关请求在途或结果未知时锁定手动输入；发起关闭时取消待提交的旋钮修改。用例见 `web/tests/console.test.ts`。
@@ -381,6 +382,10 @@ v1 沿用本地设备／自有热点无认证的决定，不提供公网部署�
 - [x] 精简控制台冗余小字与技术标签：移除「变声参数」卡重复模型徽章、双层标题与底部音高提取说明，移除「设备」卡 `REALTIME`/`UNKNOWN` 徽章与常驻「实际/基线」ALSA 路径小字（仅在临时生效或未应用时提示），将 AEC、增强后端与 GPU 占用等工程遥测统一收拢至可折叠 `INFO` 面板，仅在路由过渡/不一致时显示实际模式标签，并移除文件区空状态/0 项计数、播报零计数、文件队列内部阶段名与 `L2 已就绪` 等内部/占位文案。（`web/src/App.vue`、`web/src/components/ParamsPanel.vue`、`web/src/components/DevicesPanel.vue`、`web/src/components/SystemPanel.vue`、`web/src/components/ConnectionLog.vue`、`web/src/components/FilesPanel.vue`、`web/src/components/BroadcastPanel.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`、`web/tests/browser.mjs`）
 - [x] 优化控制台提示体系、文案与 Material Design 3 风格统一：集中清洗错误码前缀与底层技术术语，去掉有即时状态反馈操作的冗余成功提示与下载提示；将离线、状态读取失败、推送降级与保留上传等常驻异常抽离到顶栏下系统状态横幅（附重试入口）；将模式切换、系统启停、服务重启、角色切换、调参模式切换与后台导入等过程性提示统一改为带 M3 线形进度条的 Snackbar（高对比反色表面，桌面端右下角停靠、移动端避让顶栏首行与底栏，支持悬停/聚焦独立暂停倒计时）；操作类报错不再定时自动消失，待核对结果提示补充「立即刷新」按钮，并统一全站告警横幅与线形进度条样式。（`web/src/messages.ts`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/styles.css`、`web/src/components/{AlertBanner,PendingResult,ToastStack,SystemBanner,ProgressBar,ActiveModelCard,ModelsWorkspace,DevicesPanel,ParamsPanel,FilesPanel,LogTail,ModelMetaEditor,ModelImportTab,TrainingDemoTab}.vue`、`web/tests/{console.test.ts,streams.test.ts,browser.mjs}`）
 - [x] 精简冗余 `.chip` 状态块、全站提示实心化、内嵌填充框去边框、Toast 最顶层与移动端触控/手势补强：移除进度条/候选卡/设置/演示页等处重复 `.chip` 徽章并将 `WeightFinderTab` 进度条与通知收口到全局 `ProgressBar` 与 `ToastStack`；所有 Toast 与告警横幅统一改为无亮色边框的高对比实心表面，去掉快速试音校准区、参数数值胶囊、降噪折叠块、各类浅色填充内嵌块及选项激活态的多余边框；`ToastStack` 经 `<Teleport to="body">` 提至 `z-index: 60` 压过模态弹窗，移动端按滚动位置避开顶部启停按钮、放大关闭/操作热区并支持滑动关闭手势。（`web/src/App.vue`、`web/src/models.ts`、`web/src/styles.css`、`web/src/components/{ToastStack,ActiveModelCard,DevicesPanel,ModelsWorkspace,ModelImportTab,ModelMetaEditor,TrainingDemoTab,WeightFinderTab}.vue`、`web/tests/{console.test.ts,browser.mjs}`）
+- [x] 模型导入历史与 AI 找音色续流/控制路由适配：在 `web-adapter/src/routes.rs` 与 `web-adapter/src/finder_proxy.rs` 新增 `GET /api/v1/models/import/history`（支持 `?limit=N`，映射 `DAEMON_MODEL_IMPORT_HISTORY` `0x0131`），并确保 `GET /api/v1/finder/sessions/{id}/stream`（透传 `?after=<seq>` 与 `Last-Event-ID` 且零缓冲）、`POST /api/v1/finder/sessions/{id}/cancel` 与 `POST /api/v1/finder/staging/cleanup-orphans` 完整透传。（`web-adapter/src/routes.rs`、`web-adapter/src/finder_proxy.rs`、`web-adapter/tests/finder.rs`）
+- [x] 「AI 找音色」前端状态解耦、自动恢复与续跑交互升级：将找音色会话状态、SSE 订阅与下载轮询提升至页面组件生命周期之外；切换回「AI 找音色」自动恢复进行中或最近活跃会话（保留「新对话」按钮显式开启空白会话）；切换分页、返回控制台或跨端口访问绝不中断后端 Agent 运行并自动重挂实时 SSE 流；卡片下载/安装/提案确认与拒绝统一绑定 `session_id` 并衔接后端自动续跑；模型导入期间保持对话、历史与设置可用，仅冻结新下载与并发安装；支持 XSS 安全的 Markdown 渲染、`max_tool_steps`（默认 `0` 不限制）与国内外源分组设置、孤儿下载缓存清理及最近安装记录展示。（`web/src/{api,contracts,models,useConsole,useFinder,markdown}.ts`、`web/src/components/{ModelsWorkspace,WeightFinderTab}.vue`、`web/tests/{api,console,finder,markdown}.test.ts`）
+- [x] 模型导入完成后自动刷新加固：在 `web/src/useConsole.ts` 检测到 `modelImport` 到达 `completed` 时，对 `refreshModels()` 执行短退避重试直至列表包含目标 `model_id`；在 `web/src/components/ModelsWorkspace.vue` 与 `web/src/App.vue` 进入「角色切换」且模型清单非最新时自动触发刷新。（`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`）
+- [x] 控制台交互精简与头像动态主题：路由模式改用横向三选一分段栏（`#system-route`，直出 / 变声 / 翻译播报）取代下拉框；右侧栏将「变声参数」卡置顶于「设备」卡上方（桌面与移动端一致）；主页角色舞台改为直接点击头像（`.voice-avatar-trigger` 附切换角标）打开快速选角弹窗并移除独立「快速切换」按钮；变声参数采用横向「自动塑形/自动默认 | 手动调参」分段栏，采音与分析期间全卡接管（`.calibrate-takeover`）并精简预览卡为 4 项推荐参数与无索引提示；新增 `web/src/avatarTheme.ts` 基于当前模型头像提取主色并生成亮/暗双主题 WCAG AA 对比度安全的 27 项动态主题 CSS 变量（保持错误/警告语义色不变），配合角色舞台动态雾色流光背景（`.voice-stage-ambient`，尊重 `prefers-reduced-motion`）。（`web/src/App.vue`、`web/src/avatarTheme.ts`、`web/src/components/{ActiveModelCard,ParamsPanel}.vue`、`web/src/styles.css`、`web/tests/{avatarTheme,console}.test.ts`、`web/tests/browser.mjs`）
 
 当前主线迁移和控制台复核记录见[2026-11-22 报告](../../reports/web-console-20261122/RESULTS.md)。
 

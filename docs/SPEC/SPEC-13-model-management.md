@@ -106,19 +106,23 @@
 4. 复制可选 `<id>.index`、可选已校验的 `sculptor.*`，生成 `meta/info.json` 与可选头像。
 5. 全步通过后原子 `rename` 到成品目录 `~/mozart-assets/models/rvc/<id>/`，再由 `daemon` 在 `toml_lock` 下追加 `[[models]]` 并完成注册表生效；任一步失败或取消，彻底删除暂存目录，不留脏目录。
 
-### 8 GB 内存仲裁、进度与取消
+### 8 GB 内存仲裁、进度、取消与历史
 
 - **单实例串行**：同一时刻仅允许 1 个活跃导入任务；已有导入在跑，或文件转换任务占用 GPU / 正在归还 GPU 时，新提交返回 `Busy`。
-- **显式确认与自动停服**：
+- **显式确认与按需停服（保留 `mozart-finder` 在线）**：
   - 网页点击提交前必须弹出明确提示：“导入并适配本机需要暂停实时音频、变声与语音服务数分钟，完成后自动恢复”，经用户确认后发送请求（CLI 交互终端同理，支持 `--yes` 跳过确认）。
-  - 预检通过进入构建前，`daemon` 记录导入前 `services_active`，调用既有 `services_stop` 逻辑停掉业务子服务组释放 GPU 与内存；停服失败则中止导入并返回原因。
-  - 导入期间 `daemon` 与 `mozart-web-adapter` 保持在线；期间拒绝业务路由/切模/文件提交与 `services start`（返回 `Busy`）。
-- **状态与进度映射**：
+  - 预检通过进入构建前，`daemon` 记录导入前 `services_active`，调用既有 `services_stop` 逻辑仅停止重型推理与音频业务子服务（`pre`、`enhance`、`rvc`、`asr`、`tts`、`bridge`、`llama-server`）以释放 GPU 与内存；停服失败则中止导入并返回原因。
+  - 导入期间 `daemon`、`mozart-web-adapter` 与 `mozart-finder` 均保持在线，`daemon` 不因导入活跃而阻塞 `DAEMON_FINDER_WAKE`（`0x012F`）；导入期间拒绝业务路由/切模/文件提交与 `services start`（返回 `Busy`），`mozart-finder` 则仅冻结新的权重下载与并发安装提交，保持 AI 对话、检索、历史与状态查询可用。
+- **状态、进度映射与装后就绪核验**：
   - `daemon` 维护导入状态快照（并在 `GetStatus.model_import` 暴露摘要）：`state`（`idle` / `running` / `cancelling` / `completed` / `failed` / `cancelled`）、`job_id`、`model_id`、`display_name`、`stage`、`percent`、`error`。
   - 内部阶段按序推进：`preflight` → `stopping_services` → `exporting` → `compiling_realtime` → `compiling_file` → `publishing` → `restoring_services`。前端将技术阶段映射为简明用户文案（如“检查模型文件”→“暂停音频服务”→“适配本机运行环境”→“载入并恢复服务”），不暴露底层工具名。
+  - 恢复服务或注册表热重载后，`daemon` 必须充分等待 `rvc` 引擎就绪（专用装后就绪超时预算 `≥ 30 000 ms`）并核验目标 `model_id` 确实出现在 `rvc` 上报的模型清单中，确认后才标记 `completed`；若 `rvc` 未能按期就绪或清单中缺少目标模型，须记录明确失败/诊断原因，不得静默回报 `completed`。
 - **取消与自动恢复**：
   - 支持运行中取消：`daemon` 向构建子进程组发 `SIGTERM`，宽限 `5 s` 后 `SIGKILL`，等待退出并删除暂存目录。
   - 无论导入成功、失败还是取消，只要导入前 `services_active == true`，收尾阶段自动调用 `services_start` 恢复业务服务；恢复失败记入 `degraded` 原因并明确回报，不伪装成功。
+- **持久化有界导入历史**：
+  - 每次导入任务到达终态（`completed` / `failed` / `cancelled`，含批编译中的逐条记录）后，`daemon` 原子持久化写入状态目录的 `model-import-history.json`，按时间倒序有界保留最近 `50` 条记录，重启 `daemon` 后仍可查询。
+  - 每条记录包含 `job_id`、`batch_id`（可选）、`model_id`、`display_name`（可选）、`item_id`（可选，关联原料工作区条目）、`state`、`stage`、`failure_class`（可选）、`error`（可选）、`log_tail`（可选，失败或取消时截取经脱敏的导入日志末尾片段，约最近 `20` 行且 `≤ 2 KB`）、`started_unix_ms` 与 `finished_unix_ms`。
 
 ### 工具链配置与单入口脚本
 
@@ -150,12 +154,13 @@
 | --- | --- | --- | --- |
 | `DAEMON_MODEL_META_GET` | `0x0126` | `{"model_id"}` | `{"model_id","meta":{...}}` |
 | `DAEMON_MODEL_META_SET` | `0x0127` | `{"model_id","display_name"?,"tags"?,"note"?,"voice_hint"?,"source"?,"avatar_path"?,"clear_avatar"?}` | `{"model_id","meta":{...}}` |
-| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"meta"?,"avatar_path"?,"tier"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
+| `DAEMON_MODEL_IMPORT_SUBMIT` | `0x0128` | `{"source_path","index_path"?,"model_id"?,"item_id"?,"meta"?,"avatar_path"?,"tier"?,"confirm_stop_services":true}` | `{"job_id","model_id","state"}` |
 | `DAEMON_MODEL_IMPORT_STATUS` | `0x0129` | `{}` | `ModelImportStatus` |
 | `DAEMON_MODEL_IMPORT_CANCEL` | `0x012A` | `{"job_id"?}` | `{"job_id","state"}` |
 | `DAEMON_MODEL_REMOVE` | `0x012B` | `{"model_id"}` | `{"model_id","deleted_files":bool}` |
 | `DAEMON_MODEL_RELOAD` | `0x012C` | `{}` | `{"count":u32}` |
 | `DAEMON_MODEL_AVATAR_FETCH` | `0x012D` | `{"model_id"}` | `{"model_id","avatar_path","mime","sha256"}`（仅同机适配器打开，不向 HTTP JSON 透出绝对路径） |
+| `DAEMON_MODEL_IMPORT_HISTORY` | `0x0131` | `{"limit"?:u32}` | `{"records":[ModelImportHistoryRecord]}`（按时间倒序，最近至多 `50` 条） |
 | `RVC_RELOAD_REGISTRY` | `0x0309` | `{"models":[{"id","path"}]}` | `{"count":u32}` |
 
 ### CLI 快速调用（`mozart-ctl`）
@@ -168,6 +173,7 @@ mozart-ctl model import <pth或zip路径> [--index <路径>] [--id <model_id>] \
     [--voice-hint <female|male|child|neutral>] [--source <来源>] \
     [--avatar <图片路径>] [--tier <compact|balanced|large|max>] [--yes]
 mozart-ctl model import-status
+mozart-ctl model import-history [--limit <N>]
 mozart-ctl model import-cancel
 mozart-ctl model meta get <model_id>
 mozart-ctl model meta set <model_id> [--name <展示名>] [--tag <标签>]... [--note <备注>] [--voice-hint <值>] [--source <来源>]
@@ -189,6 +195,7 @@ mozart-ctl model reload
 | `GET /models/{id}/avatar` | 流式返回头像二进制，带 `Content-Type` 与 `ETag`（配合 `?v=<sha256>` 缓存） | `DAEMON_MODEL_AVATAR_FETCH` |
 | `POST /models/import` | `multipart/form-data` 上传 `.pth`/`.zip`、可选 `.index`/头像与元信息，返回 `202` | `DAEMON_MODEL_IMPORT_SUBMIT` |
 | `GET /models/import` | 查询导入可用性与当前/最近任务状态 | `DAEMON_MODEL_IMPORT_STATUS` |
+| `GET /models/import/history` | 查询持久化模型导入历史（可选 `?limit=N`，`1..=50`，默认 `20`） | `DAEMON_MODEL_IMPORT_HISTORY` |
 | `POST /models/import/cancel` | 取消进行中的导入任务 | `DAEMON_MODEL_IMPORT_CANCEL` |
 | `DELETE /models/{id}` | 删除空闲模型 | `DAEMON_MODEL_REMOVE` |
 | `POST /models/reload` | 触发注册表热重载 | `DAEMON_MODEL_RELOAD` |
@@ -200,12 +207,13 @@ mozart-ctl model reload
 ### 页面布局与模型切换
 
 - **不新增顶栏导航**：保持现有顶栏（标题与状态、启动/停止系统、刷新、硬件资源、主题切换）不变。
-- **主页左侧上方放「当前模型」角色舞台卡片**：主页只展示**当前正在使用的这 1 个模型**（大尺寸头像、大号展示名、`model_id` 与简短备注，卡片上不堆砌标签徽章；导入进行中显示简洁进度提示），同时在卡片旁提供**「快速切换」**主按钮，点击后在主页原地打开快速选角弹窗（支持搜索、头像预览与 `PUT /api/v1/model` 一键切换），不离开控制台且保障首屏聚焦实时字幕与文件转换。
-- **卡片旁设入口按钮跳转至独立模型整页**：在「快速切换」旁保留「切换 / 管理」「导入」「定制训练」三个跳转按钮；点击任一按钮后进入**占满主内容整页的独立模型视图**（顶栏保留状态与启停，隐藏主页字幕、文件转换与右侧控制栏，页顶带「返回控制台」按钮与三个分页切换）：
+- **主页左侧上方放「当前模型」角色舞台卡片**：主页只展示**当前正在使用的这 1 个模型**（大尺寸可点击头像附切换角标、大号展示名、`model_id` 与简短备注，配合随当前头像主色动态渲染的柔和流光背景，不堆砌标签徽章；导入进行中显示简洁进度提示），直接点击头像即可在主页原地打开快速选角弹窗（支持搜索、头像预览与 `PUT /api/v1/model` 一键切换），不离开控制台且保障首屏聚焦实时字幕与文件转换。
+- **卡片旁设入口按钮跳转至独立模型整页**：保留「切换 / 管理」「AI 找音色」「导入」「定制训练」四个跳转按钮；点击任一按钮后进入**占满主内容整页的独立模型视图**（顶栏保留状态与启停，隐藏主页字幕、文件转换与右侧控制栏，页顶带「返回控制台」按钮与分页切换）：
   - 「角色切换」：以大尺寸头像、大号展示名与备注为主的多列角色卡片列表（不堆砌标签徽章，但保留按名称/ID/标签/备注搜索）、一键切换、就地编辑资料/头像与空闲模型删除；
+  - 「AI 找音色」：AI 开源权重检索与原料工作区视图（见 [SPEC-14](SPEC-14-weight-finder.md)）；
   - 「导入与管理」：拖拽上传 `.pth` / `.zip`（加可选 `.index` 与头像）、填写展示名与标注、折叠高级区可改自动生成的 `model_id`、提交前明确停服提示确认弹窗、用户友好导入进度条与取消按钮、已登记角色管理；
   - 「定制训练」：线上训练前端演示页。
-- **主页右侧栏保持聚焦**：在主控制台视图继续保留路由与翻译开关、条件展开的播报设置、设备与麦克风调校、当前模型的变声参数（`ParamsPanel`）以及系统服务状态。
+- **主页右侧栏保持聚焦**：在主控制台视图继续保留路由模式横向切换栏与翻译开关、条件展开的播报设置、置顶的当前模型变声参数（`ParamsPanel`）、设备与麦克风调校以及系统服务状态。
 
 ### 线上训练前端演示页边界
 
@@ -239,3 +247,8 @@ mozart-ctl model reload
 ### 5. 板端实机验收
 - [x] Jetson 实机跑通单 `.pth` 与 `.zip` 端到端导入（验证停服腾内存无 OOM、完整离线/实时 `.engine` 生成、自动恢复服务与立即 `model use` 变声及文件转换）。
 - [x] Jetson 实机验证老模型补头像/改展示名/加标签实时生效不断流、运行中删除空闲模型热重载、删除在用模型明确拒绝，以及 CLI 与网页操作状态一致。
+
+### 6. 导入保活、历史持久化与装后核验加固
+- [x] 导入编译期间保留 `mozart-finder` 在线：仅停止重型业务子服务（`pre`、`enhance`、`rvc`、`asr`、`tts`、`bridge`、`llama-server`），`daemon` 不阻塞 `DAEMON_FINDER_WAKE`（`0x012F`），由 `mozart-finder` 冻结新下载与并发安装提交。（`daemon/src/finder.rs`、`daemon/src/model_import.rs`、`daemon/src/server.rs`、`daemon/tests/finder_and_batch.rs`；注：已通过板端集成测试，真实 GPU 编译装机未在本次线上实测中重跑以免改动在用模型）
+- [x] 持久化有界模型导入历史：`core/include/mozart/ctl.h`、`core/src/ctl.rs` 与 `core/src/ctl/schema.rs` 新增 `DAEMON_MODEL_IMPORT_HISTORY`（`0x0131`）及 `ModelImportSubmitRequest.item_id`；`daemon/src/model_import.rs` 原子落盘最近 `50` 条终态记录（含脱敏 `log_tail` 与时间戳）并在重启后恢复；`web-adapter/src/routes.rs` 暴露 `GET /api/v1/models/import/history`（支持 `?limit=N`），`ctl/src/main.rs` 补齐 `model import-history`。（`daemon/tests/model_import.rs`、`web-adapter/tests/finder.rs`、`ctl/tests/cli.rs`）
+- [x] 修复装后 `rvc` 就绪核验与前端模型刷新：装后恢复/热重载阶段充分等待 `rvc` 引擎就绪（`≥ 30 000 ms`）并核验目标 `model_id` 出现在 `rvc` 清单中再标记 `completed`；前端在导入完成后对 `refreshModels()` 做短退避重试，并在进入「角色切换」时按需刷新。（`daemon/src/model_import.rs`、`daemon/tests/model_import.rs`、`web/src/useConsole.ts`、`web/src/App.vue`、`web/src/components/ModelsWorkspace.vue`、`web/tests/console.test.ts`；注：`rvc` 装后核验已通过板端集成测试，真实 GPU 编译装机未在本次线上实测中重跑以免改动在用模型）

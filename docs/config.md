@@ -369,13 +369,13 @@ context_window = 2
 | sessions_dir | path | ~/.local/state/mozart/finder/sessions | 非空 | S |
 | secrets_path | path | ~/.local/state/mozart/finder-secrets.json | 非空；权限 `0600` | S |
 | max_staging_bytes | int | 2147483648（2 GiB） | `> 0` | S |
-| max_tool_steps | int | 12 | `1..=32` | R（HTTP API） |
+| max_tool_steps | int | 0（不限制） | `0`（不限制）或 `1..=200`（软预算，达到后停止新工具调用并强制输出终结汇总/卡片） | R（HTTP API） |
 | max_sessions | int | 20 | `1..=200` | S |
 | llm_base_url | string | 空 | 空或合法 `https://` 地址（接口写时校验） | R（HTTP API） |
 | llm_model | string | 空 | — | R（HTTP API） |
-| enabled_sources | array<string> | 未设置（全部启用） | 可选数据源 ID 列表（未设置即启用全部；显式设为空数组 `[]` 则全部禁用） | R（HTTP API） |
+| enabled_sources | array<string> | 未设置（按各 Skill 的 `default_enabled` 启用） | 可选数据源 ID 列表（未设置或空列表按 `default_enabled = true` 生效；显式指定非空列表时仅启用指定源） | R（HTTP API） |
 
-敏感凭据（云端 LLM `api_key` 与数据源只读 Token）独立存放在 `secrets_path`（权限 `0600`），严禁写入 `mozart.toml`。`mozart-ctl config set` 不操作 `[finder].*`；运行中通过 `PUT /api/v1/finder/config` 修改 `llm_base_url`、`llm_model`、`enabled_sources`、`idle_timeout_secs` 与 `max_tool_steps` 时即时生效，并在配置文件存在且可写时同步非敏感字段到 `[finder]`。修改 `enabled` 或 `socket` 需重启 `daemon` 与 `web` 生效（`daemon` 按配置按需拉起 `mozart-finder`，且 `mozart-ctl restart` 不支持直接重启 `finder`）。
+敏感凭据（云端 LLM `api_key` 与数据源只读 Token）独立存放在 `secrets_path`（权限 `0600`），严禁写入 `mozart.toml`。`mozart-ctl config set` 不操作 `[finder].*`；运行中通过 `PUT /api/v1/finder/config` 修改 `llm_base_url`、`llm_model`、`enabled_sources`、`idle_timeout_secs` 与 `max_tool_steps` 时即时生效，并通过 `DAEMON_FINDER_CONFIG_SET`（`0x0132`）由 `daemon` 在 `toml_lock` 下以保留注释方式原子写回 `mozart.toml` 的 `[finder]` 段，避免剥离注释或与 `[[models]]` 写回竞态。修改 `enabled` 或 `socket` 需重启 `daemon` 与 `web` 生效（`daemon` 按配置按需拉起 `mozart-finder`，且 `mozart-ctl restart` 不支持直接重启 `finder`）。
 
 ## 特殊机制说明
 
