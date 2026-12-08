@@ -176,7 +176,10 @@ export const statusSchema = z.object({
   route: z.object({ desired: routeSchema, active: routeSchema }).passthrough(),
   output_mode: outputModeStatusSchema.nullable().optional().default(null),
   mute: z.boolean(),
-  arbiter: z.object({ gpu: z.object({ owner: z.enum(['realtime', 'file']).nullable() }).passthrough() }).passthrough(),
+  arbiter: z.object({
+    file_return_pending: z.boolean().optional(),
+    gpu: z.object({ owner: z.enum(['realtime', 'file']).nullable() }).passthrough(),
+  }).passthrough(),
   processes: z.object({ enhance: processSchema.optional(), pre: processSchema, rvc: processSchema, asr: processSchema, tts: processSchema, bridge: processSchema, llama: processSchema }).passthrough(),
   enhance: z.object({ backend: z.string(), frames_in: z.number(), frames_out: z.number(), sessions: z.number(), algorithm_delay_samples: z.number(), last_error: z.string().nullable() }).passthrough().nullable().optional(),
   pre: z.object({
@@ -239,7 +242,8 @@ export const statusSchema = z.object({
     }).passthrough().nullable().optional(),
   }).passthrough().nullable(),
   rvc: z.object({
-    state: z.string(), model_id: z.string().nullable(), frames_in: z.number(), frames_out: z.number(),
+    state: z.string(), model_id: z.string().nullable(), stream_kind: z.string().nullable().optional(),
+    frames_in: z.number(), frames_out: z.number(),
     frames_dropped: z.number(), inference_ms_avg: z.number().nullable(), inference_ms_p95: z.number().nullable(),
     last_error: z.string().nullable(),
     capabilities: z.array(z.string()).optional(),
@@ -313,6 +317,31 @@ export const fileJobSchema = z.object({
   error: z.string().nullable(), result_ready: z.boolean(), created_unix_ms: z.number(),
 }).passthrough();
 export type FileJob = z.infer<typeof fileJobSchema>;
+
+export function isFileJobActive(job: Pick<FileJob, 'state'>): boolean {
+  return job.state === 'processing' || job.state === 'cancelling';
+}
+
+export function isFileJobCancellable(job: Pick<FileJob, 'state'>): boolean {
+  return job.state === 'queued' || job.state === 'processing';
+}
+
+export function isFileJobUnfinished(job: Pick<FileJob, 'state'>): boolean {
+  return job.state === 'queued' || isFileJobActive(job);
+}
+
+export function isStatusFileConversionActive(status: Status | null | undefined): boolean {
+  return Boolean(
+    status
+    && (status.arbiter.gpu.owner === 'file'
+      || status.arbiter.file_return_pending
+      || status.rvc?.stream_kind === 'file'),
+  );
+}
+
+export function isModelImportStateActive(state: ModelImportState | null | undefined): boolean {
+  return state === 'running' || state === 'cancelling';
+}
 export const subtitleSchema = z.object({
   utterance_id: z.string().regex(/^.+:\d+$/), seq: z.number().int().nonnegative(), revision: z.number().int().nonnegative(),
   zh: z.string(), en: z.string(), final: z.boolean(),

@@ -17,6 +17,7 @@ const props = withDefaults(defineProps<{
   activeModelId: string;
   modelImport: ModelImportStatus | null;
   modelImportActive: boolean;
+  fileConversionActive?: boolean;
   ready: boolean;
   modelsFresh: boolean;
   systemBlocked?: boolean;
@@ -31,6 +32,7 @@ const props = withDefaults(defineProps<{
   manualImportAck?: boolean;
   busyImport: boolean;
 }>(), {
+  fileConversionActive: false,
   systemBlocked: false,
   busySwitch: false,
   reloading: false,
@@ -68,12 +70,11 @@ const statusAlert = computed(() => {
   if (currentModel.value && !currentModel.value.exists) return { text: '缺失', cls: 'chip-err' };
   return null;
 });
-const canOpenPicker = computed(() => props.ready && props.modelsFresh && !props.modelImportActive && props.models.length > 0);
-const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
+const canOpenPicker = computed(() => props.ready && props.modelsFresh && !props.modelImportActive && !props.fileConversionActive && props.models.length > 0);
+const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch);
 const filteredModels = computed(() => props.models.filter(item => matchesModelQuery(item, pickerQuery.value)));
 
 function openPicker() {
-  if (!canOpenPicker.value) return;
   pickerQuery.value = '';
   pickerOpen.value = true;
 }
@@ -107,7 +108,7 @@ watch(pickerOpen, async open => {
   }
 });
 
-watch(() => props.modelImportActive, active => {
+watch(() => props.modelImportActive || props.fileConversionActive, active => {
   if (active && pickerOpen.value) closePicker();
 });
 
@@ -139,8 +140,8 @@ onUnmounted(() => {
         type="button"
         class="voice-avatar-trigger sm:row-span-2 self-center"
         :disabled="!canOpenPicker"
-        :aria-label="canOpenPicker ? '点击头像快速切换角色' : '当前不可切换角色'"
-        :title="canOpenPicker ? '点击头像快速切换角色' : undefined"
+        :aria-label="canOpenPicker ? '点击头像快速切换角色' : fileConversionActive ? '文件转换进行中，暂不可切换角色' : '当前不可切换角色'"
+        :title="canOpenPicker ? '点击头像快速切换角色' : fileConversionActive ? '文件转换进行中，暂不可切换角色' : undefined"
         @click="openPicker"
       >
         <ModelAvatar

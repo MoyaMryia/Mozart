@@ -1,6 +1,23 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue';
 import { ApiError, client, deviceNow, downloadResult, type ModelImportSubmitPayload, type ModelMetaPatch } from './api';
-import { statusSchema, subtitleSchema, type ConnectionState, type DeviceEntry, type DeviceKind, type FileJob, type Health, type ModelEntry, type ModelImportState, type RvcCalibrateData, type Service, type Status } from './contracts';
+import {
+  isFileJobActive,
+  isFileJobUnfinished,
+  isModelImportStateActive,
+  isStatusFileConversionActive,
+  statusSchema,
+  subtitleSchema,
+  type ConnectionState,
+  type DeviceEntry,
+  type DeviceKind,
+  type FileJob,
+  type Health,
+  type ModelEntry,
+  type ModelImportState,
+  type RvcCalibrateData,
+  type Service,
+  type Status,
+} from './contracts';
 import { formatApiError, serviceLabel } from './messages';
 import { modelDisplayName } from './models';
 import { clamp, formatCalibrateError } from './rvcParams';
@@ -128,7 +145,13 @@ export function useConsole() {
   const ready = computed(() => adapterOnline.value && statusFresh.value);
   const downloadSupported = computed(() => status.value?.api_capabilities.includes('file_fetch_safe_errors_v1') ?? false);
   const modelImport = computed(() => status.value?.model_import ?? null);
-  const modelImportActive = computed(() => modelImport.value?.state === 'running' || modelImport.value?.state === 'cancelling');
+  const modelImportActive = computed(() => isModelImportStateActive(modelImport.value?.state));
+  const fileConversionActive = computed(() =>
+    ready.value && (isStatusFileConversionActive(status.value) || jobs.value.some(isFileJobActive)),
+  );
+  const busyFileModelIds = computed(() =>
+    [...new Set(jobs.value.filter(isFileJobUnfinished).map(job => job.model_id))],
+  );
   let disposed = false;
   // 状态数据版本号（SSE 与 HTTP 共享，防旧快照或迟到错误倒灌）与 HTTP 主动读取版本号（不随 SSE 推进）解耦。
   let statusDataRevision = 0;
@@ -141,6 +164,8 @@ export function useConsole() {
   let baselineRevision = 0;
   let initializedImportState = false;
   let lastImportState: ModelImportState | null = null;
+  let initializedFileActive = false;
+  let lastFileActive = false;
   let handledTerminalJobId: string | null = null;
   const importCompletedRevision = ref(0);
   let postImportRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -216,6 +241,25 @@ export function useConsole() {
   function dismissNotice() { setNotice(''); }
   function dismissError(key: ErrorKey) { setError(key, ''); }
 
+  async function refreshFiles() {
+    const revision = ++filesRevision;
+    try {
+      const value = await client.files(reads.signal);
+      if (disposed || revision !== filesRevision) return;
+      // 队列内容未变时保留原数组，文件面板不因轮询重渲染。
+      if (JSON.stringify(jobs.value) !== JSON.stringify(value.jobs)) jobs.value = value.jobs;
+      paused.value = value.paused;
+      filesFresh.value = true;
+      errors.value.fileList = '';
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (!disposed && revision === filesRevision) {
+        errors.value.fileList = describe(error);
+        filesFresh.value = false;
+      }
+    }
+  }
+
   async function refreshModels() {
     const revision = ++modelsRevision;
     try {
@@ -269,6 +313,11 @@ export function useConsole() {
     const firstSnapshot = !initializedImportState;
     initializedImportState = true;
     lastImportState = nextImportState;
+    const prevFileActive = lastFileActive;
+    const nextFileActive = isStatusFileConversionActive(value);
+    const firstFileSnapshot = !initializedFileActive;
+    initializedFileActive = true;
+    lastFileActive = nextFileActive;
     if (firstSnapshot && isTerminal && nextJobId) {
       handledTerminalJobId = nextJobId;
     }
@@ -278,6 +327,9 @@ export function useConsole() {
     errors.value.status = '';
     statusDataRevision++;
     lastStatusAt = Date.now();
+    if (!firstFileSnapshot && prevFileActive && !nextFileActive) {
+      void refreshFiles();
+    }
     const transitionedFromActive = prevImportState === 'running' || prevImportState === 'cancelling';
     const unseenTerminalJob = !firstSnapshot && isTerminal && nextJobId !== null && nextJobId !== handledTerminalJobId;
     if (isTerminal && (unseenTerminalJob || (transitionedFromActive && nextJobId === null))) {
@@ -434,24 +486,8 @@ export function useConsole() {
         }
       }
       const resources = [...resourceSet];
-      const fileRevision = filesRevision;
       if (resources.includes('files')) {
-        try {
-          const value = await client.files(reads.signal);
-          if (!disposed && fileRevision === filesRevision) {
-            // 队列内容未变时保留原数组，文件面板不因轮询重渲染。
-            if (JSON.stringify(jobs.value) !== JSON.stringify(value.jobs)) jobs.value = value.jobs;
-            paused.value = value.paused;
-            filesFresh.value = true;
-            errors.value.fileList = '';
-          }
-        } catch (error) {
-          if (!(error instanceof ApiError)) throw error;
-          if (!disposed && fileRevision === filesRevision) {
-            errors.value.fileList = describe(error);
-            filesFresh.value = false;
-          }
-        }
+        await refreshFiles();
       }
       if (resources.some(item => item !== 'files')) {
         const revision = baselineRevision;
@@ -989,7 +1025,7 @@ export function useConsole() {
     lifecycleAction, restartingService, switchingModelName,
     subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
     uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns,
-    modelImport, modelImportActive, importCompletedRevision,
+    modelImport, modelImportActive, fileConversionActive, busyFileModelIds, importCompletedRevision,
     needsManualAck,
     canAcknowledge,
     acknowledge: (area: ActionArea) => {

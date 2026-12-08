@@ -3,8 +3,10 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload, ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelImportStatus } from '../contracts';
 import {
+  canSwitchModels,
   matchesModelQuery,
   modelDisplayName,
+  modelRemoveBlockedReason,
   resolveCurrentModelId,
   type ModelWorkspaceTab,
 } from '../models';
@@ -24,6 +26,8 @@ const props = defineProps<{
   activeModelId: string;
   modelImport: ModelImportStatus | null;
   modelImportActive: boolean;
+  fileConversionActive?: boolean;
+  busyFileModelIds?: readonly string[];
   ready: boolean;
   modelsFresh: boolean;
   systemBlocked: boolean;
@@ -83,7 +87,17 @@ const filteredModels = computed(() => props.models.filter(item => matchesModelQu
 const editingModel = computed(() => editingModelId.value ? (props.models.find(item => item.id === editingModelId.value) ?? null) : null);
 const opsBlocked = computed(() => !!props.unknowns.length);
 const importBlocked = computed(() => !!props.importUnknowns.length);
-const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.systemBlocked && !props.busySwitch && !props.modelImportActive);
+const canSwitchAny = computed(() => canSwitchModels({
+  ready: props.ready,
+  modelsFresh: props.modelsFresh,
+  systemBlocked: props.systemBlocked,
+  busySwitch: props.busySwitch,
+  modelImportActive: props.modelImportActive,
+  fileConversionActive: props.fileConversionActive,
+}));
+function removeBlockedReason(item: ModelEntry) {
+  return modelRemoveBlockedReason(item, currentModelId.value, props.busyFileModelIds ?? []);
+}
 
 function setTab(tab: ModelWorkspaceTab) {
   emit('update:activeTab', tab);
@@ -112,7 +126,6 @@ function openEditor(item: ModelEntry) {
 }
 
 function openRemoveConfirm(item: ModelEntry) {
-  if (isModelCurrent(item) || props.modelImportActive || props.busyManage || opsBlocked.value) return;
   emit('dismissManageError');
   removingModel.value = item;
 }
@@ -315,8 +328,8 @@ onUnmounted(() => {
                 type="button"
                 class="btn btn-outline btn-sm"
                 :aria-label="`删除 ${item.id}`"
-                :title="isModelCurrent(item) ? '当前使用中的模型不可删除' : '删除此空闲模型'"
-                :disabled="!ready || !modelsFresh || isModelCurrent(item) || modelImportActive || busyManage || opsBlocked"
+                :title="removeBlockedReason(item) ?? '删除此空闲模型'"
+                :disabled="!ready || !modelsFresh || removeBlockedReason(item) !== null || modelImportActive || busyManage || opsBlocked"
                 @click="openRemoveConfirm(item)"
               >
                 删除
@@ -340,6 +353,7 @@ onUnmounted(() => {
         :active-model-id="activeModelId"
         :model-import="modelImport"
         :model-import-active="modelImportActive"
+        :file-conversion-active="fileConversionActive"
         :ready="ready"
         :can-switch="canSwitchAny"
         @use-model="id => emit('useModel', id)"
@@ -361,6 +375,8 @@ onUnmounted(() => {
         :models="models"
         :active-model-id="activeModelId"
         :model-import="modelImport"
+        :file-conversion-active="fileConversionActive"
+        :busy-file-model-ids="busyFileModelIds"
         :ready="ready"
         :models-fresh="modelsFresh"
         :can-switch="canSwitchAny"

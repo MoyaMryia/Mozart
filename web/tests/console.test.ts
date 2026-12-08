@@ -4410,4 +4410,180 @@ describe('AI 找音色与原料工作区', () => {
     await flush();
     expect(stage.classList.contains('is-conversing')).toBe(false);
   });
+
+  it('文件转换队列按最新提交/完成倒序展示，最新转换结果排在最上方', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let currentJobs: FileJob[] = [
+      jobFixture({
+        job_id: 'job-1',
+        name: 'first.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 1000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-2',
+        name: 'second.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 2000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-3',
+        name: 'latest.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 3000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+    ];
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/files' && (init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(jsonResponse({ jobs: currentJobs, paused: false }));
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    const filesCard = section(root, '文件转换');
+    const names = () => [...filesCard.querySelectorAll('ul > li .text-sm.font-bold')].map(el => el.textContent?.trim());
+    expect(names()).toEqual(['latest.wav', 'second.wav', 'first.wav']);
+
+    // 追加新任务并刷新后，最新任务显示在最上方，旧任务下移。
+    currentJobs = [
+      ...currentJobs,
+      jobFixture({
+        job_id: 'job-4',
+        name: 'brand-new.wav',
+        state: 'processing',
+        created_unix_ms: 4000,
+        progress: { stage: 'infer', percent: 35, blocks_done: 1, blocks_total: 4 },
+      }),
+    ];
+    iconButton(filesCard, '刷新').click(); await flush();
+    expect(names()).toEqual(['brand-new.wav', 'latest.wav', 'second.wav', 'first.wav']);
+  });
+
+  it('文件转换过程中置灰冲突控制按钮、保留队列与路由预约入口，并在转换结束后自动刷新队列恢复可用', async () => {
+    const backend = mockBackend(true, [
+      modelFixture({ id: 'model-a', loaded: true }),
+      modelFixture({ id: 'model-b', loaded: false }),
+      modelFixture({ id: 'model-c', loaded: false }),
+    ]);
+    backend.markPresetDirty();
+    const original = backend.fetcher.getMockImplementation()!;
+    let currentJobs: FileJob[] = [
+      jobFixture({
+        job_id: 'job-done',
+        name: 'done.wav',
+        model_id: 'model-a',
+        state: 'completed',
+        result_ready: true,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-active',
+        name: 'converting.wav',
+        model_id: 'model-b',
+        state: 'processing',
+        progress: { stage: 'infer', percent: 45, blocks_done: 2, blocks_total: 4 },
+      }),
+    ];
+    backend.snapshot.arbiter = { gpu: { owner: 'file' }, file_return_pending: false };
+    backend.snapshot.rvc!.stream_kind = 'file';
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/files' && (init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(jsonResponse({ jobs: currentJobs, paused: false }));
+      }
+      if (path === '/api/v1/finder/config') return Promise.resolve(jsonResponse({ enabled: true, llm_base_url: 'https://api.example.com/v1', llm_model: 'gpt-4o-mini', api_key_configured: true, enabled_sources: [] }));
+      if (path === '/api/v1/finder/sources') return Promise.resolve(jsonResponse({ sources: [] }));
+      if (path === '/api/v1/finder/staging') {
+        return Promise.resolve(jsonResponse({
+          items: [{ item_id: 'stg-1', display_name: '待装音色', total_bytes: 1024, preflight: 'ok', preflight_ok: true, installed: false }],
+          used_bytes: 1024,
+          max_bytes: 102400,
+          import_active: false,
+          download: null,
+        }));
+      }
+      if (path === '/api/v1/finder/sessions') return Promise.resolve(jsonResponse({ sessions: [], active_session_id: null }));
+      if (path.startsWith('/api/v1/models/import/history')) return Promise.resolve(jsonResponse({ records: [] }));
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+
+    // 1. 顶部「停止系统」、头像快速切换、变声参数与校准、服务重启均已置灰禁用。
+    expect(button(root, '停止系统').disabled).toBe(true);
+    expect(avatarTrigger(root).disabled).toBe(true);
+    const paramsCard = section(root, '变声参数');
+    expect(button(paramsCard, '一键试音校准').disabled).toBe(true);
+    expect(manualOption(paramsCard, 'auto').disabled).toBe(true);
+    expect(manualOption(paramsCard, 'manual').disabled).toBe(true);
+    expect(paramsCard.querySelector<HTMLInputElement>('#param-pitch_shift')!.disabled).toBe(true);
+    expect(iconButton(paramsCard, '保存为 default 预设').disabled).toBe(true);
+    expect(iconButton(paramsCard, '恢复 default 预设').disabled).toBe(true);
+    const systemCard = section(root, '服务');
+    expect(iconButton(systemCard, '重启 rvc').disabled).toBe(true);
+    expect(iconButton(systemCard, '重启 pre').disabled).toBe(true);
+
+    // 2. 路由切换（等待槽）与文件队列自身操作（暂停、取消、上传、下载）保持可用。
+    expect(routeButtons(root).every(btn => !btn.disabled)).toBe(true);
+    const filesCard = section(root, '文件转换');
+    expect(filesCard.querySelector<HTMLInputElement>('input[type="file"]')!.disabled).toBe(false);
+    expect(iconButton(filesCard, '暂停队列').disabled).toBe(false);
+    expect(iconButton(filesCard, '取消 converting.wav').disabled).toBe(false);
+    expect(iconButton(filesCard, '下载').disabled).toBe(false);
+
+    // 3. 模型管理页：切换置灰，正被文件任务引用的 model-b 不可删除，空闲的 model-c 仍可删除；导入页表单禁用。
+    openModelsPage(root, '切换 / 管理'); await flush();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
+    expect(iconButton(root, '删除 model-b').disabled).toBe(true);
+    expect(iconButton(root, '删除 model-c').disabled).toBe(false);
+
+    button(root, '导入与管理').click(); await nextTick();
+    expect(root.textContent).toContain('当前有文件转换任务正在运行，完成后才可暂停服务并导入模型。');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!.disabled).toBe(true);
+    expect(button(root, '开始导入').disabled).toBe(true);
+
+    // 4. AI 找音色页：对话输入框保持可用，但「安装为模型」按钮置灰。
+    button(root, 'AI 找音色').click(); await flush();
+    expect(root.querySelector<HTMLTextAreaElement>('#finder-chat-input')!.disabled).toBe(false);
+    iconButton(root, '打开权重库').click(); await flush();
+    const stagingDialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="权重库"]')!;
+    expect(button(stagingDialog, '安装为模型').disabled).toBe(true);
+    iconButton(stagingDialog, '关闭弹层').click(); await nextTick();
+
+    button(root, '返回控制台').click(); await nextTick();
+
+    // 5. 状态 SSE 推送 GPU 租约释放：自动刷新 /files，冲突按钮立即恢复可用。
+    currentJobs = [
+      currentJobs[0],
+      {
+        ...currentJobs[1],
+        state: 'completed',
+        result_ready: true,
+        progress: { stage: 'publish', percent: 100, blocks_done: 4, blocks_total: 4 },
+      },
+    ];
+    backend.snapshot.arbiter = { gpu: { owner: null }, file_return_pending: false };
+    backend.snapshot.rvc!.stream_kind = null;
+    backend.fetcher.mockClear();
+    sources.find(item => item.url.endsWith('/events/status'))!.dispatchEvent(
+      new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }),
+    );
+    await flush();
+
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/files')).toBe(true);
+    expect(button(root, '停止系统').disabled).toBe(false);
+    expect(avatarTrigger(root).disabled).toBe(false);
+    expect(button(section(root, '变声参数'), '一键试音校准').disabled).toBe(false);
+    expect(iconButton(section(root, '服务'), '重启 rvc').disabled).toBe(false);
+    openModelsPage(root, '切换 / 管理'); await flush();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
+    expect(iconButton(root, '删除 model-b').disabled).toBe(false);
+  });
 });

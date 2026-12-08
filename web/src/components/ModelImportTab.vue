@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload } from '../api';
-import type { ModelEntry, ModelImportStatus, VoiceHint } from '../contracts';
+import { isModelImportStateActive, type ModelEntry, type ModelImportStatus, type VoiceHint } from '../contracts';
 import {
   MODEL_AVATAR_ACCEPT,
   MODEL_AVATAR_MAX_LABEL,
@@ -19,6 +19,7 @@ import {
   formatBytes,
   generateModelId,
   modelDisplayName,
+  modelRemoveBlockedReason,
   parseTagList,
   resolveCurrentModelId,
   revokeLocalPreviewUrl,
@@ -37,6 +38,8 @@ const props = defineProps<{
   models: ModelEntry[];
   activeModelId: string;
   modelImport: ModelImportStatus | null;
+  fileConversionActive?: boolean;
+  busyFileModelIds?: readonly string[];
   ready: boolean;
   modelsFresh: boolean;
   canSwitch: boolean;
@@ -81,7 +84,7 @@ const confirmDialogRef = ref<HTMLElement | null>(null);
 
 const existingIds = computed(() => new Set(props.models.map(item => item.id)));
 const isAvailable = computed(() => props.modelImport?.available !== false);
-const isRunning = computed(() => props.modelImport?.state === 'running' || props.modelImport?.state === 'cancelling');
+const isRunning = computed(() => isModelImportStateActive(props.modelImport?.state));
 const showProgressCard = computed(() => !!props.modelImport && props.modelImport.state !== 'idle');
 const stageLabel = computed(() => {
   const state = props.modelImport?.state;
@@ -114,7 +117,7 @@ const packageSizeProblem = computed(() => {
   return '';
 });
 
-const uploadDisabled = computed(() => !props.ready || !isAvailable.value || isRunning.value || props.busyImport || props.importBlocked);
+const uploadDisabled = computed(() => !props.ready || !isAvailable.value || isRunning.value || props.busyImport || props.importBlocked || Boolean(props.fileConversionActive));
 const canSubmit = computed(() =>
   !uploadDisabled.value
   && !!packageFile.value
@@ -146,6 +149,10 @@ watch(confirmOpen, async open => {
   } else {
     window.removeEventListener('keydown', onConfirmWindowKeydown);
   }
+});
+
+watch(() => props.fileConversionActive, active => {
+  if (active) confirmOpen.value = false;
 });
 
 onUnmounted(() => {
@@ -291,12 +298,16 @@ const currentModelId = computed(() => resolveCurrentModelId(props.models, props.
 function isModelActive(item: ModelEntry) {
   return item.id === currentModelId.value;
 }
+function removeBlockedReason(item: ModelEntry) {
+  return modelRemoveBlockedReason(item, currentModelId.value, props.busyFileModelIds ?? []);
+}
 </script>
 
 <template>
   <div class="model-import-layout">
     <div class="space-y-4 min-w-0">
     <AlertBanner v-if="modelImport && !modelImport.available" tone="warn" :message="MODEL_IMPORT_UNAVAILABLE_MESSAGE" />
+    <AlertBanner v-if="fileConversionActive" tone="warn" message="当前有文件转换任务正在运行，完成后才可暂停服务并导入模型。" />
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
     <AlertBanner :message="formError" dismissible @dismiss="formError = ''" />
 
@@ -554,8 +565,8 @@ function isModelActive(item: ModelEntry) {
             <button
               type="button"
               class="btn btn-outline btn-sm"
-              :title="isModelActive(item) ? '当前使用中的模型不可删除' : '删除此空闲模型'"
-              :disabled="!ready || !modelsFresh || isModelActive(item) || isRunning || busyManage || manageBlocked"
+              :title="removeBlockedReason(item) ?? '删除此空闲模型'"
+              :disabled="!ready || !modelsFresh || removeBlockedReason(item) !== null || isRunning || busyManage || manageBlocked"
               @click="emit('requestRemove', item)"
             >
               删除
@@ -591,7 +602,7 @@ function isModelActive(item: ModelEntry) {
           </dl>
           <div class="flex items-center justify-end gap-2">
             <button type="button" class="btn btn-outline btn-md" @click="confirmOpen = false">取消</button>
-            <button type="button" class="btn btn-accent btn-md" @click="confirmAndSubmit">确认停服并开始导入</button>
+            <button type="button" class="btn btn-accent btn-md" :disabled="uploadDisabled" @click="confirmAndSubmit">确认停服并开始导入</button>
           </div>
         </div>
       </div>

@@ -418,3 +418,29 @@ export function createLocalPreviewUrl(file: File): string | null {
 export function revokeLocalPreviewUrl(url: string | null) {
   if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
 }
+
+export function canSwitchModels(opts: {
+  ready: boolean;
+  modelsFresh: boolean;
+  systemBlocked: boolean;
+  busySwitch: boolean;
+  modelImportActive: boolean;
+  fileConversionActive?: boolean;
+}): boolean {
+  return opts.ready
+    && opts.modelsFresh
+    && !opts.systemBlocked
+    && !opts.busySwitch
+    && !opts.modelImportActive
+    && !opts.fileConversionActive;
+}
+
+export function modelRemoveBlockedReason(
+  item: Pick<ModelEntry, 'id'>,
+  currentModelId: string,
+  busyFileModelIds: readonly string[],
+): string | null {
+  if (item.id === currentModelId) return '当前使用中的模型不可删除';
+  if (busyFileModelIds.includes(item.id)) return '该模型正被文件转换队列使用，暂不可删除';
+  return null;
+}

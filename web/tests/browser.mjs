@@ -547,10 +547,27 @@ try {
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
   await page.locator('.toast-info').getByText('已加入转换队列：sample.wav', { exact: true }).waitFor();
   await card('文件转换').getByText('排队中', { exact: true }).waitFor();
-  jobs[0] = jobFixture({ job_id: 'job-new', state: 'completed', result_ready: true, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } });
+  jobs[0] = jobFixture({ job_id: 'job-new', state: 'processing', progress: { stage: 'infer', percent: 40, blocks_done: 2, blocks_total: 5 } });
+  snapshot.arbiter = { gpu: { owner: 'file' }, file_return_pending: false };
+  broadcastStatus();
   await card('文件转换').getByRole('button', { name: '刷新', exact: true }).click();
+  await card('文件转换').getByText('处理中', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), true);
+  assert.equal(await card('变声参数').getByRole('button', { name: '一键试音校准', exact: true }).isDisabled(), true);
+  assert.equal(await card('文件转换').getByRole('button', { name: '取消 sample.wav', exact: true }).isDisabled(), false);
+
+  jobs[0] = jobFixture({ job_id: 'job-new', state: 'completed', result_ready: true, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } });
+  snapshot.arbiter = { gpu: { owner: null }, file_return_pending: false };
+  broadcastStatus();
   const [download] = await Promise.all([page.waitForEvent('download'), card('文件转换').getByRole('button', { name: '下载', exact: true }).click()]);
   assert.equal(download.suggestedFilename(), 'result.wav'); assert.deepEqual(await readFile(await download.path()), wav);
+  assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), false);
+
+  jobs.push(jobFixture({ job_id: 'job-second', name: 'newer.wav', state: 'completed', result_ready: true, created_unix_ms: 2, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } }));
+  await card('文件转换').getByRole('button', { name: '刷新', exact: true }).click();
+  await card('文件转换').getByText('newer.wav', { exact: true }).waitFor();
+  const jobNames = await card('文件转换').locator('ul > li .text-sm.font-bold').allTextContents();
+  assert.deepEqual(jobNames.map(text => text.trim()), ['newer.wav', 'sample.wav']);
 
   subtitleHistory.push({ id: 'browser-1:200', record: subtitleFixture({ revision: 2, en: 'Updated translation', translation_status: 'completed', received_at: live.received_at }) });
   let resumeSubtitles;

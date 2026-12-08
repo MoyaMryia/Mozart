@@ -57,7 +57,7 @@ const { status, health, ready, adapterOnline, busy, writing, reloading, notice, 
   records, subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
   uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
   calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
-  modelImport, modelImportActive, importCompletedRevision } = ui;
+  modelImport, modelImportActive, fileConversionActive, busyFileModelIds, importCompletedRevision } = ui;
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
 const activeModel = computed(() => (ready.value ? findCurrentModel(models.value, activeModelId.value) : null));
 const activeAvatarUrl = computed(() => {
@@ -72,6 +72,7 @@ const finder = useFinder({
   activeModelId,
   modelImport,
   modelImportActive,
+  fileConversionActive,
   notify: ui.setNotice,
   refreshModels: ui.refreshModels,
 });
@@ -461,7 +462,7 @@ onUnmounted(() => {
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7L8 5Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">启动系统</span>
       </button>
-      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" title="停止业务服务组；daemon 与页面保持在线" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status || modelImportActive" @click="ui.systemDown()">
+      <button type="button" data-state="stopped" class="transport-button" aria-label="停止系统" :title="fileConversionActive ? '文件转换进行中，暂不可停止业务服务' : '停止业务服务组；daemon 与页面保持在线'" :aria-pressed="ready && !!status && !activity.running" :class="{ 'is-active': ready && !!status && !activity.running }" :disabled="busy.lifecycle || systemBlocked || !status || modelImportActive || fileConversionActive" @click="ui.systemDown()">
         <svg class="w-[18px] h-[18px] md:w-4 md:h-4" aria-hidden="true" fill="currentColor" viewBox="0 0 24 24"><path d="M6 6h12v12H6V6Z"/></svg>
         <span class="text-sm md:text-tiny font-bold">停止系统</span>
       </button>
@@ -490,6 +491,8 @@ onUnmounted(() => {
       :active-model-id="activeModelId"
       :model-import="modelImport"
       :model-import-active="modelImportActive"
+      :file-conversion-active="fileConversionActive"
+      :busy-file-model-ids="busyFileModelIds"
       :ready="ready"
       :models-fresh="modelsFresh"
       :system-blocked="systemBlocked"
@@ -539,6 +542,7 @@ onUnmounted(() => {
         :active-model-id="activeModelId"
         :model-import="modelImport"
         :model-import-active="modelImportActive"
+        :file-conversion-active="fileConversionActive"
         :ready="ready"
         :models-fresh="modelsFresh"
         :system-blocked="systemBlocked"
@@ -628,9 +632,9 @@ onUnmounted(() => {
 
       <!-- 变声参数：default 预设与手动参数 -->
       <section class="card p-5 md:p-3 order-3 md:order-none" aria-label="变声参数">
-        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy" :error="errors.params"
+        <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy || fileConversionActive" :error="errors.params"
           :manual="status?.rvc_manual_params ?? false" :manual-pending="manualPending" :sculptor="status?.rvc?.capabilities?.includes('sculptor') ?? false"
-          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || modelImportActive || calibrationBusy || !!unknowns.system.length || !!unknowns.params.length"
+          :preset-dirty="presetDirty" :preset-busy="busy.model || busy.system || busy.params || !!unknowns.system.length"
           :calibration-phase="calibrationPhase" :calibration-countdown="calibrationCountdown" :calibration-result="calibrationResult"
           @toggle-manual="ui.setManualParams"
           @set="ui.setParam"
@@ -659,7 +663,7 @@ onUnmounted(() => {
           @dismiss-error="dismissErrorGroup('devices')" />
       </div>
 
-      <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length || modelImportActive" :error="errors.system"
+      <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length || modelImportActive || fileConversionActive" :error="errors.system"
         @restart="ui.restart" @dismiss-error="ui.dismissError('system')" />
     </aside>
   </main>

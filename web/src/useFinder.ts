@@ -6,20 +6,21 @@ import {
   streamFinderSession,
   type FinderConfigPatch,
 } from './api';
-import type {
-  FinderActionProposal,
-  FinderCard,
-  FinderChatEvent,
-  FinderConfig,
-  FinderDownloadProgress,
-  FinderSessionDetail,
-  FinderSessionSummary,
-  FinderSource,
-  FinderStagingData,
-  FinderStagingItem,
-  ModelEntry,
-  ModelImportHistoryRecord,
-  ModelImportStatus,
+import {
+  isModelImportStateActive,
+  type FinderActionProposal,
+  type FinderCard,
+  type FinderChatEvent,
+  type FinderConfig,
+  type FinderDownloadProgress,
+  type FinderSessionDetail,
+  type FinderSessionSummary,
+  type FinderSource,
+  type FinderStagingData,
+  type FinderStagingItem,
+  type ModelEntry,
+  type ModelImportHistoryRecord,
+  type ModelImportStatus,
 } from './contracts';
 import {
   FINDER_MAX_TOOL_STEPS_MAX,
@@ -37,6 +38,7 @@ export interface FinderStoreDeps {
   activeModelId: ComputedRef<string>;
   modelImport: ComputedRef<ModelImportStatus | null>;
   modelImportActive: ComputedRef<boolean>;
+  fileConversionActive?: ComputedRef<boolean>;
   notify: (message: string) => void;
   refreshModels: () => Promise<void>;
 }
@@ -315,12 +317,14 @@ export function useFinder(deps: FinderStoreDeps) {
     return Math.min(100, Math.round((staging.value.used_bytes / staging.value.max_bytes) * 100));
   });
 
-  // 模型编译期间允许继续对话、查看历史和设置，仅冻结新下载与并发安装。
+  // 模型编译期间允许继续对话、查看历史和设置，仅冻结新下载与并发安装；文件转换期间仅阻塞需要停服安装的入口。
   const importFrozen = computed(() =>
     deps.modelImportActive.value
     || Boolean(staging.value.import_active)
     || localInstallPending.value,
   );
+  const fileConversionActive = computed(() => Boolean(deps.fileConversionActive?.value));
+  const installBlocked = computed(() => importFrozen.value || fileConversionActive.value);
 
   const sortedSources = computed(() =>
     [...sources.value].sort((a, b) => ((a.priority ?? 50) - (b.priority ?? 50)) || a.name.localeCompare(b.name)),
@@ -420,13 +424,14 @@ export function useFinder(deps: FinderStoreDeps) {
   const showImportRibbon = computed(() => {
     const imp = deps.modelImport.value;
     if (!imp || imp.state === 'idle') return false;
-    if (imp.state === 'running' || imp.state === 'cancelling') return true;
+    if (isModelImportStateActive(imp.state)) return true;
     return dismissedImportJobId.value !== importJobKey.value;
   });
 
   const hasDockContent = computed(() =>
     finderDisabled.value
     || importFrozen.value
+    || fileConversionActive.value
     || Boolean(bannerError.value)
     || Boolean(activeDownload.value)
     || Boolean(curatingDownload.value)
@@ -1460,7 +1465,6 @@ export function useFinder(deps: FinderStoreDeps) {
   }
 
   function openCardConfirm(card: FinderCard, mode: 'download_and_install' | 'download_only' | 'install_staging') {
-    if (importFrozen.value) return;
     bannerError.value = '';
     complianceChecked.value = false;
     confirmAction.value = {
@@ -1479,7 +1483,6 @@ export function useFinder(deps: FinderStoreDeps) {
   }
 
   function openStagingInstallConfirm(item: FinderStagingItem, tier?: string) {
-    if (importFrozen.value) return;
     overlayError.value = '';
     complianceChecked.value = false;
     confirmAction.value = {
@@ -1494,7 +1497,6 @@ export function useFinder(deps: FinderStoreDeps) {
   }
 
   function openSavedItemInstallConfirm(itemId: string, title: string) {
-    if (importFrozen.value) return;
     const existing = staging.value.items.find(item => item.item_id === itemId);
     if (existing) {
       openStagingInstallConfirm(existing);
@@ -1509,9 +1511,13 @@ export function useFinder(deps: FinderStoreDeps) {
     };
   }
 
+  function isConfirmModeBlocked(mode: ConfirmAction['mode']): boolean {
+    return mode === 'download_only' ? importFrozen.value : installBlocked.value;
+  }
+
   async function executeConfirmedAction() {
     const action = confirmAction.value;
-    if (!action || !complianceChecked.value || confirmBusy.value || importFrozen.value) return;
+    if (!action || !complianceChecked.value || confirmBusy.value || isConfirmModeBlocked(action.mode)) return;
     confirmBusy.value = true;
     bannerError.value = '';
     overlayError.value = '';
@@ -1676,7 +1682,7 @@ export function useFinder(deps: FinderStoreDeps) {
   async function confirmProposal(proposal: FinderActionProposal) {
     if (proposalBusy.value[proposal.proposal_id] || proposal.status !== 'pending') return;
     const isInstall = proposal.action_type === 'install_models';
-    if (isInstall && (!proposalCompliance.value[proposal.proposal_id] || importFrozen.value)) return;
+    if (isInstall && (!proposalCompliance.value[proposal.proposal_id] || installBlocked.value)) return;
     proposalBusy.value[proposal.proposal_id] = true;
     bannerError.value = '';
     try {
@@ -1757,7 +1763,7 @@ export function useFinder(deps: FinderStoreDeps) {
 
   function retryLowerTier() {
     const itemId = lastInstalledItemId.value;
-    if (!itemId || importFrozen.value) return;
+    if (!itemId) return;
     const item = staging.value.items.find(entry => entry.item_id === itemId);
     if (item) {
       openStagingInstallConfirm(item, 'balanced');
@@ -1892,7 +1898,7 @@ export function useFinder(deps: FinderStoreDeps) {
       localInstallPending.value = false;
     }
     const label = imp.display_name || activeTaskTitle.value || imp.model_id || '新音色';
-    if (imp.state === 'running' || imp.state === 'cancelling') {
+    if (isModelImportStateActive(imp.state)) {
       const turn = findActiveTaskTurn();
       if (turn && activeTaskMode.value === 'install_staging') {
         const batchPrefix = imp.batch_total && imp.batch_total > 1
@@ -1958,7 +1964,7 @@ export function useFinder(deps: FinderStoreDeps) {
     lastInstalledItemId, dismissedImportJobId, failedAvatars, submittedCandidates, completedDownload,
     currentModelId, activeDownload, isCuratingHandoff, curatingDownload, failedHandoffDownload, failedHandoffErrorText, isConversing,
     stagingCount, installedStagingItems, quotaPercent,
-    importFrozen, tokenSlotEntries, llmReady, needsApiKeyConfig, statusIndicator,
+    importFrozen, fileConversionActive, installBlocked, tokenSlotEntries, llmReady, needsApiKeyConfig, statusIndicator,
     composerDisabled, importJobKey, showImportRibbon, hasDockContent,
     importStageText, importFailureGuidance, importFailureDetail, completedModelEntry, completedModelId,
     hasActiveBackgroundWork,

@@ -31,6 +31,7 @@ const props = defineProps<{
   activeModelId: string;
   modelImport: ModelImportStatus | null;
   modelImportActive: boolean;
+  fileConversionActive?: boolean;
   ready: boolean;
   canSwitch: boolean;
 }>();
@@ -50,6 +51,7 @@ const store = injectedStore ?? useFinder({
   activeModelId: computed(() => props.activeModelId),
   modelImport: computed(() => props.modelImport),
   modelImportActive: computed(() => props.modelImportActive),
+  fileConversionActive: computed(() => Boolean(props.fileConversionActive)),
   notify: message => emit('notify', message),
   refreshModels: async () => { emit('reloadModels'); },
 });
@@ -108,6 +110,8 @@ const {
   installedStagingItems,
   quotaPercent,
   importFrozen,
+  fileConversionActive,
+  installBlocked,
   tokenSlotEntries,
   needsApiKeyConfig,
   statusIndicator,
@@ -283,6 +287,9 @@ onUnmounted(() => {
       <div v-if="importFrozen" class="finder-import-notice" role="status">
         当前有模型正在编译安装，仍可继续对话检索（暂不可发起新下载或并发安装）。
       </div>
+      <div v-else-if="fileConversionActive" class="finder-import-notice" role="status">
+        当前有文件转换任务正在运行，仍可继续对话检索或保存到权重库，转换完成后可发起安装。
+      </div>
       <AlertBanner
         :message="bannerError"
         dismissible
@@ -363,6 +370,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn btn-finder-luminous btn-sm"
+              :disabled="installBlocked"
               @click="store.openSavedItemInstallConfirm(completedDownload.itemId, completedDownload.title)"
             >
               立即安装为模型
@@ -446,7 +454,7 @@ onUnmounted(() => {
           </p>
           <p v-else-if="importFailureDetail" class="state-err">{{ importFailureDetail }}</p>
           <div v-if="importFailureGuidance?.canLowerTier && lastInstalledItemId" class="flex flex-wrap items-center gap-2">
-            <button type="button" class="btn btn-finder-luminous btn-sm" :disabled="importFrozen" @click="store.retryLowerTier()">
+            <button type="button" class="btn btn-finder-luminous btn-sm" :disabled="installBlocked" @click="store.retryLowerTier()">
               切轻量档位重试
             </button>
           </div>
@@ -467,6 +475,7 @@ onUnmounted(() => {
           <button
             type="button"
             class="btn btn-outline btn-sm"
+            :disabled="fileConversionActive"
             @click="emit('goCalibrate', completedModelId)"
           >
             去 5 s 试音校准
@@ -575,7 +584,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn btn-finder-luminous btn-sm"
-                  :disabled="importFrozen"
+                  :disabled="installBlocked"
                   @click="store.openSavedItemInstallConfirm(turn.followup.itemId, turn.followup.title)"
                 >
                   立即停服并安装
@@ -602,6 +611,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn btn-outline btn-sm"
+                  :disabled="fileConversionActive"
                   @click="emit('goCalibrate', turn.followup.modelId)"
                 >
                   去 5 s 试音校准
@@ -611,7 +621,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn btn-finder-luminous btn-sm"
-                  :disabled="importFrozen"
+                  :disabled="installBlocked"
                   @click="store.retryLowerTier()"
                 >
                   切轻量档位重试
@@ -688,7 +698,7 @@ onUnmounted(() => {
                       <button
                         type="button"
                         class="btn btn-finder-luminous btn-sm flex-1"
-                        :disabled="importFrozen"
+                        :disabled="installBlocked"
                         @click="store.openSavedItemInstallConfirm(submittedCandidates[card.candidate_id].itemId!, card.title)"
                       >
                         已存入 · 安装为模型
@@ -705,7 +715,7 @@ onUnmounted(() => {
                       <button
                         type="button"
                         class="btn btn-finder-luminous btn-sm flex-1"
-                        :disabled="Boolean(activeDownload) || importFrozen"
+                        :disabled="Boolean(activeDownload) || installBlocked"
                         @click="store.openCardConfirm(card, 'download_and_install')"
                       >
                         下载并安装
@@ -734,7 +744,7 @@ onUnmounted(() => {
                       v-else
                       type="button"
                       class="btn btn-finder-luminous btn-sm flex-1"
-                      :disabled="card.preflight_ok === false || importFrozen"
+                      :disabled="card.preflight_ok === false || installBlocked"
                       @click="store.openCardConfirm(card, 'install_staging')"
                     >
                       安装为模型
@@ -806,7 +816,7 @@ onUnmounted(() => {
                   :class="['btn btn-sm', proposal.action_type === 'delete_staging' ? 'btn-danger' : 'btn-finder-luminous']"
                   :disabled="
                     Boolean(proposalBusy[proposal.proposal_id])
-                    || (proposal.action_type === 'install_models' && (!proposalCompliance[proposal.proposal_id] || importFrozen))
+                    || (proposal.action_type === 'install_models' && (!proposalCompliance[proposal.proposal_id] || installBlocked))
                   "
                   @click="store.confirmProposal(proposal)"
                 >
@@ -885,6 +895,9 @@ onUnmounted(() => {
           <div class="finder-drawer-body space-y-4">
             <div v-if="importFrozen" class="finder-import-notice" role="status">
               当前有模型正在编译安装，仍可继续对话检索与查看记录（暂不可发起新下载或并发安装）。
+            </div>
+            <div v-else-if="fileConversionActive" class="finder-import-notice" role="status">
+              当前有文件转换任务正在运行，仍可继续对话检索与查看记录，转换完成后可发起安装。
             </div>
             <AlertBanner :message="overlayError" dismissible @dismiss="overlayError = ''" />
 
@@ -981,7 +994,7 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="btn btn-finder-luminous btn-sm flex-1"
-                      :disabled="isStagingItemIncompatible(item) || importFrozen"
+                      :disabled="isStagingItemIncompatible(item) || installBlocked"
                       @click="store.openStagingInstallConfirm(item)"
                     >
                       安装为模型
@@ -1328,7 +1341,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn btn-finder-luminous btn-md"
-              :disabled="!complianceChecked || confirmBusy || importFrozen"
+              :disabled="!complianceChecked || confirmBusy || (confirmAction.mode === 'download_only' ? importFrozen : installBlocked)"
               @click="store.executeConfirmedAction()"
             >
               {{
