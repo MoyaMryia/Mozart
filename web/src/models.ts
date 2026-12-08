@@ -1,4 +1,4 @@
-import type { ModelEntry, ModelImportFailureClass, ModelImportStage, VoiceHint } from './contracts';
+import type { ModelEntry, ModelImportFailureClass, ModelImportStage, ModelImportState, VoiceHint } from './contracts';
 
 // 与 core/src/model_meta.rs 保持一致的单一前端常量源；组件仅引用此处定义，不重复写死。
 export const MODEL_ID_MAX_LEN = 64;
@@ -13,6 +13,15 @@ export const MODEL_AVATAR_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/web
 export const MODEL_AVATAR_ACCEPT = '.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp';
 export const MODEL_PACKAGE_ACCEPT = '.pth,.zip';
 export const MODEL_INDEX_ACCEPT = '.index';
+
+// 与 core/src/config.rs（FinderConfig::max_tool_steps）保持一致的单一常量源。
+export const FINDER_MAX_TOOL_STEPS_MIN = 0;
+export const FINDER_MAX_TOOL_STEPS_MAX = 200;
+export const FINDER_MAX_TOOL_STEPS_PRESETS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 0, label: '不限制' },
+  { value: 32, label: '32 步' },
+  { value: 64, label: '64 步' },
+];
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -57,6 +66,26 @@ export function activeImportStageLabel(stage?: ModelImportStage | null): string 
     : '正在处理模型导入';
 }
 
+export function importHistoryStateLabel(state: ModelImportState): string {
+  if (state === 'completed') return '成功';
+  if (state === 'failed') return '失败';
+  if (state === 'cancelled') return '已取消';
+  if (state === 'cancelling') return '取消中';
+  if (state === 'running') return '进行中';
+  return '空闲';
+}
+
+export function formatImportTimestamp(unixMs?: number | null): string {
+  if (typeof unixMs !== 'number' || !Number.isFinite(unixMs) || unixMs <= 0) return '';
+  const d = new Date(unixMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hour = String(d.getHours()).padStart(2, '0');
+  const minute = String(d.getMinutes()).padStart(2, '0');
+  return `${month}-${day} ${hour}:${minute}`;
+}
+
 export const MODEL_IMPORT_UNAVAILABLE_MESSAGE = '当前设备未启用本地模型导入功能，请检查设备配置后重试';
 
 export const MODEL_IMPORT_FAILURE_CLASS_GUIDANCE: Record<
@@ -83,8 +112,11 @@ export const MODEL_IMPORT_FAILURE_CLASS_GUIDANCE: Record<
 // 拦截底层编译工具链词（含下划线复合词如 python_bin / rvc_venv / onnxruntime）与本机绝对路径，
 // 防止从任意诊断字符串透出到界面。
 const TOOLCHAIN_SENSITIVE_RE = /(?:python|venv|virtualenv|conda|onnx|trtexec|tensorrt|rvc_source|import_model|models_dir|pytorch|torch|cuda|pickle|\.py\b)/i;
-const FINDER_SENSITIVE_RE = /(?:rig[-_]?core|http_read|ws_fetch|ws_inspect|ws_curate|mozart_status|present_cards|propose_action|domain_?policy|api_hosts|download_hosts|token_slot|skill\.md|finder\.sock|daemon\.sock|finder-secrets|mozart-finder|mozart-daemon|reqwest|hyper|axum|serde|seqpacket|ssrf|jsonpath|traceback|stacktrace|\bstdout\b|\bstderr\b|\berrno\b)/i;
+const FINDER_SENSITIVE_RE = /(?:rig[-_]?core|http_read|ws_fetch|ws_inspect|ws_curate|ws_update_meta|ws_list|mozart_status|present_cards|propose_action|domain_?policy|api_hosts|download_hosts|token_slot|skill\.md|finder\.sock|daemon\.sock|finder-secrets|mozart-finder|mozart-daemon|reqwest|hyper|axum|serde|seqpacket|ssrf|jsonpath|traceback|stacktrace|\bstdout\b|\bstderr\b|\berrno\b)/i;
 const LOCAL_PATH_RE = /(?:~\/|(?<![a-z0-9:/])\/(?:home|root|usr|opt|var|tmp|etc|mnt|srv|data|media|run|lib|bin|sbin|proc|sys)\/|[A-Za-z]:\\)/i;
+const SOURCE_HOST_RE = /(?:modelscope|hf-mirror|huggingface|github|moegirl|baike\.baidu|anilist|bangumi|bgm\.tv|wikimedia|wikipedia)/i;
+
+const IMPORT_GENERIC_FALLBACK = '模型适配处理未能完成，请确认文件完整且受支持后重试。';
 
 export function sanitizeImportError(raw?: string | null): string {
   const text = raw?.trim() ?? '';
@@ -122,43 +154,83 @@ export function sanitizeImportError(raw?: string | null): string {
     return '模型压缩包内容不符合安全校验要求，请检查后重试。';
   }
   if (TOOLCHAIN_SENSITIVE_RE.test(text) || LOCAL_PATH_RE.test(text)) {
-    return '模型适配处理未能完成，请确认文件完整且受支持后重试。';
+    return IMPORT_GENERIC_FALLBACK;
   }
   return text;
 }
 
-export function sanitizeFinderError(raw?: string | null): string {
+export function sanitizeFinderError(raw?: string | null, code?: string | null): string {
   const text = raw?.trim() ?? '';
-  if (!text) return '';
+  const errCode = code?.trim() ?? '';
+  if (!text && !errCode) return '';
 
-  if (/weight finder service is disabled|Unsupported.*finder|finder.*disabled|未启用/i.test(text)) {
+  if (errCode === 'Unsupported' || /weight finder service is disabled|Unsupported.*finder|finder.*disabled|未启用/i.test(text)) {
     return '当前设备未启用 AI 找音色功能，请检查设备配置后开启。';
   }
-  if (/api.?key.*(?:missing|not configured|empty|invalid|required)|unauthorized|\b401\b|密钥.*(?:未配置|无效|缺失)/i.test(text)) {
-    return '请先在右上角「设置」中填写可用的大模型接口地址与密钥。';
+  if (errCode === 'Busy' || /model import is in progress|import.*in progress|正在编译安装/i.test(text)) {
+    return '当前有模型正在编译安装，暂不可发起新下载或并发安装，仍可继续对话检索。';
+  }
+  if (/insufficient_quota|exceeded.*current quota|billing|balance|\b402\b|余额不足|额度不足/i.test(text)) {
+    return '云端大模型接口额度不足或已欠费，请检查账号余额或在「设置」中切换接口。';
+  }
+  if (/api.?key.*(?:missing|not configured|empty|invalid|required)|invalid.*api.?key|unauthorized|\b401\b|incorrect api key|密钥.*(?:未配置|无效|缺失)|鉴权失败/i.test(text)) {
+    return '大模型接口鉴权失败或密钥未配置，请检查右上角「设置」中的接口地址与密钥。';
+  }
+  if (/model_not_found|invalid model|model.*does not exist|模型.*不存在/i.test(text)) {
+    return '所配置的大模型名称不可用，请在右上角「设置」中核对 Model 名称。';
+  }
+  if (/(?:llm|completion|openai|provider|chat).*(?:timed? ?out|timeout)|大模型.*超时/i.test(text)) {
+    return '云端大模型响应超时，请稍后重试或检查接口网络连通性。';
   }
   if (/rate.?limit|too many requests|\b429\b|限流|频繁/i.test(text)) {
-    return '当前公开社区访问较频繁，请稍候片刻再试，或在「设置」中补充站点令牌。';
+    if (/(?:llm|openai|provider|completion|token|大模型)/i.test(text)) {
+      return '大模型接口请求过于频繁（限流），请稍候片刻再试。';
+    }
+    return '当前公开社区访问较频繁（限流），请稍候片刻再试，或在「设置」中补充站点令牌。';
   }
   if (/staging.*(?:quota|full|exceed)|max_staging_bytes|配额/i.test(text)) {
-    return '权重库空间已接近上限，请先清理部分已保存权重后再下载。';
+    return '权重库空间已接近上限，请先在右上角「权重库」清理已安装原件或下载缓存后再试。';
+  }
+  if (/resource_or_timeout|out of memory|\boom\b|killed|显存不足|内存不足|内存紧张/i.test(text)) {
+    return '设备内存或显存紧张导致适配中断，建议切换轻量档位（balanced）重新安装。';
+  }
+  if (/incompatible_weight/i.test(text)) {
+    return '该音色权重与本机格式不兼容，建议换用其他来源的 RVC v2 权重。';
+  }
+  if (
+    errCode === 'SourceUnavailable'
+    || /SourceUnavailable|circuit ?breaker|temporarily unreachable|host unreachable|目标社区|站点不可达/i.test(text)
+    || (SOURCE_HOST_RE.test(text) && /(?:unreachable|timed? ?out|timeout|connect|dns|refused|reset|502|503|504)/i.test(text))
+  ) {
+    return '部分公开社区当前无法连通，可稍后重试，或在「设置」中切换国内首选数据源。';
   }
   if (/(?:candidate|proposal).*(?:not found|expired|invalid)|失效/i.test(text)) {
     return '该候选项或操作确认已失效，请重新发起检索后再试。';
   }
-  if (/UpstreamUnavailable|SourceUnavailable|BadGateway|GatewayTimeout|NetworkUnavailable|connection refused|timed? ?out|连接.*失败|唤醒/i.test(text)) {
-    return '暂时无法连接检索服务或目标社区，请稍后重试。';
-  }
 
   const importMapped = sanitizeImportError(text);
-  if (importMapped !== text) {
+  if (importMapped !== text && importMapped !== IMPORT_GENERIC_FALLBACK) {
     return importMapped;
+  }
+  if (/insufficient free disk space|空间不足/i.test(text)) {
+    return '设备剩余存储空间不足，请清理权重库或设备存储空间后重试。';
+  }
+  if (
+    errCode === 'UpstreamUnavailable'
+    || errCode === 'BadGateway'
+    || errCode === 'NetworkUnavailable'
+    || /UpstreamUnavailable|BadGateway|NetworkUnavailable|connection refused|connect .*finder\.sock|连接.*失败|唤醒/i.test(text)
+  ) {
+    return '暂时无法连接检索服务，请确认设备在线后稍后重试。';
+  }
+  if (errCode === 'GatewayTimeout' || /GatewayTimeout|timed? ?out|timeout/i.test(text)) {
+    return '请求响应超时，请稍后重试。';
   }
 
   if (FINDER_SENSITIVE_RE.test(text) || TOOLCHAIN_SENSITIVE_RE.test(text) || LOCAL_PATH_RE.test(text)) {
     return '检索或整理未能完成，请稍后重试或换个关键词再找。';
   }
-  return text;
+  return text || '检索或整理未能完成，请稍后重试。';
 }
 
 export function sanitizeFinderHint(raw?: string | null): string {
@@ -168,6 +240,7 @@ export function sanitizeFinderHint(raw?: string | null): string {
   if (/\bws_fetch\b/i.test(text)) return '正在安全获取候选音色文件…';
   if (/\bws_inspect\b/i.test(text)) return '正在核对压缩包与兼容性…';
   if (/\bws_curate\b/i.test(text)) return '正在整理音色资料与预览图…';
+  if (/\bws_update_meta\b/i.test(text)) return '正在更新音色资料与预览图…';
   if (/\bmozart_status\b/i.test(text)) return '正在查看本机当前音色状态…';
   if (/\bpresent_cards\b/i.test(text)) return '正在整理候选音色清单…';
   if (/\bpropose_action\b/i.test(text)) return '正在准备安装或清理确认…';

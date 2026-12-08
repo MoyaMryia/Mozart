@@ -8,6 +8,7 @@ import { SubtitleStore, subscribeStream } from './streams';
 import type { SubtitleRecord } from './contracts';
 
 const REFRESH_MS = 3000;
+const POST_IMPORT_MODEL_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
 export const NOTICE_MS = 3500;
 export const CALIBRATE_COUNTDOWN_S = 5;
 export type CalibrationPhase = 'idle' | 'capturing' | 'analyzing' | 'preview' | 'applying';
@@ -141,6 +142,9 @@ export function useConsole() {
   let initializedImportState = false;
   let lastImportState: ModelImportState | null = null;
   let handledTerminalJobId: string | null = null;
+  const importCompletedRevision = ref(0);
+  let postImportRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let postImportRetryToken = 0;
   const baselineFresh = ref({ capture: false, playback: false });
   const requiredBaselines = ref<DeviceKind[]>([]);
   const calibrationPhase = ref<CalibrationPhase>('idle');
@@ -229,6 +233,33 @@ export function useConsole() {
     }
   }
 
+  function clearPostImportModelRetry() {
+    postImportRetryToken += 1;
+    clearTimeout(postImportRetryTimer);
+    postImportRetryTimer = undefined;
+  }
+
+  async function refreshModelsAfterImport(expectedModelIds: readonly string[]) {
+    clearPostImportModelRetry();
+    const token = postImportRetryToken;
+    const isSatisfied = () =>
+      modelsFresh.value
+      && expectedModelIds.every(id => models.value.some(item => item.id === id && item.exists));
+    await refreshModels();
+    if (disposed || token !== postImportRetryToken || isSatisfied()) return;
+    for (const delayMs of POST_IMPORT_MODEL_RETRY_DELAYS_MS) {
+      await new Promise<void>(resolve => {
+        postImportRetryTimer = setTimeout(() => {
+          postImportRetryTimer = undefined;
+          resolve();
+        }, delayMs);
+      });
+      if (disposed || token !== postImportRetryToken) return;
+      await refreshModels();
+      if (disposed || token !== postImportRetryToken || isSatisfied()) return;
+    }
+  }
+
   const acceptStatus = (value: Status) => {
     const prevImportState = lastImportState;
     const nextImport = value.model_import ?? null;
@@ -251,10 +282,17 @@ export function useConsole() {
     const unseenTerminalJob = !firstSnapshot && isTerminal && nextJobId !== null && nextJobId !== handledTerminalJobId;
     if (isTerminal && (unseenTerminalJob || (transitionedFromActive && nextJobId === null))) {
       if (nextJobId) handledTerminalJobId = nextJobId;
-      void refreshModels();
       if (nextImportState === 'completed') {
+        importCompletedRevision.value += 1;
+        const expectedIds = [
+          nextImport?.model_id,
+          ...(nextImport?.batch_results ?? []).filter(item => item.state === 'completed').map(item => item.model_id),
+        ].filter((id): id is string => Boolean(id));
+        void refreshModelsAfterImport([...new Set(expectedIds)]);
         const label = nextImport?.display_name?.trim() || nextImport?.model_id || '新角色';
         setNotice(`「${label}」导入完成`);
+      } else {
+        void refreshModels();
       }
     }
   };
@@ -932,6 +970,7 @@ export function useConsole() {
     disposed = true;
     clearTimeout(timer);
     clearTimeout(noticeTimer);
+    clearPostImportModelRetry();
     stopCalibrateTimer();
     reads.abort();
     stopStatus?.(); stopSubtitles?.();
@@ -950,7 +989,7 @@ export function useConsole() {
     lifecycleAction, restartingService, switchingModelName,
     subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
     uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns,
-    modelImport, modelImportActive,
+    modelImport, modelImportActive, importCompletedRevision,
     needsManualAck,
     canAcknowledge,
     acknowledge: (area: ActionArea) => {

@@ -59,8 +59,10 @@ const displayName = computed(() => {
 });
 const emptySubtext = computed(() => {
   if (!props.ready) return '等待设备状态连接';
-  return props.activeModelId || '点击右侧入口快速切换或导入本地模型';
+  return props.activeModelId || '点击头像快速切换或导入本地模型';
 });
+const hasCurrentAvatar = computed(() => Boolean(currentModel.value?.meta?.avatar_version));
+const isAvatarActive = computed(() => props.ready && Boolean(currentModel.value || props.activeModelId));
 const statusAlert = computed(() => {
   if (!props.ready) return { text: '未连接', cls: 'chip-muted' };
   if (currentModel.value && !currentModel.value.exists) return { text: '缺失', cls: 'chip-err' };
@@ -71,6 +73,7 @@ const canSwitchAny = computed(() => props.ready && props.modelsFresh && !props.s
 const filteredModels = computed(() => props.models.filter(item => matchesModelQuery(item, pickerQuery.value)));
 
 function openPicker() {
+  if (!canOpenPicker.value) return;
   pickerQuery.value = '';
   pickerOpen.value = true;
 }
@@ -127,74 +130,89 @@ onUnmounted(() => {
       </span>
     </div>
 
-    <!-- 主角舞台：大尺寸头像 + 醒目展示名 + 主操作「快速切换」与次级跳转入口 -->
-    <div class="relative z-[1] flex flex-col sm:flex-row sm:items-center gap-3.5 md:gap-4 min-w-0">
-      <div
-        class="flex items-center gap-4 md:gap-5 min-w-0 flex-1"
-        :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
+    <!-- 主角舞台：可点击大尺寸头像直接快速切换角色 + 醒目展示名 + 紧凑次级导航入口 -->
+    <div
+      class="relative z-[1] grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-3 sm:gap-y-2.5 md:gap-x-5 min-w-0"
+      :data-active-model-id="ready ? (currentModel?.id ?? (activeModelId || undefined)) : undefined"
+    >
+      <button
+        type="button"
+        class="voice-avatar-trigger sm:row-span-2 self-center"
+        :disabled="!canOpenPicker"
+        :aria-label="canOpenPicker ? '点击头像快速切换角色' : '当前不可切换角色'"
+        :title="canOpenPicker ? '点击头像快速切换角色' : undefined"
+        @click="openPicker"
       >
         <ModelAvatar
+          v-if="hasCurrentAvatar"
           :model-id="currentModel?.id ?? ''"
           :display-name="currentModel ? modelDisplayName(currentModel) : ''"
           :avatar-version="currentModel?.meta?.avatar_version ?? null"
           size="lg"
-          :active="ready && Boolean(currentModel || activeModelId)"
+          :active="isAvatarActive"
         />
-        <div class="min-w-0 flex-1 space-y-1">
-          <h3 class="voice-hero-name text-ink truncate" :title="displayName">{{ displayName }}</h3>
-          <p v-if="currentModel" class="voice-hero-id font-mono text-ink-3 truncate" translate="no">{{ currentModel.id }}</p>
-          <p v-if="!currentModel" class="text-xs text-ink-3 truncate">{{ emptySubtext }}</p>
-          <p v-else-if="currentModel.meta?.note" class="text-xs md:text-[13px] text-ink-2 model-card-note" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
-        </div>
-      </div>
-
-      <!-- 主按钮「快速切换」原地选角；次级入口跳往独立模型整页 -->
-      <div class="flex flex-col sm:items-end gap-2 shrink-0">
-        <button
-          type="button"
-          class="btn btn-accent voice-switch-cta w-full sm:w-auto"
-          :disabled="!canOpenPicker"
-          @click="openPicker"
+        <span
+          v-else
+          :class="[
+            'voice-avatar-fallback inline-flex items-center justify-center rounded-[1.375rem] w-[6.5rem] h-[6.5rem] md:w-[7.25rem] md:h-[7.25rem] bg-subtle shrink-0',
+            isAvatarActive
+              ? 'is-active border-2 border-[color:var(--state-ok)] text-ink'
+              : 'border-[1.5px] border-edge text-ink-3',
+          ]"
+          aria-hidden="true"
         >
-          <svg class="w-4 h-4 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+          <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/>
+          </svg>
+        </span>
+        <span v-if="canOpenPicker" class="voice-avatar-badge" aria-hidden="true">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
             <path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>
           </svg>
-          <span>快速切换</span>
+        </span>
+      </button>
+
+      <div class="min-w-0 space-y-1 sm:self-end">
+        <h3 class="voice-hero-name text-ink truncate" :title="displayName">{{ displayName }}</h3>
+        <p v-if="currentModel" class="voice-hero-id font-mono text-ink-3 truncate" translate="no">{{ currentModel.id }}</p>
+        <p v-if="!currentModel" class="text-xs text-ink-3 truncate">{{ emptySubtext }}</p>
+        <p v-else-if="currentModel.meta?.note" class="text-xs md:text-[13px] text-ink-2 model-card-note" :title="currentModel.meta.note">{{ currentModel.meta.note }}</p>
+      </div>
+
+      <!-- 次级入口跳往独立模型整页 -->
+      <div class="col-span-2 sm:col-span-1 sm:self-start flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          @click="emit('openModels', 'switch')"
+        >
+          切换 / 管理
         </button>
-        <div class="flex flex-wrap items-center gap-1.5 sm:justify-end">
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            @click="emit('openModels', 'switch')"
-          >
-            切换 / 管理
-          </button>
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            @click="emit('openModels', 'finder')"
-          >
-            <svg class="w-3.5 h-3.5 text-[color:var(--state-ok)]" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
-              <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
-            </svg>
-            <span>AI 找音色</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            @click="emit('openModels', 'import')"
-          >
-            <span v-if="modelImportActive" class="model-tab-dot dot-pulse" aria-hidden="true"></span>
-            <span>{{ modelImportActive ? `导入中 ${modelImport?.percent ?? 0}%` : '导入' }}</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            @click="emit('openModels', 'training')"
-          >
-            定制训练
-          </button>
-        </div>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          @click="emit('openModels', 'finder')"
+        >
+          <svg class="w-3.5 h-3.5 text-[color:var(--state-ok)]" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+            <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
+          </svg>
+          <span>AI 找音色</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          @click="emit('openModels', 'import')"
+        >
+          <span v-if="modelImportActive" class="model-tab-dot dot-pulse" aria-hidden="true"></span>
+          <span>{{ modelImportActive ? `导入中 ${modelImport?.percent ?? 0}%` : '导入' }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          @click="emit('openModels', 'training')"
+        >
+          定制训练
+        </button>
       </div>
     </div>
 

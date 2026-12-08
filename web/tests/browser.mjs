@@ -248,7 +248,7 @@ try {
   await page.getByText('API 在线', { exact: true }).waitFor(); await page.getByText('Hello', { exact: true }).first().waitFor();
   assert.equal(await card('翻译播报').count(), 0);
   assert.equal(await card('播报设置').count(), 0);
-  await page.getByLabel('路由', { exact: true }).selectOption('rvc');
+  await page.locator('#system-route [data-mode="rvc"]').click();
   await page.locator('.toast-progress').getByText('正在切换至变声 · 切换路由中', { exact: true }).waitFor();
   assert.equal(await page.locator('.toast-progress .m3-progress-indeterminate').count(), 1);
   assert.equal(snapshot.output_mode.requested, 'rvc'); assert.equal(snapshot.output_mode.applied, null);
@@ -257,7 +257,7 @@ try {
   assert.equal(writes.some(item => item.path.startsWith('/preprocessor') || item.path.includes('mode/switch')), false);
 
   const broadcastMode = page.waitForResponse(res => res.url().endsWith('/api/v1/mode') && res.request().method() === 'PUT');
-  await page.getByLabel('路由', { exact: true }).selectOption('broadcast');
+  await page.locator('#system-route [data-mode="broadcast"]').click();
   await broadcastMode;
   await card('播报设置').waitFor({ state: 'visible' });
   await card('播报设置').getByRole('button', { name: '清除播报队列', exact: true }).click();
@@ -269,29 +269,19 @@ try {
   await card('路由').locator('.translate-toggle').click();
   await card('播报设置').getByText('翻译已关闭，当前不会触发播报。', { exact: true }).waitFor();
   await card('路由').locator('.translate-toggle').click();
-  await page.getByLabel('路由', { exact: true }).selectOption('direct');
+  await page.locator('#system-route [data-mode="direct"]').click();
   await card('播报设置').waitFor({ state: 'detached' });
 
-  const manual = page.getByRole('switch', { name: '手动调参（备用）', exact: true });
-  await page.getByText('自动塑形', { exact: true }).waitFor();
-  assert.equal(await manual.getAttribute('aria-checked'), 'false');
-  const manualOffStyle = await manual.evaluate(el => {
-    const cs = getComputedStyle(el);
-    return {
-      borderWidth: parseFloat(cs.borderTopWidth),
-      borderColor: cs.borderTopColor,
-      backgroundColor: cs.backgroundColor,
-      hasTrack: Boolean(el.querySelector('.manual-switch-track')),
-    };
-  });
-  assert.ok(manualOffStyle.borderWidth > 0, `手动调参未启用态应有可见边框：${JSON.stringify(manualOffStyle)}`);
-  assert.notEqual(manualOffStyle.borderColor, 'rgba(0, 0, 0, 0)');
-  assert.notEqual(manualOffStyle.backgroundColor, 'rgba(0, 0, 0, 0)');
-  assert.equal(manualOffStyle.hasTrack, true);
+  const autoOption = page.locator('[data-manual-mode="auto"]');
+  const manualOption = page.locator('[data-manual-mode="manual"]');
+  await autoOption.getByText('自动塑形', { exact: true }).waitFor();
+  assert.equal(await autoOption.getAttribute('aria-checked'), 'true');
+  assert.equal(await manualOption.getAttribute('aria-checked'), 'false');
   assert.equal(await page.getByLabel('音高偏移', { exact: true }).count(), 0);
   assert.equal(await page.locator('.preset-actions').count(), 0);
-  await manual.click();
-  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  await manualOption.click();
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await manualOption.getAttribute('aria-checked'), 'true');
   assert.equal(snapshot.rvc_manual_params, true);
   // 滑块与快捷按钮调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
   await card('变声参数').getByRole('button', { name: '-12', exact: true }).click();
@@ -313,22 +303,22 @@ try {
   await page.locator('.preset-actions.is-visible').waitFor();
   await page.getByRole('button', { name: '恢复 default 预设', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#param-pitch_shift')?.value === '3');
-  await manual.click();
+  await autoOption.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(snapshot.rvc_manual_params, false);
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
   assert.equal(await page.locator('.preset-actions').count(), 0);
 
-  // 一键试音校准（manual_params=false 下可见）-> 采音倒计时 + 锁控件 -> 预览卡（含无 .index 提示与 8 项诊断）-> 应用推荐参数（5 步串行 PUT，不调 preset/save）。
-  const paramsCard = card('变声参数');
+  // 一键试音校准（manual_params=false 下可见）-> 全卡接管采音倒计时 + 锁控件 -> 精简预览卡 -> 应用推荐参数（5 步串行 PUT，不调 preset/save）。
+  const paramsCard = page.locator('section[aria-label="变声参数"]');
   let releaseCalibrate;
   calibrateGate = new Promise(resolve => { releaseCalibrate = resolve; });
   const writesBeforeCalibrate = writes.length;
   await paramsCard.getByRole('button', { name: '一键试音校准', exact: true }).click();
-  await paramsCard.getByText('采音倒计时 5 s', { exact: true }).waitFor();
-  await paramsCard.getByText('采音期间扬声器输出已临时静音', { exact: false }).waitFor();
-  assert.equal(await page.locator('#system-route').isDisabled(), true);
-  assert.equal(await manual.isDisabled(), true);
+  await paramsCard.locator('.calibrate-takeover').waitFor({ state: 'visible' });
+  await paramsCard.getByText('正在采音', { exact: true }).waitFor();
+  await paramsCard.getByText('扬声器已静音', { exact: true }).waitFor();
+  assert.equal(await page.locator('#system-route [data-mode="rvc"]').isDisabled(), true);
   releaseCalibrate();
   calibrateGate = undefined;
 
@@ -337,16 +327,13 @@ try {
   await previewCard.getByText('+4 半音', { exact: true }).waitFor();
   await previewCard.getByText('34%', { exact: true }).waitFor();
   await previewCard.getByText('75%', { exact: true }).waitFor();
-  await previewCard.getByText('你的音高 185.1 Hz → 目标 228.0 Hz', { exact: false }).waitFor();
-  await previewCard.getByText('查看详细检测数据', { exact: true }).click();
-  await previewCard.getByText('185.1 Hz', { exact: true }).waitFor();
-  await previewCard.getByText('缺失', { exact: true }).waitFor();
+  assert.equal(await previewCard.getByText('查看详细检测数据', { exact: true }).count(), 0);
   await previewCard.getByText('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。', { exact: true }).waitFor();
   assert.equal(snapshot.rvc_manual_params, false);
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
 
   await previewCard.getByRole('button', { name: '应用推荐参数', exact: true }).click();
-  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'visible' });
   await page.locator('.preset-actions.is-visible').waitFor();
   const calibrateApplyWrites = writes.slice(writesBeforeCalibrate);
   assert.deepEqual(
@@ -361,7 +348,7 @@ try {
   );
   assert.equal(calibrateApplyWrites.some(item => item.path === '/preset/save'), false);
   assert.equal(snapshot.rvc_manual_params, true);
-  await manual.click();
+  await autoOption.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
   await card('设备').getByText('当前仅临时生效', { exact: true }).waitFor();
@@ -409,15 +396,15 @@ try {
   assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
-  // 主页「快速切换」弹窗：打开后居中无遮挡，点击角色直接切换并关闭弹窗。
-  await homeVoiceCard.getByRole('button', { name: '快速切换', exact: true }).click();
+  // 点击主页角色头像打开「快速切换」弹窗：居中无遮挡，点击角色直接切换并关闭弹窗。
+  await homeVoiceCard.locator('.voice-avatar-trigger').click();
   const quickPicker = page.locator('[role="dialog"][aria-label="快速切换角色"]');
   await quickPicker.waitFor({ state: 'visible' });
   assert.equal(await quickPicker.evaluate(el => el.closest('.modal-backdrop')?.parentElement === document.body), true);
   await quickPicker.getByLabel('快速切换模型 model-b', { exact: true }).click();
   await quickPicker.waitFor({ state: 'detached' });
   await homeVoiceCard.getByText('晴空男声', { exact: true }).first().waitFor();
-  await homeVoiceCard.getByRole('button', { name: '快速切换', exact: true }).click();
+  await homeVoiceCard.locator('.voice-avatar-trigger').click();
   await quickPicker.waitFor({ state: 'visible' });
   await quickPicker.getByLabel('快速切换模型 model-a', { exact: true }).click();
   await quickPicker.waitFor({ state: 'detached' });

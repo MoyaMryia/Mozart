@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { client } from './api';
+import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue';
+import { client, modelAvatarUrl } from './api';
+import { applyAvatarTheme, clearAvatarTheme, extractAvatarVibrantHsl } from './avatarTheme';
 import { NOTICE_MS, useConsole } from './useConsole';
-import { requestSelect } from './inputs';
+import { FINDER_STORE_KEY, useFinder } from './useFinder';
 import { serviceLabel } from './messages';
-import { activeImportStageLabel, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
+import { activeImportStageLabel, findCurrentModel, modelsHashFor, parseModelsHash, type ModelWorkspaceTab } from './models';
 import { systemActivity } from './system';
 import RefreshIcon from './components/RefreshIcon.vue';
 import ResourceStats from './components/ResourceStats.vue';
@@ -29,6 +30,11 @@ const MODE_LABELS: Record<OutputMode, string> = {
   rvc: '变声',
   broadcast: '翻译播报',
 };
+const MODE_OPTIONS: ReadonlyArray<{ value: OutputMode; label: string }> = [
+  { value: 'direct', label: MODE_LABELS.direct },
+  { value: 'rvc', label: MODE_LABELS.rvc },
+  { value: 'broadcast', label: MODE_LABELS.broadcast },
+];
 const PHASE_LABELS: Record<Exclude<OutputPhase, 'applied'>, string> = {
   closing_speech: '停止播报中',
   configuring_playout: '切换输出中',
@@ -51,8 +57,29 @@ const { status, health, ready, adapterOnline, busy, writing, reloading, notice, 
   records, subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
   uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns, manualPending,
   calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy,
-  modelImport, modelImportActive } = ui;
+  modelImport, modelImportActive, importCompletedRevision } = ui;
 const activeModelId = computed(() => status.value?.rvc?.model_id ?? models.value.find(item => item.loaded)?.id ?? '');
+const activeModel = computed(() => (ready.value ? findCurrentModel(models.value, activeModelId.value) : null));
+const activeAvatarUrl = computed(() => {
+  const model = activeModel.value;
+  const version = model?.meta?.avatar_version;
+  if (!ready.value || !model || !version) return null;
+  return modelAvatarUrl(model.id, version);
+});
+// 将 AI 找音色状态提升至应用根生命周期：切分页或返回控制台绝不断流、不丢会话状态。
+const finder = useFinder({
+  models,
+  activeModelId,
+  modelImport,
+  modelImportActive,
+  notify: ui.setNotice,
+  refreshModels: ui.refreshModels,
+});
+provide(FINDER_STORE_KEY, finder);
+const needsModelRefreshOnSwitch = ref(false);
+watch(importCompletedRevision, () => {
+  needsModelRefreshOnSwitch.value = true;
+});
 const theme = ref<'light' | 'dark'>('light');
 const activeSection = ref<MobileSection>('live');
 const initialHashTab = typeof window !== 'undefined' ? parseModelsHash(window.location.hash) : null;
@@ -104,6 +131,9 @@ const broadcastVisible = computed(() => ready.value && !!status.value && (
 ));
 const muted = computed(() => ready.value && !!status.value?.mute);
 const systemBlocked = computed(() => !ready.value || !!unknowns.value.system.length);
+const routeDisabled = computed(() =>
+  busy.value.route || systemBlocked.value || !status.value || modelImportActive.value || calibrationBusy.value,
+);
 const joinErrors = (keys: readonly (keyof typeof errors.value)[]) => keys.map(key => errors.value[key]).filter(Boolean).join('\n');
 const filesError = computed(() => joinErrors(ERROR_GROUPS.files));
 const devicesError = computed(() => joinErrors(ERROR_GROUPS.devices));
@@ -209,7 +239,10 @@ const sectionAlerts = computed<Record<MobileSection, boolean>>(() => ({
   system: Boolean(errors.value.system || (ready.value && status.value?.degraded.length)),
 }));
 
-function selectMode(event: Event) { requestSelect<OutputMode>(event, modeValue.value, value => ui.perform('route', () => client.mode(value), { context: '切换路由' })); }
+function chooseMode(value: OutputMode) {
+  if (routeDisabled.value || value === modeValue.value) return;
+  void ui.perform('route', () => client.mode(value), { context: '切换路由' });
+}
 function dismissToast(id: string) {
   if (id.startsWith('notice-')) ui.dismissNotice();
   else if (id === 'lifecycle') ui.dismissError('lifecycle');
@@ -294,11 +327,30 @@ function resolveInitialTheme(): 'light' | 'dark' {
   }
   return 'light';
 }
-function applyTheme() {
-  document.documentElement.dataset.theme = theme.value;
+function syncMetaThemeColor() {
+  if (typeof document === 'undefined') return;
   const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
   if (bg) document.getElementById('meta-theme-color')?.setAttribute('content', bg);
 }
+function applyTheme() {
+  document.documentElement.dataset.theme = theme.value;
+  syncMetaThemeColor();
+}
+let avatarThemeGen = 0;
+watch([activeAvatarUrl, theme], ([url, mode]) => {
+  if (typeof document === 'undefined') return;
+  const gen = ++avatarThemeGen;
+  if (!url) {
+    clearAvatarTheme(document.documentElement);
+    syncMetaThemeColor();
+    return;
+  }
+  void extractAvatarVibrantHsl(url).then(hsl => {
+    if (gen !== avatarThemeGen) return;
+    applyAvatarTheme(document.documentElement, hsl, mode);
+    syncMetaThemeColor();
+  });
+}, { immediate: true });
 function toggleTheme() {
   theme.value = theme.value === 'light' ? 'dark' : 'light';
   applyTheme();
@@ -334,6 +386,12 @@ function connectSectionObserver() {
     if (el) sectionObserver.observe(el);
   }
 }
+watch([view, modelTab], ([nextView, nextTab]) => {
+  if (nextView === 'models' && nextTab === 'switch' && ready.value && (!modelsFresh.value || needsModelRefreshOnSwitch.value)) {
+    needsModelRefreshOnSwitch.value = false;
+    void ui.refreshModels();
+  }
+});
 watch(view, () => {
   connectSectionObserver();
   syncHeaderScroll();
@@ -361,6 +419,9 @@ onMounted(() => {
   connectSectionObserver();
 });
 onUnmounted(() => {
+  avatarThemeGen += 1;
+  if (typeof document !== 'undefined') clearAvatarTheme(document.documentElement);
+  finder.dispose();
   window.removeEventListener('scroll', syncHeaderScroll);
   window.removeEventListener('hashchange', syncFromHash);
   window.removeEventListener('popstate', syncFromHash);
@@ -424,6 +485,7 @@ onUnmounted(() => {
   <main v-if="view === 'models'" id="content" tabindex="-1" class="flex-1 min-h-0 flex flex-col px-4 pt-1.5 pb-6 md:px-5 md:py-4 bg-app overflow-visible md:overflow-y-auto outline-none">
     <ModelsWorkspace
       :active-tab="modelTab"
+      :finder-active="finder.hasActiveBackgroundWork.value"
       :models="models"
       :active-model-id="activeModelId"
       :model-import="modelImport"
@@ -519,10 +581,21 @@ onUnmounted(() => {
           <AlertBanner :message="errors.route" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('route')" />
           <AlertBanner :message="errors.translate" dismissible class="mb-3 md:mb-2.5" @dismiss="ui.dismissError('translate')" />
           <AlertBanner v-if="ready && status?.output_mode?.last_error" :message="status.output_mode.last_error" tone="warn" class="mb-3 md:mb-2.5" />
-          <label for="system-route" class="sr-only">路由</label>
-          <select id="system-route" class="field w-full min-w-0 min-h-[46px] md:min-h-0 text-base md:text-xs px-3.5 py-2.5 md:px-3 md:py-2" :value="modeValue" :disabled="busy.route || systemBlocked || !status || modelImportActive || calibrationBusy" @change="selectMode">
-            <option value="" disabled>未知</option><option value="direct">直出</option><option value="rvc">变声</option><option value="broadcast">翻译播报</option>
-          </select>
+          <div id="system-route" class="mode-segmented" role="radiogroup" aria-label="路由模式">
+            <button
+              v-for="opt in MODE_OPTIONS"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              :data-mode="opt.value"
+              :aria-checked="modeValue === opt.value"
+              :class="['mode-segmented-btn', { 'is-active': modeValue === opt.value }]"
+              :disabled="routeDisabled"
+              @click="chooseMode(opt.value)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
           <button
             type="button"
             class="translate-toggle mt-3 md:mt-2.5"
@@ -553,18 +626,6 @@ onUnmounted(() => {
         </Transition>
       </div>
 
-      <div class="order-4 md:order-none space-y-3">
-        <PendingResult :messages="unknowns.devices" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
-        <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length || modelImportActive"
-          :error="devicesError"
-          :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length || modelImportActive"
-          @use="ui.useDevice"
-          @set="(key, value) => ui.setConfig(key, value, 'devices')"
-          @mixer="ui.setMicMixer"
-          @mute="value => ui.perform('mute', () => client.mute(value), { context: value ? '静音' : '取消静音' })"
-          @dismiss-error="dismissErrorGroup('devices')" />
-      </div>
-
       <!-- 变声参数：default 预设与手动参数 -->
       <section class="card p-5 md:p-3 order-3 md:order-none" aria-label="变声参数">
         <ParamsPanel embedded :params="ready ? status?.rvc_params ?? null : null" :model-id="ready ? status?.rvc?.model_id ?? null : null" :ready="ready" :blocked="!!unknowns.params.length || modelImportActive || calibrationBusy" :error="errors.params"
@@ -585,6 +646,18 @@ onUnmounted(() => {
           </template>
         </ParamsPanel>
       </section>
+
+      <div class="order-4 md:order-none space-y-3">
+        <PendingResult :messages="unknowns.devices" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="writing" @refresh="ui.reload()" />
+        <DevicesPanel :devices="devices" :status="ready ? status : null" :baselines="baselines" :ready="ready && devicesFresh" :busy="busy.devices || !!unknowns.devices.length || modelImportActive"
+          :error="devicesError"
+          :muted="muted" :mute-blocked="busy.mute || !!unknowns.system.length || modelImportActive"
+          @use="ui.useDevice"
+          @set="(key, value) => ui.setConfig(key, value, 'devices')"
+          @mixer="ui.setMicMixer"
+          @mute="value => ui.perform('mute', () => client.mute(value), { context: value ? '静音' : '取消静音' })"
+          @dismiss-error="dismissErrorGroup('devices')" />
+      </div>
 
       <SystemPanel id="sec-system" class="order-6 md:order-none scroll-mt-4" :status="status" :connected="ready" :busy="busy.system" :write-blocked="!!unknowns.system.length || modelImportActive" :error="errors.system"
         @restart="ui.restart" @dismiss-error="ui.dismissError('system')" />

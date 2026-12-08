@@ -19,6 +19,7 @@ import WeightFinderTab from './WeightFinderTab.vue';
 
 const props = defineProps<{
   activeTab: ModelWorkspaceTab;
+  finderActive?: boolean;
   models: ModelEntry[];
   activeModelId: string;
   modelImport: ModelImportStatus | null;
@@ -190,6 +191,7 @@ onUnmounted(() => {
         >
           <span>{{ tab.label }}</span>
           <span v-if="tab.id === 'import' && modelImportActive" class="model-tab-dot" aria-hidden="true"></span>
+          <span v-else-if="tab.id === 'finder' && finderActive && activeTab !== 'finder'" class="model-tab-dot model-tab-dot-live dot-pulse" aria-hidden="true"></span>
         </button>
       </div>
     </div>

@@ -122,6 +122,27 @@ export const modelImportStatusSchema = z.object({
 }).passthrough();
 export type ModelImportStatus = z.infer<typeof modelImportStatusSchema>;
 
+export const modelImportHistoryRecordSchema = z.object({
+  job_id: z.string(),
+  batch_id: z.string().nullable().optional().default(null),
+  model_id: z.string(),
+  display_name: z.string().nullable().optional().default(null),
+  item_id: z.string().nullable().optional().default(null),
+  state: modelImportStateSchema,
+  stage: modelImportStageSchema.nullable().optional().default(null),
+  failure_class: modelImportFailureClassSchema.nullable().optional().default(null),
+  error: z.string().nullable().optional().default(null),
+  log_tail: z.string().nullable().optional().default(null),
+  started_unix_ms: z.number().default(0),
+  finished_unix_ms: z.number().nullable().optional().default(null),
+}).passthrough();
+export type ModelImportHistoryRecord = z.infer<typeof modelImportHistoryRecordSchema>;
+
+export const modelImportHistoryDataSchema = z.object({
+  records: z.array(modelImportHistoryRecordSchema).default([]),
+}).passthrough();
+export type ModelImportHistoryData = z.infer<typeof modelImportHistoryDataSchema>;
+
 const processSchema = z.object({
   state: z.enum(['stopped', 'starting', 'running', 'restarting']),
   pid: z.number().nullable(), restarts: z.number(), last_error: z.string().nullable(),
@@ -335,7 +356,7 @@ export const finderConfigSchema = z.object({
   api_key_hint: z.string().nullable().optional().default(null),
   llm_ready: z.boolean().optional(),
   max_staging_bytes: z.number().default(0),
-  max_tool_steps: z.number().default(12),
+  max_tool_steps: z.number().default(0),
   enabled_sources: z.array(z.string()).default([]),
   token_slots: z.record(z.string(), finderTokenStateSchema).optional().default({}),
 }).passthrough();
@@ -349,6 +370,9 @@ export const finderSourceSchema = z.object({
   token_slot: z.string().nullable().optional().default(null),
   token_configured: z.boolean().optional().default(false),
   builtin: z.boolean().optional().default(true),
+  priority: z.number().optional(),
+  default_enabled: z.boolean().optional(),
+  region: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderSource = z.infer<typeof finderSourceSchema>;
 
@@ -374,6 +398,8 @@ export const finderCardSchema = z.object({
   preflight_ok: z.boolean().nullable().optional().default(null),
   installed: z.boolean().optional().default(false),
   model_id: z.string().nullable().optional().default(null),
+  repo_id: z.string().nullable().optional().default(null),
+  state: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderCard = z.infer<typeof finderCardSchema>;
 
@@ -433,6 +459,11 @@ export const finderDownloadProgressSchema = z.object({
   stage: z.string().nullable().optional().default(null),
   error: z.string().nullable().optional().default(null),
   downloaded_files: z.array(z.string()).optional().default([]),
+  session_id: z.string().nullable().optional().default(null),
+  handoff_started: z.boolean().optional().default(false),
+  handoff_run_id: z.string().nullable().optional().default(null),
+  handoff_status: z.string().nullable().optional().default(null),
+  handoff_error: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderDownloadProgress = z.infer<typeof finderDownloadProgressSchema>;
 
@@ -440,20 +471,32 @@ export const finderStagingDataSchema = z.object({
   items: z.array(finderStagingItemSchema).default([]),
   used_bytes: z.number().default(0),
   max_bytes: z.number().default(0),
+  orphan_download_bytes: z.number().optional().default(0),
+  import_active: z.boolean().optional().default(false),
+  active_session_id: z.string().nullable().optional().default(null),
   download: finderDownloadProgressSchema.nullable().optional().default(null),
 }).passthrough();
 export type FinderStagingData = z.infer<typeof finderStagingDataSchema>;
+
+export const finderCleanupOrphansDataSchema = z.object({
+  freed_bytes: z.number().default(0),
+  removed_dirs: z.number().int().nonnegative().default(0),
+}).passthrough();
+export type FinderCleanupOrphansData = z.infer<typeof finderCleanupOrphansDataSchema>;
 
 export const finderSessionSummarySchema = z.object({
   session_id: z.string(),
   title: z.string(),
   updated_at: z.string().nullable().optional().default(null),
   message_count: z.number().int().nonnegative().optional().default(0),
+  running: z.boolean().optional().default(false),
+  last_run_status: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderSessionSummary = z.infer<typeof finderSessionSummarySchema>;
 
 export const finderSessionListSchema = z.object({
   sessions: z.array(finderSessionSummarySchema).default([]),
+  active_session_id: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderSessionList = z.infer<typeof finderSessionListSchema>;
 
@@ -461,7 +504,10 @@ export const finderMessageSchema = z.object({
   id: z.string().optional(),
   role: z.enum(['user', 'assistant']),
   text: z.string().default(''),
+  status: z.string().nullable().optional().default(null),
+  error: z.string().nullable().optional().default(null),
   status_summary: z.string().nullable().optional().default(null),
+  status_hints: z.array(z.string()).optional().default([]),
   cards: z.array(finderCardSchema).optional().default([]),
   proposals: z.array(finderActionProposalSchema).optional().default([]),
   created_at: z.string().nullable().optional().default(null),
@@ -472,6 +518,9 @@ export const finderSessionDetailSchema = z.object({
   session_id: z.string(),
   title: z.string().default(''),
   updated_at: z.string().nullable().optional().default(null),
+  running: z.boolean().optional().default(false),
+  active_run_id: z.string().nullable().optional().default(null),
+  last_event_seq: z.number().int().nonnegative().optional().default(0),
   messages: z.array(finderMessageSchema).default([]),
 }).passthrough();
 export type FinderSessionDetail = z.infer<typeof finderSessionDetailSchema>;
@@ -480,6 +529,7 @@ export const finderDownloadResponseSchema = z.object({
   item_id: z.string().nullable().optional().default(null),
   download_id: z.string().nullable().optional().default(null),
   state: z.string().default('downloading'),
+  session_id: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderDownloadResponse = z.infer<typeof finderDownloadResponseSchema>;
 
@@ -488,6 +538,7 @@ export const finderInstallResponseSchema = z.object({
   batch_id: z.string().nullable().optional().default(null),
   model_id: z.string().nullable().optional().default(null),
   state: z.string().default('running'),
+  session_id: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderInstallResponse = z.infer<typeof finderInstallResponseSchema>;
 
@@ -498,12 +549,16 @@ export const finderProposalResultSchema = z.object({
   job_id: z.string().nullable().optional().default(null),
   batch_id: z.string().nullable().optional().default(null),
   deleted_ids: z.array(z.string()).optional().default([]),
+  session_id: z.string().nullable().optional().default(null),
+  continuation_started: z.boolean().optional().default(false),
+  run_id: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderProposalResult = z.infer<typeof finderProposalResultSchema>;
 
 export const finderSseSessionSchema = z.object({
   session_id: z.string(),
   title: z.string().nullable().optional().default(null),
+  run_id: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderSseSession = z.infer<typeof finderSseSessionSchema>;
 
@@ -525,6 +580,7 @@ export const finderSseCardsSchema = z.object({
 export const finderSseDoneSchema = z.object({
   session_id: z.string().nullable().optional().default(null),
   summary: z.string().nullable().optional().default(null),
+  status_summary: z.string().nullable().optional().default(null),
   message: z.string().nullable().optional().default(null),
 }).passthrough();
 export type FinderSseDone = z.infer<typeof finderSseDoneSchema>;
@@ -536,10 +592,10 @@ export const finderSseErrorSchema = z.object({
 }).passthrough();
 
 export type FinderChatEvent =
-  | { type: 'session'; data: FinderSseSession }
-  | { type: 'status_hint'; data: FinderSseStatusHint }
-  | { type: 'text_delta'; data: { delta: string } }
-  | { type: 'cards'; data: { cards: FinderCard[] } }
-  | { type: 'action_proposal'; data: FinderActionProposal }
-  | { type: 'done'; data: FinderSseDone }
-  | { type: 'error'; data: { code: string; reason: string } };
+  | { type: 'session'; data: FinderSseSession; seq?: number }
+  | { type: 'status_hint'; data: FinderSseStatusHint; seq?: number }
+  | { type: 'text_delta'; data: { delta: string }; seq?: number }
+  | { type: 'cards'; data: { cards: FinderCard[] }; seq?: number }
+  | { type: 'action_proposal'; data: FinderActionProposal; seq?: number }
+  | { type: 'done'; data: FinderSseDone; seq?: number }
+  | { type: 'error'; data: { code: string; reason: string }; seq?: number };

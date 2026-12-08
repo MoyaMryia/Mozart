@@ -46,42 +46,18 @@ const timers = new Map<RvcParamKey, ReturnType<typeof setTimeout>>();
 const liveUi = (key: RvcParamKey) => props.params ? RVC_PARAM_MAP[key].toUi(props.params[key]) : 0;
 const reset = (key: RvcParamKey) => { draft[key] = liveUi(key); dirty[key] = false; submitted[key] = undefined; };
 const pending = computed(() => RVC_PARAM_FIELDS.some(({ key }) => dirty[key]));
+const isCalibrating = computed(() => props.calibrationPhase === 'capturing' || props.calibrationPhase === 'analyzing');
 const inputsBlocked = computed(() =>
   props.blocked
   || props.manualPending !== null
-  || props.calibrationPhase === 'capturing'
-  || props.calibrationPhase === 'analyzing'
+  || isCalibrating.value
   || props.calibrationPhase === 'applying',
 );
 const controlsDisabled = computed(() => inputsBlocked.value || !props.ready || !props.params);
-const calibrateButtonLabel = computed(() => {
-  if (props.calibrationPhase === 'capturing') return `采音中 ${props.calibrationCountdown}s`;
-  if (props.calibrationPhase === 'analyzing') return '分析中…';
-  if (props.calibrationPhase === 'applying') return '应用中…';
-  return '一键试音校准';
-});
+const calibrateButtonLabel = computed(() => (props.calibrationPhase === 'applying' ? '应用中…' : '一键试音校准'));
 const captureProgress = computed(() => {
   const remaining = Math.max(0, Math.min(5, props.calibrationCountdown));
   return Math.round(((5 - remaining) / 5) * 100);
-});
-const calibrationSummary = computed(() => {
-  const d = props.calibrationResult?.diagnostics;
-  if (!d) return '';
-  return `你的音高 ${d.user_median_f0_hz.toFixed(1)} Hz → 目标 ${d.target_f0_hz.toFixed(1)} Hz · 有效人声 ${d.voiced_duration_s.toFixed(2)} s`;
-});
-const diagnosticItems = computed(() => {
-  const d = props.calibrationResult?.diagnostics;
-  if (!d) return [];
-  return [
-    { label: '输入中位基频', value: `${d.user_median_f0_hz.toFixed(1)} Hz` },
-    { label: '目标模型基频', value: `${d.target_f0_hz.toFixed(1)} Hz` },
-    { label: '有效有声帧', value: `${d.voiced_frames} 帧` },
-    { label: '有效有声时长', value: `${d.voiced_duration_s.toFixed(2)} s` },
-    { label: '输入峰值电平', value: `${d.input_peak_dbfs.toFixed(1)} dBFS` },
-    { label: '底噪估计', value: `${d.noise_floor_dbfs.toFixed(1)} dBFS` },
-    { label: '信噪比', value: `${d.snr_db.toFixed(1)} dB` },
-    { label: '音色索引', value: d.has_index ? '可用' : '缺失' },
-  ];
 });
 function onApplyCalibration() {
   if (!props.ready || !props.modelId || inputsBlocked.value || props.presetBusy || !props.calibrationResult) return;
@@ -96,9 +72,10 @@ function discardDraft() {
   stopTimers();
   for (const { key } of RVC_PARAM_FIELDS) reset(key);
 }
-function toggleManual() {
-  if (props.manual) discardDraft();
-  emit('toggleManual', !props.manual);
+function setManual(enabled: boolean) {
+  if (!props.ready || inputsBlocked.value || props.presetBusy || enabled === props.manual) return;
+  if (!enabled) discardDraft();
+  emit('toggleManual', enabled);
 }
 let resetSubmittedOnUnblock = false;
 watch(() => props.params, (params) => {
@@ -180,158 +157,141 @@ onUnmounted(stopTimers);
 
 <template>
   <component :is="embedded ? 'div' : 'section'" :class="embedded ? '' : 'card p-5 md:p-3'" :aria-label="embedded ? undefined : '变声参数'">
-    <div class="flex items-center gap-2 mb-2.5 md:mb-2 min-w-0">
-      <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声参数</h2>
-      <!-- 与 default 预设不同时才出现：保存为默认、恢复默认。 -->
-      <div v-if="manual" class="preset-actions" :class="{ 'is-visible': presetDirty }" :aria-hidden="!presetDirty">
-        <button type="button" class="icon-button icon-button-accent" aria-label="保存为 default 预设" title="把当前参数保存为 default 预设" :disabled="!presetDirty || presetBusy || pending || inputsBlocked || !ready" @click="emit('save')">
-          <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
-        </button>
-        <button type="button" class="icon-button" aria-label="恢复 default 预设" title="重新载入 default 预设" :disabled="!presetDirty || presetBusy || pending || inputsBlocked || !ready" @click="emit('restore')">
-          <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-        </button>
-      </div>
-    </div>
-    <slot name="alerts" />
-    <div class="flex flex-wrap items-center justify-between gap-2 mb-3 md:mb-2.5">
-      <button
-        type="button"
-        role="switch"
-        :aria-checked="manual"
-        class="manual-switch"
-        :class="{ 'is-active': manual }"
-        :disabled="!ready || inputsBlocked || presetBusy"
-        @click="toggleManual"
-      >
-        <span class="manual-switch-track" aria-hidden="true">
-          <span class="manual-switch-thumb" />
-        </span>
-        <span>手动调参（备用）</span>
-      </button>
-      <span class="text-xs text-ink-3">{{ manualPending !== null ? '切换中…' : !ready ? '状态未知' : manual ? '手动调参已开启' : sculptor ? '自动塑形' : '默认基线' }}</span>
-    </div>
-    <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
-    <div class="calibrate-box mb-3 md:mb-2.5">
-      <div class="calibrate-header">
-        <div class="min-w-0">
-          <div class="flex items-center gap-1.5">
-            <svg class="w-3.5 h-3.5 text-ink-2 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
-            <span class="text-xs font-extrabold text-ink">快速试音校准</span>
-          </div>
-          <p class="text-micro text-ink-3 mt-0.5 leading-snug">点击后自然说话或唱歌约 5 秒，无需固定念词。</p>
+    <div v-if="isCalibrating" class="calibrate-takeover" role="status" aria-live="polite">
+      <div class="calibrate-takeover-head flex items-center justify-between gap-2 w-full">
+        <div class="flex items-center gap-2 min-w-0">
+          <span v-if="calibrationPhase === 'capturing'" class="calibrate-live-dot" aria-hidden="true" />
+          <svg v-else class="w-4 h-4 text-ink-2 icon-spin shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+          <span class="text-sm font-extrabold text-ink truncate">{{ calibrationPhase === 'capturing' ? '正在采音' : '正在分析评分' }}</span>
         </div>
+        <span class="calibrate-badge">扬声器已静音</span>
+      </div>
+      <template v-if="calibrationPhase === 'capturing'">
+        <div class="calibrate-takeover-timer font-mono font-extrabold text-ink tabular-nums">{{ calibrationCountdown }} s</div>
+        <ProgressBar class="w-full" size="md" :value="captureProgress" label="试音采音进度" />
+        <p class="text-xs text-ink-3 text-center">自然说话或唱歌即可</p>
+      </template>
+      <template v-else>
+        <ProgressBar class="w-full" size="md" indeterminate label="正在分析试音结果" />
+        <p class="text-xs text-ink-3 text-center">正在匹配推荐参数，完成后自动恢复扬声器</p>
+      </template>
+    </div>
+    <template v-else>
+      <div class="flex items-center gap-2 mb-2.5 md:mb-2 min-w-0">
+        <h2 class="text-base font-extrabold tracking-wider text-ink uppercase section-title shrink-0">变声参数</h2>
+        <!-- 与 default 预设不同时才出现：保存为默认、恢复默认。 -->
+        <div v-if="manual" class="preset-actions" :class="{ 'is-visible': presetDirty }" :aria-hidden="!presetDirty">
+          <button type="button" class="icon-button icon-button-accent" aria-label="保存为 default 预设" title="把当前参数保存为 default 预设" :disabled="!presetDirty || presetBusy || pending || inputsBlocked || !ready" @click="emit('save')">
+            <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+          </button>
+          <button type="button" class="icon-button" aria-label="恢复 default 预设" title="重新载入 default 预设" :disabled="!presetDirty || presetBusy || pending || inputsBlocked || !ready" @click="emit('restore')">
+            <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+        </div>
+      </div>
+      <slot name="alerts" />
+      <div class="manual-segmented mb-3 md:mb-2.5" role="radiogroup" aria-label="调参方式">
         <button
           type="button"
-          class="btn btn-sm shrink-0"
-          :class="calibrationPhase === 'capturing' || calibrationPhase === 'analyzing' ? 'btn-accent' : 'btn-outline'"
-          :disabled="!ready || !modelId || inputsBlocked || presetBusy"
-          @click="emit('calibrate')"
-        >{{ calibrateButtonLabel }}</button>
+          role="radio"
+          data-manual-mode="auto"
+          :aria-checked="!manual"
+          :class="['manual-segmented-btn', { 'is-active': !manual }]"
+          :disabled="!ready || inputsBlocked || presetBusy"
+          @click="setManual(false)"
+        >{{ manualPending === false ? '切换中…' : sculptor ? '自动塑形' : '自动默认' }}</button>
+        <button
+          type="button"
+          role="radio"
+          data-manual-mode="manual"
+          :aria-checked="manual"
+          :class="['manual-segmented-btn', { 'is-active': manual }]"
+          :disabled="!ready || inputsBlocked || presetBusy"
+          @click="setManual(true)"
+        >{{ manualPending === true ? '切换中…' : '手动调参' }}</button>
       </div>
-      <div v-if="calibrationPhase === 'capturing' || calibrationPhase === 'analyzing'" class="calibrate-status mt-2.5" role="status" aria-live="polite">
-        <template v-if="calibrationPhase === 'capturing'">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="calibrate-live-dot" aria-hidden="true" />
-              <p class="text-xs font-extrabold text-ink tabular-nums">采音倒计时 {{ calibrationCountdown }} s</p>
-            </div>
-            <span class="calibrate-badge">扬声器已静音</span>
-          </div>
-          <ProgressBar class="mt-2" size="md" :value="captureProgress" label="试音采音进度" />
-          <p class="text-micro text-ink-3 mt-1.5">采音期间扬声器输出已临时静音，请自然说话或唱歌…</p>
-        </template>
-        <template v-else>
-          <div class="flex items-center gap-2">
-            <svg class="w-3.5 h-3.5 text-ink-2 icon-spin shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-            <p class="text-xs font-extrabold text-ink">正在闭环分析评分…</p>
-          </div>
-          <ProgressBar class="mt-2" size="md" indeterminate label="正在分析试音结果" />
-          <p class="text-micro text-ink-3 mt-1.5">正在评估音高与音色参数，扬声器将在完成后自动恢复。</p>
-        </template>
-      </div>
-      <div v-else-if="calibrationResult && (calibrationPhase === 'preview' || calibrationPhase === 'applying')" class="calibrate-preview mt-2.5" aria-label="试音校准推荐结果">
-        <div class="flex items-start justify-between gap-2 mb-2.5">
-          <div class="min-w-0">
-            <h3 class="text-xs font-extrabold text-ink">校准推荐参数</h3>
-            <p class="text-micro text-ink-3 mt-0.5">尚未写入，点击下方按钮后生效</p>
+      <AlertBanner :message="error" dismissible class="mb-3 md:mb-2.5" @dismiss="emit('dismissError')" />
+      <div class="calibrate-box" :class="{ 'mb-3 md:mb-2.5': manual }">
+        <div class="calibrate-header">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <svg class="w-3.5 h-3.5 text-ink-2 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            <span class="text-xs font-extrabold text-ink truncate">快速试音校准</span>
           </div>
           <button
             type="button"
-            class="link-muted text-micro shrink-0"
-            :disabled="calibrationPhase === 'applying'"
-            @click="emit('dismissCalibration')"
-          >关闭</button>
+            class="btn btn-sm btn-outline shrink-0"
+            :disabled="!ready || !modelId || inputsBlocked || presetBusy"
+            @click="emit('calibrate')"
+          >{{ calibrateButtonLabel }}</button>
         </div>
-        <dl class="calibrate-param-grid">
-          <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="calibrate-param-tile">
-            <dt class="text-micro text-ink-3 truncate">{{ field.label }}</dt>
-            <dd class="calibrate-param-val font-mono font-extrabold text-ink tabular-nums">{{ field.format(field.toUi(calibrationResult[field.key])) }}</dd>
+        <div v-if="calibrationResult && (calibrationPhase === 'preview' || calibrationPhase === 'applying')" class="calibrate-preview mt-2.5" aria-label="试音校准推荐结果">
+          <div class="flex items-center justify-between gap-2 mb-2.5">
+            <h3 class="text-xs font-extrabold text-ink">校准推荐参数</h3>
+            <button
+              type="button"
+              class="link-muted text-micro shrink-0"
+              :disabled="calibrationPhase === 'applying'"
+              @click="emit('dismissCalibration')"
+            >关闭</button>
           </div>
-        </dl>
-        <p class="calibrate-summary mt-2 tabular-nums">{{ calibrationSummary }}</p>
-        <AlertBanner
-          v-if="!calibrationResult.diagnostics.has_index"
-          tone="warn"
-          message="当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。"
-          class="mt-2"
-        />
-        <details class="calibrate-diag-details mt-2">
-          <summary class="calibrate-diag-summary">
-            <svg class="w-3 h-3 console-chevron shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
-            <span>查看详细检测数据</span>
-          </summary>
-          <dl class="calibrate-diag-grid mt-2">
-            <div v-for="item in diagnosticItems" :key="item.label" class="calibrate-kv">
-              <dt class="text-micro text-ink-3 truncate">{{ item.label }}</dt>
-              <dd class="text-micro font-mono font-bold text-ink-2 tabular-nums">{{ item.value }}</dd>
+          <dl class="calibrate-param-grid">
+            <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="calibrate-param-tile">
+              <dt class="text-micro text-ink-3 truncate">{{ field.label }}</dt>
+              <dd class="calibrate-param-val font-mono font-extrabold text-ink tabular-nums">{{ field.format(field.toUi(calibrationResult[field.key])) }}</dd>
             </div>
           </dl>
-        </details>
-        <button
-          type="button"
-          class="btn btn-accent btn-sm w-full mt-2.5"
-          :disabled="!ready || !modelId || inputsBlocked || presetBusy"
-          @click="onApplyCalibration"
-        >{{ calibrationPhase === 'applying' ? '应用中…' : '应用推荐参数' }}</button>
-      </div>
-    </div>
-    <template v-if="manual">
-      <div class="param-list">
-        <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="param-row">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-            <label :for="'param-' + field.key" class="text-sm md:text-xs font-bold text-ink-2 truncate">{{ field.label }}</label>
-            <div class="flex items-center gap-2 shrink-0">
-              <div v-if="field.shortcuts?.length" class="pitch-shortcuts" role="group" :aria-label="field.label + '快捷按钮'">
-                <button
-                  v-for="preset in field.shortcuts"
-                  :key="preset"
-                  type="button"
-                  class="pitch-shortcut-btn"
-                  :class="{ 'is-active': draft[field.key] === preset }"
-                  :aria-pressed="draft[field.key] === preset"
-                  :title="'设为 ' + field.format(preset)"
-                  :disabled="controlsDisabled"
-                  @click="setShortcut(field.key, preset)"
-                >{{ preset > 0 ? '+' + preset : String(preset) }}</button>
-              </div>
-              <span class="param-readout font-mono text-xs font-extrabold text-ink tabular-nums" :data-param-readout="field.key">{{ field.format(draft[field.key]) }}</span>
-            </div>
-          </div>
-          <input
-            :id="'param-' + field.key"
-            type="range"
-            :min="field.min"
-            :max="field.max"
-            :step="field.step"
-            :value="draft[field.key]"
-            :aria-valuetext="field.ariaValueText(draft[field.key])"
-            :style="{ '--slider-pct': `${sliderPercent(field, draft[field.key])}%` }"
-            class="param-slider w-full"
-            :disabled="controlsDisabled"
-            @input="onInput(field.key, $event)"
-          >
+          <AlertBanner
+            v-if="!calibrationResult.diagnostics.has_index"
+            tone="warn"
+            message="当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。"
+            class="mt-2"
+          />
+          <button
+            type="button"
+            class="btn btn-accent btn-sm w-full mt-2.5"
+            :disabled="!ready || !modelId || inputsBlocked || presetBusy"
+            @click="onApplyCalibration"
+          >{{ calibrationPhase === 'applying' ? '应用中…' : '应用推荐参数' }}</button>
         </div>
       </div>
+      <template v-if="manual">
+        <div class="param-list">
+          <div v-for="field in RVC_PARAM_FIELDS" :key="field.key" class="param-row">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label :for="'param-' + field.key" class="text-sm md:text-xs font-bold text-ink-2 truncate">{{ field.label }}</label>
+              <div class="flex items-center gap-2 shrink-0">
+                <div v-if="field.shortcuts?.length" class="pitch-shortcuts" role="group" :aria-label="field.label + '快捷按钮'">
+                  <button
+                    v-for="preset in field.shortcuts"
+                    :key="preset"
+                    type="button"
+                    class="pitch-shortcut-btn"
+                    :class="{ 'is-active': draft[field.key] === preset }"
+                    :aria-pressed="draft[field.key] === preset"
+                    :title="'设为 ' + field.format(preset)"
+                    :disabled="controlsDisabled"
+                    @click="setShortcut(field.key, preset)"
+                  >{{ preset > 0 ? '+' + preset : String(preset) }}</button>
+                </div>
+                <span class="param-readout font-mono text-xs font-extrabold text-ink tabular-nums" :data-param-readout="field.key">{{ field.format(draft[field.key]) }}</span>
+              </div>
+            </div>
+            <input
+              :id="'param-' + field.key"
+              type="range"
+              :min="field.min"
+              :max="field.max"
+              :step="field.step"
+              :value="draft[field.key]"
+              :aria-valuetext="field.ariaValueText(draft[field.key])"
+              :style="{ '--slider-pct': `${sliderPercent(field, draft[field.key])}%` }"
+              class="param-slider w-full"
+              :disabled="controlsDisabled"
+              @input="onInput(field.key, $event)"
+            >
+          </div>
+        </div>
+      </template>
     </template>
   </component>
 </template>

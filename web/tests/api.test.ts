@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, client, downloadResult, finderStagingAvatarUrl, modelAvatarUrl, streamFinderChat } from '../src/api';
+import { ApiError, client, downloadResult, finderStagingAvatarUrl, modelAvatarUrl, streamFinderChat, streamFinderSession } from '../src/api';
 import { envelopeSchema, modelImportStatusSchema, type FinderChatEvent } from '../src/contracts';
 import { jsonResponse, errorResponse, modelImportFixture, statusFixture } from './fixtures';
 
@@ -456,5 +456,59 @@ describe('HTTP 契约', () => {
     expect(parsed.failure_class).toBe('resource_or_timeout');
     expect(parsed.batch_total).toBe(3);
     expect(parsed.batch_results[1].failure_class).toBe('resource_or_timeout');
+  });
+
+  it('导入历史、会话续流/取消、清理缓存与 session_id 绑定按契约构造请求', async () => {
+    const encoder = new TextEncoder();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        records: [{
+          job_id: 'imp-h1',
+          model_id: 'voice-demo',
+          display_name: '示例音色',
+          item_id: 'stg-1',
+          state: 'completed',
+          stage: 'restoring_services',
+          started_unix_ms: 1700000000000,
+          finished_unix_ms: 1700000060000,
+        }],
+      }))
+      .mockResolvedValueOnce(jsonResponse({ cancelled: true }))
+      .mockResolvedValueOnce(jsonResponse({ freed_bytes: 128000, removed_dirs: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ proposal_id: 'p-1', status: 'rejected', session_id: 's-1', continuation_started: true, run_id: 'r-1' }))
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('id: 5\nevent: text_delta\ndata: {"delta":"继续回复"}\n\nid: 6\nevent: done\ndata: {"session_id":"s/1"}\n\n'));
+          controller.close();
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetcher);
+
+    const history = await client.modelImportHistory(10);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/models/import/history?limit=10');
+    expect(history.records[0].job_id).toBe('imp-h1');
+
+    await client.finderCancelSession('s/1');
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/finder/sessions/s%2F1/cancel');
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'POST', body: '{}' });
+
+    const cleaned = await client.finderCleanupOrphans();
+    expect(fetcher.mock.calls[2][0]).toBe('/api/v1/finder/staging/cleanup-orphans');
+    expect(cleaned).toEqual({ freed_bytes: 128000, removed_dirs: 2 });
+
+    const rejected = await client.finderRejectProposal('p-1', { session_id: 's-1' });
+    expect(fetcher.mock.calls[3][0]).toBe('/api/v1/finder/proposals/p-1/reject');
+    expect(JSON.parse(String(fetcher.mock.calls[3][1].body))).toEqual({ session_id: 's-1' });
+    expect(rejected.continuation_started).toBe(true);
+    expect(rejected.run_id).toBe('r-1');
+
+    const events: FinderChatEvent[] = [];
+    await streamFinderSession('s/1', ev => events.push(ev), { after: 4 });
+    expect(fetcher.mock.calls[4][0]).toBe('/api/v1/finder/sessions/s%2F1/stream?after=4');
+    expect((fetcher.mock.calls[4][1].headers as Record<string, string>)['Last-Event-ID']).toBe('4');
+    expect(events).toEqual([
+      { type: 'text_delta', data: { delta: '继续回复' }, seq: 5 },
+      { type: 'done', data: { session_id: 's/1', summary: null, status_summary: null, message: null }, seq: 6 },
+    ]);
   });
 });
