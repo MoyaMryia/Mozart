@@ -988,6 +988,13 @@ fn format_finder_status(cfg: &Value, staging: &Value) -> String {
             let _ = writeln!(&mut out, "api_key  not-configured");
         }
     }
+    if let Some(steps) = cfg.get("max_tool_steps").and_then(Value::as_u64) {
+        if steps == 0 {
+            let _ = writeln!(&mut out, "steps    unlimited");
+        } else {
+            let _ = writeln!(&mut out, "steps    {steps}");
+        }
+    }
 
     let items_count = staging
         .get("items")
@@ -1200,6 +1207,7 @@ mod tests {
             "llm_base_url": "https://api.example.invalid/v1",
             "api_key_configured": true,
             "api_key_hint": "sk-...demo",
+            "max_tool_steps": 0,
             "max_staging_bytes": 2_147_483_648u64
         });
         let idle_staging = json!({
@@ -1215,7 +1223,18 @@ mod tests {
             }
         });
         let idle_text = format_finder_status(&cfg, &idle_staging);
+        assert!(idle_text.contains("steps    unlimited"), "{idle_text}");
         assert!(!idle_text.contains("download "), "{idle_text}");
+
+        let capped_cfg = json!({
+            "enabled": true,
+            "llm_model": "demo-chat",
+            "llm_base_url": "https://api.example.invalid/v1",
+            "api_key_configured": true,
+            "max_tool_steps": 24
+        });
+        let capped_text = format_finder_status(&capped_cfg, &idle_staging);
+        assert!(capped_text.contains("steps    24"), "{capped_text}");
 
         let active_staging = json!({
             "items": [],

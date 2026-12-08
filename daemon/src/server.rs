@@ -13,13 +13,14 @@ use crate::supervisor::{RestartHandle, Supervisor};
 use mozart_core::config::{
     append_model_entry, device_key_kind, ensure_log_dir, ensure_run_dir, get_key,
     remove_model_entry, runtime_key_owner, save_overrides, set_key, state_file_path,
-    validate_device_name, Config,
+    validate_device_name, write_finder_config, Config, ConfigError,
 };
 use mozart_core::ctl::schema::{
-    self, Activity, ConfigGetRequest, ConfigSetRequest, DeviceKind, DeviceListRequest,
-    DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileStatusRequest, FileSubmitRequest,
-    MicMixerSetRequest, ModelAvatarFetchRequest, ModelImportBatchSubmitRequest,
-    ModelImportCancelRequest, ModelImportSubmitRequest, ModelMetaData, ModelMetaGetRequest,
+    self, Activity, ConfigGetRequest, ConfigSetRequest, DaemonFinderConfigSetData,
+    DaemonFinderConfigSetRequest, DeviceKind, DeviceListRequest, DeviceUseRequest,
+    FileCancelRequest, FileFetchRequest, FileStatusRequest, FileSubmitRequest, MicMixerSetRequest,
+    ModelAvatarFetchRequest, ModelImportBatchSubmitRequest, ModelImportCancelRequest,
+    ModelImportHistoryRequest, ModelImportSubmitRequest, ModelMetaData, ModelMetaGetRequest,
     ModelMetaInfo, ModelMetaSetRequest, ModelReloadData, ModelRemoveData, ModelRemoveRequest,
     MuteSetRequest, RestartRequest, RouteSetRequest, RvcParams, SwitchSetRequest,
 };
@@ -159,7 +160,6 @@ pub fn serve(config: &Config, config_path: Option<&Path>) -> io::Result<()> {
         state.clone(),
         services.clone(),
         file.clone(),
-        finder.clone(),
         bridge_restore.clone(),
         toml_lock.clone(),
         meta_lock.clone(),
@@ -452,8 +452,15 @@ fn handle_request(ctx: &Ctx, msg: &Message) -> (Vec<u8>, bool) {
             }
         }
         ctl::DAEMON_MODEL_IMPORT_STATUS => (model_import_status_reply(ctx, &msg.body), false),
+        ctl::DAEMON_MODEL_IMPORT_HISTORY => (model_import_history_reply(ctx, &msg.body), false),
         ctl::DAEMON_MODEL_IMPORT_CANCEL => (model_import_cancel_reply(ctx, &msg.body), false),
         ctl::DAEMON_FINDER_WAKE => (finder_wake_reply(ctx, &msg.body), false),
+        ctl::DAEMON_FINDER_CONFIG_SET => {
+            match parse_body::<DaemonFinderConfigSetRequest>(&msg.body) {
+                Ok(request) => (finder_config_set_reply(ctx, &request), false),
+                Err(reply) => (reply, false),
+            }
+        }
         ctl::DAEMON_MODEL_AVATAR_FETCH => match parse_body::<ModelAvatarFetchRequest>(&msg.body) {
             Ok(request) => (model_avatar_fetch_reply(ctx, &request.model_id), false),
             Err(reply) => (reply, false),
@@ -1065,13 +1072,9 @@ fn model_avatar_fetch_reply(ctx: &Ctx, model_id: &str) -> Vec<u8> {
 }
 
 /// `DAEMON_FINDER_WAKE`（`0x012F`）：按需唤醒 `mozart-finder` 子进程（SPEC-14）。
-/// 活跃模型导入期间拒收（回 `Busy`），防止编译期重新拉起 `mozart-finder` 挤占 8 GB 内存。
+/// 模型导入期间允许保持与唤醒 `mozart-finder`，仅重型业务服务（`rvc`/`asr`/`tts` 等）停服让路。
 fn finder_wake_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
     if let Err(reply) = parse_empty_body(body, "finder wake body must be an empty object") {
-        return reply;
-    }
-    let _transition = ctx.services.transition();
-    if let Err(reply) = ensure_no_active_model_import(ctx) {
         return reply;
     }
     match ctx.finder.wake() {
@@ -1080,12 +1083,64 @@ fn finder_wake_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// `DAEMON_FINDER_CONFIG_SET`（`0x0132`）：保留注释原子更新 `[finder]` 非敏感配置并刷新内存配置（SPEC-14）。
+/// 锁序：`transition → toml_lock`。绝不接受或写入任何密钥字段。
+fn finder_config_set_reply(ctx: &Ctx, request: &DaemonFinderConfigSetRequest) -> Vec<u8> {
+    let _transition = ctx.services.transition();
+    let _toml = ctx
+        .toml_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let updated = match write_finder_config(ctx.config_path.as_deref(), request) {
+        Ok(updated) => updated,
+        Err(err) => {
+            let code = match err {
+                ConfigError::Read { .. } | ConfigError::Write { .. } => ctl::CODE_INTERNAL,
+                ConfigError::Parse { .. } | ConfigError::Invalid(_) => ctl::CODE_INVALID_ARGUMENT,
+            };
+            return schema::error_body(code, &err.to_string());
+        }
+    };
+    if updated {
+        match Config::load_from(ctx.config_path.as_deref()) {
+            Ok(reloaded) => {
+                let mut fresh = (*ctx.config.snapshot()).clone();
+                fresh.finder = reloaded.finder;
+                ctx.config.replace(fresh);
+            }
+            Err(err) => {
+                return schema::error_body(
+                    ctl::CODE_INTERNAL,
+                    &format!("finder config saved but reload failed: {err}"),
+                );
+            }
+        }
+    }
+    serialize_ok_reply(DaemonFinderConfigSetData { updated })
+}
+
 /// `DAEMON_MODEL_IMPORT_STATUS`（`0x0129`）：查询导入可用性与当前/最近任务快照。
 fn model_import_status_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
     if let Err(reply) = parse_empty_body(body, "model import status body must be an empty object") {
         return reply;
     }
     serialize_ok_reply(ctx.model_import.status())
+}
+
+/// `DAEMON_MODEL_IMPORT_HISTORY`（`0x0131`）：按时间倒序查询持久化终态导入历史（默认 20 条，最大 50 条）。
+fn model_import_history_reply(ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    let request = if body.is_empty() {
+        ModelImportHistoryRequest::default()
+    } else {
+        match parse_body::<ModelImportHistoryRequest>(body) {
+            Ok(req) => req,
+            Err(reply) => return reply,
+        }
+    };
+    match ctx.model_import.history(request.limit) {
+        Ok(data) => serialize_ok_reply(data),
+        Err((code, reason)) => schema::error_body(&code, &reason),
+    }
 }
 
 /// `DAEMON_MODEL_IMPORT_CANCEL`（`0x012A`）：取消活跃的模型导入任务。

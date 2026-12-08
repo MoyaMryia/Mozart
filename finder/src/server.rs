@@ -1,15 +1,16 @@
-//! `mozart-finder` HTTP/SSE 路由（Unix Domain Socket）、配置持久化与空闲自动退出（SPEC-14）。
+//! `mozart-finder` HTTP/SSE 路由（Unix Domain Socket）、后台解耦运行器、配置持久化与空闲自动退出（SPEC-14）。
 
 use crate::agent::{
-    build_system_preamble, run_agent_turn, AgentEvent, AgentTurnParams, CandidateRegistry,
-    ProposalActionType, ProposalRegistry, ProposalStatus, RegisteredCandidate, ToolRuntime,
+    build_system_preamble, load_persisted_registries, run_agent_turn_with_transport, AgentEvent,
+    AgentTurnParams, CancelToken, CandidateRegistry, ProposalActionType, ProposalRegistry,
+    ProposalStatus, RegisteredCandidate, ToolRuntime,
 };
 use crate::daemon_client::DaemonClient;
 use crate::error::{ok, ApiError};
-use crate::net::{validate_llm_base_url, SafeHttpClient};
+use crate::net::{validate_llm_base_url, ReqwestRigTransport, SafeHttpClient};
 use crate::secrets::{redact_secrets_in_text, SecretsPatch, SecretsStore};
 use crate::sessions::{
-    make_session_title, now_unix_ms, SessionMessage, SessionRecord, SessionStore,
+    make_session_title, now_unix_ms, SessionMessage, SessionRecord, SessionRunView, SessionStore,
 };
 use crate::skills::SkillRegistry;
 use crate::workspace::{
@@ -18,21 +19,23 @@ use crate::workspace::{
 };
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Path as AxumPath, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{FromRequest, Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use mozart_core::config::{Config, FinderConfig};
+use mozart_core::config::{Config, FinderConfig, FINDER_MAX_TOOL_STEPS_MAX};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    ModelImportBatchSubmitRequest, ModelImportState, ModelImportSubmitRequest,
+    DaemonFinderConfigSetRequest, ModelImportBatchSubmitRequest, ModelImportFailureClass,
+    ModelImportState, ModelImportSubmitRequest,
 };
+use rig_core::http_client::HttpClientExt;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs::{self, Permissions};
 use std::io;
@@ -40,9 +43,273 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
+
+const RUN_RETENTION_WINDOW: Duration = Duration::from_secs(300);
+const RUN_BROADCAST_CAPACITY: usize = 512;
+const MAX_BUFFERED_EVENTS_PER_RUN: usize = 4096;
+const TEXT_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(800);
+const TEXT_CHECKPOINT_MIN_CHARS: usize = 120;
+const INSTALL_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const INSTALL_WATCH_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
+const INSTALL_WATCH_MAX_CONSECUTIVE_ERRORS: u32 = 20;
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Decoupled Backend Agent Run Manager (`ActiveRunManager`)
+// ============================================================================
+
+struct RunEventBuffer {
+    items: VecDeque<(u64, AgentEvent)>,
+    next_seq: u64,
+    finished: bool,
+    finished_at: Option<Instant>,
+}
+
+impl Default for RunEventBuffer {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            next_seq: 1,
+            finished: false,
+            finished_at: None,
+        }
+    }
+}
+
+pub struct ActiveRun {
+    pub run_id: String,
+    pub session_id: String,
+    pub cancel: CancelToken,
+    started_unix_ms: u64,
+    events: Mutex<RunEventBuffer>,
+    tx: broadcast::Sender<(u64, AgentEvent)>,
+}
+
+impl ActiveRun {
+    fn new(run_id: String, session_id: String) -> Self {
+        let (tx, _) = broadcast::channel(RUN_BROADCAST_CAPACITY);
+        Self {
+            run_id,
+            session_id,
+            cancel: CancelToken::new(),
+            started_unix_ms: now_unix_ms(),
+            events: Mutex::new(RunEventBuffer::default()),
+            tx,
+        }
+    }
+
+    pub fn push(&self, event: AgentEvent) -> u64 {
+        let is_terminal = is_terminal_event(&event);
+        let seq = {
+            let mut buf = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            let seq = buf.next_seq;
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            if buf.items.len() >= MAX_BUFFERED_EVENTS_PER_RUN {
+                buf.items.pop_front();
+            }
+            buf.items.push_back((seq, event.clone()));
+            if is_terminal {
+                buf.finished = true;
+                buf.finished_at = Some(Instant::now());
+            }
+            seq
+        };
+        let _ = self.tx.send((seq, event));
+        seq
+    }
+
+    pub fn snapshot_and_subscribe(
+        &self,
+        after_seq: u64,
+    ) -> (
+        Vec<(u64, AgentEvent)>,
+        bool,
+        broadcast::Receiver<(u64, AgentEvent)>,
+    ) {
+        let buf = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        let rx = self.tx.subscribe();
+        let missed: Vec<(u64, AgentEvent)> = buf
+            .items
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .cloned()
+            .collect();
+        (missed, buf.finished, rx)
+    }
+
+    pub fn snapshot_after(&self, after_seq: u64) -> (Vec<(u64, AgentEvent)>, bool) {
+        let buf = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        let missed: Vec<(u64, AgentEvent)> = buf
+            .items
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .cloned()
+            .collect();
+        (missed, buf.finished)
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.events.lock().unwrap_or_else(|p| p.into_inner()).finished
+    }
+
+    pub fn last_event_seq(&self) -> u64 {
+        let buf = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        buf.next_seq.saturating_sub(1)
+    }
+
+    fn is_expired(&self) -> bool {
+        let buf = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        buf.finished
+            && buf
+                .finished_at
+                .is_some_and(|at| at.elapsed() >= RUN_RETENTION_WINDOW)
+    }
+}
+
+fn is_terminal_event(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. })
+}
+
+#[derive(Default)]
+struct ActiveRunManagerInner {
+    by_session: HashMap<String, Arc<ActiveRun>>,
+    last_active_session_id: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ActiveRunManager {
+    inner: Mutex<ActiveRunManagerInner>,
+}
+
+impl ActiveRunManager {
+    fn prune_expired_locked(inner: &mut ActiveRunManagerInner) {
+        inner.by_session.retain(|_, run| !run.is_expired());
+    }
+
+    pub fn start_run(&self, session_id: &str) -> Result<Arc<ActiveRun>, ApiError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_locked(&mut inner);
+        if let Some(existing) = inner.by_session.get(session_id) {
+            if existing.is_running() {
+                return Err(ApiError::busy(
+                    "该会话已有正在进行的检索任务，请等待完成或先点击停止",
+                ));
+            }
+        }
+        let run_id = format!(
+            "run_{}_{}",
+            now_unix_ms(),
+            RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let run = Arc::new(ActiveRun::new(run_id, session_id.to_string()));
+        inner.by_session.insert(session_id.to_string(), run.clone());
+        inner.last_active_session_id = Some(session_id.to_string());
+        Ok(run)
+    }
+
+    pub fn get_run(&self, session_id: &str) -> Option<Arc<ActiveRun>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_locked(&mut inner);
+        inner.by_session.get(session_id).cloned()
+    }
+
+    pub fn remove_session(&self, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(run) = inner.by_session.remove(session_id) {
+            run.cancel.cancel();
+        }
+        if inner.last_active_session_id.as_deref() == Some(session_id) {
+            inner.last_active_session_id = None;
+        }
+    }
+
+    pub fn touch_session(&self, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_active_session_id = Some(session_id.to_string());
+    }
+
+    pub fn run_view_for(&self, session_id: &str) -> SessionRunView {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_locked(&mut inner);
+        match inner.by_session.get(session_id) {
+            Some(run) => {
+                let running = run.is_running();
+                SessionRunView {
+                    running,
+                    active_run_id: running.then(|| run.run_id.clone()),
+                    // 运行中时由磁盘检查点自身的 `checkpoint_seq` 填充，避免快照与序号竞态。
+                    last_event_seq: if running { 0 } else { run.last_event_seq() },
+                }
+            }
+            None => SessionRunView::default(),
+        }
+    }
+
+    pub fn cancel_session(&self, session_id: &str) -> (bool, Option<String>) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(run) = inner.by_session.get(session_id) {
+            if run.is_running() {
+                run.cancel.cancel();
+                return (true, Some(run.run_id.clone()));
+            }
+            return (false, Some(run.run_id.clone()));
+        }
+        (false, None)
+    }
+
+    pub fn cancel_all(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for run in inner.by_session.values() {
+            if run.is_running() {
+                run.cancel.cancel();
+            }
+        }
+    }
+
+    pub fn active_run_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.by_session.values().filter(|r| r.is_running()).count()
+    }
+
+    pub fn has_running_runs(&self) -> bool {
+        self.active_run_count() > 0
+    }
+
+    pub fn active_session_id(&self, store: &SessionStore) -> Option<String> {
+        let (running_sid, last_sid) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            Self::prune_expired_locked(&mut inner);
+            let running = inner
+                .by_session
+                .values()
+                .filter(|r| r.is_running())
+                .max_by_key(|r| r.started_unix_ms)
+                .map(|r| r.session_id.clone());
+            (running, inner.last_active_session_id.clone())
+        };
+
+        if running_sid.is_some() {
+            return running_sid;
+        }
+        if let Some(ref sid) = last_sid {
+            if store.get(sid).is_ok() {
+                return Some(sid.clone());
+            }
+        }
+        store
+            .list_summaries()
+            .ok()
+            .and_then(|list| list.into_iter().next().map(|s| s.id))
+    }
+}
+
+// ============================================================================
+// Application State & Lifecycle
+// ============================================================================
 
 pub struct AppState {
     pub config_path: Option<PathBuf>,
@@ -55,12 +322,13 @@ pub struct AppState {
     pub daemon: Arc<DaemonClient>,
     pub candidates: Arc<CandidateRegistry>,
     pub proposals: Arc<ProposalRegistry>,
+    pub runs: Arc<ActiveRunManager>,
     last_activity_ms: AtomicU64,
     active_ops: AtomicUsize,
     shutdown_notify: Arc<Notify>,
 }
 
-/// 活跃操作守卫（对话流或下载期间暂停空闲退出看门狗）。
+/// 活跃操作守卫（对话流、下载或安装监视期间暂停空闲退出看门狗）。
 struct ActiveOpGuard {
     state: Arc<AppState>,
 }
@@ -111,6 +379,13 @@ impl AppState {
             config.daemon_socket(),
             config.daemon.rpc_timeout_ms,
         ));
+        let registries_path = finder_cfg
+            .sessions_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&finder_cfg.sessions_dir)
+            .join("registries.json");
+        let (candidates, proposals) = load_persisted_registries(registries_path);
 
         Ok(Arc::new(Self {
             config_path,
@@ -121,8 +396,9 @@ impl AppState {
             workspace,
             sessions,
             daemon,
-            candidates: Arc::new(CandidateRegistry::default()),
-            proposals: Arc::new(ProposalRegistry::default()),
+            candidates,
+            proposals,
+            runs: Arc::new(ActiveRunManager::default()),
             last_activity_ms: AtomicU64::new(now_unix_ms()),
             active_ops: AtomicUsize::new(0),
             shutdown_notify: Arc::new(Notify::new()),
@@ -198,12 +474,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/finder/sessions/{id}",
             get(handle_get_session).delete(handle_delete_session),
         )
+        .route(
+            "/api/v1/finder/sessions/{id}/stream",
+            get(handle_stream_session),
+        )
+        .route(
+            "/api/v1/finder/sessions/{id}/cancel",
+            post(handle_cancel_session),
+        )
         .route("/api/v1/finder/staging", get(handle_get_staging))
         .route(
             "/api/v1/finder/staging/download",
             post(handle_staging_download),
         )
         .route("/api/v1/finder/staging/cancel", post(handle_staging_cancel))
+        .route(
+            "/api/v1/finder/staging/cleanup-orphans",
+            post(handle_staging_cleanup_orphans),
+        )
         .route(
             "/api/v1/finder/staging/install-batch",
             post(handle_staging_install_batch),
@@ -310,7 +598,10 @@ pub async fn serve_unix(state: Arc<AppState>, socket_path: PathBuf) -> Result<()
                 continue;
             }
             let active = watchdog_state.active_ops.load(Ordering::Acquire);
-            if active > 0 || watchdog_state.workspace.is_download_active() {
+            if active > 0
+                || watchdog_state.runs.has_running_runs()
+                || watchdog_state.workspace.is_download_active()
+            {
                 continue;
             }
             let last = watchdog_state.last_activity_ms.load(Ordering::Acquire);
@@ -340,6 +631,12 @@ pub async fn serve_unix(state: Arc<AppState>, socket_path: PathBuf) -> Result<()
                 _ = shutdown_state.shutdown_notify.notified() => {}
             }
             let _ = shutdown_state.workspace.cancel_active_download();
+            shutdown_state.runs.cancel_all();
+            // 给正在取消的后台任务留出短暂落盘窗口，避免退出时丢失已生成的部分内容。
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while shutdown_state.runs.has_running_runs() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         })
         .await;
 
@@ -360,17 +657,20 @@ async fn handle_method_not_allowed() -> Response {
     ApiError::code("MethodNotAllowed", "method not allowed").into_response()
 }
 
-/// 若此前因提交安装冻结下载，向 daemon 查询编译状态并在结束后解除冻结。
-async fn refresh_downloads_frozen(state: &AppState) {
-    if state.workspace.is_downloads_frozen() {
-        if let Ok(st) = state.daemon.model_import_status().await {
-            if !matches!(
+/// 查询 daemon 当前编译状态并同步刷新下载冻结标志，返回 `import_active`。
+async fn refresh_import_and_frozen_state(state: &AppState) -> bool {
+    match state.daemon.model_import_status().await {
+        Ok(st) => {
+            let active = matches!(
                 st.state,
                 ModelImportState::Running | ModelImportState::Cancelling
-            ) {
+            );
+            if !active && state.workspace.is_downloads_frozen() {
                 state.workspace.set_downloads_frozen(false);
             }
+            active
         }
+        Err(_) => state.workspace.is_downloads_frozen(),
     }
 }
 
@@ -384,6 +684,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
         "llm_ready": state.llm_ready(),
         "sources_enabled": enabled_count,
         "download_active": state.workspace.is_download_active(),
+        "active_runs": state.runs.active_run_count(),
     }))
 }
 
@@ -397,8 +698,8 @@ fn render_config_view(state: &AppState) -> Value {
     let known_slots = state.known_token_slots();
     let secrets = state.secrets.overview(&known_slots);
     let active_sources: Vec<String> = match &cfg.enabled_sources {
-        Some(list) => list.clone(),
-        None => state
+        Some(list) if !list.is_empty() => list.clone(),
+        _ => state
             .skills_snapshot()
             .skills
             .into_iter()
@@ -468,23 +769,45 @@ async fn handle_put_config(
         }
     }
     if let Some(steps) = req.max_tool_steps {
-        if steps == 0 || steps > 32 {
-            return Err(ApiError::invalid("max_tool_steps must be within 1..=32"));
+        if steps > FINDER_MAX_TOOL_STEPS_MAX {
+            return Err(ApiError::invalid(format!(
+                "max_tool_steps must be 0 (unlimited) or within 1..={FINDER_MAX_TOOL_STEPS_MAX}"
+            )));
         }
     }
 
-    // 1. 敏感凭据只写入 0600 secrets_path，绝不写入 mozart.toml。
+    // 1. 敏感凭据只写入 0600 secrets_path，绝不写入 mozart.toml 或传给 daemon。
     if req.llm_api_key.is_some() || req.source_tokens.is_some() {
-        let key_patch = req
-            .llm_api_key
-            .map(|opt| opt.unwrap_or_default());
+        let key_patch = req.llm_api_key.map(|opt| opt.unwrap_or_default());
         state.secrets.apply_patch(SecretsPatch {
             llm_api_key: key_patch,
             source_tokens: req.source_tokens,
         })?;
     }
 
-    // 2. 更新内存非敏感配置，并在配置文件可写时同步 [finder] 非敏感字段。
+    // 2. 非敏感 [finder] 字段优先通过 daemon RPC (`DAEMON_FINDER_CONFIG_SET`) 保留注释落盘；
+    //    仅在 daemon 套接字不可达（如离线单测）时回退到本地文件写盘。
+    let daemon_patch = DaemonFinderConfigSetRequest {
+        llm_base_url: req.llm_base_url.as_ref().map(|s| s.trim().to_string()),
+        llm_model: req.llm_model.as_ref().map(|s| s.trim().to_string()),
+        enabled_sources: req.enabled_sources.clone(),
+        idle_timeout_secs: req.idle_timeout_secs,
+        max_tool_steps: req.max_tool_steps,
+    };
+    let has_non_sensitive = !daemon_patch.is_empty();
+
+    let mut persisted_via_daemon = false;
+    if has_non_sensitive {
+        match state.daemon.finder_config_set(daemon_patch).await {
+            Ok(_) => {
+                persisted_via_daemon = true;
+            }
+            Err(err) if err.code == "UpstreamUnavailable" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    // 3. 更新内存非敏感配置，必要时回退本地 TOML 写盘。
     let mut sources_changed = false;
     let updated_cfg = {
         let mut cfg = state
@@ -510,14 +833,17 @@ async fn handle_put_config(
         cfg.clone()
     };
 
-    if let Some(ref cfg_path) = state.config_path {
-        if let Err(err) = persist_finder_non_sensitive_toml(cfg_path, &updated_cfg) {
-            eprintln!("mozart-finder: skipped persisting [finder] to config file: {err}");
+    if has_non_sensitive && !persisted_via_daemon {
+        if let Some(ref cfg_path) = state.config_path {
+            if let Err(err) = persist_finder_non_sensitive_toml(cfg_path, &updated_cfg) {
+                eprintln!("mozart-finder: skipped persisting [finder] to config file: {err}");
+            }
         }
     }
 
     if sources_changed {
         state.reload_skills();
+        state.http.clear_unreachable_hosts();
     }
 
     Ok(ok(render_config_view(&state)))
@@ -536,6 +862,7 @@ async fn handle_get_sources(State(state): State<Arc<AppState>>) -> Response {
 async fn handle_reload_sources(State(state): State<Arc<AppState>>) -> Response {
     state.touch_activity();
     let reg = state.reload_skills();
+    state.http.clear_unreachable_hosts();
     let summaries = reg.summaries(|slot| state.secrets.has_source_token(slot));
     ok(json!({
         "reloaded": true,
@@ -544,15 +871,523 @@ async fn handle_reload_sources(State(state): State<Arc<AppState>>) -> Response {
     }))
 }
 
+// ============================================================================
+// Chat, Decoupled Runs, SSE Replay & Cancellation
+// ============================================================================
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatRequest {
     message: String,
     #[serde(default)]
     session_id: Option<String>,
-    /// 可选：写入会话历史供用户阅读的简短文案（用于下载完成后的自动接力，避免把内部路径存进可见历史）。
+    /// 可选：写入会话历史供用户阅读的简短文案（用于接力场景避免暴露内部指令细节）。
     #[serde(default)]
     display_message: Option<String>,
+}
+
+struct AutoInstallAfterHandoff {
+    candidate_id: String,
+    session_id: String,
+    tier: Option<String>,
+}
+
+/// 启动解耦的后台 Agent 运行任务（与 HTTP SSE 连接生命周期完全隔离），支持增量检查点与断线重连。
+fn spawn_session_run(
+    state: Arc<AppState>,
+    session_id: Option<String>,
+    user_message: String,
+    stored_user_message: String,
+    user_message_status: Option<String>,
+    auto_install_after: Option<AutoInstallAfterHandoff>,
+    handoff_download_id: Option<String>,
+) -> Result<Arc<ActiveRun>, ApiError> {
+    let transport = ReqwestRigTransport::new()
+        .map_err(|e| ApiError::internal(format!("build LLM HTTP transport: {e}")))?;
+    spawn_session_run_inner(
+        state,
+        session_id,
+        user_message,
+        stored_user_message,
+        user_message_status,
+        auto_install_after,
+        handoff_download_id,
+        transport,
+    )
+}
+
+/// 供离线单元测试注入自定义 `HttpClientExt` 验证完整后台运行、SSE 断线重放与显式取消链路。
+pub fn spawn_session_run_with_transport<H: HttpClientExt + 'static>(
+    state: Arc<AppState>,
+    session_id: Option<String>,
+    user_message: String,
+    stored_user_message: String,
+    handoff_download_id: Option<String>,
+    transport: H,
+) -> Result<Arc<ActiveRun>, ApiError> {
+    spawn_session_run_inner(
+        state,
+        session_id,
+        user_message,
+        stored_user_message,
+        None,
+        None,
+        handoff_download_id,
+        transport,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_session_run_inner<H: HttpClientExt + 'static>(
+    state: Arc<AppState>,
+    session_id: Option<String>,
+    user_message: String,
+    stored_user_message: String,
+    user_message_status: Option<String>,
+    auto_install_after: Option<AutoInstallAfterHandoff>,
+    handoff_download_id: Option<String>,
+    transport: H,
+) -> Result<Arc<ActiveRun>, ApiError> {
+    let cfg = state.config_snapshot();
+    let api_key = state.secrets.llm_api_key();
+    if cfg.llm_base_url.trim().is_empty()
+        || cfg.llm_model.trim().is_empty()
+        || api_key.is_none()
+    {
+        return Err(ApiError::not_ready(
+            "尚未配置大模型接口地址、模型名或 API 密钥，请先在设置中完成配置",
+        ));
+    }
+    validate_llm_base_url(&cfg.llm_base_url)
+        .map_err(|e| ApiError::invalid(format!("invalid llm_base_url: {e}")))?;
+    let llm_api_key = api_key.unwrap();
+
+    let mut session = match session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => state.sessions.get(id)?,
+        None => {
+            let now = now_unix_ms();
+            SessionRecord {
+                id: SessionStore::new_session_id(),
+                title: make_session_title(&stored_user_message),
+                created_unix_ms: now,
+                updated_unix_ms: now,
+                messages: Vec::new(),
+            }
+        }
+    };
+
+    // 先检查并占位活跃运行，避免并发冲突写入重复用户消息。
+    let run = state.runs.start_run(&session.id)?;
+
+    let prior_history = session.messages.clone();
+    let now = now_unix_ms();
+    session.messages.push(SessionMessage {
+        role: "user".to_string(),
+        content: stored_user_message,
+        cards: Vec::new(),
+        proposals: Vec::new(),
+        status_hints: Vec::new(),
+        status: user_message_status,
+        error: None,
+        checkpoint_seq: None,
+        timestamp_unix_ms: now,
+    });
+    // 立即落盘 running 助手占位消息，确保任何时刻都不会留下悬空用户消息；
+    // 初始 `checkpoint_seq = Some(1)` 对应紧随其后发出的 seq=1 `session` 事件。
+    session.messages.push(SessionMessage {
+        role: "assistant".to_string(),
+        content: String::new(),
+        cards: Vec::new(),
+        proposals: Vec::new(),
+        status_hints: Vec::new(),
+        status: Some("running".to_string()),
+        error: None,
+        checkpoint_seq: Some(1),
+        timestamp_unix_ms: now,
+    });
+    session.updated_unix_ms = now;
+    let initial_secrets = state.secrets.secret_values_for_redaction();
+    if let Err(err) = state.sessions.save(session.clone(), &initial_secrets) {
+        state.runs.remove_session(&session.id);
+        return Err(err);
+    }
+
+    run.push(AgentEvent::Session {
+        session_id: session.id.clone(),
+        title: session.title.clone(),
+        run_id: Some(run.run_id.clone()),
+    });
+
+    // 在启动后台任务前同步绑定 `handoff_run_id` 与 `"running"` 状态，避免任务瞬时报错时与终态回写发生竞态。
+    if let Some(ref dl_id) = handoff_download_id {
+        state
+            .workspace
+            .set_last_download_handoff(dl_id, run.run_id.clone());
+    }
+
+    let skills = state.skills_snapshot();
+    let preamble = build_system_preamble(&skills);
+    let policy = Arc::new(skills.policy);
+
+    let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let runtime = ToolRuntime {
+        http: state.http.clone(),
+        policy,
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tool_tx.clone(),
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: Some(session.id.clone()),
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let task_state = state.clone();
+    let task_run = run.clone();
+    let sid = session.id.clone();
+    tokio::spawn(async move {
+        let _op_guard = ActiveOpGuard::acquire(task_state.clone());
+
+        // 独立事件泵：实时转发事件到 `ActiveRun` 广播缓冲，并增量检查点落盘。
+        let pump_state = task_state.clone();
+        let pump_run = task_run.clone();
+        let pump_sid = sid.clone();
+        let pump_handle = tokio::spawn(async move {
+            let mut acc_text = String::new();
+            let mut acc_cards: Vec<Value> = Vec::new();
+            let mut acc_proposals: Vec<Value> = Vec::new();
+            let mut acc_hints: Vec<String> = Vec::new();
+            let mut last_ckpt = Instant::now();
+            let mut unsaved_chars: usize = 0;
+
+            while let Some(ev) = tool_rx.recv().await {
+                let mut should_checkpoint = false;
+                match &ev {
+                    AgentEvent::StatusHint { text } => {
+                        if acc_hints.last().map(String::as_str) != Some(text.as_str()) {
+                            acc_hints.push(text.clone());
+                        }
+                        should_checkpoint = true;
+                    }
+                    AgentEvent::Cards { cards } => {
+                        acc_cards.extend(cards.clone());
+                        should_checkpoint = true;
+                    }
+                    AgentEvent::ActionProposal(p) => {
+                        acc_proposals.push(p.clone());
+                        should_checkpoint = true;
+                    }
+                    AgentEvent::TextDelta { delta } => {
+                        acc_text.push_str(delta);
+                        unsaved_chars = unsaved_chars.saturating_add(delta.chars().count());
+                        if unsaved_chars >= TEXT_CHECKPOINT_MIN_CHARS
+                            || last_ckpt.elapsed() >= TEXT_CHECKPOINT_INTERVAL
+                        {
+                            should_checkpoint = true;
+                        }
+                    }
+                    AgentEvent::Session { .. }
+                    | AgentEvent::Done { .. }
+                    | AgentEvent::Error { .. } => {}
+                }
+
+                let seq = pump_run.push(ev);
+                if should_checkpoint {
+                    let secrets = pump_state.secrets.secret_values_for_redaction();
+                    if pump_state
+                        .sessions
+                        .upsert_running_assistant_message(
+                            &pump_sid,
+                            acc_text.clone(),
+                            acc_cards.clone(),
+                            acc_proposals.clone(),
+                            acc_hints.clone(),
+                            Some(seq),
+                            &secrets,
+                        )
+                        .is_ok()
+                    {
+                        last_ckpt = Instant::now();
+                        unsaved_chars = 0;
+                    }
+                }
+            }
+
+            (acc_text, acc_cards, acc_proposals, acc_hints)
+        });
+
+        let outcome = run_agent_turn_with_transport(
+            AgentTurnParams {
+                llm_base_url: cfg.llm_base_url,
+                llm_model: cfg.llm_model,
+                llm_api_key,
+                max_tool_steps: cfg.max_tool_steps,
+                preamble,
+                history: prior_history,
+                user_message,
+                runtime,
+                cancel: task_run.cancel.clone(),
+            },
+            transport,
+        )
+        .await;
+
+        // 释放 `tool_tx`，等待事件泵把所有已发事件完整转发后再发终态事件，保证严格保序。
+        drop(tool_tx);
+        let (acc_text, acc_cards, acc_proposals, acc_hints) =
+            pump_handle.await.unwrap_or_default();
+
+        let secrets = task_state.secrets.secret_values_for_redaction();
+        match outcome {
+            Ok(mut turn) => {
+                // 若下载接力带 `auto_install == true`，整理且预检未失败时自动提交安装并挂载安装监视器。
+                if !turn.cancelled {
+                    if let Some(auto) = auto_install_after {
+                        if let Some(curated_id) = turn.curated_item_ids.last().cloned() {
+                            if let Ok(manifest) = task_state.workspace.get_item(&curated_id) {
+                                if manifest.preflight.compatible != Some(false) {
+                                    let _ = task_state.sessions.update_candidate_state(
+                                        &auto.session_id,
+                                        &auto.candidate_id,
+                                        "installing",
+                                        Some(&curated_id),
+                                    );
+                                    let hint =
+                                        "已完成整理与兼容性检查，正在自动提交后台编译安装…"
+                                            .to_string();
+                                    turn.status_hints.push(hint.clone());
+                                    task_run.push(AgentEvent::StatusHint { text: hint });
+                                    if let Err(err) = submit_install_items(
+                                        task_state.clone(),
+                                        &[curated_id],
+                                        auto.tier,
+                                        None,
+                                        false,
+                                        Some(auto.session_id),
+                                    )
+                                    .await
+                                    {
+                                        let note = format!(
+                                            "\n\n（自动提交编译安装未成功：{}，您可稍后在原料区卡片中重新点击安装。）",
+                                            err.reason
+                                        );
+                                        turn.assistant_text.push_str(&note);
+                                        task_run.push(AgentEvent::TextDelta { delta: note });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let final_status = if turn.cancelled {
+                    "cancelled"
+                } else {
+                    "completed"
+                };
+                let cancel_err = turn.cancelled.then(|| "已停止本次生成".to_string());
+                let curated_item_id = turn.curated_item_ids.last().cloned();
+                task_state.workspace.update_download_handoff_outcome(
+                    &task_run.run_id,
+                    final_status,
+                    cancel_err.clone(),
+                    curated_item_id,
+                );
+                if let Err(err) = task_state.sessions.finalize_assistant_message(
+                    &sid,
+                    turn.assistant_text.clone(),
+                    turn.cards,
+                    turn.proposals,
+                    turn.status_hints,
+                    final_status,
+                    cancel_err,
+                    &secrets,
+                ) {
+                    eprintln!("mozart-finder: failed to persist session '{sid}': {err}");
+                }
+                task_run.push(AgentEvent::Done {
+                    session_id: sid,
+                    message: turn.assistant_text,
+                    status: Some(final_status.to_string()),
+                });
+            }
+            Err(err) => {
+                let safe_reason = redact_secrets_in_text(&err.reason, &secrets);
+                task_state.workspace.update_download_handoff_outcome(
+                    &task_run.run_id,
+                    "failed",
+                    Some(safe_reason.clone()),
+                    None,
+                );
+                if let Err(save_err) = task_state.sessions.finalize_assistant_message(
+                    &sid,
+                    acc_text,
+                    acc_cards,
+                    acc_proposals,
+                    acc_hints,
+                    "failed",
+                    Some(safe_reason.clone()),
+                    &secrets,
+                ) {
+                    eprintln!(
+                        "mozart-finder: failed to persist failed session '{sid}': {save_err}"
+                    );
+                }
+                task_run.push(AgentEvent::Error {
+                    code: err.code,
+                    reason: safe_reason,
+                });
+            }
+        }
+    });
+
+    Ok(run)
+}
+
+fn try_spawn_continuation_run(
+    state: Arc<AppState>,
+    session_id: &str,
+    display_message: String,
+    prompt_message: String,
+    auto_install_after: Option<AutoInstallAfterHandoff>,
+    handoff_download_id: Option<String>,
+) -> Result<Arc<ActiveRun>, String> {
+    if !state.llm_ready() {
+        return Err("尚未配置大模型接口地址、模型名或 API 密钥".to_string());
+    }
+    if state.sessions.get(session_id).is_err() {
+        return Err("关联会话不存在或已清理".to_string());
+    }
+    match spawn_session_run(
+        state.clone(),
+        Some(session_id.to_string()),
+        prompt_message,
+        display_message,
+        Some("system_note".to_string()),
+        auto_install_after,
+        handoff_download_id,
+    ) {
+        Ok(run) => Ok(run),
+        Err(err) => {
+            let secrets = state.secrets.secret_values_for_redaction();
+            let safe_reason = redact_secrets_in_text(&err.reason, &secrets);
+            eprintln!(
+                "mozart-finder: skipped continuation run for session '{session_id}': {safe_reason}"
+            );
+            Err(safe_reason)
+        }
+    }
+}
+
+fn encode_sse_event(seq: u64, ev: AgentEvent) -> (Event, bool) {
+    let terminal = is_terminal_event(&ev);
+    let (name, payload) = match ev {
+        AgentEvent::Session {
+            session_id,
+            title,
+            run_id,
+        } => (
+            "session",
+            json!({ "session_id": session_id, "title": title, "run_id": run_id }),
+        ),
+        AgentEvent::StatusHint { text } => ("status_hint", json!({ "text": text })),
+        AgentEvent::TextDelta { delta } => ("text_delta", json!({ "delta": delta })),
+        AgentEvent::Cards { cards } => ("cards", json!({ "cards": cards })),
+        AgentEvent::ActionProposal(p) => ("action_proposal", p),
+        AgentEvent::Done {
+            session_id,
+            message,
+            status,
+        } => (
+            "done",
+            json!({ "session_id": session_id, "message": message, "status": status }),
+        ),
+        AgentEvent::Error { code, reason } => {
+            ("error", json!({ "code": code, "reason": reason }))
+        }
+    };
+    let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let sse_ev = Event::default().id(seq.to_string()).event(name).data(data);
+    (sse_ev, terminal)
+}
+
+fn build_sse_response_for_run(run: Arc<ActiveRun>, after_seq: u64) -> Response {
+    let (missed, already_finished, mut rx) = run.snapshot_and_subscribe(after_seq);
+    let stream = async_stream::stream! {
+        let mut last_sent = after_seq;
+        let mut saw_terminal = false;
+        for (seq, ev) in missed {
+            if seq <= last_sent {
+                continue;
+            }
+            last_sent = seq;
+            let (sse_ev, terminal) = encode_sse_event(seq, ev);
+            yield Ok::<Event, Infallible>(sse_ev);
+            if terminal {
+                saw_terminal = true;
+                break;
+            }
+        }
+        if saw_terminal || already_finished {
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok((seq, ev)) => {
+                    if seq <= last_sent {
+                        continue;
+                    }
+                    last_sent = seq;
+                    let (sse_ev, terminal) = encode_sse_event(seq, ev);
+                    yield Ok::<Event, Infallible>(sse_ev);
+                    if terminal {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (catchup, finished) = run.snapshot_after(last_sent);
+                    let mut done = false;
+                    for (seq, ev) in catchup {
+                        if seq <= last_sent {
+                            continue;
+                        }
+                        last_sent = seq;
+                        let (sse_ev, terminal) = encode_sse_event(seq, ev);
+                        yield Ok::<Event, Infallible>(sse_ev);
+                        if terminal {
+                            done = true;
+                            break;
+                        }
+                    }
+                    if done || finished {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+
+    let mut resp = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn handle_chat(
@@ -572,160 +1407,108 @@ async fn handle_chat(
         .unwrap_or(&user_message)
         .to_string();
 
-    let cfg = state.config_snapshot();
-    let api_key = state.secrets.llm_api_key();
-    if cfg.llm_base_url.trim().is_empty()
-        || cfg.llm_model.trim().is_empty()
-        || api_key.is_none()
-    {
-        return Err(ApiError::not_ready(
-            "尚未配置大模型接口地址、模型名或 API 密钥，请先在设置中完成配置",
-        ));
+    let run = spawn_session_run(
+        state,
+        req.session_id,
+        user_message,
+        stored_user_message,
+        None,
+        None,
+        None,
+    )?;
+    Ok(build_sse_response_for_run(run, 0))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamQuery {
+    #[serde(default)]
+    after: Option<u64>,
+}
+
+async fn handle_stream_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<StreamQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state.touch_activity();
+    let session = state.sessions.get(&id)?;
+    state.runs.touch_session(&id);
+
+    let after_seq = query.after.unwrap_or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+
+    if let Some(run) = state.runs.get_run(&id) {
+        return Ok(build_sse_response_for_run(run, after_seq));
     }
-    validate_llm_base_url(&cfg.llm_base_url)
-        .map_err(|e| ApiError::invalid(format!("invalid llm_base_url: {e}")))?;
-    let llm_api_key = api_key.unwrap();
 
-    let mut session = match req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => state.sessions.get(id)?,
-        None => {
-            let now = now_unix_ms();
-            SessionRecord {
-                id: SessionStore::new_session_id(),
-                title: make_session_title(&stored_user_message),
-                created_unix_ms: now,
-                updated_unix_ms: now,
-                messages: Vec::new(),
-            }
-        }
-    };
-
-    let prior_history = session.messages.clone();
-    // 在发送 `event: session` 与启动 LLM 前先落盘用户消息，避免首轮报错或中断导致后续续聊 404。
-    let now = now_unix_ms();
-    session.messages.push(SessionMessage {
-        role: "user".to_string(),
-        content: stored_user_message,
-        cards: Vec::new(),
-        proposals: Vec::new(),
-        status_hints: Vec::new(),
-        timestamp_unix_ms: now,
-    });
-    session.updated_unix_ms = now;
-    let initial_secrets = state.secrets.secret_values_for_redaction();
-    session = state.sessions.save(session, &initial_secrets)?;
-
-    let skills = state.skills_snapshot();
-    let preamble = build_system_preamble(&skills);
-    let policy = Arc::new(skills.policy);
-
-    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-    let _ = tx.send(AgentEvent::Session {
-        session_id: session.id.clone(),
-        title: session.title.clone(),
-    });
-    let runtime = ToolRuntime {
-        http: state.http.clone(),
-        policy,
-        secrets: state.secrets.clone(),
-        workspace: state.workspace.clone(),
-        daemon: state.daemon.clone(),
-        candidates: state.candidates.clone(),
-        proposals: state.proposals.clone(),
-        events: tx.clone(),
-        emitted_cards: Arc::new(Mutex::new(Vec::new())),
-        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
-        emitted_hints: Arc::new(Mutex::new(Vec::new())),
-    };
-
-    let task_state = state.clone();
-    tokio::spawn(async move {
-        let _op_guard = ActiveOpGuard::acquire(task_state.clone());
-        let outcome = run_agent_turn(AgentTurnParams {
-            llm_base_url: cfg.llm_base_url,
-            llm_model: cfg.llm_model,
-            llm_api_key,
-            max_tool_steps: cfg.max_tool_steps,
-            preamble,
-            history: prior_history,
-            user_message,
-            runtime,
-        })
-        .await;
-
-        let secrets = task_state.secrets.secret_values_for_redaction();
-        match outcome {
-            Ok(turn) => {
-                session.messages.push(SessionMessage {
-                    role: "assistant".to_string(),
-                    content: turn.assistant_text.clone(),
-                    cards: turn.cards,
-                    proposals: turn.proposals,
-                    status_hints: turn.status_hints,
-                    timestamp_unix_ms: now_unix_ms(),
-                });
-                session.updated_unix_ms = now_unix_ms();
-                if let Err(err) = task_state.sessions.save(session.clone(), &secrets) {
-                    eprintln!(
-                        "mozart-finder: failed to persist session '{}': {err}",
-                        session.id
-                    );
-                }
-                let _ = tx.send(AgentEvent::Done {
-                    session_id: session.id,
-                    message: turn.assistant_text,
-                });
-            }
-            Err(err) => {
-                let safe_reason = redact_secrets_in_text(&err.reason, &secrets);
-                let _ = tx.send(AgentEvent::Error {
-                    code: err.code,
-                    reason: safe_reason,
-                });
-            }
-        }
-    });
+    // 无内存活跃/近期运行：返回单条 `done` 终态事件并干净关闭。
+    let last_msg = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant");
+    let message = last_msg.map(|m| m.content.clone()).unwrap_or_default();
+    let status = last_msg
+        .and_then(|m| m.status.clone())
+        .unwrap_or_else(|| "completed".to_string());
+    let done_payload = serde_json::to_string(&json!({
+        "session_id": id,
+        "message": message,
+        "status": status,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
 
     let stream = async_stream::stream! {
-        while let Some(ev) = rx.recv().await {
-            let (name, payload) = match ev {
-                AgentEvent::Session { session_id, title } => {
-                    ("session", json!({ "session_id": session_id, "title": title }))
-                }
-                AgentEvent::StatusHint { text } => ("status_hint", json!({ "text": text })),
-                AgentEvent::TextDelta { delta } => ("text_delta", json!({ "delta": delta })),
-                AgentEvent::Cards { cards } => ("cards", json!({ "cards": cards })),
-                AgentEvent::ActionProposal(p) => ("action_proposal", p),
-                AgentEvent::Done { session_id, message } => {
-                    ("done", json!({ "session_id": session_id, "message": message }))
-                }
-                AgentEvent::Error { code, reason } => {
-                    ("error", json!({ "code": code, "reason": reason }))
-                }
-            };
-            let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-            yield Ok::<Event, Infallible>(Event::default().event(name).data(data));
-        }
+        yield Ok::<Event, Infallible>(
+            Event::default()
+                .id(after_seq.to_string())
+                .event("done")
+                .data(done_payload),
+        );
     };
 
-    let mut resp = Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response();
+    let mut resp = Sse::new(stream).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     Ok(resp)
+}
+
+async fn handle_cancel_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.touch_activity();
+    let _ = state.sessions.get(&id)?;
+    let (cancelled, run_id) = state.runs.cancel_session(&id);
+    Ok(ok(json!({
+        "session_id": id,
+        "cancelled": cancelled,
+        "run_id": run_id,
+    })))
 }
 
 async fn handle_list_sessions(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
     state.touch_activity();
-    let sessions = state.sessions.list_summaries()?;
-    Ok(ok(json!({ "sessions": sessions })))
+    let sessions = state
+        .sessions
+        .list_summaries_with_runs(|sid| state.runs.run_view_for(sid))?;
+    let active_session_id = state.runs.active_session_id(&state.sessions);
+    Ok(ok(json!({
+        "sessions": sessions,
+        "active_session_id": active_session_id,
+    })))
 }
 
 async fn handle_get_session(
@@ -733,8 +1516,26 @@ async fn handle_get_session(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     state.touch_activity();
+    // 先读内存运行态再读磁盘会话：因终态落盘必先于 `finished=true`，`!running` 必读到终态；
+    // 若读取期间刚落终态，则同步修正 `running=false`；运行中时由磁盘自身的 `checkpoint_seq` 精确对齐序号。
+    let mut run_view = state.runs.run_view_for(&id);
     let session = state.sessions.get(&id)?;
-    Ok(ok(session.to_http_view()))
+    if run_view.running
+        && session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.status.as_deref() != Some("running"))
+    {
+        run_view.running = false;
+        run_view.active_run_id = None;
+        run_view.last_event_seq = state
+            .runs
+            .get_run(&id)
+            .map(|r| r.last_event_seq())
+            .unwrap_or(0);
+    }
+    state.runs.touch_session(&id);
+    Ok(ok(session.to_http_view_with_run(&run_view)))
 }
 
 async fn handle_delete_session(
@@ -742,14 +1543,28 @@ async fn handle_delete_session(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     state.touch_activity();
+    state.runs.remove_session(&id);
     state.sessions.delete(&id)?;
     Ok(ok(json!({ "id": id, "session_id": id, "deleted": true })))
 }
 
+// ============================================================================
+// Staging Workspace, Downloads, Orphan Cleanup & Backend Handoff
+// ============================================================================
+
 async fn handle_get_staging(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
     state.touch_activity();
-    refresh_downloads_frozen(&state).await;
+    let import_active = refresh_import_and_frozen_state(&state).await;
+
+    // 尽力向 daemon 获取真实已装模型列表，动态对账每个暂存条目的 installed 状态。
+    if let Ok(models) = state.daemon.list_models().await {
+        let installed_ids: HashSet<String> = models.into_iter().map(|m| m.id).collect();
+        let _ = state.workspace.reconcile_installed(&installed_ids);
+    }
+
     let overview = state.workspace.overview()?;
+    let orphan_download_bytes = state.workspace.orphan_download_bytes();
+    let active_session_id = state.runs.active_session_id(&state.sessions);
     let items: Vec<Value> = overview.items.iter().map(|i| i.to_http_view()).collect();
     let download_view = state
         .workspace
@@ -762,8 +1577,22 @@ async fn handle_get_staging(State(state): State<Arc<AppState>>) -> Result<Respon
         "max_bytes": overview.max_staging_bytes,
         "max_staging_bytes": overview.max_staging_bytes,
         "free_disk_bytes": overview.free_disk_bytes,
+        "orphan_download_bytes": orphan_download_bytes,
+        "import_active": import_active,
+        "active_session_id": active_session_id,
         "download": download_view,
         "active_download": overview.active_download,
+    })))
+}
+
+async fn handle_staging_cleanup_orphans(
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, ApiError> {
+    state.touch_activity();
+    let res = state.workspace.cleanup_orphan_downloads()?;
+    Ok(ok(json!({
+        "freed_bytes": res.freed_bytes,
+        "removed_dirs": res.removed_dirs,
     })))
 }
 
@@ -775,11 +1604,13 @@ struct StagingDownloadRequest {
     auto_install: bool,
     #[serde(default)]
     confirm_stop_services: bool,
-    /// 为 true 时只下载原始文件并回传相对路径，下载完成后由前端自动唤醒同会话 AI 核验、补头像与整理。
+    /// 为 true 时只下载原始文件，下载结束后由后端自主唤醒同会话 AI 核验、补头像与整理。
     #[serde(default)]
     handoff_to_agent: bool,
     #[serde(default)]
     tier: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(
         default,
         alias = "confirm_compliance",
@@ -809,7 +1640,7 @@ async fn handle_staging_download(
         }
     }
 
-    refresh_downloads_frozen(&state).await;
+    let _ = refresh_import_and_frozen_state(&state).await;
 
     let candidate = state
         .candidates
@@ -821,6 +1652,14 @@ async fn handle_staging_download(
             ))
         })?;
 
+    let effective_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| candidate.session_id.clone());
+
     let weight_targets = candidate.download_urls.clone();
     let total_files = weight_targets.len() + usize::from(candidate.avatar_url.is_some());
 
@@ -831,25 +1670,34 @@ async fn handle_staging_download(
     ) {
         Ok(g) => g,
         Err(err) => {
-            // 未真正启动时按原 candidate_id 归还令牌，便于用户取消前一个下载后重试。
             state.candidates.restore(candidate);
             return Err(err);
         }
     };
+    dl_guard.set_session_id(effective_session_id.clone());
+
+    if let Some(ref sid) = effective_session_id {
+        state.runs.touch_session(sid);
+        let _ = state
+            .sessions
+            .update_candidate_state(sid, &req.candidate_id, "downloading", None);
+    }
 
     let download_id = dl_guard.download_id().to_string();
     let candidate_id = req.candidate_id.clone();
     let bg_candidate_id = candidate_id.clone();
+    let bg_download_id = download_id.clone();
     let auto_install = req.auto_install;
     let handoff_to_agent = req.handoff_to_agent;
     let tier = req.tier;
+    let bg_session_id = effective_session_id.clone();
     let bg_state = state.clone();
 
     tokio::spawn(async move {
         let _op_guard = ActiveOpGuard::acquire(bg_state.clone());
         let policy = Arc::new(bg_state.skills_snapshot().policy);
 
-        // 1. 先下载权重/索引/压缩包主文件；失败立即记录错误终态。
+        // 1. 先下载权重/索引/压缩包主文件；失败记录错误终态并在 handoff 模式下自主触发 AI 续写分析。
         let weight_files = match bg_state
             .workspace
             .fetch_files(
@@ -864,7 +1712,32 @@ async fn handle_staging_download(
         {
             Ok(files) => files,
             Err(err) => {
-                dl_guard.finish_error(err.reason);
+                let reason = err.reason.clone();
+                dl_guard.finish_error(reason.clone());
+                if let Some(ref sid) = bg_session_id {
+                    let _ = bg_state
+                        .sessions
+                        .update_candidate_state(sid, &bg_candidate_id, "failed", None);
+                    if handoff_to_agent {
+                        let prompt = format!(
+                            "【系统通知】候选音色「{}」下载未成功，原因：{}。\
+                             请用简洁温和的中文向用户说明原因，并给出下一步建议（例如重试、换用其他镜像/社区源或更换候选）。",
+                            candidate.display_name, reason
+                        );
+                        if let Err(err_reason) = try_spawn_continuation_run(
+                            bg_state.clone(),
+                            sid,
+                            format!("「{}」下载未能完成", candidate.display_name),
+                            prompt,
+                            None,
+                            Some(bg_download_id.clone()),
+                        ) {
+                            bg_state
+                                .workspace
+                                .set_last_download_handoff_failed(&bg_download_id, err_reason);
+                        }
+                    }
+                }
                 return;
             }
         };
@@ -908,7 +1781,61 @@ async fn handle_staging_download(
             if let Some(ref av) = optional_avatar {
                 rel_paths.push(av.clone());
             }
-            dl_guard.finish_downloaded(rel_paths);
+            dl_guard.finish_downloaded(rel_paths.clone());
+
+            if let Some(ref sid) = bg_session_id {
+                let _ = bg_state.sessions.update_candidate_state(
+                    sid,
+                    &bg_candidate_id,
+                    "downloaded",
+                    None,
+                );
+                let files_joined = rel_paths.join(", ");
+                let avatar_instruction = if optional_avatar.is_some() {
+                    "已附带下载参考头像，整理时请一并传入 avatar_path。"
+                } else {
+                    "当前尚未包含头像文件：若压缩包内没有自带栅格图，请优先从已启用的国内图源（萌娘百科/百度百科，或 AniList 兜底）查找合适角色头像并拉取到 downloads 子目录后再整理；确实无合适图片则留空。"
+                };
+                let install_instruction = if auto_install {
+                    "用户已勾选下载后自动安装：请你完成 ws_inspect、补齐头像、ws_curate 并调用 present_cards 展示 staged_item 卡片；若兼容性预检通过，后端会自动接管提交编译安装（你无需再额外生成 install_models 提案）。"
+                } else {
+                    "请完成 ws_inspect、补齐头像、ws_curate，并调用 present_cards 展示 staged_item 卡片，然后用简洁中文告知整理结果与预检结论。"
+                };
+                let prompt = format!(
+                    "【系统通知】候选音色「{}」（source_id={}，repo_id={}，license={}，page_url={}）的原始文件已下载至原料工作区：{}。\
+                     请立即依次执行：1) 调用 ws_inspect 检查下载文件结构与兼容性；2) {} 3) 调用 ws_curate 整理为标准待安装条目（保留完整元数据）；4) {}",
+                    candidate.display_name,
+                    candidate.source_id.as_deref().unwrap_or("unknown"),
+                    candidate.repo_id.as_deref().unwrap_or("unknown"),
+                    candidate.license.as_deref().unwrap_or("unknown"),
+                    candidate.page_url.as_deref().unwrap_or(""),
+                    files_joined,
+                    avatar_instruction,
+                    install_instruction,
+                );
+                let auto_hook = auto_install.then(|| AutoInstallAfterHandoff {
+                    candidate_id: bg_candidate_id.clone(),
+                    session_id: sid.clone(),
+                    tier: tier.clone(),
+                });
+                if let Err(err_reason) = try_spawn_continuation_run(
+                    bg_state.clone(),
+                    sid,
+                    format!("已下载「{}」，正在检查并整理…", candidate.display_name),
+                    prompt,
+                    auto_hook,
+                    Some(bg_download_id.clone()),
+                ) {
+                    bg_state
+                        .workspace
+                        .set_last_download_handoff_failed(&bg_download_id, err_reason);
+                }
+            } else {
+                bg_state.workspace.set_last_download_handoff_failed(
+                    &bg_download_id,
+                    "缺少关联会话，无法自动接力检查与整理".to_string(),
+                );
+            }
             return;
         }
 
@@ -932,13 +1859,13 @@ async fn handle_staging_download(
         "status": "downloading",
         "auto_install": auto_install,
         "handoff_to_agent": handoff_to_agent,
+        "session_id": effective_session_id,
     })))
 }
 
-/// 整理已下载的候选文件，并在 `auto_install == true` 时直接向 `daemon` 提交安装，
-/// 任何阶段错误均记录到 `DownloadProgress.error` 供前端轮询感知。
+/// 整理已下载的候选文件，并在 `auto_install == true` 时提交给 `daemon` 并挂载安装监视器（不提前置 `installed: true`）。
 pub async fn curate_fetched_and_maybe_install(
-    state: &AppState,
+    state: &Arc<AppState>,
     candidate: &RegisteredCandidate,
     weight_files: &[FetchedFile],
     optional_avatar: Option<String>,
@@ -1006,8 +1933,25 @@ pub async fn curate_fetched_and_maybe_install(
 
     if auto_install {
         dl_guard.set_stage("installing");
-        match submit_install_items(state, &[manifest.item_id.clone()], tier, None, false).await {
+        match submit_install_items(
+            state.clone(),
+            &[manifest.item_id.clone()],
+            tier,
+            None,
+            false,
+            candidate.session_id.clone(),
+        )
+        .await
+        {
             Ok(_) => {
+                if let Some(ref sid) = candidate.session_id {
+                    let _ = state.sessions.update_candidate_state(
+                        sid,
+                        &candidate.candidate_id,
+                        "installing",
+                        Some(&manifest.item_id),
+                    );
+                }
                 dl_guard.finish_success(Some(manifest.item_id), "installing");
             }
             Err(err) => {
@@ -1015,6 +1959,14 @@ pub async fn curate_fetched_and_maybe_install(
             }
         }
     } else {
+        if let Some(ref sid) = candidate.session_id {
+            let _ = state.sessions.update_candidate_state(
+                sid,
+                &candidate.candidate_id,
+                "saved",
+                Some(&manifest.item_id),
+            );
+        }
         dl_guard.finish_success(Some(manifest.item_id), "completed");
     }
 }
@@ -1053,6 +2005,8 @@ struct InstallSingleRequest {
     model_id: Option<String>,
     #[serde(default)]
     item_ids: Option<Vec<String>>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(
         default,
         alias = "confirm_compliance",
@@ -1082,7 +2036,24 @@ async fn handle_staging_install_single(
         None => vec![item_id],
     };
     let use_batch = targets.len() > 1;
-    let data = submit_install_items(&state, &targets, req.tier, req.model_id, use_batch).await?;
+    let session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut data = submit_install_items(
+        state,
+        &targets,
+        req.tier,
+        req.model_id,
+        use_batch,
+        session_id.clone(),
+    )
+    .await?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(session_id));
+    }
     Ok(ok(data))
 }
 
@@ -1093,6 +2064,8 @@ struct InstallBatchRequest {
     confirm_stop_services: bool,
     #[serde(default)]
     tier: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(
         default,
         alias = "confirm_compliance",
@@ -1119,7 +2092,24 @@ async fn handle_staging_install_batch(
             "请先确认来源合规与个人设备自用声明后再安装",
         ));
     }
-    let data = submit_install_items(&state, &req.item_ids, req.tier, None, true).await?;
+    let session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut data = submit_install_items(
+        state,
+        &req.item_ids,
+        req.tier,
+        None,
+        true,
+        session_id.clone(),
+    )
+    .await?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(session_id));
+    }
     Ok(ok(data))
 }
 
@@ -1136,6 +2126,10 @@ async fn handle_staging_delete(
     })))
 }
 
+// ============================================================================
+// Level-3 Proposals: Confirm / Reject + Persisted Status + Auto Continuation
+// ============================================================================
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposalConfirmRequest {
@@ -1149,6 +2143,15 @@ struct ProposalConfirmRequest {
     compliance_confirmed: Option<bool>,
     #[serde(default)]
     tier: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalRejectRequest {
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn handle_proposal_confirm(
@@ -1165,6 +2168,14 @@ async fn handle_proposal_confirm(
         ));
     }
 
+    let effective_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| pending.session_id.clone());
+
     match pending.action_type {
         ProposalActionType::InstallModels => {
             if req.confirm_stop_services != Some(true) {
@@ -1179,16 +2190,16 @@ async fn handle_proposal_confirm(
             }
             let effective_tier = req.tier.or(pending.tier.clone());
             let force_batch = pending.item_ids.len() > 1;
-            // 先占位防止并发双击重复提交；若 daemon 提交失败立即回滚为 Pending 以便重试。
             let proposal = state
                 .proposals
                 .transition_if_pending(&proposal_id, ProposalStatus::Confirmed)?;
             let install_data = match submit_install_items(
-                &state,
+                state.clone(),
                 &proposal.item_ids,
                 effective_tier,
                 None,
                 force_batch,
+                effective_session_id.clone(),
             )
             .await
             {
@@ -1198,6 +2209,11 @@ async fn handle_proposal_confirm(
                     return Err(err);
                 }
             };
+            if let Some(ref sid) = effective_session_id {
+                let _ = state
+                    .sessions
+                    .update_proposal_status(sid, &proposal_id, "confirmed");
+            }
             let job_id = install_data.get("job_id").cloned().unwrap_or(Value::Null);
             let batch_id = install_data.get("batch_id").cloned().unwrap_or(Value::Null);
             Ok(ok(json!({
@@ -1206,6 +2222,9 @@ async fn handle_proposal_confirm(
                 "status": "confirmed",
                 "job_id": job_id,
                 "batch_id": batch_id,
+                "session_id": effective_session_id,
+                "continuation_started": false,
+                "run_id": Value::Null,
                 "result": install_data,
             })))
         }
@@ -1214,12 +2233,19 @@ async fn handle_proposal_confirm(
                 .proposals
                 .transition_if_pending(&proposal_id, ProposalStatus::Confirmed)?;
             let mut deleted_items = Vec::new();
+            let mut deleted_names = Vec::new();
             let mut freed_bytes: u64 = 0;
             for item_id in &proposal.item_ids {
+                let label = state
+                    .workspace
+                    .get_item(item_id)
+                    .map(|m| m.display_name)
+                    .unwrap_or_else(|_| item_id.clone());
                 match state.workspace.delete_item(item_id) {
                     Ok(freed) => {
                         freed_bytes = freed_bytes.saturating_add(freed);
                         deleted_items.push(item_id.clone());
+                        deleted_names.push(label);
                     }
                     Err(err) => {
                         if deleted_items.is_empty() {
@@ -1229,11 +2255,40 @@ async fn handle_proposal_confirm(
                     }
                 }
             }
+
+            let mut continuation_run_id: Option<String> = None;
+            if let Some(ref sid) = effective_session_id {
+                let _ = state
+                    .sessions
+                    .update_proposal_status(sid, &proposal_id, "confirmed");
+                let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+                let prompt = format!(
+                    "【系统通知】用户已确认执行清理操作，已删除暂存条目：{}（共 {} 项，释放约 {:.1} MiB 空间）。\
+                     请用 1~2 句简洁自然的中文向用户确认清理完成，并询问下一步需要。",
+                    deleted_names.join("、"),
+                    deleted_items.len(),
+                    freed_mb
+                );
+                if let Ok(run) = try_spawn_continuation_run(
+                    state.clone(),
+                    sid,
+                    format!("已确认清理 {} 项暂存原料", deleted_items.len()),
+                    prompt,
+                    None,
+                    None,
+                ) {
+                    continuation_run_id = Some(run.run_id.clone());
+                }
+            }
+
             Ok(ok(json!({
                 "proposal_id": proposal.proposal_id,
                 "action_type": proposal.action_type,
                 "status": "confirmed",
                 "deleted_ids": deleted_items,
+                "session_id": effective_session_id,
+                "continuation_started": continuation_run_id.is_some(),
+                "run_id": continuation_run_id,
                 "result": {
                     "deleted_items": deleted_items,
                     "freed_bytes": freed_bytes,
@@ -1246,24 +2301,68 @@ async fn handle_proposal_confirm(
 async fn handle_proposal_reject(
     State(state): State<Arc<AppState>>,
     AxumPath(proposal_id): AxumPath<String>,
+    OptionalJsonBody(req): OptionalJsonBody<ProposalRejectRequest>,
 ) -> Result<Response, ApiError> {
     state.touch_activity();
     let proposal = state
         .proposals
         .transition_if_pending(&proposal_id, ProposalStatus::Rejected)?;
+
+    let effective_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| proposal.session_id.clone());
+
+    let mut continuation_run_id: Option<String> = None;
+    if let Some(ref sid) = effective_session_id {
+        let _ = state
+            .sessions
+            .update_proposal_status(sid, &proposal_id, "rejected");
+        let action_label = match proposal.action_type {
+            ProposalActionType::InstallModels => "模型编译安装",
+            ProposalActionType::DeleteStaging => "清理暂存原料",
+        };
+        let prompt = format!(
+            "【系统通知】用户已取消「{}」（摘要：{}），本机未做任何改动。\
+             请用 1~2 句简洁自然的中文回应用户，告知已取消且设备未作改动，并询问下一步打算。",
+            action_label, proposal.summary
+        );
+        if let Ok(run) = try_spawn_continuation_run(
+            state.clone(),
+            sid,
+            format!("已取消{action_label}"),
+            prompt,
+            None,
+            None,
+        ) {
+            continuation_run_id = Some(run.run_id.clone());
+        }
+    }
+
     Ok(ok(json!({
         "proposal_id": proposal.proposal_id,
         "action_type": proposal.action_type,
         "status": "rejected",
+        "session_id": effective_session_id,
+        "continuation_started": continuation_run_id.is_some(),
+        "run_id": continuation_run_id,
     })))
 }
 
+// ============================================================================
+// Install Submission & Background Install Watcher (NO premature installed=true)
+// ============================================================================
+
 async fn submit_install_items(
-    state: &AppState,
+    state: Arc<AppState>,
     item_ids: &[String],
     tier: Option<String>,
     single_model_id_override: Option<String>,
     use_batch_command: bool,
+    session_id: Option<String>,
 ) -> Result<Value, ApiError> {
     if let Some(ref t) = tier {
         validate_tier(t)?;
@@ -1291,57 +2390,245 @@ async fn submit_install_items(
                 .avatar_path
                 .map(|p| p.to_string_lossy().into_owned()),
             tier: tier.clone(),
+            item_id: Some(item_id.clone()),
             confirm_stop_services: true,
         });
     }
 
     // 提交编译期间冻结新下载，让出 8 GB 统一内存给 daemon 导出与编译进程；
-    // 禁止在此处提前 `?` 跳出，确保任何提交失败都可靠解除冻结。
+    // 绝不在此处提前置 `installed = true`——改由后台 install-watcher 确认 Completed 且已注册到模型库后再标记。
     state.workspace.set_downloads_frozen(true);
-    let submit_res: Result<Value, ApiError> = async {
+    let submit_res: Result<(Value, Vec<(String, String)>, Option<String>), ApiError> = async {
         if !use_batch_command && requests.len() == 1 {
             let req = requests.remove(0);
             let data = state.daemon.model_import_submit(req).await?;
-            if let Err(err) = state.workspace.mark_installed(&item_ids[0], &data.model_id) {
-                eprintln!(
-                    "mozart-finder: failed to mark staging item '{}' installed: {err}",
-                    item_ids[0]
-                );
-            }
-            Ok(json!({
-                "item_id": item_ids[0],
-                "job_id": data.job_id,
-                "model_id": data.model_id,
-                "state": data.state,
-            }))
+            let tracked = vec![(item_ids[0].clone(), data.model_id.clone())];
+            let job_id = Some(data.job_id.clone());
+            Ok((
+                json!({
+                    "item_id": item_ids[0],
+                    "job_id": data.job_id,
+                    "model_id": data.model_id,
+                    "state": data.state,
+                }),
+                tracked,
+                job_id,
+            ))
         } else {
             let batch_req = ModelImportBatchSubmitRequest {
                 items: requests,
                 confirm_stop_services: true,
             };
             let data = state.daemon.model_import_batch_submit(batch_req).await?;
-            for (item_id, job) in item_ids.iter().zip(data.jobs.iter()) {
-                if let Err(err) = state.workspace.mark_installed(item_id, &job.model_id) {
-                    eprintln!(
-                        "mozart-finder: failed to mark staging item '{item_id}' installed: {err}"
-                    );
-                }
-            }
-            Ok(json!({
-                "batch_id": data.batch_id,
-                "jobs": data.jobs,
-            }))
+            let tracked: Vec<(String, String)> = item_ids
+                .iter()
+                .zip(data.jobs.iter())
+                .map(|(iid, job)| (iid.clone(), job.model_id.clone()))
+                .collect();
+            let batch_id = Some(data.batch_id.clone());
+            Ok((
+                json!({
+                    "batch_id": data.batch_id,
+                    "jobs": data.jobs,
+                }),
+                tracked,
+                batch_id,
+            ))
         }
     }
     .await;
 
-    if submit_res.is_err() {
-        state.workspace.set_downloads_frozen(false);
+    match submit_res {
+        Ok((value, tracked_items, tracking_id)) => {
+            let watcher_state = state.clone();
+            tokio::spawn(async move {
+                watch_install_job(
+                    watcher_state,
+                    tracked_items,
+                    tracking_id,
+                    session_id,
+                    INSTALL_WATCH_POLL_INTERVAL,
+                )
+                .await;
+            });
+            Ok(value)
+        }
+        Err(err) => {
+            state.workspace.set_downloads_frozen(false);
+            Err(err)
+        }
     }
-    submit_res
 }
 
-/// 仅将 `[finder]` 段中的非敏感字段写回 `mozart.toml`（严禁写入密钥）。
+/// 后台轮询 `daemon.model_import_status()` 直至终态：
+/// 仅当 `Completed` 且在 `daemon.list_models()` 中验证存在时才置暂存条目为 `installed = true`；
+/// 终态后自动解冻下载并在关联会话触发后台 AI 续写总结。
+pub async fn watch_install_job(
+    state: Arc<AppState>,
+    tracked_items: Vec<(String, String)>,
+    tracking_id: Option<String>,
+    session_id: Option<String>,
+    poll_interval: Duration,
+) {
+    let _op_guard = ActiveOpGuard::acquire(state.clone());
+    let deadline = Instant::now() + INSTALL_WATCH_MAX_DURATION;
+    let mut consecutive_errors: u32 = 0;
+
+    let final_status = loop {
+        tokio::time::sleep(poll_interval).await;
+        if Instant::now() >= deadline {
+            break None;
+        }
+        match state.daemon.model_import_status().await {
+            Ok(st) => {
+                consecutive_errors = 0;
+                if matches!(
+                    st.state,
+                    ModelImportState::Running | ModelImportState::Cancelling
+                ) {
+                    continue;
+                }
+                break Some(st);
+            }
+            Err(_) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= INSTALL_WATCH_MAX_CONSECUTIVE_ERRORS {
+                    break None;
+                }
+            }
+        }
+    };
+
+    // 无论成功、失败或超时结束，立即解除下载冻结。
+    state.workspace.set_downloads_frozen(false);
+
+    let Some(st) = final_status else {
+        return;
+    };
+
+    // 通过 `daemon.list_models()` 二次验证模型确实存在后才更新暂存条目 `installed = true`。
+    let installed_set: HashSet<String> = state
+        .daemon
+        .list_models()
+        .await
+        .map(|list| list.into_iter().map(|m| m.id).collect())
+        .unwrap_or_default();
+
+    let mut verified_installed_models: Vec<String> = Vec::new();
+    let mut missing_or_failed_models: Vec<String> = Vec::new();
+
+    for (item_id, expected_model_id) in &tracked_items {
+        let item_completed = if !st.batch_results.is_empty() {
+            st.batch_results
+                .iter()
+                .find(|r| r.model_id == *expected_model_id)
+                .is_some_and(|r| r.state == ModelImportState::Completed)
+        } else {
+            st.state == ModelImportState::Completed
+        };
+
+        if item_completed && installed_set.contains(expected_model_id) {
+            let _ = state.workspace.mark_installed(item_id, expected_model_id);
+            verified_installed_models.push(expected_model_id.clone());
+        } else {
+            missing_or_failed_models.push(expected_model_id.clone());
+        }
+    }
+
+    if !installed_set.is_empty() {
+        let _ = state.workspace.reconcile_installed(&installed_set);
+    }
+
+    let Some(ref sid) = session_id else {
+        return;
+    };
+
+    let history_detail = state
+        .daemon
+        .model_import_history(Some(5))
+        .await
+        .ok()
+        .and_then(|h| {
+            h.records.into_iter().find(|r| {
+                tracking_id
+                    .as_deref()
+                    .is_some_and(|tid| r.job_id == tid || r.batch_id.as_deref() == Some(tid))
+                    || tracked_items.iter().any(|(_, mid)| r.model_id == *mid)
+            })
+        });
+
+    let failure_class = st
+        .failure_class
+        .or_else(|| history_detail.as_ref().and_then(|r| r.failure_class));
+    let err_text = st
+        .error
+        .clone()
+        .or_else(|| history_detail.as_ref().and_then(|r| r.error.clone()));
+    let guidance = match failure_class {
+        Some(ModelImportFailureClass::ResourceOrTimeout) => {
+            "（失败归因：显存或编译超时，建议用户改用更轻量的 balanced 或 compact 档位重试）"
+        }
+        Some(ModelImportFailureClass::IncompatibleWeight) => {
+            "（失败归因：权重不兼容，Mozart 仅支持标准 RVC v2 且带 F0 的权重）"
+        }
+        Some(ModelImportFailureClass::ToolchainUnavailable) => {
+            "（失败归因：设备导出或编译工具链不可用，需检查设备环境）"
+        }
+        None => "",
+    };
+
+    let (display_msg, prompt_msg) = match st.state {
+        ModelImportState::Completed if !verified_installed_models.is_empty() && missing_or_failed_models.is_empty() => {
+            (
+                format!("模型安装完成：{}", verified_installed_models.join("、")),
+                format!(
+                    "【系统通知】模型编译安装已全部成功，并在设备模型库中验证可用：{}。\
+                     请用简洁友好的中文向用户报喜，提醒可在「角色切换」页面立即切换试用，并顺带提示如需节省磁盘空间可以清理原料暂存文件。",
+                    verified_installed_models.join("、")
+                ),
+            )
+        }
+        ModelImportState::Cancelled => (
+            "已取消模型安装".to_string(),
+            "【系统通知】模型编译安装已被用户取消，已恢复原服务状态。请用 1~2 句简洁中文告知用户已取消，并询问下一步需要。".to_string(),
+        ),
+        _ => {
+            let reason = err_text.unwrap_or_else(|| {
+                if !missing_or_failed_models.is_empty() {
+                    format!(
+                        "以下模型未在设备模型库中就绪：{}",
+                        missing_or_failed_models.join("、")
+                    )
+                } else {
+                    "编译安装未成功".to_string()
+                }
+            });
+            (
+                "模型安装未能完成".to_string(),
+                format!(
+                    "【系统通知】模型编译安装结束（状态：{:?}，成功：{}，未成功：{}），原因：{}{guidance}。\
+                     请用清晰温和的中文向用户说明真实结果与原因，并给出具体可操作的下一步建议。",
+                    st.state,
+                    if verified_installed_models.is_empty() {
+                        "无".to_string()
+                    } else {
+                        verified_installed_models.join("、")
+                    },
+                    if missing_or_failed_models.is_empty() {
+                        "无".to_string()
+                    } else {
+                        missing_or_failed_models.join("、")
+                    },
+                    reason,
+                ),
+            )
+        }
+    };
+
+    let _ = try_spawn_continuation_run(state, sid, display_msg, prompt_msg, None, None);
+}
+
+/// 仅在 daemon 不可达的离线场景下作为兜底，将 `[finder]` 非敏感字段写回 `mozart.toml`（严禁写入密钥）。
 fn persist_finder_non_sensitive_toml(path: &Path, cfg: &FinderConfig) -> Result<(), String> {
     if !path.is_file() {
         return Err("config file does not exist".to_string());

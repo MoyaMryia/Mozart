@@ -4,25 +4,33 @@ use http_body_util::BodyExt;
 use mozart_core::config::{Config, FinderConfig, ModelImportConfig};
 use mozart_core::ctl::{self, Seqpacket};
 use mozart_finder::agent::{
-    build_system_preamble, run_agent_turn_with_transport, AgentEvent, AgentTurnParams,
-    ProposalActionType, RegisteredCandidate, ToolRuntime,
+    build_chat_history, build_system_preamble, http_read_parameters_schema,
+    load_persisted_registries, run_agent_turn_with_transport, AgentEvent, AgentTurnParams,
+    CancelToken, HttpReadArgs, HttpReadTool, ProposalActionType, RegisteredCandidate, ToolRuntime,
 };
-use mozart_finder::server::{build_router, curate_fetched_and_maybe_install, AppState};
+use mozart_finder::server::{
+    build_router, curate_fetched_and_maybe_install, spawn_session_run_with_transport,
+    watch_install_job, AppState,
+};
 use mozart_finder::sessions::{now_unix_ms, SessionMessage, SessionRecord};
-use mozart_finder::workspace::{CurateRequest, FetchTarget, FetchedFile};
+use mozart_finder::workspace::{
+    classify_download_kind, derive_best_model_id, finalize_image_filename, AllowedFileKind,
+    CurateRequest, FetchTarget, FetchedFile, InspectResult,
+};
 use rig_core::http_client::{
     self as rig_http, BoxedStream, Bytes, HttpClientExt, LazyBody, MultipartForm,
     Request as RigRequest, Response as RigResponse, StreamingResponse,
 };
+use rig_core::tool::tool_definition;
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tower::ServiceExt;
 
 const MINIMAL_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
@@ -200,6 +208,9 @@ async fn http_config_masking_sources_reload_and_sessions_crud() {
                         cards: Vec::new(),
                         proposals: Vec::new(),
                         status_hints: Vec::new(),
+                        status: None,
+                        error: None,
+                        checkpoint_seq: None,
                         timestamp_unix_ms: i * 1000,
                     }],
                 },
@@ -320,11 +331,14 @@ async fn http_staging_avatar_install_and_proposals_confirm_reject() {
     let daemon_sock = dir.path().join("daemon.sock");
     let listener = Seqpacket::bind(&daemon_sock).unwrap();
     listener.listen(2).unwrap();
+    let expected_item_a_id = item_a.item_id.clone();
     let daemon_thread = std::thread::spawn(move || {
         let conn = listener.accept().unwrap();
         let req = conn.recv(Some(Duration::from_secs(3))).unwrap();
         let req_type = req.header.type_;
         assert_eq!(req_type, ctl::DAEMON_MODEL_IMPORT_SUBMIT);
+        let req_json: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(req_json["item_id"], expected_item_a_id);
         let reply = json!({
             "status": "ok",
             "code": "Ok",
@@ -359,7 +373,7 @@ async fn http_staging_avatar_install_and_proposals_confirm_reject() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Confirm with confirm_stop_services: true submits to mock daemon and marks item installed
+    // Confirm with confirm_stop_services: true submits to mock daemon WITHOUT prematurely marking installed=true
     let (status, confirm_body, _) = send_json(
         &router,
         Method::POST,
@@ -371,7 +385,10 @@ async fn http_staging_avatar_install_and_proposals_confirm_reject() {
     assert_eq!(confirm_body["data"]["status"], "confirmed");
     assert_eq!(confirm_body["data"]["result"]["job_id"], "imp_1");
     daemon_thread.join().unwrap();
-    assert!(state.workspace.get_item(&item_a.item_id).unwrap().installed);
+    assert!(
+        !state.workspace.get_item(&item_a.item_id).unwrap().installed,
+        "submit must NOT prematurely mark staging item installed before import completes"
+    );
 
     // Re-confirming the same proposal must fail with Conflict
     let (status, _, _) = send_json(
@@ -600,6 +617,8 @@ async fn rig_core_multi_turn_streaming_dispatches_tools_without_executing_level3
         emitted_cards: Arc::new(Mutex::new(Vec::new())),
         emitted_proposals: Arc::new(Mutex::new(Vec::new())),
         emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: None,
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
     };
 
     let result = run_agent_turn_with_transport(
@@ -612,6 +631,7 @@ async fn rig_core_multi_turn_streaming_dispatches_tools_without_executing_level3
             history: vec![],
             user_message: "帮我找音色并准备清理旧原料".to_string(),
             runtime,
+            cancel: CancelToken::new(),
         },
         transport,
     )
@@ -716,11 +736,16 @@ async fn http_batch_install_delete_download_guards_and_uds_0600_socket() {
     let daemon_sock = dir.path().join("daemon.sock");
     let listener = Seqpacket::bind(&daemon_sock).unwrap();
     listener.listen(2).unwrap();
+    let expected_x_id = item_x.item_id.clone();
+    let expected_y_id = item_y.item_id.clone();
     let daemon_thread = std::thread::spawn(move || {
         let conn = listener.accept().unwrap();
         let req = conn.recv(Some(Duration::from_secs(3))).unwrap();
         let req_type = req.header.type_;
         assert_eq!(req_type, ctl::DAEMON_MODEL_IMPORT_BATCH_SUBMIT);
+        let req_json: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(req_json["items"][0]["item_id"], expected_x_id);
+        assert_eq!(req_json["items"][1]["item_id"], expected_y_id);
         let reply = json!({
             "status": "ok",
             "code": "Ok",
@@ -757,8 +782,8 @@ async fn http_batch_install_delete_download_guards_and_uds_0600_socket() {
     assert_eq!(batch_body["data"]["jobs"].as_array().unwrap().len(), 2);
     daemon_thread.join().unwrap();
 
-    // Raw weights preserved after install, then explicitly deleted via DELETE /staging/{item_id}
-    assert!(state.workspace.get_item(&item_x.item_id).unwrap().installed);
+    // Raw weights preserved & NOT prematurely marked installed after submit, then explicitly deleted via DELETE /staging/{item_id}
+    assert!(!state.workspace.get_item(&item_x.item_id).unwrap().installed);
     let (status, del_body, _) = send_json(
         &router,
         Method::DELETE,
@@ -941,12 +966,13 @@ async fn http_auto_install_download_error_visibility_unfreeze_and_proposal_retry
             filename: Some("auto_ok.pth".to_string()),
         }],
         avatar_url: None,
+        session_id: None,
         created_unix_ms: now_unix_ms(),
     };
 
     let daemon_sock = dir.path().join("daemon.sock");
     let listener = Seqpacket::bind(&daemon_sock).unwrap();
-    listener.listen(4).unwrap();
+    listener.listen(6).unwrap();
     let daemon_thread = std::thread::spawn(move || {
         // Call 1: list_models (from curate_fetched_and_maybe_install)
         let conn1 = listener.accept().unwrap();
@@ -987,6 +1013,25 @@ async fn http_auto_install_download_error_visibility_unfreeze_and_proposal_retry
         conn3
             .send(req3.header.type_, req3.header.request_id, &serde_json::to_vec(&reply3).unwrap())
             .unwrap();
+
+        // Call 4: list_models (from GET /staging dynamic installed reconciliation!)
+        let conn4 = listener.accept().unwrap();
+        let req4 = conn4.recv(Some(Duration::from_secs(3))).unwrap();
+        let req4_type = req4.header.type_;
+        assert_eq!(req4_type, ctl::DAEMON_MODEL_LIST);
+        let reply4 = json!({
+            "status": "ok",
+            "code": "Ok",
+            "reason": "",
+            "data": {
+                "models": [
+                    { "id": "auto-voice-ok", "exists": true, "loaded": true }
+                ]
+            }
+        });
+        conn4
+            .send(req4.header.type_, req4.header.request_id, &serde_json::to_vec(&reply4).unwrap())
+            .unwrap();
     });
 
     let guard_ok = state
@@ -1014,8 +1059,16 @@ async fn http_auto_install_download_error_visibility_unfreeze_and_proposal_retry
     .await;
     drop(guard_ok);
 
-    // downloads_frozen is true right after submit, then GET /staging queries daemon (idle) and unfreezes it!
+    // downloads_frozen is true right after submit, item is NOT prematurely marked installed yet!
     assert!(state.workspace.is_downloads_frozen());
+    let pre_dl = state.workspace.download_status().unwrap();
+    let pre_item_id = pre_dl.item_id.as_deref().unwrap();
+    assert!(
+        !state.workspace.get_item(pre_item_id).unwrap().installed,
+        "item must NOT be marked installed immediately on submit"
+    );
+
+    // GET /staging queries daemon (idle -> unfreezes) AND dynamically reconciles installed against list_models!
     let (status, staging_body, _) =
         send_json(&router, Method::GET, "/api/v1/finder/staging", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1023,12 +1076,16 @@ async fn http_auto_install_download_error_visibility_unfreeze_and_proposal_retry
     let _ = fs::remove_file(&daemon_sock);
 
     assert!(!state.workspace.is_downloads_frozen());
+    assert_eq!(staging_body["data"]["import_active"], false);
     let dl = &staging_body["data"]["download"];
     assert_eq!(dl["active"], false);
     assert_eq!(dl["candidate_id"], "cand_auto_ok");
     let auto_item_id = dl["item_id"].as_str().expect("item_id must be reported on DownloadProgress");
     assert!(dl.get("error").is_none() || dl["error"].is_null());
-    assert!(state.workspace.get_item(auto_item_id).unwrap().installed);
+    assert!(
+        state.workspace.get_item(auto_item_id).unwrap().installed,
+        "GET /staging must dynamically reconcile installed=true once model exists in daemon"
+    );
 
     // 3. auto_install when daemon is down: error surfaces in GET /staging, item NOT installed, unfreeze runs!
     fs::write(dir.path().join("staging/downloads/auto_fail.pth"), b"WEIGHT_FAIL").unwrap();
@@ -1126,7 +1183,7 @@ async fn http_auto_install_download_error_visibility_unfreeze_and_proposal_retry
     assert_eq!(retry_ok_body["data"]["status"], "confirmed");
     assert_eq!(retry_ok_body["data"]["job_id"], "imp_retry_1");
     daemon_thread2.join().unwrap();
-    assert!(state.workspace.get_item(&fail_item_id).unwrap().installed);
+    assert!(!state.workspace.get_item(&fail_item_id).unwrap().installed);
 }
 
 #[derive(Clone)]
@@ -1193,6 +1250,8 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
         emitted_cards: Arc::new(Mutex::new(Vec::new())),
         emitted_proposals: Arc::new(Mutex::new(Vec::new())),
         emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: None,
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
     };
     let leaked_key = "sk-upstream-leak-99887766";
     let err = run_agent_turn_with_transport(
@@ -1205,6 +1264,7 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
             history: vec![],
             user_message: "hello".to_string(),
             runtime,
+            cancel: CancelToken::new(),
         },
         Error401Transport {
             body: format!("Invalid API key: Bearer {leaked_key}"),
@@ -1296,6 +1356,8 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
         emitted_cards: Arc::new(Mutex::new(Vec::new())),
         emitted_proposals: Arc::new(Mutex::new(Vec::new())),
         emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: None,
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
     };
     let turn_res = run_agent_turn_with_transport(
         AgentTurnParams {
@@ -1307,6 +1369,7 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
             history: vec![],
             user_message: "test".to_string(),
             runtime: runtime2,
+            cancel: CancelToken::new(),
         },
         MockOpenAiTransport {
             call_index: Arc::new(AtomicUsize::new(0)),
@@ -1359,12 +1422,11 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
         "SSE error must never leak raw LLM key"
     );
 
-    // Extract session_id from `event: session` line and verify GET /sessions/{id} returns 200 (not 404!)
+    // Extract session_id from `event: session` block (field-order agnostic) and verify GET /sessions/{id} returns 200
     let session_data_line = sse_text
-        .lines()
-        .skip_while(|l| l.trim() != "event: session")
-        .nth(1)
-        .and_then(|l| l.strip_prefix("data:"))
+        .split("\n\n")
+        .find(|block| block.lines().any(|l| l.trim() == "event: session"))
+        .and_then(|block| block.lines().find_map(|l| l.strip_prefix("data:")))
         .map(str::trim)
         .expect("session event data line");
     let session_ev: Value = serde_json::from_str(session_data_line).unwrap();
@@ -1382,9 +1444,18 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
         StatusCode::OK,
         "first-turn error must NOT leave session_id returning 404"
     );
-    assert_eq!(sess_body["data"]["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(sess_body["data"]["messages"][0]["role"], "user");
-    assert_eq!(sess_body["data"]["messages"][0]["text"], "找一个温和音色");
+    let msgs = sess_body["data"]["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "first-turn error must persist failed assistant record instead of leaving dangling user message"
+    );
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["text"], "找一个温和音色");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["status"], "failed");
+    assert!(msgs[1]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(!sess_body.to_string().contains(first_turn_key));
 
     let updated_at = sess_body["data"]["updated_at"].as_str().unwrap();
     assert_eq!(
@@ -1393,4 +1464,1276 @@ async fn agent_redacts_upstream_llm_error_validates_page_url_and_persists_first_
         "session updated_at must be RFC 3339 UTC, got {updated_at}"
     );
     assert!(updated_at.ends_with('Z'));
+}
+
+fn make_tool_calls_sse(id: &str, calls: &[(&str, &str, String)]) -> String {
+    let tc_json: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (call_id, name, args))| {
+            json!({
+                "index": idx,
+                "id": call_id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            })
+        })
+        .collect();
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "tool_calls": tc_json },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+        }),
+    )
+}
+
+fn make_text_sse(id: &str, content: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 2,
+            "model": "mock-model",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": content },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 2,
+            "model": "mock-model",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        }),
+    )
+}
+
+#[test]
+fn http_read_schema_body_alias_and_stringified_json_parsing() {
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let skills = state.skills_snapshot();
+    let rt = ToolRuntime {
+        http: state.http.clone(),
+        policy: Arc::new(skills.policy),
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tx,
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: None,
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    // 1. Schema emitted via rig_core::tool_definition MUST declare single-string OpenAI-compatible type on json_body
+    let def = tool_definition(&HttpReadTool::new(rt));
+    assert_eq!(def.parameters, http_read_parameters_schema());
+    assert_eq!(def.parameters["additionalProperties"], false);
+    assert_eq!(
+        def.parameters["properties"]["json_body"]["type"], "object",
+        "json_body schema must declare explicit single-string OpenAI-compatible type"
+    );
+    assert_eq!(
+        def.parameters["properties"]["json_body"]["additionalProperties"],
+        true
+    );
+
+    // 2. Standard json_body object
+    let a1: HttpReadArgs = serde_json::from_value(json!({
+        "method": "PUT",
+        "url": "https://www.modelscope.cn/api/v1/dolphin/models",
+        "json_body": { "PageSize": 6, "Name": "yanami" }
+    }))
+    .unwrap();
+    assert_eq!(a1.json_body.as_ref().unwrap()["PageSize"], 6);
+    assert_eq!(a1.json_body.as_ref().unwrap()["Name"], "yanami");
+
+    // 3. `body` alias object
+    let a2: HttpReadArgs = serde_json::from_value(json!({
+        "method": "PUT",
+        "url": "https://www.modelscope.cn/api/v1/dolphin/models",
+        "body": { "PageSize": 5, "Name": "anna" }
+    }))
+    .unwrap();
+    assert_eq!(a2.json_body.as_ref().unwrap()["PageSize"], 5);
+
+    // 4. Stringified JSON inside json_body or body alias parses transparently into Value::Object
+    let a3: HttpReadArgs = serde_json::from_value(json!({
+        "method": "POST",
+        "url": "https://graphql.anilist.co/",
+        "json_body": "{\"query\":\"query{}\"}"
+    }))
+    .unwrap();
+    assert_eq!(a3.json_body.as_ref().unwrap()["query"], "query{}");
+
+    let a4: HttpReadArgs = serde_json::from_value(json!({
+        "method": "POST",
+        "url": "https://graphql.anilist.co/",
+        "body": "{\"variables\":{\"search\":\"Yanami\"}}"
+    }))
+    .unwrap();
+    assert_eq!(
+        a4.json_body.as_ref().unwrap()["variables"]["search"],
+        "Yanami"
+    );
+
+    // 5. Unknown fields are rejected rather than silently dropping request bodies
+    assert!(serde_json::from_value::<HttpReadArgs>(json!({
+        "method": "PUT",
+        "url": "https://www.modelscope.cn/api/v1/dolphin/models",
+        "payload": { "PageSize": 6 }
+    }))
+    .is_err());
+}
+
+#[tokio::test]
+async fn agent_unlimited_steps_soft_budget_summary_ws_update_meta_and_mozart_status_history() {
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    state.workspace.ensure_layout().unwrap();
+
+    fs::write(dir.path().join("staging/downloads/base.pth"), b"WEIGHT_BASE").unwrap();
+    fs::write(dir.path().join("staging/downloads/new_avatar.png"), MINIMAL_PNG).unwrap();
+    let staged = state
+        .workspace
+        .curate(
+            CurateRequest {
+                source_path: "downloads/base.pth".to_string(),
+                model_id: Some("yanami-v2".to_string()),
+                display_name: Some("旧名称".to_string()),
+                ..CurateRequest::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    // 故意把 staged 标记为陈旧 installed=true，验证 mozart_status 动态对账会纠正为 false。
+    state
+        .workspace
+        .mark_installed(&staged.item_id, "yanami-v2")
+        .unwrap();
+    assert!(state.workspace.get_item(&staged.item_id).unwrap().installed);
+
+    // Mock daemon serving mozart_status (list_models, model_import_status, model_import_history, get_status)
+    let daemon_sock = dir.path().join("daemon.sock");
+    let listener = Seqpacket::bind(&daemon_sock).unwrap();
+    listener.listen(8).unwrap();
+    let daemon_thread = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let conn = listener.accept().unwrap();
+            let req = conn.recv(Some(Duration::from_secs(3))).unwrap();
+            let req_type = req.header.type_;
+            let reply = match req_type {
+                ctl::DAEMON_MODEL_LIST => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": { "models": [] }
+                }),
+                ctl::DAEMON_MODEL_IMPORT_STATUS => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": { "available": true, "state": "idle" }
+                }),
+                ctl::DAEMON_MODEL_IMPORT_HISTORY => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": {
+                        "records": [{
+                            "job_id": "imp_hist_1",
+                            "model_id": "yanami-v2",
+                            "display_name": "八奈见杏菜",
+                            "item_id": "item_old",
+                            "state": "failed",
+                            "stage": "compiling_file",
+                            "failure_class": "resource_or_timeout",
+                            "error": "OOM during TRT compile",
+                            "log_tail": "trtexec killed (OOM)",
+                            "started_unix_ms": 1000,
+                            "finished_unix_ms": 2000
+                        }]
+                    }
+                }),
+                ctl::DAEMON_GET_STATUS => json!({
+                    "status": "ok", "code": "Ok", "reason": "",
+                    "data": { "services_active": true, "route": { "active": "direct" } }
+                }),
+                other => panic!("unexpected daemon rpc 0x{other:04x}"),
+            };
+            conn.send(
+                req.header.type_,
+                req.header.request_id,
+                &serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+        }
+    });
+
+    // Part 1: max_tool_steps = 0 (unlimited) + concurrent read-only batch + ws_update_meta + mozart_status
+    let t1 = make_tool_calls_sse(
+        "c1",
+        &[
+            ("call_ro_1", "ws_inspect", json!({ "path": "." }).to_string()),
+            (
+                "call_ro_2",
+                "ws_inspect",
+                json!({ "path": "downloads/new_avatar.png" }).to_string(),
+            ),
+            ("call_ro_3", "mozart_status", json!({}).to_string()),
+        ],
+    );
+    let t2 = make_tool_calls_sse(
+        "c2",
+        &[(
+            "call_meta",
+            "ws_update_meta",
+            json!({
+                "item_id": staged.item_id,
+                "display_name": "八奈见杏菜",
+                "tags": ["动漫", "女声"],
+                "note": "元气清亮",
+                "voice_hint": "female",
+                "avatar_path": "downloads/new_avatar.png"
+            })
+            .to_string(),
+        )],
+    );
+    let t3 = make_text_sse("c3", "已更新 **八奈见杏菜** 的名称与头像，并核对到上次编译因显存不足失败。");
+
+    let skills = state.skills_snapshot();
+    let preamble = build_system_preamble(&skills);
+    assert!(
+        preamble.contains("Markdown"),
+        "system preamble must allow clean Markdown instead of forbidding it"
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let rt = ToolRuntime {
+        http: state.http.clone(),
+        policy: Arc::new(skills.policy.clone()),
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tx,
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: Some("sess_unlimited".to_string()),
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let res = run_agent_turn_with_transport(
+        AgentTurnParams {
+            llm_base_url: "https://api.openai.com/v1".to_string(),
+            llm_model: "mock-model".to_string(),
+            llm_api_key: "sk-mock-key-123456".to_string(),
+            max_tool_steps: 0, // unlimited!
+            preamble: preamble.clone(),
+            history: vec![],
+            user_message: "更新信息并检查安装历史".to_string(),
+            runtime: rt,
+            cancel: CancelToken::new(),
+        },
+        MockOpenAiTransport {
+            call_index: Arc::new(AtomicUsize::new(0)),
+            responses: Arc::new(vec![t1, t2, t3]),
+        },
+    )
+    .await
+    .unwrap();
+    daemon_thread.join().unwrap();
+    let _ = fs::remove_file(&daemon_sock);
+
+    assert!(!res.cancelled);
+    assert!(res.assistant_text.contains("八奈见杏菜"));
+    // Adjacent duplicate ws_inspect hints must be deduplicated!
+    assert!(
+        res.status_hints.windows(2).all(|w| w[0] != w[1]),
+        "adjacent duplicate hints must be deduplicated: {:?}",
+        res.status_hints
+    );
+    // ws_update_meta updated item in-place AND mozart_status reconciled stale installed=true -> false!
+    let updated = state.workspace.get_item(&staged.item_id).unwrap();
+    assert_eq!(updated.display_name, "八奈见杏菜");
+    assert_eq!(updated.tags, vec!["动漫", "女声"]);
+    assert_eq!(updated.note.as_deref(), Some("元气清亮"));
+    assert!(updated.has_avatar());
+    assert!(!updated.installed, "stale installed=true must be reconciled to false");
+
+    // Part 2: max_tool_steps = 1 soft budget -> injects nudge, allows present_cards, runs final tool-less summary!
+    let sb_turn1 = make_tool_calls_sse(
+        "sb1",
+        &[("c_s1", "ws_inspect", json!({ "path": "." }).to_string())],
+    );
+    // Turn 2 exceeds soft budget (1): triggers SoftBudgetCardsAllowed without executing ws_inspect
+    let sb_turn2_over = make_tool_calls_sse(
+        "sb2",
+        &[("c_s2", "ws_inspect", json!({ "path": "items" }).to_string())],
+    );
+    // Turn 3 (SoftBudgetCardsAllowed): model calls present_cards
+    let sb_turn3_card = make_tool_calls_sse(
+        "sb3",
+        &[(
+            "c_s3",
+            "present_cards",
+            json!({
+                "cards": [{
+                    "kind": "staged_item",
+                    "item_id": staged.item_id
+                }]
+            })
+            .to_string(),
+        )],
+    );
+    // Turn 4 (FinalToollessSummary): final natural-language summary
+    let sb_turn4_summary = make_text_sse("sb4", "预算到达上限，已为您呈现暂存卡片并汇总结果。");
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let rt2 = ToolRuntime {
+        http: state.http.clone(),
+        policy: Arc::new(skills.policy),
+        secrets: state.secrets.clone(),
+        workspace: state.workspace.clone(),
+        daemon: state.daemon.clone(),
+        candidates: state.candidates.clone(),
+        proposals: state.proposals.clone(),
+        events: tx2,
+        emitted_cards: Arc::new(Mutex::new(Vec::new())),
+        emitted_proposals: Arc::new(Mutex::new(Vec::new())),
+        emitted_hints: Arc::new(Mutex::new(Vec::new())),
+        session_id: Some("sess_soft".to_string()),
+        curated_item_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+    let sb_res = run_agent_turn_with_transport(
+        AgentTurnParams {
+            llm_base_url: "https://api.openai.com/v1".to_string(),
+            llm_model: "mock-model".to_string(),
+            llm_api_key: "sk-mock-key-123456".to_string(),
+            max_tool_steps: 1,
+            preamble,
+            history: vec![],
+            user_message: "帮我检查暂存".to_string(),
+            runtime: rt2,
+            cancel: CancelToken::new(),
+        },
+        MockOpenAiTransport {
+            call_index: Arc::new(AtomicUsize::new(0)),
+            responses: Arc::new(vec![
+                sb_turn1,
+                sb_turn2_over,
+                sb_turn3_card,
+                sb_turn4_summary,
+            ]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sb_res.cards.len(), 1);
+    assert!(sb_res.assistant_text.contains("呈现暂存卡片"));
+}
+
+/// 可控门控流式传输：发送首片内容后暂停在 `gate`，用于验证实时 `/stream` 附着与 `/cancel` 中止。
+#[derive(Clone)]
+struct GatedStreamTransport {
+    first_chunk: String,
+    second_chunk: String,
+    first_sent: Arc<Notify>,
+    release_gate: Arc<Notify>,
+}
+
+impl HttpClientExt for GatedStreamTransport {
+    fn send(
+        &self,
+        _req: RigRequest<Bytes>,
+    ) -> impl std::future::Future<Output = rig_http::Result<RigResponse<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(rig_http::Error::permanent(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))))
+    }
+
+    fn send_multipart(
+        &self,
+        _req: RigRequest<MultipartForm>,
+    ) -> impl std::future::Future<Output = rig_http::Result<RigResponse<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(rig_http::Error::permanent(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))))
+    }
+
+    fn send_streaming(
+        &self,
+        _req: RigRequest<Bytes>,
+    ) -> impl std::future::Future<Output = rig_http::Result<StreamingResponse>> + Send {
+        let first = self.first_chunk.clone();
+        let second = self.second_chunk.clone();
+        let first_sent = self.first_sent.clone();
+        let gate = self.release_gate.clone();
+        async move {
+            let s = async_stream::stream! {
+                yield Ok(Bytes::from(first));
+                first_sent.notify_waiters();
+                gate.notified().await;
+                yield Ok(Bytes::from(second));
+            };
+            let stream: BoxedStream = Box::pin(s);
+            RigResponse::builder()
+                .status(rig_http::StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(stream)
+                .map_err(rig_http::Error::Protocol)
+        }
+    }
+}
+
+#[tokio::test]
+async fn decoupled_run_sse_replay_cancel_persisted_registries_and_proposal_continuation() {
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    state.workspace.ensure_layout().unwrap();
+    let router = build_router(state.clone());
+
+    // Configure LLM ready for background runs
+    let (cfg_st, _, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v1/finder/config",
+        Some(json!({
+            "llm_base_url": "https://nonexistent.invalid/v1",
+            "llm_model": "mock-model",
+            "llm_api_key": "sk-test-decoupled-9999",
+            "max_tool_steps": 0
+        })),
+    )
+    .await;
+    assert_eq!(cfg_st, StatusCode::OK);
+    assert_eq!(state.config_snapshot().max_tool_steps, 0);
+
+    // 1. Start a decoupled run that finishes quickly, then replay via GET /sessions/{id}/stream?after=1 & Last-Event-ID
+    let quick_transport = MockOpenAiTransport {
+        call_index: Arc::new(AtomicUsize::new(0)),
+        responses: Arc::new(vec![make_text_sse("q1", "后台已完成检索总结。")]),
+    };
+    let quick_run = spawn_session_run_with_transport(
+        state.clone(),
+        None,
+        "查找音色".to_string(),
+        "查找音色".to_string(),
+        None,
+        quick_transport,
+    )
+    .unwrap();
+    let quick_sid = quick_run.session_id.clone();
+
+    // Wait briefly for quick run to reach terminal state
+    for _ in 0..40 {
+        if !quick_run.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!quick_run.is_running());
+
+    // Replay from after=0 includes `id:` sequence numbers and both session + text_delta + done
+    let stream_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/finder/sessions/{quick_sid}/stream?after=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let replay_text = String::from_utf8_lossy(
+        &stream_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .into_owned();
+    assert!(replay_text.contains("id: 1"), "SSE must emit id: seq: {replay_text}");
+    assert!(replay_text.contains("event: session"));
+    assert!(replay_text.contains("后台已完成检索总结"));
+    assert!(replay_text.contains("event: done"));
+
+    // Replay with Last-Event-ID: 1 skips event 1 (session) and still delivers text_delta + done
+    let resume_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/finder/sessions/{quick_sid}/stream"))
+                .header("last-event-id", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let resume_text = String::from_utf8_lossy(
+        &resume_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .into_owned();
+    assert!(!resume_text.contains("event: session"));
+    assert!(resume_text.contains("后台已完成检索总结"));
+    assert!(resume_text.contains("event: done"));
+
+    // 2. Start a gated long-running decoupled run -> check running state -> POST /sessions/{id}/cancel -> saves partial + cancelled
+    let first_sent = Arc::new(Notify::new());
+    let release_gate = Arc::new(Notify::new());
+    let first_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "g1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": "前半段已生成内容" },
+                "finish_reason": null
+            }]
+        })
+    );
+    let second_chunk = "data: [DONE]\n\n".to_string();
+    let gated = GatedStreamTransport {
+        first_chunk,
+        second_chunk,
+        first_sent: first_sent.clone(),
+        release_gate: release_gate.clone(),
+    };
+    let live_run = spawn_session_run_with_transport(
+        state.clone(),
+        None,
+        "长任务".to_string(),
+        "长任务".to_string(),
+        None,
+        gated,
+    )
+    .unwrap();
+    let live_sid = live_run.session_id.clone();
+
+    tokio::time::timeout(Duration::from_secs(3), first_sent.notified())
+        .await
+        .expect("first chunk should arrive");
+    // Give event pump a moment to process chunk 1
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // GET /sessions lists active_session_id == live_sid and running == true
+    let (list_st, list_body, _) =
+        send_json(&router, Method::GET, "/api/v1/finder/sessions", None).await;
+    assert_eq!(list_st, StatusCode::OK);
+    assert_eq!(list_body["data"]["active_session_id"], live_sid);
+    let live_summary = list_body["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == live_sid)
+        .unwrap();
+    assert_eq!(live_summary["running"], true);
+
+    // Explicit POST /sessions/{id}/cancel cancels the backend run cleanly
+    let (cancel_st, cancel_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/finder/sessions/{live_sid}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK);
+    assert_eq!(cancel_body["data"]["cancelled"], true);
+    release_gate.notify_waiters();
+
+    for _ in 0..40 {
+        if !live_run.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!live_run.is_running());
+
+    let (detail_st, detail_body, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/finder/sessions/{live_sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(detail_st, StatusCode::OK);
+    assert_eq!(detail_body["data"]["running"], false);
+    let detail_msgs = detail_body["data"]["messages"].as_array().unwrap();
+    assert_eq!(detail_msgs.len(), 2);
+    assert_eq!(detail_msgs[1]["status"], "cancelled");
+    assert!(detail_msgs[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("前半段已生成内容"));
+
+    // 3. Persisted CandidateRegistry & ProposalRegistry survive reload with 0600 permissions and session_id intact
+    let reg_path = dir.path().join("registries.json");
+    let cand_id = state.candidates.register(RegisteredCandidate {
+        candidate_id: String::new(),
+        display_name: "Persisted Candidate".to_string(),
+        summary: None,
+        source_id: Some("modelscope".to_string()),
+        repo_id: Some("owner/persisted".to_string()),
+        page_url: None,
+        license: Some("MIT".to_string()),
+        author: None,
+        tags: vec![],
+        voice_hint: None,
+        size_bytes: Some(100),
+        download_urls: vec![FetchTarget {
+            url: "https://www.modelscope.cn/models/owner/persisted/resolve/master/a.pth"
+                .to_string(),
+            filename: None,
+        }],
+        avatar_url: None,
+        session_id: Some(quick_sid.clone()),
+        created_unix_ms: now_unix_ms(),
+    });
+    fs::write(dir.path().join("staging/downloads/del_me.pth"), b"DEL_WEIGHT").unwrap();
+    let del_item = state
+        .workspace
+        .curate(
+            CurateRequest {
+                source_path: "downloads/del_me.pth".to_string(),
+                model_id: Some("del-me".to_string()),
+                display_name: Some("待删除音色".to_string()),
+                ..CurateRequest::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let del_prop = state.proposals.register_for_session(
+        ProposalActionType::DeleteStaging,
+        vec![del_item.item_id.clone()],
+        None,
+        "删除待删除音色".to_string(),
+        Some(quick_sid.clone()),
+    );
+
+    let reg_mode = fs::metadata(&reg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(reg_mode, 0o600);
+    let (reloaded_cands, reloaded_props) = load_persisted_registries(reg_path);
+    assert_eq!(
+        reloaded_cands.peek(&cand_id).unwrap().session_id.as_deref(),
+        Some(quick_sid.as_str())
+    );
+    assert_eq!(
+        reloaded_props
+            .peek(&del_prop.proposal_id)
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some(quick_sid.as_str())
+    );
+
+    // 4. Proposal confirm (DeleteStaging) updates persisted proposal status in session.json AND starts continuation run!
+    let mut sess_with_prop = state.sessions.get(&quick_sid).unwrap();
+    sess_with_prop
+        .messages
+        .last_mut()
+        .unwrap()
+        .proposals
+        .push(json!({
+            "proposal_id": del_prop.proposal_id,
+            "action_type": "delete_staging",
+            "status": "pending",
+            "summary": "删除待删除音色"
+        }));
+    state.sessions.save(sess_with_prop, &[]).unwrap();
+
+    let (conf_st, conf_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/finder/proposals/{}/confirm", del_prop.proposal_id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(conf_st, StatusCode::OK);
+    assert_eq!(conf_body["data"]["status"], "confirmed");
+    assert_eq!(conf_body["data"]["session_id"], quick_sid);
+    assert_eq!(conf_body["data"]["continuation_started"], true);
+    assert!(conf_body["data"]["run_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("run_")));
+    assert!(state.workspace.get_item(&del_item.item_id).is_err());
+
+    // Proposal status in session.json must be persisted as "confirmed" (never stuck as "pending")!
+    let updated_sess = state.sessions.get(&quick_sid).unwrap();
+    let persisted_prop_status = updated_sess
+        .messages
+        .iter()
+        .flat_map(|m| m.proposals.iter())
+        .find(|p| p["proposal_id"] == del_prop.proposal_id)
+        .and_then(|p| p["status"].as_str());
+    assert_eq!(persisted_prop_status, Some("confirmed"));
+}
+
+#[tokio::test]
+async fn workspace_extensionless_avatar_hardlink_orphan_cleanup_model_id_and_install_watcher() {
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    state.workspace.ensure_layout().unwrap();
+    let router = build_router(state.clone());
+
+    // 1. Extensionless image URL classification (Baidu Baike / Moegirl) & SVG/HTML rejection
+    assert_eq!(
+        classify_download_kind("8cb1cb1349540923dd54b84b", Some("image/jpeg; charset=binary"))
+            .unwrap(),
+        AllowedFileKind::Image
+    );
+    assert_eq!(
+        finalize_image_filename("8cb1cb1349540923dd54b84b", "jpg"),
+        "8cb1cb1349540923dd54b84b.jpg"
+    );
+    assert_eq!(
+        classify_download_kind("thumb_512", Some("image/png")).unwrap(),
+        AllowedFileKind::Image
+    );
+    assert!(classify_download_kind("icon.svg", Some("image/svg+xml")).is_err());
+    assert!(classify_download_kind("noext", Some("image/svg+xml")).is_err());
+    assert!(classify_download_kind("error_page", Some("text/html; charset=utf-8")).is_err());
+
+    // Inspect and curate an extensionless raster avatar file directly in downloads/
+    let cand_dl_dir = dir.path().join("staging/downloads/cand_test_1");
+    fs::create_dir_all(&cand_dl_dir).unwrap();
+    fs::write(cand_dl_dir.join("rvc_e540.pth"), b"WEIGHT_YANAMI_DATA").unwrap();
+    fs::write(cand_dl_dir.join("8cb1cb1349540923dd54b84b"), MINIMAL_PNG).unwrap();
+
+    match state
+        .workspace
+        .inspect("downloads/cand_test_1/8cb1cb1349540923dd54b84b")
+        .await
+        .unwrap()
+    {
+        InspectResult::Image { valid, mime, .. } => {
+            assert!(valid);
+            assert_eq!(mime.as_deref(), Some("image/png"));
+        }
+        other => panic!("expected extensionless PNG to inspect as Image, got {other:?}"),
+    }
+
+    // 2. Improved model_id derivation skips non-ASCII display_name and generic `rvc_e540` in favor of repo_id
+    let derived = derive_best_model_id(
+        &CurateRequest {
+            display_name: Some("八奈见杏菜".to_string()),
+            repo_id: Some("alice/Yanami_Anna_RVC".to_string()),
+            ..CurateRequest::default()
+        },
+        Path::new("rvc_e540.pth"),
+    );
+    assert_eq!(derived, "yanami-anna-rvc");
+
+    // 3. Curate hardlinks .pth and cleans up source `downloads/cand_test_1` automatically!
+    let curated = state
+        .workspace
+        .curate(
+            CurateRequest {
+                source_path: "downloads/cand_test_1/rvc_e540.pth".to_string(),
+                avatar_path: Some("downloads/cand_test_1/8cb1cb1349540923dd54b84b".to_string()),
+                display_name: Some("八奈见杏菜".to_string()),
+                repo_id: Some("alice/Yanami_Anna_RVC".to_string()),
+                ..CurateRequest::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(curated.model_id, "yanami-anna-rvc");
+    assert!(curated.has_avatar());
+    assert!(
+        !cand_dl_dir.exists(),
+        "source downloads/<candidate_id> must be cleaned up after single-model curation"
+    );
+
+    // 4. Orphan download detection + POST /api/v1/finder/staging/cleanup-orphans
+    let orphan_dir = dir.path().join("staging/downloads/cand_orphan_99");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    fs::write(orphan_dir.join("stale.pth"), vec![0u8; 4096]).unwrap();
+    assert!(state.workspace.orphan_download_bytes() >= 4096);
+
+    let (clean_st, clean_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/finder/staging/cleanup-orphans",
+        None,
+    )
+    .await;
+    assert_eq!(clean_st, StatusCode::OK);
+    assert!(clean_body["data"]["freed_bytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(clean_body["data"]["removed_dirs"], 1);
+    assert_eq!(state.workspace.orphan_download_bytes(), 0);
+
+    // 5. PUT /api/v1/finder/config accepts max_tool_steps = 0 / 200, rejects 201, and calls DAEMON_FINDER_CONFIG_SET
+    let (bad_steps_st, _, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v1/finder/config",
+        Some(json!({ "max_tool_steps": 201 })),
+    )
+    .await;
+    assert_eq!(bad_steps_st, StatusCode::BAD_REQUEST);
+
+    let daemon_sock = dir.path().join("daemon.sock");
+    let listener = Seqpacket::bind(&daemon_sock).unwrap();
+    listener.listen(8).unwrap();
+    let cfg_daemon = std::thread::spawn(move || {
+        let conn = listener.accept().unwrap();
+        let req = conn.recv(Some(Duration::from_secs(3))).unwrap();
+        let req_type = req.header.type_;
+        assert_eq!(req_type, ctl::DAEMON_FINDER_CONFIG_SET);
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["max_tool_steps"], 200);
+        let reply = json!({
+            "status": "ok", "code": "Ok", "reason": "",
+            "data": { "updated": true }
+        });
+        conn.send(
+            req_type,
+            req.header.request_id,
+            &serde_json::to_vec(&reply).unwrap(),
+        )
+        .unwrap();
+
+        // Next: install watcher polls (Running -> Completed -> list_models confirms yanami-anna-rvc)
+        let c1 = listener.accept().unwrap();
+        let r1 = c1.recv(Some(Duration::from_secs(3))).unwrap();
+        let r1_type = r1.header.type_;
+        assert_eq!(r1_type, ctl::DAEMON_MODEL_IMPORT_STATUS);
+        c1.send(
+            r1_type,
+            r1.header.request_id,
+            &serde_json::to_vec(&json!({
+                "status": "ok", "code": "Ok", "reason": "",
+                "data": { "available": true, "state": "running", "job_id": "imp_w1", "model_id": "yanami-anna-rvc" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let c2 = listener.accept().unwrap();
+        let r2 = c2.recv(Some(Duration::from_secs(3))).unwrap();
+        let r2_type = r2.header.type_;
+        assert_eq!(r2_type, ctl::DAEMON_MODEL_IMPORT_STATUS);
+        c2.send(
+            r2_type,
+            r2.header.request_id,
+            &serde_json::to_vec(&json!({
+                "status": "ok", "code": "Ok", "reason": "",
+                "data": { "available": true, "state": "completed", "job_id": "imp_w1", "model_id": "yanami-anna-rvc" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let c3 = listener.accept().unwrap();
+        let r3 = c3.recv(Some(Duration::from_secs(3))).unwrap();
+        let r3_type = r3.header.type_;
+        assert_eq!(r3_type, ctl::DAEMON_MODEL_LIST);
+        c3.send(
+            r3_type,
+            r3.header.request_id,
+            &serde_json::to_vec(&json!({
+                "status": "ok", "code": "Ok", "reason": "",
+                "data": { "models": [{ "id": "yanami-anna-rvc", "exists": true, "loaded": true }] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    });
+
+    let (ok_steps_st, ok_steps_body, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v1/finder/config",
+        Some(json!({ "max_tool_steps": 200 })),
+    )
+    .await;
+    assert_eq!(ok_steps_st, StatusCode::OK);
+    assert_eq!(ok_steps_body["data"]["max_tool_steps"], 200);
+
+    // 6. Install watcher marks installed=true ONLY after Completed + verified in list_models, and unfreezes downloads
+    state.workspace.set_downloads_frozen(true);
+    assert!(!state.workspace.get_item(&curated.item_id).unwrap().installed);
+    watch_install_job(
+        state.clone(),
+        vec![(curated.item_id.clone(), "yanami-anna-rvc".to_string())],
+        Some("imp_w1".to_string()),
+        None,
+        Duration::from_millis(15),
+    )
+    .await;
+    cfg_daemon.join().unwrap();
+
+    assert!(!state.workspace.is_downloads_frozen());
+    let final_item = state.workspace.get_item(&curated.item_id).unwrap();
+    assert!(final_item.installed);
+    assert_eq!(final_item.installed_model_id.as_deref(), Some("yanami-anna-rvc"));
+}
+
+#[derive(Clone)]
+struct CapturingOpenAiTransport {
+    call_index: Arc<AtomicUsize>,
+    responses: Arc<Vec<String>>,
+    captured_requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl HttpClientExt for CapturingOpenAiTransport {
+    fn send(
+        &self,
+        _req: RigRequest<Bytes>,
+    ) -> impl std::future::Future<Output = rig_http::Result<RigResponse<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(rig_http::Error::permanent(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unary send unused in capturing streaming test",
+        ))))
+    }
+
+    fn send_multipart(
+        &self,
+        _req: RigRequest<MultipartForm>,
+    ) -> impl std::future::Future<Output = rig_http::Result<RigResponse<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(rig_http::Error::permanent(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "multipart unused",
+        ))))
+    }
+
+    fn send_streaming(
+        &self,
+        req: RigRequest<Bytes>,
+    ) -> impl std::future::Future<Output = rig_http::Result<StreamingResponse>> + Send {
+        let (_parts, body) = req.into_parts();
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+            self.captured_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(parsed);
+        }
+        let idx = self.call_index.fetch_add(1, Ordering::SeqCst);
+        let payload = self
+            .responses
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+        async move {
+            let stream: BoxedStream =
+                Box::pin(futures_util::stream::once(async move { Ok(Bytes::from(payload)) }));
+            RigResponse::builder()
+                .status(rig_http::StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(stream)
+                .map_err(rig_http::Error::Protocol)
+        }
+    }
+}
+
+fn extract_openai_message_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(|t| t.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test]
+async fn handoff_failure_propagates_to_download_progress_mozart_status_and_chat_history() {
+    // 1. Direct build_chat_history check: empty-content failed/cancelled/interrupted assistant turns are never silently dropped
+    let synthetic_history = vec![
+        SessionMessage {
+            role: "user".to_string(),
+            content: "已下载「测试音色」，正在检查并整理…".to_string(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: Some("system_note".to_string()),
+            error: None,
+            checkpoint_seq: None,
+            timestamp_unix_ms: 1,
+        },
+        SessionMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: Some("failed".to_string()),
+            error: Some("上游返回 HTTP 502".to_string()),
+            checkpoint_seq: None,
+            timestamp_unix_ms: 2,
+        },
+        SessionMessage {
+            role: "user".to_string(),
+            content: "重试一次".to_string(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: None,
+            error: None,
+            checkpoint_seq: None,
+            timestamp_unix_ms: 3,
+        },
+        SessionMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: Some("cancelled".to_string()),
+            error: Some("已停止本次生成".to_string()),
+            checkpoint_seq: None,
+            timestamp_unix_ms: 4,
+        },
+        SessionMessage {
+            role: "user".to_string(),
+            content: "再试一次".to_string(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: None,
+            error: None,
+            checkpoint_seq: None,
+            timestamp_unix_ms: 5,
+        },
+        SessionMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            cards: vec![],
+            proposals: vec![],
+            status_hints: vec![],
+            status: Some("running".to_string()),
+            error: None,
+            checkpoint_seq: None,
+            timestamp_unix_ms: 6,
+        },
+    ];
+    let built = build_chat_history(
+        "sys".to_string(),
+        &synthetic_history,
+        "现在整理好了吗？".to_string(),
+    );
+    assert_eq!(
+        built.len(),
+        8,
+        "build_chat_history must keep failed/cancelled/interrupted empty-content assistant turns"
+    );
+
+    // 2. End-to-end handoff failure -> DownloadProgress + redacted error -> mozart_status raw_files + chat history -> ws_curate recovery
+    let dir = tempdir().unwrap();
+    let (state, _cfg) = make_test_state(&dir);
+    state.workspace.ensure_layout().unwrap();
+    let router = build_router(state.clone());
+
+    let secret_key = "sk-handoff-secret-4242";
+    let (cfg_st, _, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v1/finder/config",
+        Some(json!({
+            "llm_base_url": "https://api.openai.com/v1",
+            "llm_model": "mock-model",
+            "llm_api_key": secret_key,
+            "max_tool_steps": 0
+        })),
+    )
+    .await;
+    assert_eq!(cfg_st, StatusCode::OK);
+
+    let dl_dir = dir.path().join("staging/downloads/cand_hf_fail");
+    fs::create_dir_all(&dl_dir).unwrap();
+    fs::write(dl_dir.join("yanami.pth"), b"WEIGHT_HANDOFF_TEST").unwrap();
+
+    let dl_guard = state
+        .workspace
+        .try_begin_download(
+            Some("八奈见杏菜".to_string()),
+            Some("cand_hf_fail".to_string()),
+            1,
+        )
+        .unwrap();
+    let download_id = dl_guard.download_id().to_string();
+    dl_guard.finish_downloaded(vec!["downloads/cand_hf_fail/yanami.pth".to_string()]);
+    drop(dl_guard);
+
+    // Simulate post-download handoff run failing with HTTP 401 containing the API key in error body
+    let failed_run = spawn_session_run_with_transport(
+        state.clone(),
+        None,
+        "【系统通知】请检查并整理 downloads/cand_hf_fail/yanami.pth".to_string(),
+        "已下载「八奈见杏菜」，正在检查并整理…".to_string(),
+        Some(download_id.clone()),
+        Error401Transport {
+            body: format!("unauthorized token {secret_key}"),
+        },
+    )
+    .unwrap();
+    let sid = failed_run.session_id.clone();
+
+    for _ in 0..40 {
+        if !failed_run.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!failed_run.is_running());
+
+    // GET /api/v1/finder/staging must expose handoff_status == "failed" and redacted handoff_error
+    let (st1, body1, _) =
+        send_json(&router, Method::GET, "/api/v1/finder/staging", None).await;
+    assert_eq!(st1, StatusCode::OK);
+    let dl_after_fail = &body1["data"]["download"];
+    assert_eq!(dl_after_fail["stage"], "downloaded");
+    assert_eq!(dl_after_fail["handoff_started"], true);
+    assert_eq!(dl_after_fail["handoff_run_id"], failed_run.run_id);
+    assert_eq!(dl_after_fail["handoff_status"], "failed");
+    let handoff_err = dl_after_fail["handoff_error"]
+        .as_str()
+        .expect("handoff_error must be present after failed handoff");
+    assert!(!handoff_err.trim().is_empty());
+    assert!(
+        !handoff_err.contains(secret_key),
+        "handoff_error must redact API secret: {handoff_err}"
+    );
+
+    // Follow-up user turn in the same session: calls mozart_status(scope=staging), then ws_curate
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let retry_transport = CapturingOpenAiTransport {
+        call_index: Arc::new(AtomicUsize::new(0)),
+        responses: Arc::new(vec![
+            make_tool_calls_sse(
+                "r1",
+                &[(
+                    "call_status",
+                    "mozart_status",
+                    json!({ "scope": "staging" }).to_string(),
+                )],
+            ),
+            make_tool_calls_sse(
+                "r2",
+                &[(
+                    "call_curate",
+                    "ws_curate",
+                    json!({
+                        "source_path": "downloads/cand_hf_fail/yanami.pth",
+                        "display_name": "八奈见杏菜"
+                    })
+                    .to_string(),
+                )],
+            ),
+            make_text_sse("r3", "已重新检查并完成「八奈见杏菜」整理。"),
+        ]),
+        captured_requests: captured.clone(),
+    };
+
+    let retry_run = spawn_session_run_with_transport(
+        state.clone(),
+        Some(sid.clone()),
+        "刚才怎么没有整理好？请帮我重新检查并整理".to_string(),
+        "刚才怎么没有整理好？请帮我重新检查并整理".to_string(),
+        None,
+        retry_transport,
+    )
+    .unwrap();
+
+    for _ in 0..80 {
+        if !retry_run.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!retry_run.is_running());
+
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "expected status -> curate -> final text turns");
+
+    // Verify first LLM request explicitly injected the failed empty-content assistant history entry
+    let first_msgs = reqs[0]["messages"].as_array().unwrap();
+    let failed_hist_text = first_msgs
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(extract_openai_message_text)
+        .find(|t| t.contains("上一轮自动处理未能完成"))
+        .expect("LLM request must include explicit failed-turn assistant history entry");
+    assert!(
+        !failed_hist_text.contains(secret_key),
+        "injected history error must not leak API secret: {failed_hist_text}"
+    );
+
+    // Verify mozart_status tool output (sent in turn 2) includes raw_files AND failed handoff state
+    let second_msgs = reqs[1]["messages"].as_array().unwrap();
+    let status_tool_text = second_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(extract_openai_message_text)
+        .next()
+        .expect("second LLM request must contain mozart_status tool result");
+    let status_json: Value = serde_json::from_str(&status_tool_text)
+        .expect("mozart_status tool output should be valid JSON");
+    let raw_files = status_json["staging"]["raw_files"]
+        .as_array()
+        .expect("mozart_status staging must expose raw_files");
+    assert!(
+        raw_files
+            .iter()
+            .any(|f| f["rel_path"] == "downloads/cand_hf_fail/yanami.pth"),
+        "mozart_status raw_files must list uncurated downloaded file: {raw_files:?}"
+    );
+    assert_eq!(
+        status_json["staging"]["active_download"]["handoff_status"],
+        "failed"
+    );
+    assert!(
+        status_json["staging"]["active_download"]["handoff_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.contains(secret_key)),
+        "mozart_status active_download must expose redacted handoff_error"
+    );
+
+    // Verify ws_curate flipped last_download handoff_status to "completed", cleared handoff_error, and recorded item_id
+    let (st2, body2, _) =
+        send_json(&router, Method::GET, "/api/v1/finder/staging", None).await;
+    assert_eq!(st2, StatusCode::OK);
+    let dl_after_curate = &body2["data"]["download"];
+    assert_eq!(dl_after_curate["handoff_status"], "completed");
+    assert!(
+        dl_after_curate["handoff_error"].is_null(),
+        "handoff_error must be cleared after ws_curate succeeds: {dl_after_curate:?}"
+    );
+    let curated_id = dl_after_curate["item_id"]
+        .as_str()
+        .expect("item_id must be recorded on DownloadProgress after ws_curate");
+    let items = body2["data"]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["item_id"] == curated_id));
 }

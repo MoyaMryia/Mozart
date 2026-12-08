@@ -4,15 +4,18 @@
 //! 3. 单次停服顺次批编译（2 个模型只停服 1 次、只恢复 1 次）及批前预检失败快速拒绝；
 //! 4. 批编译部分失败（第 1 个成功发布、第 2 个 OOM 失败记录 `batch_results` 与 `ResourceOrTimeout`、单次恢复）；
 //! 5. 结构化失败归因（`ToolchainUnavailable` / `IncompatibleWeight` / `ResourceOrTimeout`）；
-//! 6. `DAEMON_FINDER_WAKE`（禁用 `NotReady`、按需拉起、幂等 `already-running`、编译期让位退出、关停回收与早退报错）。
+//! 6. `DAEMON_FINDER_WAKE`（禁用 `NotReady`、按需拉起、幂等 `already-running`、导入期保持在线且允许唤醒、关停回收与早退报错）；
+//! 7. `DAEMON_MODEL_IMPORT_HISTORY`（终态落盘、批记录、失败日志脱敏截断与重启恢复）；
+//! 8. `DAEMON_FINDER_CONFIG_SET`（保留注释更新 `[finder]`、清除 `enabled_sources`、拒绝密钥与越界参数）。
 
 mod common;
 
 use common::{call, call_timeout, example, status, wait_exit, wait_ready, wait_until, DaemonProcess};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    DaemonFinderWakeData, ModelEntry, ModelImportBatchSubmitData, ModelImportFailureClass,
-    ModelImportState, ModelImportStatus, ModelImportSubmitData,
+    DaemonFinderConfigSetData, DaemonFinderWakeData, ModelEntry, ModelImportBatchSubmitData,
+    ModelImportFailureClass, ModelImportHistoryData, ModelImportStage, ModelImportState,
+    ModelImportStatus, ModelImportSubmitData,
 };
 use serde_json::json;
 use std::fs;
@@ -82,6 +85,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sys
 import time
 
 
@@ -147,6 +151,8 @@ def main():
             code, reason = raw.split("|", 1)
         else:
             code, reason = "InferenceFailed", raw or "build failed"
+        sys.stderr.write(f"build stderr for /home/example-user/staging/{args.model_id}.pth: {reason}\n")
+        sys.stderr.flush()
         emit({"event": "error", "code": code, "reason": reason})
         return 2 if code == "InvalidArgument" else 1
 
@@ -882,7 +888,7 @@ fn structured_failure_class_distinguishes_toolchain_and_incompatible_weight() {
 }
 
 #[test]
-fn finder_wake_lifecycle_yields_on_import_and_terminates_on_shutdown() {
+fn finder_wake_lifecycle_stays_alive_during_import_and_terminates_on_shutdown() {
     let env = TestEnv::new("finder-wake");
     let alpha_dir = env.models_dir.join("alpha");
     create_model_assets(&alpha_dir, "alpha", 48_000);
@@ -925,7 +931,7 @@ fn finder_wake_lifecycle_yields_on_import_and_terminates_on_shutdown() {
         assert!(wake.reason.contains("exited"), "{wake:?}");
     }
 
-    // 场景 C：正常按需拉起 → 幂等 already-running → 编译期让位退出 → 再次唤醒 → daemon 关停回收。
+    // 场景 C：正常按需拉起 → 幂等 already-running → 编译期保持在线且允许唤醒 → daemon 关停回收。
     let extra = format!(
         "\n[process]\nfinder_bin = {:?}\n\n[finder]\nenabled = true\n",
         finder_stub.to_string_lossy()
@@ -963,15 +969,15 @@ fn finder_wake_lifecycle_yields_on_import_and_terminates_on_shutdown() {
     assert_eq!(data2.socket_path, data1.socket_path);
     assert!(pid_alive(pid1));
 
-    // 触发模型导入：进入停服编译阶段前必须终止 mozart-finder 让出内存，且编译期间拒绝重新唤醒（Busy）。
+    // 触发模型导入：仅重型业务服务停服，mozart-finder 必须保持存活且 DAEMON_FINDER_WAKE 不得返 Busy。
     fs::write(env.ctrl_dir.join("wait_gate"), "1").unwrap();
-    let pth = env.write_upload("yield.pth", b"weights");
+    let pth = env.write_upload("keep-alive.pth", b"weights");
     let imp = call_timeout(
         &conn,
         ctl::DAEMON_MODEL_IMPORT_SUBMIT,
         json!({
             "source_path": pth.to_str().unwrap(),
-            "model_id": "yield-voice",
+            "model_id": "keep-alive-voice",
             "confirm_stop_services": true
         })
         .to_string()
@@ -981,42 +987,32 @@ fn finder_wake_lifecycle_yields_on_import_and_terminates_on_shutdown() {
     assert_eq!(imp.status, "ok", "{imp:?}");
     assert!(
         wait_until(Duration::from_secs(8), || {
-            env.ctrl_dir.join("entered_build").is_file() && !pid_alive(pid1)
+            env.ctrl_dir.join("entered_build").is_file()
         }),
-        "编译期 mozart-finder (pid {pid1}) 未退出让位"
-    );
-
-    // 活跃导入期间 DAEMON_FINDER_WAKE 必须返回 Busy，绝不重新拉起 mozart-finder。
-    let busy_wake = call(&conn, ctl::DAEMON_FINDER_WAKE, b"{}");
-    assert_eq!(busy_wake.status, "error", "{busy_wake:?}");
-    assert_eq!(busy_wake.code, ctl::CODE_BUSY, "{busy_wake:?}");
-    assert!(
-        busy_wake.reason.contains("model import is in progress"),
-        "{busy_wake:?}"
+        "导入未进入编译阶段"
     );
     assert!(
-        !daemon.dir.join("finder.sock").exists(),
-        "编译期被 Busy 拒绝时不得拉起 finder.sock"
+        pid_alive(pid1),
+        "编译期 mozart-finder (pid {pid1}) 必须保持存活"
+    );
+    assert!(
+        daemon.dir.join("finder.sock").exists(),
+        "编译期 finder.sock 必须保持可用"
     );
 
-    // 放行构建完成。
+    let wake_during = call_timeout(&conn, ctl::DAEMON_FINDER_WAKE, b"{}", Duration::from_secs(6));
+    assert_eq!(wake_during.status, "ok", "{wake_during:?}");
+    let data_during: DaemonFinderWakeData = serde_json::from_value(wake_during.data).unwrap();
+    assert_eq!(data_during.state, "already-running");
+    assert_eq!(data_during.socket_path, data1.socket_path);
+    assert!(pid_alive(pid1));
+
+    // 放行构建完成，finder 仍为同一进程。
     fs::write(env.ctrl_dir.join("release_gate"), "1").unwrap();
     assert!(wait_until(Duration::from_secs(10), || {
         import_status(&conn).state == ModelImportState::Completed
     }));
-
-    // 导入结束后可再次唤醒新的 mozart-finder。
-    let wake3 = call_timeout(&conn, ctl::DAEMON_FINDER_WAKE, b"{}", Duration::from_secs(6));
-    assert_eq!(wake3.status, "ok", "{wake3:?}");
-    let data3: DaemonFinderWakeData = serde_json::from_value(wake3.data).unwrap();
-    assert_eq!(data3.state, "running");
-    let pid3: i32 = fs::read_to_string(daemon.dir.join("finder-stub.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(pid_alive(pid3));
-    assert_ne!(pid3, pid1);
+    assert!(pid_alive(pid1));
 
     // daemon 关停时必须优雅回收 mozart-finder 子进程。
     let shut = call(&conn, ctl::DAEMON_SHUTDOWN, b"{}");
@@ -1024,7 +1020,294 @@ fn finder_wake_lifecycle_yields_on_import_and_terminates_on_shutdown() {
     let exit = wait_exit(&mut daemon.child, Duration::from_secs(10));
     assert!(exit.success(), "daemon shutdown failed: {exit:?}");
     assert!(
-        wait_until(Duration::from_secs(3), || !pid_alive(pid3)),
-        "daemon 关停后 mozart-finder (pid {pid3}) 不得残留"
+        wait_until(Duration::from_secs(3), || !pid_alive(pid1)),
+        "daemon 关停后 mozart-finder (pid {pid1}) 不得残留"
     );
+
+    // 场景 D：导入开始前 mozart-finder 尚未启动，活跃编译期间调用 DAEMON_FINDER_WAKE 必须能成功拉起。
+    let _ = fs::remove_file(env.ctrl_dir.join("entered_build"));
+    let _ = fs::remove_file(env.ctrl_dir.join("release_gate"));
+    fs::write(env.ctrl_dir.join("wait_gate"), "1").unwrap();
+    let mut daemon2 = DaemonProcess::start_with_config(
+        "fb-finder-wake-mid-import",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &cfg,
+    );
+    let conn2 = daemon2.connect();
+    wait_ready(&conn2);
+
+    let pth2 = env.write_upload("wake-mid.pth", b"weights");
+    let imp2 = call_timeout(
+        &conn2,
+        ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+        json!({
+            "source_path": pth2.to_str().unwrap(),
+            "model_id": "wake-mid-voice",
+            "confirm_stop_services": true
+        })
+        .to_string()
+        .as_bytes(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(imp2.status, "ok", "{imp2:?}");
+    assert!(wait_until(Duration::from_secs(8), || {
+        env.ctrl_dir.join("entered_build").is_file()
+    }));
+
+    let wake_mid = call_timeout(&conn2, ctl::DAEMON_FINDER_WAKE, b"{}", Duration::from_secs(6));
+    assert_eq!(wake_mid.status, "ok", "{wake_mid:?}");
+    let data_mid: DaemonFinderWakeData = serde_json::from_value(wake_mid.data).unwrap();
+    assert_eq!(data_mid.state, "running");
+    let pid_mid: i32 = fs::read_to_string(daemon2.dir.join("finder-stub.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_alive(pid_mid));
+
+    fs::write(env.ctrl_dir.join("release_gate"), "1").unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        import_status(&conn2).state == ModelImportState::Completed
+    }));
+    let shut2 = call(&conn2, ctl::DAEMON_SHUTDOWN, b"{}");
+    assert_eq!(shut2.status, "ok", "{shut2:?}");
+    assert!(wait_exit(&mut daemon2.child, Duration::from_secs(10)).success());
+    assert!(wait_until(Duration::from_secs(3), || !pid_alive(pid_mid)));
+}
+
+#[test]
+fn model_import_history_persists_across_restart_and_captures_sanitized_log_tail() {
+    let env = TestEnv::new("import-history");
+    let alpha_dir = env.models_dir.join("alpha");
+    create_model_assets(&alpha_dir, "alpha", 48_000);
+
+    fs::write(
+        env.ctrl_dir.join("fail_build_hist-fail"),
+        "InferenceFailed|trtexec failed reading /home/example-user/private/hist-fail.pth",
+    )
+    .unwrap();
+
+    let cfg = env.base_config(&alpha_dir, "");
+    let mut daemon = DaemonProcess::start_full_fresh(
+        "fb-history",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &example("asr_stub"),
+        &example("tts_stub"),
+        &example("bridge_stub"),
+        &example("llama_stub"),
+        &cfg,
+        true,
+    );
+    let conn = daemon.connect();
+    wait_ready(&conn);
+
+    // 初始历史为空；非法 limit 返回 InvalidArgument。
+    let empty_reply = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, b"{}");
+    assert_eq!(empty_reply.status, "ok", "{empty_reply:?}");
+    let empty_data: ModelImportHistoryData = serde_json::from_value(empty_reply.data).unwrap();
+    assert!(empty_data.records.is_empty());
+
+    let bad_zero = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, br#"{"limit":0}"#);
+    assert_eq!(bad_zero.status, "error");
+    assert_eq!(bad_zero.code, ctl::CODE_INVALID_ARGUMENT);
+    let bad_hi = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, br#"{"limit":51}"#);
+    assert_eq!(bad_hi.status, "error");
+    assert_eq!(bad_hi.code, ctl::CODE_INVALID_ARGUMENT);
+
+    let pth1 = env.write_upload("hist-ok.pth", b"weights-ok");
+    let pth2 = env.write_upload("hist-fail.pth", b"weights-fail");
+    let batch_reply = call_timeout(
+        &conn,
+        ctl::DAEMON_MODEL_IMPORT_BATCH_SUBMIT,
+        json!({
+            "items": [
+                {
+                    "source_path": pth1.to_str().unwrap(),
+                    "model_id": "hist-ok",
+                    "item_id": "item-hist-ok",
+                    "confirm_stop_services": true
+                },
+                {
+                    "source_path": pth2.to_str().unwrap(),
+                    "model_id": "hist-fail",
+                    "item_id": "item-hist-fail",
+                    "confirm_stop_services": true
+                }
+            ],
+            "confirm_stop_services": true
+        })
+        .to_string()
+        .as_bytes(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(batch_reply.status, "ok", "{batch_reply:?}");
+
+    assert!(wait_until(Duration::from_secs(12), || {
+        import_status(&conn).state == ModelImportState::Failed
+    }));
+
+    let hist_reply = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, b"{}");
+    assert_eq!(hist_reply.status, "ok", "{hist_reply:?}");
+    let hist: ModelImportHistoryData = serde_json::from_value(hist_reply.data).unwrap();
+    assert_eq!(hist.records.len(), 2, "{hist:?}");
+
+    // 倒序返回：最新失败项在前，成功项在后，且宿主机路径已脱敏。
+    let rec_fail = &hist.records[0];
+    let rec_ok = &hist.records[1];
+    assert_eq!(rec_fail.model_id, "hist-fail");
+    assert_eq!(rec_fail.item_id.as_deref(), Some("item-hist-fail"));
+    assert_eq!(rec_fail.state, ModelImportState::Failed);
+    assert_eq!(
+        rec_fail.failure_class,
+        Some(ModelImportFailureClass::ResourceOrTimeout)
+    );
+    assert!(rec_fail.batch_id.is_some());
+    assert_eq!(rec_fail.batch_id, rec_ok.batch_id);
+    let err_text = rec_fail.error.as_deref().unwrap_or_default();
+    assert!(!err_text.contains("/home/example-user"), "{err_text}");
+    assert!(err_text.contains("<path>/hist-fail.pth"), "{err_text}");
+    let tail_text = rec_fail.log_tail.as_deref().unwrap_or_default();
+    assert!(!tail_text.is_empty(), "expected non-empty log_tail");
+    assert!(!tail_text.contains("/home/example-user"), "{tail_text}");
+    assert!(tail_text.contains("<path>/hist-fail.pth"), "{tail_text}");
+    assert!(rec_fail.finished_unix_ms >= rec_fail.started_unix_ms);
+
+    assert_eq!(rec_ok.model_id, "hist-ok");
+    assert_eq!(rec_ok.item_id.as_deref(), Some("item-hist-ok"));
+    assert_eq!(rec_ok.state, ModelImportState::Completed);
+    assert_eq!(rec_ok.stage, ModelImportStage::RestoringServices);
+    assert!(rec_ok.log_tail.is_none());
+
+    // limit=1 仅返回最新 1 条。
+    let lim1 = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, br#"{"limit":1}"#);
+    assert_eq!(lim1.status, "ok", "{lim1:?}");
+    let lim1_data: ModelImportHistoryData = serde_json::from_value(lim1.data).unwrap();
+    assert_eq!(lim1_data.records.len(), 1);
+    assert_eq!(lim1_data.records[0].model_id, "hist-fail");
+
+    // 重启 daemon 后历史记录依然存在。
+    assert!(daemon.dir.join("state/model-import-history.json").is_file());
+    let persisted_cfg = fs::read_to_string(daemon.dir.join("config.toml")).unwrap();
+    assert_eq!(call(&conn, ctl::DAEMON_SHUTDOWN, b"{}").status, "ok");
+    drop(conn);
+    assert!(wait_exit(&mut daemon.child, Duration::from_secs(10)).success());
+    std::mem::forget(daemon);
+
+    let daemon_restarted = DaemonProcess::start_full_fresh(
+        "fb-history",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &example("asr_stub"),
+        &example("tts_stub"),
+        &example("bridge_stub"),
+        &example("llama_stub"),
+        &persisted_cfg,
+        false,
+    );
+    let conn_after = daemon_restarted.connect();
+    wait_ready(&conn_after);
+
+    let after_reply = call(&conn_after, ctl::DAEMON_MODEL_IMPORT_HISTORY, b"{}");
+    assert_eq!(after_reply.status, "ok", "{after_reply:?}");
+    let after_hist: ModelImportHistoryData = serde_json::from_value(after_reply.data).unwrap();
+    assert_eq!(after_hist.records, hist.records);
+}
+
+#[test]
+fn finder_config_set_preserves_comments_updates_toml_and_rejects_secrets() {
+    let env = TestEnv::new("finder-cfg-set");
+    let alpha_dir = env.models_dir.join("alpha");
+    create_model_assets(&alpha_dir, "alpha", 48_000);
+
+    let cfg = format!(
+        "# top user comment\n{}",
+        env.base_config(
+            &alpha_dir,
+            "\n# keep finder comment\n[finder]\nenabled = true\nmax_tool_steps = 12\n"
+        )
+    );
+    let daemon = DaemonProcess::start_with_config(
+        "fb-finder-cfg",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &cfg,
+    );
+    let conn = daemon.connect();
+    wait_ready(&conn);
+
+    // 1. 合法更新非敏感字段：保留注释与 [[models]]，支持 max_tool_steps = 0（不限步数）。
+    let set_reply = call(
+        &conn,
+        ctl::DAEMON_FINDER_CONFIG_SET,
+        json!({
+            "llm_base_url": "https://api.example.com/v1",
+            "llm_model": "gpt-4o-mini",
+            "enabled_sources": ["modelscope", "moegirl"],
+            "idle_timeout_secs": 900,
+            "max_tool_steps": 0
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(set_reply.status, "ok", "{set_reply:?}");
+    let set_data: DaemonFinderConfigSetData = serde_json::from_value(set_reply.data).unwrap();
+    assert!(set_data.updated);
+
+    let toml_text = fs::read_to_string(daemon.dir.join("config.toml")).unwrap();
+    assert!(toml_text.contains("# top user comment"), "{toml_text}");
+    assert!(toml_text.contains("# keep finder comment"), "{toml_text}");
+    assert!(toml_text.contains("[[models]]"), "{toml_text}");
+    assert!(toml_text.contains("id = \"alpha\""), "{toml_text}");
+
+    let reloaded = mozart_core::config::Config::load_from(Some(&daemon.dir.join("config.toml")))
+        .unwrap();
+    let finder_cfg = reloaded.finder.unwrap();
+    assert_eq!(finder_cfg.llm_base_url, "https://api.example.com/v1");
+    assert_eq!(finder_cfg.llm_model, "gpt-4o-mini");
+    assert_eq!(
+        finder_cfg.enabled_sources,
+        Some(vec!["modelscope".to_string(), "moegirl".to_string()])
+    );
+    assert_eq!(finder_cfg.idle_timeout_secs, 900);
+    assert_eq!(finder_cfg.max_tool_steps, 0);
+
+    // 2. enabled_sources = null 清除覆盖回到默认源集合。
+    let clear_reply = call(
+        &conn,
+        ctl::DAEMON_FINDER_CONFIG_SET,
+        br#"{"enabled_sources":null}"#,
+    );
+    assert_eq!(clear_reply.status, "ok", "{clear_reply:?}");
+    let reloaded_clear =
+        mozart_core::config::Config::load_from(Some(&daemon.dir.join("config.toml"))).unwrap();
+    assert_eq!(reloaded_clear.finder.unwrap().enabled_sources, None);
+
+    // 3. 空 patch 返回 updated = false。
+    let noop_reply = call(&conn, ctl::DAEMON_FINDER_CONFIG_SET, b"{}");
+    assert_eq!(noop_reply.status, "ok", "{noop_reply:?}");
+    let noop_data: DaemonFinderConfigSetData = serde_json::from_value(noop_reply.data).unwrap();
+    assert!(!noop_data.updated);
+
+    // 4. 密钥字段与超界 max_tool_steps 必须被拒绝且不污染 TOML。
+    let secret_reply = call(
+        &conn,
+        ctl::DAEMON_FINDER_CONFIG_SET,
+        br#"{"llm_api_key":"sk-demo-never-write"}"#,
+    );
+    assert_eq!(secret_reply.status, "error");
+    assert_eq!(secret_reply.code, ctl::CODE_INVALID_ARGUMENT);
+
+    let bad_steps = call(
+        &conn,
+        ctl::DAEMON_FINDER_CONFIG_SET,
+        br#"{"max_tool_steps":201}"#,
+    );
+    assert_eq!(bad_steps.status, "error");
+    assert_eq!(bad_steps.code, ctl::CODE_INVALID_ARGUMENT);
+
+    let final_toml = fs::read_to_string(daemon.dir.join("config.toml")).unwrap();
+    assert!(!final_toml.contains("sk-demo-never-write"));
+    assert!(!final_toml.contains("201"));
 }

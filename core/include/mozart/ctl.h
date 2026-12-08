@@ -90,6 +90,8 @@ enum {
     // AI 权重检索与批编译扩展（SPEC-14）
     MOZART_CTL_DAEMON_FINDER_WAKE               = 0x012F, // 体 {}（空），按需唤醒 mozart-finder 子进程，data {"socket_path","state"}
     MOZART_CTL_DAEMON_MODEL_IMPORT_BATCH_SUBMIT = 0x0130, // 体 {"items":[ModelImportSubmitRequest],"confirm_stop_services":bool}，data {"batch_id","jobs":[...]}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_HISTORY      = 0x0131, // 体 {"limit"?:u32}，查询持久化模型导入历史，data {"records":[ModelImportHistoryRecord]}
+    MOZART_CTL_DAEMON_FINDER_CONFIG_SET         = 0x0132, // 体 DaemonFinderConfigSetRequest，持 toml_lock 保注释原子写回 [finder] 非敏感配置，data {"updated":bool}
 
     MOZART_CTL_PRE_HELLO      = 0x0201,
     MOZART_CTL_PRE_SET_ROUTE  = 0x0202,

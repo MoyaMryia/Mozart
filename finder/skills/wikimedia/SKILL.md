@@ -10,36 +10,36 @@ api_hosts:
 download_hosts:
   - upload.wikimedia.org
 rate_limit_rpm: 30
+priority: 90
+default_enabled: false
+region: global
 ---
 
-# Wikimedia / Wikipedia Public Avatar Source
+# Wikimedia / Wikipedia Public Avatar Source (Optional / Global Network)
 
-Use this source for general encyclopedia portraits or openly licensed imagery when the weight repository does not include a preview image.
+Optional global encyclopedia and openly licensed raster portrait source (disabled by default; enable in settings when global network or proxy access to Wikipedia/Wikimedia is available). Use when the weight repository has no preview image.
 
-## Wikipedia Page Summary (Fast Thumbnail)
+## Wikipedia `pageimages` Lookup
 
-- Chinese Wikipedia:
-  `GET https://zh.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
-- English Wikipedia:
-  `GET https://en.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
-- Read `thumbnail.source` (must end in `.png`, `.jpg`, `.jpeg`, or `.webp`; skip `.svg`) and `content_urls.desktop.page`.
+- **Fast summary** (when exact page title is known):
+  - `GET https://zh.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
+  - `GET https://en.wikipedia.org/api/rest_v1/page/summary/{encoded_title}`
+  - Read `thumbnail.source` (raster `.png`, `.jpg`, `.jpeg`, `.webp`; skip `.svg`) and `content_urls.desktop.page`.
+- **Single-call search + `pageimages`** (when exact title is unknown):
+  - `GET https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=<query>&gsrlimit=5&prop=pageimages&pithumbsize=512&format=json`
+  - (Use `zh.wikipedia.org` for Chinese titles.)
+  - Read `query.pages.*.thumbnail.source` on `upload.wikimedia.org`.
 
-## Wikipedia Title Search
+## Wikimedia Commons `imageinfo` Search (Open Licenses)
 
-- If the exact page title is unknown:
-  `GET https://zh.wikipedia.org/w/api.php?action=query&list=search&srsearch=<query>&srlimit=5&format=json`
-  (or use `en.wikipedia.org` for English queries).
-
-## Wikimedia Commons File Search with License
-
-- Query Commons files with thumbnail URL and license metadata:
+- Query Commons file namespace with 512 px raster thumbnail and license metadata:
   `GET https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=<query>&gsrlimit=5&prop=imageinfo&iiprop=url|mime|size|extmetadata&iiurlwidth=512&format=json`
 - Inspect `query.pages.*.imageinfo[0]`:
-  - Use `thumburl` (preferred raster thumbnail on `upload.wikimedia.org`) or `url` if already `.png`/`.jpg`/`.webp` and `<= 2 MiB`.
-  - Skip any entry with `mime == "image/svg+xml"` or `.svg` URL.
-  - Record license from `extmetadata.LicenseShortName.value` and page attribution.
+  - Prefer `thumburl` (raster thumbnail on `upload.wikimedia.org`) or `url` if already `.png`/`.jpg`/`.webp` and `<= 2 MiB`.
+  - **Strictly skip** `mime == "image/svg+xml"` or `.svg` URLs.
+  - Record license from `extmetadata.LicenseShortName.value` for attribution.
 
-## Fetching and Curating
+## Fallback Rules
 
-- Download the chosen image via `ws_fetch` into the staging workspace and pass the relative path to `ws_curate`.
-- Leave avatar empty if no accurate raster image is available.
+- If `SourceUnavailable` is returned, stop calling Wikipedia/Wikimedia immediately and switch to `baike`, `moegirl`, or `anilist`.
+- Download via `ws_fetch` and pass the relative path to `ws_curate`; omit avatar cleanly if no accurate raster portrait exists.

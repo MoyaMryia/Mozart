@@ -46,6 +46,7 @@ const ITEMS_SUBDIR: &str = "items";
 const TMP_SUBDIR: &str = ".tmp";
 const MANIFEST_FILE: &str = "manifest.json";
 const MAX_INSPECT_DIR_ENTRIES: usize = 256;
+const MAX_LEAF_NAME_BYTES: usize = 200;
 
 static WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -103,6 +104,16 @@ pub struct DownloadProgress {
     pub downloaded_files: Vec<String>,
     pub files_done: usize,
     pub files_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub handoff_started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_error: Option<String>,
 }
 
 struct ActiveDownloadSlot {
@@ -142,6 +153,13 @@ impl DownloadGuard {
         let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(active) = guard.as_mut() {
             active.progress.item_id = Some(item_id);
+        }
+    }
+
+    pub fn set_session_id(&self, session_id: Option<String>) {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = guard.as_mut() {
+            active.progress.session_id = session_id;
         }
     }
 
@@ -253,9 +271,10 @@ impl Drop for DownloadGuard {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchTarget {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
 }
 
@@ -326,6 +345,9 @@ pub struct StagingManifest {
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_model_id: Option<String>,
+    /// 多说话人压缩包保留的原始下载子目录名（仅在未立即清理时记录，供删除条目时联动回收）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_subdir: Option<String>,
     pub created_unix_ms: u64,
 }
 
@@ -504,6 +526,22 @@ pub struct CurateRequest {
     pub license: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpdateItemMetaRequest {
+    pub item_id: String,
+    pub display_name: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub note: Option<String>,
+    pub voice_hint: Option<Option<VoiceHint>>,
+    pub avatar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrphanCleanupResult {
+    pub freed_bytes: u64,
+    pub removed_dirs: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StagingOverview {
     pub items: Vec<StagingManifest>,
@@ -621,6 +659,11 @@ impl Workspace {
                 downloaded_files: Vec::new(),
                 files_done: 0,
                 files_total,
+                session_id: None,
+                handoff_started: false,
+                handoff_run_id: None,
+                handoff_status: None,
+                handoff_error: None,
             },
             cancel_flag: cancel_flag.clone(),
             cancel_notify: cancel_notify.clone(),
@@ -647,6 +690,129 @@ impl Workspace {
         } else {
             (false, None)
         }
+    }
+
+    pub fn set_last_download_handoff(&self, download_id: &str, run_id: String) {
+        {
+            let mut active = self
+                .active_download
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = active.as_mut() {
+                if slot.download_id == download_id {
+                    slot.progress.handoff_started = true;
+                    slot.progress.handoff_run_id = Some(run_id.clone());
+                    slot.progress.handoff_status = Some("running".to_string());
+                    slot.progress.handoff_error = None;
+                    return;
+                }
+            }
+        }
+        let mut last = self.last_download.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = last.as_mut() {
+            if prev.download_id.as_deref() == Some(download_id) {
+                prev.handoff_started = true;
+                prev.handoff_run_id = Some(run_id);
+                prev.handoff_status = Some("running".to_string());
+                prev.handoff_error = None;
+            }
+        }
+    }
+
+    /// 当下载后自动接力无法启动（如未配置模型、会话繁忙或缺失）时，显式写入失败态与原因，避免前端卡死。
+    pub fn set_last_download_handoff_failed(&self, download_id: &str, error: String) {
+        {
+            let mut active = self
+                .active_download
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = active.as_mut() {
+                if slot.download_id == download_id {
+                    slot.progress.handoff_started = true;
+                    slot.progress.handoff_status = Some("failed".to_string());
+                    slot.progress.handoff_error = Some(error);
+                    return;
+                }
+            }
+        }
+        let mut last = self.last_download.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = last.as_mut() {
+            if prev.download_id.as_deref() == Some(download_id) {
+                prev.handoff_started = true;
+                prev.handoff_status = Some("failed".to_string());
+                prev.handoff_error = Some(error);
+            }
+        }
+    }
+
+    fn apply_handoff_outcome(
+        progress: &mut DownloadProgress,
+        status: &str,
+        error: Option<String>,
+        item_id: Option<String>,
+    ) {
+        if status == "completed" {
+            progress.handoff_status = Some("completed".to_string());
+            progress.handoff_error = None;
+            if let Some(id) = item_id {
+                progress.item_id = Some(id);
+            }
+        } else if progress.item_id.is_some() {
+            // 若文件已被成功整理为暂存条目，保留完成态，避免后续总结报错覆盖已成功整理的结果。
+            progress.handoff_status = Some("completed".to_string());
+            progress.handoff_error = None;
+        } else {
+            progress.handoff_status = Some(status.to_string());
+            progress.handoff_error = error;
+        }
+    }
+
+    /// 接力 Agent 运行进入终态（`completed` / `failed` / `cancelled`）时同步更新关联下载记录的接力结果。
+    pub fn update_download_handoff_outcome(
+        &self,
+        run_id: &str,
+        status: &str,
+        error: Option<String>,
+        item_id: Option<String>,
+    ) {
+        {
+            let mut active = self
+                .active_download
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = active.as_mut() {
+                if slot.progress.handoff_run_id.as_deref() == Some(run_id) {
+                    Self::apply_handoff_outcome(&mut slot.progress, status, error, item_id);
+                    return;
+                }
+            }
+        }
+        let mut last = self.last_download.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = last.as_mut() {
+            if prev.handoff_run_id.as_deref() == Some(run_id) {
+                Self::apply_handoff_outcome(prev, status, error, item_id);
+            }
+        }
+    }
+
+    /// 当 `ws_curate` 成功整理了最近一次下载记录中的文件（无论自动接力还是用户后续重试）时，标记接力已完成。
+    fn mark_handoff_completed_for_source(&self, source_rel_path: &str, item_id: &str) {
+        let mut last = self.last_download.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = last.as_mut() {
+            if prev.downloaded_files.iter().any(|p| p == source_rel_path) {
+                prev.handoff_status = Some("completed".to_string());
+                prev.handoff_error = None;
+                prev.item_id = Some(item_id.to_string());
+            }
+        }
+    }
+
+    fn active_download_lock_info(&self) -> Option<Option<String>> {
+        self.active_download
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|a| a.progress.candidate_id.clone())
     }
 
     pub fn ensure_layout(&self) -> Result<(), ApiError> {
@@ -742,19 +908,24 @@ impl Workspace {
                 return Err(ApiError::code("Rejected", "download cancelled by user"));
             }
 
-            let file_name = derive_safe_filename(&target.url, target.filename.as_deref())?;
-            let file_kind = classify_allowed_download_extension(&file_name)?;
+            let mut file_name = derive_safe_filename(&target.url, target.filename.as_deref())?;
+            reject_forbidden_download_extension(&file_name)?;
+
+            let stream = http
+                .open_download_stream(policy, secrets, &target.url)
+                .await
+                .map_err(map_net_error)?;
+
+            // 允许无后缀图源 URL（如百度百科 bkimg.cdn.bcebos.com/pic/...、萌娘缩略图），
+            // 以 Content-Type + 落盘魔数共同判定文件类型。
+            let file_kind =
+                classify_download_kind(&file_name, stream.content_type.as_deref())?;
             let per_file_cap = match file_kind {
                 AllowedFileKind::Image => MODEL_AVATAR_MAX_BYTES as u64,
                 AllowedFileKind::Weight | AllowedFileKind::Index | AllowedFileKind::Archive => {
                     self.cfg.max_upload_bytes
                 }
             };
-
-            let stream = http
-                .open_download_stream(policy, secrets, &target.url)
-                .await
-                .map_err(map_net_error)?;
 
             if let Some(len) = stream.content_length {
                 if len > per_file_cap {
@@ -797,19 +968,20 @@ impl Workspace {
                 }
             };
 
-            // 图片必须校验真实文件头魔数，拒绝伪装扩展名或 SVG。
+            // 图片必须校验真实文件头魔数（仅 PNG/JPEG/WEBP），拒绝伪装扩展名、HTML 错误页或 SVG。
             if file_kind == AllowedFileKind::Image {
                 let bytes = fs::read(&tmp_path).map_err(|e| {
                     let _ = fs::remove_file(&tmp_path);
                     ApiError::internal(format!("read downloaded image: {e}"))
                 })?;
-                if sniff_allowed_image_magic(&bytes).is_none() {
+                let Some((_mime, canonical_ext)) = sniff_allowed_image_magic(&bytes) else {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(ApiError::code(
                         "UnsupportedMediaType",
                         format!("file '{file_name}' is not a valid PNG, JPEG, or WEBP image"),
                     ));
-                }
+                };
+                file_name = finalize_image_filename(&file_name, canonical_ext);
             }
 
             let dest_path = unique_dest_path(&dest_dir, &file_name);
@@ -891,10 +1063,20 @@ impl Workspace {
                 bytes: meta.len(),
                 oversized_warning: meta.len() > self.cfg.max_upload_bytes,
             }),
-            _ => Ok(InspectResult::Other {
-                path: display_rel,
-                bytes: meta.len(),
-            }),
+            _ => {
+                // 允许无扩展名的栅格图文件通过魔数识别（例如无后缀百科图源缓存）。
+                if meta.len() > 0 && meta.len() <= MODEL_AVATAR_MAX_BYTES as u64 {
+                    if let Ok(bytes) = fs::read(&target) {
+                        if sniff_allowed_image_magic(&bytes).is_some() {
+                            return inspect_image_file(&target, &display_rel, meta.len());
+                        }
+                    }
+                }
+                Ok(InspectResult::Other {
+                    path: display_rel,
+                    bytes: meta.len(),
+                })
+            }
         }
     }
 
@@ -917,6 +1099,8 @@ impl Workspace {
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        let source_download_subdir = extract_downloads_subdir(&self.cfg.staging_dir, &source_abs);
+        let source_rel_path = relative_to_staging(&self.cfg.staging_dir, &source_abs).ok();
 
         // 校验避免重名的已有 model_id 集合（已安装 + 已暂存条目）。
         let mut taken_ids: HashSet<String> = installed_model_ids.iter().cloned().collect();
@@ -924,19 +1108,8 @@ impl Workspace {
             taken_ids.insert(item.model_id);
         }
 
-        let base_stem = req
-            .model_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or(req.display_name.as_deref())
-            .or_else(|| {
-                req.zip_pth_entry
-                    .as_deref()
-                    .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
-            })
-            .or_else(|| source_abs.file_stem().and_then(|s| s.to_str()))
-            .unwrap_or("voice-model");
-        let model_id = resolve_unique_model_id(base_stem, &taken_ids);
+        let base_stem = derive_best_model_id(&req, &source_abs);
+        let model_id = resolve_unique_model_id(&base_stem, &taken_ids);
         let display_name = req
             .display_name
             .as_deref()
@@ -975,21 +1148,26 @@ impl Workspace {
 
         let curate_result = async {
             let mut extracted_bytes_total: u64 = 0;
+            let mut newly_allocated_bytes: u64 = 0;
             let mut files = Vec::new();
             let pth_file: String;
             let mut index_file: Option<String> = None;
             let mut avatar_file: Option<String> = None;
             let mut avatar_mime: Option<String> = None;
+            let mut zip_pth_count: usize = 0;
+            let mut pth_linked = false;
+            let mut linked_index_abs: Option<PathBuf> = None;
 
             match source_ext.as_str() {
                 "zip" => {
-                    let (chosen_pth, chosen_idx, chosen_avatar) = select_zip_members(
+                    let (chosen_pth, chosen_idx, chosen_avatar, pth_count) = select_zip_members(
                         &source_abs,
                         req.zip_pth_entry.as_deref(),
                         req.zip_index_entry.as_deref(),
                         req.zip_avatar_entry.as_deref(),
                         self.cfg.max_extract_bytes,
                     )?;
+                    zip_pth_count = pth_count;
 
                     let pth_dest_name = sanitize_leaf_name(&chosen_pth, "model.pth")?;
                     let (b, sha) = extract_single_zip_member(
@@ -1000,6 +1178,7 @@ impl Workspace {
                         &mut extracted_bytes_total,
                         self.cfg.max_extract_bytes,
                     )?;
+                    newly_allocated_bytes = newly_allocated_bytes.saturating_add(b);
                     pth_file = pth_dest_name.clone();
                     files.push(ManifestFileEntry {
                         name: pth_dest_name,
@@ -1018,6 +1197,7 @@ impl Workspace {
                             &mut extracted_bytes_total,
                             self.cfg.max_extract_bytes,
                         )?;
+                        newly_allocated_bytes = newly_allocated_bytes.saturating_add(ib);
                         index_file = Some(idx_name.clone());
                         files.push(ManifestFileEntry {
                             name: idx_name,
@@ -1040,6 +1220,7 @@ impl Workspace {
                         let (fname, mime, ab, asha) =
                             finalize_validated_avatar(&tmp_av, &tmp_dir)?;
                         let _ = fs::remove_file(&tmp_av);
+                        newly_allocated_bytes = newly_allocated_bytes.saturating_add(ab);
                         avatar_file = Some(fname.clone());
                         avatar_mime = Some(mime);
                         files.push(ManifestFileEntry {
@@ -1058,11 +1239,15 @@ impl Workspace {
                             .unwrap_or("model.pth"),
                         "model.pth",
                     )?;
-                    let (b, sha) = copy_bounded_file(
+                    let (b, sha, linked) = link_or_copy_bounded_file(
                         &source_abs,
                         &tmp_dir.join(&pth_name),
                         self.cfg.max_upload_bytes,
                     )?;
+                    pth_linked = linked;
+                    if !linked {
+                        newly_allocated_bytes = newly_allocated_bytes.saturating_add(b);
+                    }
                     pth_file = pth_name.clone();
                     files.push(ManifestFileEntry {
                         name: pth_name,
@@ -1100,11 +1285,16 @@ impl Workspace {
                         .unwrap_or("model.index"),
                     "model.index",
                 )?;
-                let (ib, isha) = copy_bounded_file(
+                let (ib, isha, linked) = link_or_copy_bounded_file(
                     &idx_abs,
                     &tmp_dir.join(&idx_name),
                     self.cfg.max_upload_bytes,
                 )?;
+                if linked {
+                    linked_index_abs = Some(idx_abs);
+                } else {
+                    newly_allocated_bytes = newly_allocated_bytes.saturating_add(ib);
+                }
                 index_file = Some(idx_name.clone());
                 files.push(ManifestFileEntry {
                     name: idx_name,
@@ -1132,6 +1322,7 @@ impl Workspace {
                     files.retain(|f| f.kind != "avatar");
                 }
                 let (fname, mime, ab, asha) = finalize_validated_avatar(&av_abs, &tmp_dir)?;
+                newly_allocated_bytes = newly_allocated_bytes.saturating_add(ab);
                 avatar_file = Some(fname.clone());
                 avatar_mime = Some(mime);
                 files.push(ManifestFileEntry {
@@ -1143,13 +1334,21 @@ impl Workspace {
             }
 
             let total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
-            self.check_disk_and_quota(total_bytes)?;
+            self.check_disk_and_quota(newly_allocated_bytes)?;
 
             let pth_in_tmp = tmp_dir.join(&pth_file);
             let idx_in_tmp = index_file.as_ref().map(|f| tmp_dir.join(f));
             let preflight = self
                 .run_preflight_check(&pth_in_tmp, idx_in_tmp.as_deref(), &model_id)
                 .await;
+
+            // 单体权重或单说话人压缩包整理完毕后立即回收 downloads/<candidate_id>；多说话人合集包保留引用供后续继续整理或删除时联动清理。
+            let cleanup_candidate_dir = source_ext == "pth" || zip_pth_count == 1;
+            let retained_download_subdir = if cleanup_candidate_dir {
+                None
+            } else {
+                source_download_subdir.clone()
+            };
 
             let manifest = StagingManifest {
                 item_id: item_id.clone(),
@@ -1172,6 +1371,7 @@ impl Workspace {
                 preflight,
                 installed: false,
                 installed_model_id: None,
+                download_subdir: retained_download_subdir,
                 created_unix_ms: now_unix_ms(),
             };
 
@@ -1179,6 +1379,25 @@ impl Workspace {
             let final_dir = self.cfg.staging_dir.join(ITEMS_SUBDIR).join(&item_id);
             fs::rename(&tmp_dir, &final_dir)
                 .map_err(|e| ApiError::internal(format!("publish curated staging item: {e}")))?;
+
+            if let Some(ref rel) = source_rel_path {
+                self.mark_handoff_completed_for_source(rel, &item_id);
+            }
+
+            if cleanup_candidate_dir {
+                if let Some(ref subdir) = source_download_subdir {
+                    let dir_to_clean = self.cfg.staging_dir.join(DOWNLOADS_SUBDIR).join(subdir);
+                    let _ = fs::remove_dir_all(&dir_to_clean);
+                } else {
+                    if pth_linked {
+                        let _ = fs::remove_file(&source_abs);
+                    }
+                    if let Some(ref idx_abs) = linked_index_abs {
+                        let _ = fs::remove_file(idx_abs);
+                    }
+                }
+            }
+
             Ok(manifest)
         }
         .await;
@@ -1481,10 +1700,227 @@ impl Workspace {
 
     pub fn delete_item(&self, item_id: &str) -> Result<u64, ApiError> {
         let item_dir = self.resolve_item_dir(item_id)?;
-        let freed = dir_size_bytes(&item_dir);
+        let manifest_opt = read_manifest_from_dir(&item_dir, item_id).ok();
+        let mut freed = dir_size_bytes(&item_dir);
         fs::remove_dir_all(&item_dir)
             .map_err(|e| ApiError::internal(format!("failed to delete staging item: {e}")))?;
+
+        // 联动清理该条目独占的原始下载子目录（多说话人压缩包在最后一个引用条目删除后回收）。
+        if let Some(subdir) = manifest_opt.and_then(|m| m.download_subdir) {
+            let still_referenced = self
+                .list_items()
+                .unwrap_or_default()
+                .iter()
+                .any(|item| item.download_subdir.as_deref() == Some(subdir.as_str()));
+            let active_matches = match self.active_download_lock_info() {
+                None => false,
+                Some(Some(cid)) => cid == subdir,
+                Some(None) => true,
+            };
+            if !still_referenced && !active_matches {
+                let dl_dir = self.cfg.staging_dir.join(DOWNLOADS_SUBDIR).join(&subdir);
+                if dl_dir.is_dir() {
+                    let dl_bytes = dir_size_bytes(&dl_dir);
+                    if fs::remove_dir_all(&dl_dir).is_ok() {
+                        freed = freed.saturating_add(dl_bytes);
+                    }
+                }
+            }
+        }
         Ok(freed)
+    }
+
+    /// 原地更新暂存条目的名称、标签、备注、声线提示或头像（无需重新整理权重）。
+    pub fn update_item_meta(&self, req: UpdateItemMetaRequest) -> Result<StagingManifest, ApiError> {
+        let item_dir = self.resolve_item_dir(&req.item_id)?;
+        let mut manifest = read_manifest_from_dir(&item_dir, &req.item_id)?;
+
+        if let Some(raw_name) = req.display_name {
+            let trimmed = raw_name.trim();
+            if !trimmed.is_empty() {
+                manifest.display_name = trimmed
+                    .chars()
+                    .take(MODEL_DISPLAY_NAME_MAX_CHARS)
+                    .collect();
+            }
+        }
+        if let Some(raw_tags) = req.tags {
+            manifest.tags = clamp_and_dedup_tags(&raw_tags);
+        }
+        if let Some(raw_note) = req.note {
+            let trimmed = raw_note.trim();
+            manifest.note = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(MODEL_NOTE_MAX_CHARS).collect())
+            };
+        }
+        if let Some(vh) = req.voice_hint {
+            manifest.voice_hint = vh;
+        }
+        if let Some(raw_av) = req.avatar_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let av_abs = resolve_within_staging(&self.cfg.staging_dir, raw_av, true)?;
+            if av_abs
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            {
+                return Err(ApiError::code(
+                    "UnsupportedMediaType",
+                    "SVG images are forbidden for avatar",
+                ));
+            }
+            let prev_avatar = manifest.avatar_file.clone();
+            let (fname, mime, ab, asha) = finalize_validated_avatar(&av_abs, &item_dir)?;
+            if let Some(old) = prev_avatar {
+                if old != fname {
+                    let _ = fs::remove_file(item_dir.join(&old));
+                }
+            }
+            manifest.files.retain(|f| f.kind != "avatar");
+            manifest.files.push(ManifestFileEntry {
+                name: fname.clone(),
+                kind: "avatar".to_string(),
+                bytes: ab,
+                sha256: asha,
+            });
+            manifest.avatar_file = Some(fname);
+            manifest.avatar_mime = Some(mime);
+            manifest.total_bytes = manifest.files.iter().map(|f| f.bytes).sum();
+        }
+
+        write_manifest_atomic(&item_dir.join(MANIFEST_FILE), &manifest)?;
+        Ok(manifest)
+    }
+
+    /// 将所有暂存条目的 `installed` / `installed_model_id` 与本机真实已装模型列表动态对账并落盘修正。
+    pub fn reconcile_installed(
+        &self,
+        installed_model_ids: &HashSet<String>,
+    ) -> Result<Vec<StagingManifest>, ApiError> {
+        let mut items = self.list_items()?;
+        for item in &mut items {
+            let matched_id = item
+                .installed_model_id
+                .as_deref()
+                .filter(|id| installed_model_ids.contains(*id))
+                .or_else(|| {
+                    installed_model_ids
+                        .contains(&item.model_id)
+                        .then_some(item.model_id.as_str())
+                })
+                .map(str::to_string);
+
+            let should_be_installed = matched_id.is_some();
+            if item.installed != should_be_installed || item.installed_model_id != matched_id {
+                item.installed = should_be_installed;
+                item.installed_model_id = matched_id;
+                if let Ok(item_dir) = self.resolve_item_dir(&item.item_id) {
+                    let _ = write_manifest_atomic(&item_dir.join(MANIFEST_FILE), item);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// 统计 `downloads/` 下不属于当前活跃下载的孤儿缓存字节数。
+    pub fn orphan_download_bytes(&self) -> u64 {
+        let downloads_dir = self.cfg.staging_dir.join(DOWNLOADS_SUBDIR);
+        let Ok(read_dir) = fs::read_dir(&downloads_dir) else {
+            return 0;
+        };
+        let active = self.active_download_lock_info();
+        if matches!(active, Some(None)) {
+            return 0;
+        }
+        let active_cid = active.flatten();
+
+        let mut total: u64 = 0;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == TMP_SUBDIR || active_cid.as_deref() == Some(name) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
+    /// 清理 `downloads/` 下不属于当前活跃下载的孤儿目录与残留文件。
+    pub fn cleanup_orphan_downloads(&self) -> Result<OrphanCleanupResult, ApiError> {
+        let downloads_dir = self.cfg.staging_dir.join(DOWNLOADS_SUBDIR);
+        let read_dir = match fs::read_dir(&downloads_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(OrphanCleanupResult {
+                    freed_bytes: 0,
+                    removed_dirs: 0,
+                });
+            }
+            Err(e) => {
+                return Err(ApiError::internal(format!(
+                    "failed to list downloads directory: {e}"
+                )));
+            }
+        };
+
+        let active = self.active_download_lock_info();
+        if matches!(active, Some(None)) {
+            return Ok(OrphanCleanupResult {
+                freed_bytes: 0,
+                removed_dirs: 0,
+            });
+        }
+        let active_cid = active.flatten();
+
+        let mut freed_bytes: u64 = 0;
+        let mut removed_dirs: usize = 0;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == TMP_SUBDIR || active_cid.as_deref() == Some(name) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let size = dir_size_bytes(&path);
+                if fs::remove_dir_all(&path).is_ok() {
+                    freed_bytes = freed_bytes.saturating_add(size);
+                    removed_dirs += 1;
+                }
+            } else if meta.is_file() {
+                let size = meta.len();
+                if fs::remove_file(&path).is_ok() {
+                    freed_bytes = freed_bytes.saturating_add(size);
+                    removed_dirs += 1;
+                }
+            }
+        }
+
+        Ok(OrphanCleanupResult {
+            freed_bytes,
+            removed_dirs,
+        })
     }
 
     pub fn mark_installed(
@@ -1542,7 +1978,7 @@ pub fn clamp_and_dedup_tags(raw: &[String]) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllowedFileKind {
+pub enum AllowedFileKind {
     Weight,
     Index,
     Archive,
@@ -1550,7 +1986,7 @@ enum AllowedFileKind {
 }
 
 impl AllowedFileKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Weight => "pth",
             Self::Index => "index",
@@ -1597,47 +2033,131 @@ pub fn validate_item_id(id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn classify_allowed_download_extension(file_name: &str) -> Result<AllowedFileKind, ApiError> {
+fn reject_forbidden_download_extension(file_name: &str) -> Result<(), ApiError> {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext == "svg" {
+        return Err(ApiError::code(
+            "UnsupportedMediaType",
+            "SVG images are forbidden for security reasons",
+        ));
+    }
+    Ok(())
+}
+
+/// 综合文件名后缀与远端 `Content-Type` 判定允许下载的文件类型。
+/// 无后缀图片 URL（如 `bkimg.cdn.bcebos.com/pic/...`、萌娘缩略图）按 `Content-Type` 归为图片，
+/// 落盘前再强制校验 PNG/JPEG/WEBP 真实魔数。
+pub fn classify_download_kind(
+    file_name: &str,
+    content_type: Option<&str>,
+) -> Result<AllowedFileKind, ApiError> {
+    let mime = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "image/svg+xml" {
+        return Err(ApiError::code(
+            "UnsupportedMediaType",
+            "SVG images are forbidden for security reasons",
+        ));
+    }
+
     let ext = Path::new(file_name)
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     match ext.as_str() {
-        "pth" => Ok(AllowedFileKind::Weight),
-        "index" => Ok(AllowedFileKind::Index),
-        "zip" => Ok(AllowedFileKind::Archive),
-        "png" | "jpg" | "jpeg" | "webp" => Ok(AllowedFileKind::Image),
         "svg" => Err(ApiError::code(
             "UnsupportedMediaType",
             "SVG images are forbidden for security reasons",
         )),
-        other => Err(ApiError::code(
-            "UnsupportedMediaType",
-            format!("unsupported download file extension '.{other}'"),
-        )),
+        "pth" => Ok(AllowedFileKind::Weight),
+        "index" => Ok(AllowedFileKind::Index),
+        "zip" => Ok(AllowedFileKind::Archive),
+        "png" | "jpg" | "jpeg" | "webp" => Ok(AllowedFileKind::Image),
+        _ => {
+            if matches!(
+                mime.as_str(),
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+            ) {
+                Ok(AllowedFileKind::Image)
+            } else if matches!(
+                mime.as_str(),
+                "application/zip" | "application/x-zip-compressed"
+            ) {
+                Ok(AllowedFileKind::Archive)
+            } else if ext.is_empty() && (mime.is_empty() || mime == "application/octet-stream") {
+                // 允许无扩展名且未标明图片 MIME 的图源响应进入 2 MiB 魔数校验。
+                Ok(AllowedFileKind::Image)
+            } else {
+                Err(ApiError::code(
+                    "UnsupportedMediaType",
+                    format!(
+                        "unsupported download file '{file_name}' (Content-Type: '{}')",
+                        if mime.is_empty() { "unknown" } else { &mime }
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// 为无后缀或非标准后缀的图片文件名补全规范化栅格扩展名，便于工作区检查与预览。
+pub fn finalize_image_filename(file_name: &str, canonical_ext: &str) -> String {
+    let has_raster_ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"));
+    if has_raster_ext {
+        return file_name.to_string();
+    }
+    let suffix = format!(".{canonical_ext}");
+    let max_stem_bytes = MAX_LEAF_NAME_BYTES.saturating_sub(suffix.len());
+    let mut stem = String::new();
+    for ch in file_name.chars() {
+        if stem.len() + ch.len_utf8() > max_stem_bytes {
+            break;
+        }
+        stem.push(ch);
+    }
+    if stem.is_empty() {
+        format!("avatar{suffix}")
+    } else {
+        format!("{stem}{suffix}")
     }
 }
 
 fn derive_safe_filename(raw_url: &str, explicit: Option<&str>) -> Result<String, ApiError> {
-    let candidate = if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        name.to_string()
-    } else {
-        let parsed = url::Url::parse(raw_url)
-            .map_err(|e| ApiError::invalid(format!("invalid download URL: {e}")))?;
-        let from_query = parsed
-            .query_pairs()
-            .find(|(k, _)| k.eq_ignore_ascii_case("FilePath") || k.eq_ignore_ascii_case("filename"))
-            .map(|(_, v)| v.into_owned());
-        let raw_seg = from_query
-            .as_deref()
-            .and_then(|p| p.rsplit('/').next())
-            .or_else(|| parsed.path_segments().and_then(|mut s| s.next_back()))
-            .unwrap_or("");
-        percent_decode_simple(raw_seg)
-    };
-    validate_leaf_name(&candidate)?;
-    Ok(candidate)
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_leaf_name(name)?;
+        return Ok(name.to_string());
+    }
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| ApiError::invalid(format!("invalid download URL: {e}")))?;
+    let from_query = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("FilePath") || k.eq_ignore_ascii_case("filename"))
+        .map(|(_, v)| v.into_owned());
+    let raw_seg = from_query
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .or_else(|| {
+            parsed
+                .path_segments()
+                .and_then(|segs| segs.rev().find(|s| !s.is_empty()))
+        })
+        .unwrap_or("");
+    let decoded = percent_decode_simple(raw_seg);
+    sanitize_leaf_name(&decoded, "download")
 }
 
 fn percent_decode_simple(s: &str) -> String {
@@ -1669,7 +2189,7 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn validate_leaf_name(name: &str) -> Result<(), ApiError> {
     if name.is_empty()
-        || name.len() > 200
+        || name.len() > MAX_LEAF_NAME_BYTES
         || name == "."
         || name == ".."
         || name.starts_with('.')
@@ -1957,7 +2477,7 @@ fn select_zip_members(
     explicit_index: Option<&str>,
     explicit_avatar: Option<&str>,
     max_extract_bytes: u64,
-) -> Result<(String, Option<String>, Option<String>), ApiError> {
+) -> Result<(String, Option<String>, Option<String>, usize), ApiError> {
     let file = File::open(zip_path)
         .map_err(|e| ApiError::internal(format!("open zip archive: {e}")))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -2014,6 +2534,7 @@ fn select_zip_members(
         all_names.insert(name);
     }
 
+    let pth_count = pths.len();
     let chosen_pth = match explicit_pth.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => {
             validate_zip_entry_name(p).map_err(ApiError::forbidden)?;
@@ -2075,7 +2596,7 @@ fn select_zip_members(
         None => None,
     };
 
-    Ok((chosen_pth, chosen_index, chosen_avatar))
+    Ok((chosen_pth, chosen_index, chosen_avatar, pth_count))
 }
 
 fn extract_single_zip_member(
@@ -2202,6 +2723,64 @@ fn finalize_validated_avatar(
         .map_err(|e| ApiError::internal(format!("write avatar file: {e}")))?;
     let sha = hex_lower(&Sha256::digest(&bytes));
     Ok((file_name, mime.to_string(), bytes.len() as u64, sha))
+}
+
+fn extract_downloads_subdir(staging_dir: &Path, abs_file: &Path) -> Option<String> {
+    let canon_downloads = fs::canonicalize(staging_dir.join(DOWNLOADS_SUBDIR)).ok()?;
+    let rel = abs_file.strip_prefix(&canon_downloads).ok()?;
+    let mut comps = rel.components();
+    let first = comps.next()?;
+    // 必须位于 downloads/<subdir>/<file> 之下，避免误删整个 downloads 根目录。
+    if comps.next().is_none() {
+        return None;
+    }
+    match first {
+        Component::Normal(name) => name.to_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// 优先硬链接减少大体积权重文件复制与磁盘翻倍；跨文件系统或不支持硬链接时自动回退有界复制。
+fn link_or_copy_bounded_file(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String, bool), ApiError> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|_| ApiError::not_found("source file not found"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ApiError::forbidden("source file must be a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(ApiError::code(
+            "PayloadTooLarge",
+            format!("file exceeds limit ({max_bytes} bytes)"),
+        ));
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        let mut reader = File::open(dst)
+            .map_err(|e| ApiError::internal(format!("open linked file: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut read_bytes: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| ApiError::internal(format!("hash linked file: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            read_bytes = read_bytes.saturating_add(n as u64);
+            if read_bytes > max_bytes {
+                let _ = fs::remove_file(dst);
+                return Err(ApiError::code("PayloadTooLarge", "file exceeded size limit"));
+            }
+            hasher.update(&buf[..n]);
+        }
+        return Ok((read_bytes, hex_lower(&hasher.finalize()), true));
+    }
+    let (written, sha) = copy_bounded_file(src, dst, max_bytes)?;
+    Ok((written, sha, false))
 }
 
 fn copy_bounded_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64, String), ApiError> {
@@ -2364,7 +2943,113 @@ fn resolve_unique_model_id(raw: &str, taken: &HashSet<String>) -> String {
     format!("voice-{}", now_unix_ms() % 1_000_000)
 }
 
-pub fn sanitize_model_id(raw: &str) -> String {
+/// 根据请求显式 `model_id`、名称、压缩包内路径、文件名与仓库名推导干净的 ASCII `model_id`，
+/// 避免仅因中文显示名或无意义 epoch 文件名（如 `rvc_e540.pth`）退化为丑陋的默认 ID。
+pub fn derive_best_model_id(req: &CurateRequest, source_abs: &Path) -> String {
+    if let Some(explicit) = req.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return sanitize_model_id(explicit);
+    }
+
+    let mut raw_candidates: Vec<&str> = Vec::new();
+    if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        raw_candidates.push(name);
+    }
+    if let Some(zip_entry) = req.zip_pth_entry.as_deref() {
+        let p = Path::new(zip_entry);
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            raw_candidates.push(stem);
+        }
+        if let Some(parent_name) = p.parent().and_then(|par| par.file_name()).and_then(|s| s.to_str()) {
+            raw_candidates.push(parent_name);
+        }
+    }
+    if let Some(stem) = source_abs.file_stem().and_then(|s| s.to_str()) {
+        raw_candidates.push(stem);
+    }
+    if let Some(repo) = req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((_, repo_leaf)) = repo.rsplit_once('/') {
+            if !repo_leaf.is_empty() {
+                raw_candidates.push(repo_leaf);
+            }
+        }
+        raw_candidates.push(repo);
+    }
+
+    let mut fallback_slug: Option<String> = None;
+    for raw in raw_candidates {
+        if let Some(slug) = sanitize_model_id_opt(raw) {
+            if is_meaningful_model_slug(&slug) {
+                return slug;
+            }
+            if fallback_slug.is_none() {
+                fallback_slug = Some(slug);
+            }
+        }
+    }
+    fallback_slug.unwrap_or_else(|| "voice-model".to_string())
+}
+
+fn is_meaningful_model_slug(slug: &str) -> bool {
+    if slug.len() < 2 || !slug.bytes().any(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    slug.split('-').any(|tok| !is_generic_model_token(tok))
+}
+
+fn is_generic_model_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if matches!(
+        tok,
+        "rvc"
+            | "rvcv2"
+            | "v1"
+            | "v2"
+            | "v3"
+            | "model"
+            | "models"
+            | "voice"
+            | "weight"
+            | "weights"
+            | "pth"
+            | "zip"
+            | "ckpt"
+            | "checkpoint"
+            | "epoch"
+            | "step"
+            | "final"
+            | "latest"
+            | "best"
+            | "f0"
+            | "32k"
+            | "40k"
+            | "48k"
+            | "g"
+            | "d"
+            | "e"
+            | "s"
+    ) {
+        return true;
+    }
+    // 过滤形如 e540 / s12000 / g8200 / v2 / 40k 的纯训练步数与版本号片段。
+    let bytes = tok.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'e' | b's' | b'g' | b'd' | b'v')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b'k'
+        && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    false
+}
+
+fn sanitize_model_id_opt(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.chars() {
@@ -2382,10 +3067,14 @@ pub fn sanitize_model_id(raw: &str) -> String {
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() || validate_model_id(&trimmed).is_err() {
-        "voice-model".to_string()
+        None
     } else {
-        trimmed
+        Some(trimmed)
     }
+}
+
+pub fn sanitize_model_id(raw: &str) -> String {
+    sanitize_model_id_opt(raw).unwrap_or_else(|| "voice-model".to_string())
 }
 
 pub fn available_disk_bytes(path: &Path) -> io::Result<u64> {
@@ -2448,6 +3137,9 @@ fn map_net_error(err: NetError) -> ApiError {
             ApiError::invalid(err.to_string())
         }
         NetError::RateLimited { .. } => ApiError::code("RateLimited", err.to_string()),
+        NetError::SourceUnavailable { .. } => {
+            ApiError::code("SourceUnavailable", err.to_string())
+        }
         _ => ApiError::code("BadGateway", err.to_string()),
     }
 }

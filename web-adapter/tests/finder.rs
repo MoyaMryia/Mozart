@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     body::{to_bytes, Body},
-    extract::Query,
+    extract::{Path as AxumPath, Query},
     http::{header, HeaderMap, Request, StatusCode},
     response::{
         sse::{Event, Sse},
@@ -565,6 +565,261 @@ async fn sanitize_model_import_preserves_batch_and_failure_class_while_stripping
     assert_eq!(mi["batch_index"], 2);
     assert_eq!(mi["batch_total"], 2);
     assert_eq!(mi["batch_results"][1]["failure_class"], "resource_or_timeout");
+
+    daemon_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn finder_session_stream_cancel_and_cleanup_orphans_proxy_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup(&dir, true).await;
+    let release_second = Arc::new(Notify::new());
+    let release_clone = release_second.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/finder/sessions/{id}/stream",
+            get(
+                move |AxumPath(id): AxumPath<String>,
+                      Query(params): Query<std::collections::HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    let release = release_clone.clone();
+                    async move {
+                        let after = params.get("after").cloned().unwrap_or_default();
+                        let last_id = headers
+                            .get("last-event-id")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let stream = async_stream::stream! {
+                            yield Ok::<Event, std::convert::Infallible>(
+                                Event::default()
+                                    .id("8")
+                                    .event("text_delta")
+                                    .data(json!({
+                                        "session_id": id,
+                                        "after": after,
+                                        "last_event_id": last_id,
+                                    }).to_string())
+                            );
+                            release.notified().await;
+                            yield Ok(
+                                Event::default()
+                                    .id("9")
+                                    .event("done")
+                                    .data(json!({"ok": true}).to_string())
+                            );
+                        };
+                        Sse::new(stream)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/finder/sessions/{id}/cancel",
+            post(|AxumPath(id): AxumPath<String>| async move {
+                Json(json!({
+                    "status": "ok",
+                    "code": "Ok",
+                    "reason": "",
+                    "data": { "session_id": id, "cancelled": true }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/finder/staging/cleanup-orphans",
+            post(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "code": "Ok",
+                    "reason": "",
+                    "data": { "removed": 2, "freed_bytes": 4096 }
+                }))
+            }),
+        );
+    let _server = spawn_mock_finder(&dir.path().join("finder.sock"), mock_router);
+
+    // 1. GET /api/v1/finder/sessions/{id}/stream?after=7 + Last-Event-ID 零缓冲流式透传。
+    let stream_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/finder/sessions/sess-42/stream?after=7")
+        .header(header::HOST, "localhost:8080")
+        .header(header::ACCEPT, "text/event-stream")
+        .header("last-event-id", "7")
+        .body(Body::empty())
+        .unwrap();
+    let stream_resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        app.router.clone().oneshot(stream_req),
+    )
+    .await
+    .expect("SSE headers must arrive immediately")
+    .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    assert_eq!(stream_resp.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(stream_resp.headers()["x-accel-buffering"], "no");
+
+    let mut body = stream_resp.into_body();
+    let mut first_buf = String::new();
+    while !first_buf.contains("sess-42") {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first SSE chunk must arrive before upstream ends")
+            .expect("stream must yield frame")
+            .expect("frame must succeed");
+        if let Some(data) = frame.data_ref() {
+            first_buf.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    assert!(first_buf.contains(r#""after":"7""#), "{first_buf}");
+    assert!(first_buf.contains(r#""last_event_id":"7""#), "{first_buf}");
+    release_second.notify_one();
+
+    let mut rest = String::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("remaining SSE frames must finish")
+    {
+        if let Some(data) = frame.unwrap().data_ref() {
+            rest.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    assert!(rest.contains("event: done"), "{rest}");
+
+    // 2. POST /api/v1/finder/sessions/{id}/cancel：支持空 body 与 `{}` JSON body。
+    let empty_cancel = Request::builder()
+        .method("POST")
+        .uri("/api/v1/finder/sessions/sess-42/cancel")
+        .header(header::HOST, "localhost:8080")
+        .body(Body::empty())
+        .unwrap();
+    let resp_cancel_empty = app.router.clone().oneshot(empty_cancel).await.unwrap();
+    assert_eq!(resp_cancel_empty.status(), StatusCode::OK);
+    assert_eq!(resp_cancel_empty.headers()[header::CACHE_CONTROL], "no-store");
+    let cancel_json: Value =
+        serde_json::from_slice(&to_bytes(resp_cancel_empty.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(cancel_json["data"]["session_id"], "sess-42");
+    assert_eq!(cancel_json["data"]["cancelled"], true);
+
+    let json_cancel = req_json(
+        "POST",
+        "/api/v1/finder/sessions/sess-42/cancel",
+        b"{}".to_vec(),
+    );
+    let resp_cancel_json = app.router.clone().oneshot(json_cancel).await.unwrap();
+    assert_eq!(resp_cancel_json.status(), StatusCode::OK);
+    assert_eq!(resp_cancel_json.headers()[header::CACHE_CONTROL], "no-store");
+
+    // 3. POST /api/v1/finder/staging/cleanup-orphans：支持空 body 代理。
+    let cleanup_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/finder/staging/cleanup-orphans")
+        .header(header::HOST, "localhost:8080")
+        .body(Body::empty())
+        .unwrap();
+    let resp_cleanup = app.router.clone().oneshot(cleanup_req).await.unwrap();
+    assert_eq!(resp_cleanup.status(), StatusCode::OK);
+    assert_eq!(resp_cleanup.headers()[header::CACHE_CONTROL], "no-store");
+    let cleanup_json: Value =
+        serde_json::from_slice(&to_bytes(resp_cleanup.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(cleanup_json["data"]["removed"], 2);
+}
+
+#[tokio::test]
+async fn model_import_history_route_forwards_limit_validates_bounds_and_sanitizes_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup(&dir, true).await;
+
+    let daemon_listener = Seqpacket::bind(&dir.path().join("daemon.sock")).unwrap();
+    daemon_listener.listen(4).unwrap();
+
+    let daemon_thread = std::thread::spawn(move || {
+        let expected_bodies = [json!({}), json!({ "limit": 5 })];
+        for expected_req in expected_bodies {
+            let conn = daemon_listener.accept().unwrap();
+            let msg = conn.recv(Some(Duration::from_secs(3))).unwrap();
+            let cmd = msg.header.type_;
+            assert_eq!(cmd, ctl::DAEMON_MODEL_IMPORT_HISTORY);
+            let req_body: Value = serde_json::from_slice(&msg.body).unwrap();
+            assert_eq!(req_body, expected_req);
+
+            let reply = json!({
+                "status": "ok",
+                "code": "Ok",
+                "reason": "",
+                "data": {
+                    "records": [{
+                        "job_id": "imp-1",
+                        "model_id": "demo-voice",
+                        "display_name": "Demo Voice",
+                        "item_id": "item-1",
+                        "state": "failed",
+                        "stage": "compiling_file",
+                        "failure_class": "resource_or_timeout",
+                        "error": "failed opening /home/example-user/models/.import-staging/voice.pth (see https://example.com/docs)",
+                        "log_tail": "trtexec stderr at /var/lib/mozart/work/engine.onnx: OOM",
+                        "started_unix_ms": 1000,
+                        "finished_unix_ms": 2000
+                    }]
+                }
+            });
+            conn.send(
+                ctl::DAEMON_MODEL_IMPORT_HISTORY,
+                msg.header.request_id,
+                &serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+        }
+    });
+
+    // 1. 无参数查询与 ?limit=5 均正常转发，且宿主机绝对路径在 HTTP 出口被脱敏。
+    let r1 = app
+        .router
+        .clone()
+        .oneshot(req_get("/api/v1/models/import/history"))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers()[header::CACHE_CONTROL], "no-store");
+    let body1: Value =
+        serde_json::from_slice(&to_bytes(r1.into_body(), 8192).await.unwrap()).unwrap();
+    let rec = &body1["data"]["records"][0];
+    assert_eq!(rec["job_id"], "imp-1");
+    assert_eq!(rec["item_id"], "item-1");
+    let err_str = rec["error"].as_str().unwrap();
+    assert!(!err_str.contains("/home/example-user"), "{err_str}");
+    assert!(err_str.contains("<path>/voice.pth"), "{err_str}");
+    assert!(err_str.contains("https://example.com/docs"), "{err_str}");
+    let tail_str = rec["log_tail"].as_str().unwrap();
+    assert!(!tail_str.contains("/var/lib/mozart"), "{tail_str}");
+    assert!(tail_str.contains("<path>/engine.onnx"), "{tail_str}");
+
+    let r2 = app
+        .router
+        .clone()
+        .oneshot(req_get("/api/v1/models/import/history?limit=5"))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers()[header::CACHE_CONTROL], "no-store");
+
+    // 2. 非法 limit / 未知参数 / 非法方法在 adapter 层拦截，不触达 daemon。
+    for bad_uri in [
+        "/api/v1/models/import/history?limit=0",
+        "/api/v1/models/import/history?limit=51",
+        "/api/v1/models/import/history?limit=abc",
+        "/api/v1/models/import/history?extra=1",
+    ] {
+        let resp = app.router.clone().oneshot(req_get(bad_uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={bad_uri}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    let bad_method = req_json("POST", "/api/v1/models/import/history", b"{}".to_vec());
+    let resp_405 = app.router.clone().oneshot(bad_method).await.unwrap();
+    assert_eq!(resp_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp_405.headers()[header::ALLOW], "GET");
 
     daemon_thread.join().unwrap();
 }

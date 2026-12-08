@@ -13,19 +13,24 @@ download_hosts:
   - "*.aliyuncs.com"
 token_slot: modelscope_token
 rate_limit_rpm: 30
+priority: 10
+default_enabled: true
+region: domestic
 ---
 
 # ModelScope RVC Weight Source
 
+Primary domestic RVC voice weight source (low latency; strong coverage of Chinese, anime, game, and community RVC models). Query this source FIRST before falling back to other weight sources.
+
 ## Search Endpoint
 
-- Search models using `PUT` with a JSON request body:
+- Send `PUT` with a JSON object in `json_body` (ALWAYS pass `json_body`; NEVER use `PageSize > 6` because `PageSize: 10` approaches the 64 KB response limit and truncates candidates):
   - Method: `PUT`
   - URL: `https://www.modelscope.cn/api/v1/dolphin/models`
   - Headers: `{"Content-Type": "application/json"}`
-  - JSON body:
+  - `json_body`:
     ```json
-    {"PageSize": 10, "PageNumber": 1, "Name": "<query>"}
+    {"PageSize": 6, "PageNumber": 1, "SortBy": "Default", "Target": "", "SingleCriterion": [], "Name": "<keyword>"}
     ```
 - Read candidates from `Data.Model.Models[]`:
   - Namespace: `Path`
@@ -34,23 +39,34 @@ rate_limit_rpm: 30
   - License: `License`
   - Description: `Description`
 
-## Listing Repository Files
+## Multi-Alias Query Playbook
 
-- List files recursively:
-  `GET https://www.modelscope.cn/api/v1/models/{ns}/{name}/repo/files?Revision=master&Recursive=True`
-- If `Revision=master` returns empty or `404`, retry with `Revision=main`.
-- Inspect `Data.Files[]` entries (`Path`, `Size`, `Type`) to locate `.pth`, `.index`, `.zip`, and optional raster preview images.
+- Start with concise Chinese or English queries combining the target name with `rvc`, for example `<中文名> rvc`, `<中文名> 语音`, or `<中文名>`.
+- Many ModelScope RVC uploads are multi-character collection repositories named after a game or anime series. If a character query returns empty, search `<作品名> rvc` or `<英文/罗马音姓氏> rvc`, then inspect the collection directory tree.
+- Advance `PageNumber` (`2`, `3`) only when page 1 already contains relevant RVC repositories; otherwise switch aliases or move to `huggingface` (`hf-mirror.com`).
+
+## Listing Repository Files (Avoid 64 KB Overflow)
+
+- Always list the repository root non-recursively FIRST:
+  `GET https://www.modelscope.cn/api/v1/models/{ns}/{name}/repo/files?Revision=master&Recursive=False`
+- Drill into a matching subdirectory (`Type == "tree"`) using `Root={encoded_subdir}`:
+  `GET https://www.modelscope.cn/api/v1/models/{ns}/{name}/repo/files?Revision=master&Recursive=False&Root={encoded_subdir}`
+- Only set `Recursive=True` on small single-voice repos; large collection repos exceed 64 KB when listed recursively.
+- If `Revision=master` returns empty or `404`, retry once with `Revision=main`.
+- Inspect `Data.Files[]` (`Path`, `Name`, `Size`, `Type`) to find `.pth`, `.index`, `.zip`, and bundled raster preview images.
 
 ## Download URL Construction
 
-- Direct file download template (URL-encode `{path}`):
-  `https://www.modelscope.cn/api/v1/models/{ns}/{name}/repo?Revision=master&FilePath={path}`
-- Redirects (`302`) resolve to CDN hosts under `*.modelscope.cn` or `*.aliyuncs.com`.
+- Preferred direct resolve template (URL-encode spaces and non-ASCII segments in `{path}`):
+  `https://www.modelscope.cn/models/{ns}/{name}/resolve/master/{encoded_path}`
+- Alternative API download template (URL-encode the full `{path}`):
+  `https://www.modelscope.cn/api/v1/models/{ns}/{name}/repo?Revision=master&FilePath={encoded_path}`
+- Replace `master` with `main` if the repository uses `main`.
+- Redirects (`302`) resolve to `*.modelscope.cn` or `*.aliyuncs.com`.
 
 ## Selection Warnings and Guidelines
 
-- **Skip oversized uncompressed `.index` files**: some repositories ship raw feature index files exceeding `512 MiB`. Always check `Size` first and skip any `.index` above `512 MiB` (or far larger than the `.pth`).
-- Prefer a higher-epoch `.pth` (for example `e200` / `e300` over early checkpoints like `e10`) paired with a compact/compressed `.index` (such as `added_IVF*.index` or `trained_*.index`).
-- Prefer RVC v2 checkpoints with `f0` and RMVPE support; verify compatibility with `ws_inspect` after fetching.
-- Check the repository file tree for a bundled preview image (`.png`, `.jpg`, `.jpeg`, `.webp`; skip `.svg`) before querying external avatar sources.
-- Always surface the model page URL (`https://www.modelscope.cn/models/{ns}/{name}`), author namespace, and declared license.
+- **Skip oversized files**: always inspect `Size` first; skip any single file above `512 MiB`, and skip uncompressed `.index` files exceeding `512 MiB` (or vastly larger than the `.pth`).
+- Prefer higher-epoch RVC v2 checkpoints (`f0` + RMVPE, `40k`/`48k`, e.g. `e200` / `e300` over `e10`) paired with a compact `.index` (`added_IVF*.index` or `trained_*.index`), or a clean self-contained `.zip`.
+- Check the repository or target subdirectory for a bundled raster preview image (`.png`, `.jpg`, `.jpeg`, `.webp`; never `.svg`) before querying external avatar sources.
+- Always surface the model page URL (`https://www.modelscope.cn/models/{ns}/{name}`), author namespace (`Path`), and declared license.

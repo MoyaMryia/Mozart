@@ -32,6 +32,25 @@ pub(crate) fn sanitize_status_for_http(status: &mut Value) {
     }
 }
 
+/// 脱敏 HTTP 出口的 `ModelImportHistoryData`（SPEC-13）：
+/// 保留阶段/错误摘要与日志诊断文本，将可能残留的宿主机绝对路径替换为 `<path>/...`。
+pub(crate) fn sanitize_model_import_history_for_http(history: &mut Value) {
+    let Some(records) = history.get_mut("records").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for record in records {
+        let Some(obj) = record.as_object_mut() else {
+            continue;
+        };
+        for field in ["error", "log_tail"] {
+            if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                let sanitized = schema::sanitize_diagnostic_paths(text);
+                obj.insert(field.to_string(), Value::String(sanitized));
+            }
+        }
+    }
+}
+
 fn bad(reason: impl Into<String>) -> ApiError { ApiError::code("BadRequest", reason) }
 fn forbidden() -> ApiError { ApiError::code("Forbidden", "origin or host is not allowed") }
 fn parse_origin(s: &str) -> Option<url::Url> {
@@ -192,6 +211,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         | ["rvc", "calibrate"] => "POST",
         ["health" | "status" | "models" | "devices" | "preset" | "logs"]
         | ["events", "status" | "subtitles"]
+        | ["models", "import", "history"]
         | ["files", _, "result"]
         | ["files", _] => "GET",
         ["route" | "mute" | "translate" | "speech" | "model" | "mode"]
@@ -208,6 +228,7 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         ["config"] if m == Method::GET => &["key"],
         ["events", "subtitles"] => &["cursor", "tail"],
         ["logs"] => &["name"],
+        ["models", "import", "history"] => &["limit"],
         ["models", _, "avatar"] if m == Method::GET => &["v"],
         _ => &[],
     };
@@ -236,6 +257,22 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::GET, ["status"]) => (ctl::DAEMON_GET_STATUS, json!({})),
                 (Method::GET, ["models"]) => (ctl::DAEMON_MODEL_LIST, json!({})),
                 (Method::GET, ["models", "import"]) => (ctl::DAEMON_MODEL_IMPORT_STATUS, json!({})),
+                (Method::GET, ["models", "import", "history"]) => {
+                    let payload = match q.get("limit") {
+                        None => json!({}),
+                        Some(raw) => {
+                            let n: u32 = raw.parse().map_err(|_| bad("invalid limit parameter"))?;
+                            if n == 0 || (n as usize) > schema::MODEL_IMPORT_HISTORY_MAX_RECORDS {
+                                return Err(bad(format!(
+                                    "limit must be within 1..={}",
+                                    schema::MODEL_IMPORT_HISTORY_MAX_RECORDS
+                                )));
+                            }
+                            json!({ "limit": n })
+                        }
+                    };
+                    (ctl::DAEMON_MODEL_IMPORT_HISTORY, payload)
+                }
                 (Method::POST, ["models", "import", "cancel"]) => (ctl::DAEMON_MODEL_IMPORT_CANCEL, body::<schema::ModelImportCancelRequest>(req).await?),
                 (Method::POST, ["models", "reload"]) => { body::<Empty>(req).await?; (ctl::DAEMON_MODEL_RELOAD, json!({})) },
                 (Method::POST, ["rvc", "calibrate"]) => { body::<Empty>(req).await?; (ctl::DAEMON_RVC_CALIBRATE, json!({})) },
@@ -301,6 +338,9 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 match cmd {
                     ctl::DAEMON_GET_STATUS => sanitize_status_for_http(&mut response.data),
                     ctl::DAEMON_MODEL_IMPORT_STATUS => sanitize_model_import_for_http(&mut response.data),
+                    ctl::DAEMON_MODEL_IMPORT_HISTORY => {
+                        sanitize_model_import_history_for_http(&mut response.data)
+                    }
                     _ => {}
                 }
             }

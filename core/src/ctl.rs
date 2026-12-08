@@ -106,6 +106,10 @@ pub const DAEMON_RVC_CALIBRATE: u16 = 0x012E;
 pub const DAEMON_FINDER_WAKE: u16 = 0x012F;
 /// 体：schema::ModelImportBatchSubmitRequest；单次停服顺序批编译队列，data schema::ModelImportBatchSubmitData（SPEC-14）。
 pub const DAEMON_MODEL_IMPORT_BATCH_SUBMIT: u16 = 0x0130;
+/// 体：schema::ModelImportHistoryRequest {"limit"?:u32}；查询持久化模型导入历史，data schema::ModelImportHistoryData（SPEC-13 / SPEC-14）。
+pub const DAEMON_MODEL_IMPORT_HISTORY: u16 = 0x0131;
+/// 体：schema::DaemonFinderConfigSetRequest；持 toml_lock 保注释原子写回 `[finder]` 非敏感配置，data schema::DaemonFinderConfigSetData（SPEC-14）。
+pub const DAEMON_FINDER_CONFIG_SET: u16 = 0x0132;
 
 /// Budget for operations involving up to six serial RPCs.
 pub fn config_set_timeout_ms(rpc_timeout_ms: u64) -> u64 {
@@ -133,6 +137,7 @@ pub fn request_timeout_ms(rpc_timeout_ms: u64, command: u16) -> u64 {
             .min(IDLE_TIMEOUT_MS - 1_000),
         TTS_LOAD_MODEL | RVC_LOAD_MODEL => rpc_timeout_ms.max(MODEL_LOAD_TIMEOUT_MIN_MS),
         DAEMON_CONFIG_SET
+        | DAEMON_FINDER_CONFIG_SET
         | DAEMON_FILE_SUBMIT
         | DAEMON_PRESET_SAVE
         | DAEMON_PRESET_USE
@@ -694,6 +699,7 @@ mod tests {
         );
         for command in [
             DAEMON_CONFIG_SET,
+            DAEMON_FINDER_CONFIG_SET,
             DAEMON_FILE_SUBMIT,
             DAEMON_PRESET_SAVE,
             DAEMON_PRESET_USE,
@@ -728,6 +734,7 @@ mod tests {
             DAEMON_MODEL_META_GET,
             DAEMON_MODEL_META_SET,
             DAEMON_MODEL_IMPORT_STATUS,
+            DAEMON_MODEL_IMPORT_HISTORY,
             DAEMON_MODEL_AVATAR_FETCH,
         ] {
             assert_eq!(request_timeout_ms(1000, command), 1000);
@@ -821,6 +828,10 @@ mod tests {
         assert_eq!(DAEMON_MODEL_RELOAD, 0x012C);
         assert_eq!(DAEMON_MODEL_AVATAR_FETCH, 0x012D);
         assert_eq!(DAEMON_RVC_CALIBRATE, 0x012E);
+        assert_eq!(DAEMON_FINDER_WAKE, 0x012F);
+        assert_eq!(DAEMON_MODEL_IMPORT_BATCH_SUBMIT, 0x0130);
+        assert_eq!(DAEMON_MODEL_IMPORT_HISTORY, 0x0131);
+        assert_eq!(DAEMON_FINDER_CONFIG_SET, 0x0132);
         assert_eq!(RVC_LIST_MODELS, 0x0307);
         assert_eq!(RVC_SET_PARAMS, 0x0308);
         assert_eq!(RVC_RELOAD_REGISTRY, 0x0309);
@@ -885,6 +896,8 @@ mod tests {
             "DAEMON_MODEL_IMPORT_BATCH_SUBMIT",
             DAEMON_MODEL_IMPORT_BATCH_SUBMIT,
         ),
+        ("DAEMON_MODEL_IMPORT_HISTORY", DAEMON_MODEL_IMPORT_HISTORY),
+        ("DAEMON_FINDER_CONFIG_SET", DAEMON_FINDER_CONFIG_SET),
         ("PRE_HELLO", PRE_HELLO),
         ("PRE_SET_ROUTE", PRE_SET_ROUTE),
         ("PRE_SET_MUTE", PRE_SET_MUTE),

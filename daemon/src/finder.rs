@@ -2,7 +2,7 @@
 //! - 通过 `DAEMON_FINDER_WAKE`（`0x012F`）按需拉起，绑定 `run_dir/finder.sock`；
 //! - 独立常驻监管线程负责 spawn / wait / 回收，确保 Linux `PR_SET_PDEATHSIG` 绑定到
 //!   daemon 生命周期而非短生命周期控制连接线程，并自动回收空闲退出子进程避免僵尸；
-//! - 暴露 `stop_if_running()` 供模型导入进入停服编译阶段前让出 8 GB 内存；
+//! - 模型导入编译期间保持 `mozart-finder` 在线（仅业务推理进程组停服释放显存）；
 //! - daemon 关停时按 `SIGTERM` → 宽限 → `SIGKILL` + `wait()` 优雅回收。
 
 use crate::runtime::SharedConfig;
@@ -29,9 +29,6 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 enum FinderCommand {
     Wake {
         reply: mpsc::Sender<Result<DaemonFinderWakeData, (String, String)>>,
-    },
-    Stop {
-        reply: mpsc::Sender<()>,
     },
     Shutdown {
         reply: mpsc::Sender<()>,
@@ -76,14 +73,6 @@ impl FinderSupervisor {
         })
     }
 
-    /// 编译期让位：若由 daemon 拉起的 `mozart-finder` 正在运行，立即停止释放内存。
-    pub fn stop_if_running(&self) {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(FinderCommand::Stop { reply: reply_tx }).is_ok() {
-            let _ = reply_rx.recv();
-        }
-    }
-
     /// daemon 关停时终止已拉起的 `mozart-finder` 子进程并回收监管线程。
     pub fn shutdown(&self) {
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -119,10 +108,6 @@ fn supervise_finder(
             Ok(FinderCommand::Wake { reply }) => {
                 let outcome = handle_wake(&shared, config_path, running, &mut child);
                 let _ = reply.send(outcome);
-            }
-            Ok(FinderCommand::Stop { reply }) => {
-                stop_child(&mut child, &shared.snapshot().finder_socket());
-                let _ = reply.send(());
             }
             Ok(FinderCommand::Shutdown { reply }) => {
                 stop_child(&mut child, &shared.snapshot().finder_socket());

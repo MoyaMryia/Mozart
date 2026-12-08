@@ -9,33 +9,44 @@ download_hosts:
   - lain.bgm.tv
   - "*.bgm.tv"
 rate_limit_rpm: 30
+priority: 80
+default_enabled: false
+region: global
 ---
 
-# Bangumi Public Avatar Source
+# Bangumi Public Avatar Source (Optional / Global Network)
 
-Use this source only when the weight repository or archive does not already include a suitable preview image.
+Optional ACGN character and subject avatar source (disabled by default; enable in settings when global network or proxy access to `api.bgm.tv` / `lain.bgm.tv` is available). Use only when the weight repository does not already include a suitable preview image.
 
-## Character Search Endpoint
+## Search Endpoints
 
-- Method: `POST`
-- URL: `https://api.bgm.tv/v0/search/characters`
-- Headers: `{"Content-Type": "application/json"}` (the host automatically sets `User-Agent: mozart-finder/0.1`)
-- JSON body:
-  ```json
-  {"keyword": "<name>"}
-  ```
+- **Character search** (preferred):
+  - Method: `POST`
+  - URL: `https://api.bgm.tv/v0/search/characters`
+  - Headers: `{"Content-Type": "application/json"}` (the host sends `User-Agent: mozart-finder/0.1` automatically)
+  - `json_body`:
+    ```json
+    {"keyword": "<character_name>"}
+    ```
+- **Subject search** (fallback for anime/game cover art when no character entry exists):
+  - Method: `POST`
+  - URL: `https://api.bgm.tv/v0/search/subjects`
+  - Headers: `{"Content-Type": "application/json"}`
+  - `json_body`:
+    ```json
+    {"keyword": "<work_title>"}
+    ```
 
-## Reading Results
+## Reading Results and Selection
 
 - Inspect `data[]`:
-  - `id`: numeric character entry ID (reference page: `https://bgm.tv/character/{id}`)
-  - `name`: primary title
-  - `summary`: brief profile to confirm match accuracy
-  - `images.grid`: preferred square face-cropped avatar URL on `lain.bgm.tv` (always prefer this field to avoid vertical full-body portraits cropping off the face)
+  - `id`: numeric entry ID (reference page: `https://bgm.tv/character/{id}` or `https://bgm.tv/subject/{id}`)
+  - `name` and `summary`: confirm match accuracy
+  - `images.grid`: preferred square face-cropped avatar URL on `lain.bgm.tv` (always prefer `images.grid` over tall full-body portraits)
   - `images.small` / `images.medium`: fallback URL on `lain.bgm.tv` only when `images.grid` is missing
+- Accept only raster `.jpg`, `.png`, or `.webp` (`<= 2 MiB`; never `.svg`).
 
-## Fetching and Curating
+## Fallback Rules
 
-- Fetch the selected raster image (`.jpg`, `.png`, or `.webp`, `<= 2 MiB`; never `.svg`) into the staging workspace using `ws_fetch`.
-- Pass the local relative path to `ws_curate` as `avatar_path`.
-- If no confident match exists, leave the avatar empty rather than attaching an unrelated image.
+- If `SourceUnavailable` is returned, stop calling Bangumi immediately and switch to `moegirl`, `baike`, or `anilist`.
+- Download the chosen image via `ws_fetch` into the staging workspace and pass the local path to `ws_curate`; leave the avatar empty if no confident match exists.

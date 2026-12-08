@@ -13,8 +13,9 @@ mod common;
 use common::{call, call_timeout, example, status, submit_file, wait_ready, wait_until, DaemonProcess};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    Activity, ModelEntry, ModelImportCancelData, ModelImportStage, ModelImportState,
-    ModelImportStatus, ModelImportSubmitData, ProcessState, VoiceHint,
+    Activity, ModelEntry, ModelImportCancelData, ModelImportFailureClass, ModelImportHistoryData,
+    ModelImportStage, ModelImportState, ModelImportStatus, ModelImportSubmitData, ProcessState,
+    VoiceHint,
 };
 use serde_json::json;
 use std::fs;
@@ -1108,4 +1109,119 @@ fn build_failure_cleans_staging_and_restores_running_services() {
     assert!(sys.services_active);
     assert_eq!(sys.processes.rvc.state, ProcessState::Running);
     assert!(sys.rvc.is_some());
+}
+
+#[test]
+fn post_install_rvc_verification_reloads_or_fails_when_model_missing() {
+    let env = ImportTestEnv::new("rvc-verify");
+    let alpha_dir = env.models_dir.join("alpha");
+    create_model_assets(&alpha_dir, "alpha", 48_000);
+    let pth = env.write_upload("verify.pth", b"fake-pth");
+
+    // 场景 A：rvc 重启后初始清单漏报新模型（MOZART_RVC_STUB_MODELS = "alpha"），
+    // daemon 主动触发一次 RVC_RELOAD_REGISTRY 后复查成功，导入才落 Completed。
+    {
+        let cfg = env.base_config(
+            &alpha_dir,
+            "\n[process.env]\nMOZART_RVC_STUB_MODELS = \"alpha\"\n",
+        );
+        let daemon = DaemonProcess::start_with_config(
+            "import-rvc-reload-ok",
+            &example("pre_stub"),
+            &example("rvc_stub"),
+            &cfg,
+        );
+        let conn = daemon.connect();
+        wait_ready(&conn);
+
+        let reply = call_timeout(
+            &conn,
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            json!({
+                "source_path": pth.to_str().unwrap(),
+                "model_id": "reloaded-voice",
+                "confirm_stop_services": true
+            })
+            .to_string()
+            .as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(reply.status, "ok", "{reply:?}");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                import_status(&conn).state == ModelImportState::Completed
+            }),
+            "经 RVC_RELOAD_REGISTRY 补刷后应完成：{:?}",
+            import_status(&conn)
+        );
+        assert!(list_models(&conn).iter().any(|m| m.id == "reloaded-voice" && m.exists));
+    }
+
+    // 场景 B：rvc 忽略重载且始终不列出新模型，导入必须在 restoring_services 阶段明确 Failed，
+    // 绝不静默上报 Completed，且历史与 degraded 均记录诊断信息。
+    {
+        let cfg = env.base_config(
+            &alpha_dir,
+            "\n[process.env]\nMOZART_RVC_STUB_MODELS = \"alpha\"\nMOZART_RVC_STUB_IGNORE_RELOAD = \"1\"\n",
+        );
+        let daemon = DaemonProcess::start_with_config(
+            "import-rvc-missing-fail",
+            &example("pre_stub"),
+            &example("rvc_stub"),
+            &cfg,
+        );
+        let conn = daemon.connect();
+        wait_ready(&conn);
+
+        let reply = call_timeout(
+            &conn,
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            json!({
+                "source_path": pth.to_str().unwrap(),
+                "model_id": "ghost-voice",
+                "confirm_stop_services": true
+            })
+            .to_string()
+            .as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(reply.status, "ok", "{reply:?}");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                import_status(&conn).state == ModelImportState::Failed
+            }),
+            "rvc 漏报模型时不得静默 Completed：{:?}",
+            import_status(&conn)
+        );
+
+        let st = import_status(&conn);
+        assert_eq!(st.stage, Some(ModelImportStage::RestoringServices));
+        assert_eq!(st.failure_class, Some(ModelImportFailureClass::ResourceOrTimeout));
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("ghost-voice") && e.contains("did not list")),
+            "{st:?}"
+        );
+        let sys = status(&conn);
+        assert!(
+            sys.degraded
+                .iter()
+                .any(|d| d.contains("model import service restore:") && d.contains("ghost-voice")),
+            "{:?}",
+            sys.degraded
+        );
+
+        let hist_reply = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, b"{}");
+        assert_eq!(hist_reply.status, "ok", "{hist_reply:?}");
+        let hist: ModelImportHistoryData = serde_json::from_value(hist_reply.data).unwrap();
+        assert_eq!(hist.records.len(), 1);
+        assert_eq!(hist.records[0].model_id, "ghost-voice");
+        assert_eq!(hist.records[0].state, ModelImportState::Failed);
+        assert_eq!(hist.records[0].stage, ModelImportStage::RestoringServices);
+        assert!(hist.records[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("ghost-voice")));
+    }
 }

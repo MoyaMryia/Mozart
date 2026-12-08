@@ -1444,6 +1444,58 @@ fn model_import_status_and_cancel_round_trip() {
 }
 
 #[test]
+fn model_import_history_command_round_trips_and_validates_limit() {
+    let env = CtlEnv::new("model-import-history-ctl");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![(
+            ctl::DAEMON_MODEL_IMPORT_HISTORY,
+            ok_body(json!({
+                "records": [
+                    {
+                        "job_id": "import_12",
+                        "model_id": "demo-fail",
+                        "display_name": "Demo Fail",
+                        "item_id": "item-12",
+                        "state": "failed",
+                        "stage": "restoring_services",
+                        "failure_class": "resource_or_timeout",
+                        "error": "rvc did not list newly imported model(s) after reload: demo-fail",
+                        "log_tail": "stderr tail",
+                        "started_unix_ms": 1000,
+                        "finished_unix_ms": 2000
+                    }
+                ]
+            })),
+        )],
+    );
+
+    let bad_zero = env.run(&["model", "import-history", "--limit", "0"]);
+    assert_eq!(bad_zero.status.code(), Some(2));
+    let bad_hi = env.run(&["model", "import-history", "--limit", "51"]);
+    assert_eq!(bad_hi.status.code(), Some(2));
+
+    let hist_json = env.run(&["model", "import-history", "--limit", "5", "--json"]);
+    assert_eq!(stdout_json(&hist_json)["records"][0]["job_id"], "import_12");
+
+    let hist_human = env.run(&["model", "import-history"]);
+    assert_success(&hist_human);
+    let text = String::from_utf8_lossy(&hist_human.stdout);
+    assert!(
+        text.contains("import_12")
+            && text.contains("demo-fail")
+            && text.contains("restoring_services")
+            && text.contains("[resource_or_timeout]"),
+        "stdout: {text}"
+    );
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0], (ctl::DAEMON_MODEL_IMPORT_HISTORY, json!({"limit": 5})));
+    assert_eq!(reqs[1], (ctl::DAEMON_MODEL_IMPORT_HISTORY, json!({})));
+}
+
+#[test]
 fn model_meta_and_avatar_commands_serialize_and_render() {
     let env = CtlEnv::new("model-meta-cli");
     let meta_reply = json!({

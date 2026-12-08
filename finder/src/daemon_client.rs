@@ -4,8 +4,10 @@ use crate::error::ApiError;
 use mozart_core::ctl::{
     self,
     schema::{
-        ModelEntry, ModelImportBatchSubmitData, ModelImportBatchSubmitRequest, ModelImportStatus,
-        ModelImportSubmitData, ModelImportSubmitRequest, Response as ControlResponse,
+        DaemonFinderConfigSetData, DaemonFinderConfigSetRequest, ModelEntry,
+        ModelImportBatchSubmitData, ModelImportBatchSubmitRequest, ModelImportHistoryData,
+        ModelImportHistoryRequest, ModelImportStatus, ModelImportSubmitData,
+        ModelImportSubmitRequest, Response as ControlResponse,
     },
     Seqpacket,
 };
@@ -76,6 +78,36 @@ impl DaemonClient {
             .await?;
         serde_json::from_value(data)
             .map_err(|e| ApiError::code("BadGateway", format!("invalid batch submit response: {e}")))
+    }
+
+    pub async fn model_import_history(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<ModelImportHistoryData, ApiError> {
+        let body = serde_json::to_value(&ModelImportHistoryRequest { limit })
+            .map_err(|e| ApiError::internal(format!("serialize import history request: {e}")))?;
+        let data = self
+            .call_data(ctl::DAEMON_MODEL_IMPORT_HISTORY, body)
+            .await?;
+        serde_json::from_value(data)
+            .map_err(|e| ApiError::code("BadGateway", format!("invalid import history: {e}")))
+    }
+
+    pub async fn finder_config_set(
+        &self,
+        request: DaemonFinderConfigSetRequest,
+    ) -> Result<DaemonFinderConfigSetData, ApiError> {
+        let body = serde_json::to_value(&request)
+            .map_err(|e| ApiError::internal(format!("serialize finder config request: {e}")))?;
+        let data = self
+            .call_data(ctl::DAEMON_FINDER_CONFIG_SET, body)
+            .await?;
+        serde_json::from_value(data).map_err(|e| {
+            ApiError::code(
+                "BadGateway",
+                format!("invalid finder config set response: {e}"),
+            )
+        })
     }
 
     async fn call_data(&self, command: u16, body: Value) -> Result<Value, ApiError> {

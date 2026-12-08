@@ -10,21 +10,24 @@
 //! 持 `inner` 期间绝不获取其他锁。
 
 use crate::file::FileCoordinator;
-use crate::finder::FinderSupervisor;
 use crate::model_meta::{self, MetaError};
 use crate::runtime::SharedConfig;
 use crate::server::{start_business_services_locked, stop_business_services_locked};
-use crate::services::Services;
+use crate::services::{self, Services};
 use crate::state::{lock_state, State};
 use crate::state_file::BridgeRestore;
-use mozart_core::config::{append_model_entry, Config, ModelEntry as ConfigModelEntry, ModelImportConfig};
+use mozart_core::config::{
+    append_model_entry, model_import_history_path, Config, ModelEntry as ConfigModelEntry,
+    ModelImportConfig, MODEL_IMPORT_POST_RELOAD_READY_TIMEOUT_MIN_MS,
+};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    Activity, ModelImportBatchItemResult, ModelImportBatchSubmitData,
-    ModelImportBatchSubmitRequest, ModelImportCancelData, ModelImportCancelRequest,
-    ModelImportFailureClass, ModelImportStage, ModelImportState, ModelImportStatus,
+    sanitize_diagnostic_paths, Activity, ModelEntry, ModelImportBatchItemResult,
+    ModelImportBatchSubmitData, ModelImportBatchSubmitRequest, ModelImportCancelData,
+    ModelImportCancelRequest, ModelImportFailureClass, ModelImportHistoryData,
+    ModelImportHistoryRecord, ModelImportStage, ModelImportState, ModelImportStatus,
     ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaInput, ModelMetaSetRequest,
-    ProcessState,
+    ProcessState, MODEL_IMPORT_HISTORY_DEFAULT_LIMIT, MODEL_IMPORT_HISTORY_MAX_RECORDS,
 };
 use mozart_core::model_meta::{
     validate_model_id, ModelMetaInfo, MODEL_ID_MAX_LEN, MODEL_SOURCE_MAX_CHARS,
@@ -33,13 +36,13 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,6 +56,11 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const PROCESS_POLL: Duration = Duration::from_millis(50);
 const SERVICE_WAIT_POLL: Duration = Duration::from_millis(25);
 pub(crate) const RESTORE_DEGRADED_PREFIX: &str = "model import service restore:";
+const HISTORY_DEGRADED_PREFIX: &str = "model import history:";
+const LOG_TAIL_MAX_LINES: usize = 20;
+const LOG_TAIL_MAX_BYTES: usize = 2048;
+const LOG_TAIL_READ_WINDOW_BYTES: u64 = 16 * 1024;
+const ITEM_ID_MAX_LEN: usize = 128;
 /// 合法文件链编译档位集合（对应 `tools/model/file_chain_tiers.json`，SPEC-12 / SPEC-14）。
 pub const VALID_IMPORT_TIERS: [&str; 4] = ["compact", "balanced", "large", "max"];
 /// 单次顺次批编译队列上限（SPEC-14）。
@@ -66,10 +74,10 @@ pub(crate) const IMPORT_IN_PROGRESS_REASON: &str = "model import is in progress"
 pub struct ModelImportManager {
     config: SharedConfig,
     config_path: Option<PathBuf>,
+    history_path: PathBuf,
     state: Arc<Mutex<State>>,
     services: Arc<Services>,
     file: Arc<FileCoordinator>,
-    finder: Arc<FinderSupervisor>,
     bridge_restore: Arc<Mutex<BridgeRestore>>,
     toml_lock: Arc<Mutex<()>>,
     meta_lock: Arc<RwLock<()>>,
@@ -93,12 +101,13 @@ struct ImportInner {
     batch_index: Option<u32>,
     batch_total: Option<u32>,
     batch_results: Vec<ModelImportBatchItemResult>,
+    history: Vec<ModelImportHistoryRecord>,
     cancel_requested: bool,
     worker_thread: Option<JoinHandle<()>>,
 }
 
 impl ImportInner {
-    fn new() -> Self {
+    fn new(history: Vec<ModelImportHistoryRecord>) -> Self {
         Self {
             preflight_in_progress: false,
             state: ModelImportState::Idle,
@@ -113,6 +122,7 @@ impl ImportInner {
             batch_index: None,
             batch_total: None,
             batch_results: Vec::new(),
+            history,
             cancel_requested: false,
             worker_thread: None,
         }
@@ -146,6 +156,7 @@ struct PreparedItem {
     job_id: String,
     model_id: String,
     display_name: String,
+    item_id: Option<String>,
     source_copy: PathBuf,
     index_copy: Option<PathBuf>,
     avatar_copy: Option<PathBuf>,
@@ -276,26 +287,39 @@ impl ModelImportManager {
         state: Arc<Mutex<State>>,
         services: Arc<Services>,
         file: Arc<FileCoordinator>,
-        finder: Arc<FinderSupervisor>,
         bridge_restore: Arc<Mutex<BridgeRestore>>,
         toml_lock: Arc<Mutex<()>>,
         meta_lock: Arc<RwLock<()>>,
         running: Arc<AtomicBool>,
         services_active: Arc<AtomicBool>,
     ) -> Self {
+        let history_path = model_import_history_path();
+        let initial_history = match load_import_history(&history_path) {
+            Ok(records) => records,
+            Err(err) => {
+                eprintln!(
+                    "mozart-daemon: load model import history {}: {err}",
+                    history_path.display()
+                );
+                lock_state(&state).push_degraded(format!(
+                    "{HISTORY_DEGRADED_PREFIX} failed to load persisted history: {err}"
+                ));
+                Vec::new()
+            }
+        };
         Self {
             config,
             config_path,
+            history_path,
             state,
             services,
             file,
-            finder,
             bridge_restore,
             toml_lock,
             meta_lock,
             running,
             services_active,
-            inner: Mutex::new(ImportInner::new()),
+            inner: Mutex::new(ImportInner::new(initial_history)),
             cancel_cv: Condvar::new(),
         }
     }
@@ -308,6 +332,23 @@ impl ModelImportManager {
 
     pub fn is_active(&self) -> bool {
         self.lock_inner().is_active()
+    }
+
+    /// `DAEMON_MODEL_IMPORT_HISTORY`（`0x0131`）：按时间倒序返回最近 `limit` 条终态导入历史。
+    pub fn history(&self, limit: Option<u32>) -> Result<ModelImportHistoryData, (String, String)> {
+        let count = match limit {
+            None => MODEL_IMPORT_HISTORY_DEFAULT_LIMIT as usize,
+            Some(n) if n >= 1 && (n as usize) <= MODEL_IMPORT_HISTORY_MAX_RECORDS => n as usize,
+            Some(_) => {
+                return Err((
+                    ctl::CODE_INVALID_ARGUMENT.to_string(),
+                    format!("limit must be within 1..={MODEL_IMPORT_HISTORY_MAX_RECORDS}"),
+                ));
+            }
+        };
+        let inner = self.lock_inner();
+        let records = inner.history.iter().take(count).cloned().collect();
+        Ok(ModelImportHistoryData { records })
     }
 
     /// 返回当前/最近导入状态快照与实时工具链可用性（供 `GetStatus` 与 `DAEMON_MODEL_IMPORT_STATUS` 共用）。
@@ -484,7 +525,9 @@ impl ModelImportManager {
         reserved_ids: &mut HashSet<String>,
     ) -> Result<(PreparedItem, StagingCleanup), (String, String)> {
         let finder_staging_dir = config.effective_finder().staging_dir;
+        let explicit_item_id = validate_optional_item_id(request.item_id.as_deref())?;
         let resolved = resolve_and_validate_import_sources(&request, &finder_staging_dir)?;
+        let item_id = explicit_item_id.or(resolved.item_id);
 
         let mut display_name_override = None;
         if let Some(meta_input) = &resolved.meta {
@@ -670,6 +713,7 @@ impl ModelImportManager {
             job_id,
             model_id,
             display_name,
+            item_id,
             source_copy,
             index_copy,
             avatar_copy,
@@ -904,19 +948,124 @@ impl ModelImportManager {
             finished: false,
         };
 
-        let result = self.execute_pipeline(&batch);
+        let mut execution = self.execute_pipeline(&batch);
 
         // 无论成功、失败或取消，先彻底删除全部暂存目录，再按导入前原状恢复一次业务服务。
         guard.cleanup_all_now();
-        if batch.was_services_active && self.running.load(Ordering::Acquire) {
-            self.restore_services(matches!(result, PipelineOutcome::Completed));
+        let published_models: Vec<String> = execution
+            .items
+            .iter()
+            .filter(|item| item.published)
+            .map(|item| item.record.model_id.clone())
+            .collect();
+
+        let restore_result = if batch.was_services_active && self.running.load(Ordering::Acquire) {
+            self.restore_services(
+                matches!(execution.outcome, PipelineOutcome::Completed),
+                &published_models,
+            )
+        } else {
+            Ok(())
+        };
+
+        let mut restore_failed_batch: Option<(HashSet<String>, String)> = None;
+        match restore_result {
+            Ok(()) => {
+                if batch.was_services_active && self.running.load(Ordering::Acquire) {
+                    let verified_at = now_unix_ms();
+                    for item in &mut execution.items {
+                        if item.published {
+                            item.record.stage = ModelImportStage::RestoringServices;
+                            item.record.finished_unix_ms = verified_at;
+                        }
+                    }
+                }
+            }
+            Err(RestoreError::ReadyTimeout { reason }) => {
+                if !published_models.is_empty() {
+                    let failed_set: HashSet<String> = published_models.iter().cloned().collect();
+                    let sanitized = sanitize_diagnostic_paths(&reason);
+                    let failed_at = now_unix_ms();
+                    for item in &mut execution.items {
+                        if item.published {
+                            item.record.state = ModelImportState::Failed;
+                            item.record.stage = ModelImportStage::RestoringServices;
+                            item.record.failure_class =
+                                Some(ModelImportFailureClass::ResourceOrTimeout);
+                            item.record.error = Some(sanitized.clone());
+                            item.record.finished_unix_ms = failed_at;
+                        }
+                    }
+                    if matches!(execution.outcome, PipelineOutcome::Completed) {
+                        execution.outcome = PipelineOutcome::Failed(
+                            reason.clone(),
+                            ModelImportFailureClass::ResourceOrTimeout,
+                        );
+                    }
+                    restore_failed_batch = Some((failed_set, reason));
+                }
+            }
+            Err(RestoreError::ModelsMissing {
+                reason,
+                missing_models,
+            }) => {
+                let missing_set: HashSet<String> = missing_models.into_iter().collect();
+                let sanitized = sanitize_diagnostic_paths(&reason);
+                let failed_at = now_unix_ms();
+                for item in &mut execution.items {
+                    if item.published && missing_set.contains(&item.record.model_id) {
+                        item.record.state = ModelImportState::Failed;
+                        item.record.stage = ModelImportStage::RestoringServices;
+                        item.record.failure_class =
+                            Some(ModelImportFailureClass::ResourceOrTimeout);
+                        item.record.error = Some(sanitized.clone());
+                        item.record.finished_unix_ms = failed_at;
+                    }
+                }
+                if matches!(execution.outcome, PipelineOutcome::Completed) {
+                    execution.outcome = PipelineOutcome::Failed(
+                        reason.clone(),
+                        ModelImportFailureClass::ResourceOrTimeout,
+                    );
+                }
+                restore_failed_batch = Some((missing_set, reason));
+            }
+        }
+
+        // 先在仍占活跃态时更新历史并落盘（锁外 I/O），确保客户端一旦看到终态，
+        // 历史查询与磁盘文件均已同步完成，避免终态后的关停/重启竞态。
+        let new_records: Vec<ModelImportHistoryRecord> = execution
+            .items
+            .into_iter()
+            .map(|item| item.record)
+            .rev()
+            .collect();
+        if !new_records.is_empty() {
+            let history_snapshot = {
+                let mut inner = self.lock_inner();
+                let mut updated = new_records;
+                updated.append(&mut inner.history);
+                updated.truncate(MODEL_IMPORT_HISTORY_MAX_RECORDS);
+                inner.history = updated;
+                inner.history.clone()
+            };
+            self.persist_history(&history_snapshot);
         }
 
         {
             let _transition = self.services.transition();
             lock_state(&self.state).set_model_import_active(false);
             let mut inner = self.lock_inner();
-            match result {
+            if let Some((failed_models, failed_reason)) = restore_failed_batch {
+                for item in &mut inner.batch_results {
+                    if failed_models.contains(&item.model_id) {
+                        item.state = ModelImportState::Failed;
+                        item.error = Some(failed_reason.clone());
+                        item.failure_class = Some(ModelImportFailureClass::ResourceOrTimeout);
+                    }
+                }
+            }
+            match execution.outcome {
                 PipelineOutcome::Completed => {
                     inner.state = ModelImportState::Completed;
                     inner.stage = None;
@@ -941,23 +1090,60 @@ impl ModelImportManager {
         self.cancel_cv.notify_all();
     }
 
-    fn execute_pipeline(self: &Arc<Self>, batch: &BuildBatch) -> PipelineOutcome {
+    fn persist_history(&self, records: &[ModelImportHistoryRecord]) {
+        let data = ModelImportHistoryData {
+            records: records.to_vec(),
+        };
+        match save_import_history(&self.history_path, &data) {
+            Ok(()) => {
+                lock_state(&self.state).clear_degraded_prefix(HISTORY_DEGRADED_PREFIX);
+            }
+            Err(err) => {
+                eprintln!(
+                    "mozart-daemon: persist model import history {}: {err}",
+                    self.history_path.display()
+                );
+                lock_state(&self.state).push_degraded(format!(
+                    "{HISTORY_DEGRADED_PREFIX} failed to persist history: {err}"
+                ));
+            }
+        }
+    }
+
+    fn execute_pipeline(self: &Arc<Self>, batch: &BuildBatch) -> PipelineExecution {
         let is_batch = batch.batch_id.is_some();
         let total = batch.items.len();
+        let batch_started_ms = now_unix_ms();
+        let mut item_records: Vec<ExecutedItemRecord> = Vec::with_capacity(total);
+        let initial_stage = if batch.was_services_active {
+            ModelImportStage::StoppingServices
+        } else {
+            ModelImportStage::Exporting
+        };
 
-        // 步骤 A：若导入前业务服务处于运行态，停掉 mozart-finder 与业务子服务组释放 8 GB GPU/内存（整批只停一次）。
+        // 步骤 A：若导入前业务服务处于运行态，仅停重型推理/音频业务服务释放 8 GB GPU/内存，
+        // 保持 mozart-finder 与 web-adapter 在线，整批只停一次。
         if self.is_cancelled_or_stopping() {
             if is_batch {
                 self.record_remaining_cancelled(&batch.items);
             }
-            return PipelineOutcome::Cancelled;
+            push_cancelled_history_items(
+                &mut item_records,
+                batch.batch_id.as_deref(),
+                &batch.items,
+                initial_stage,
+                batch_started_ms,
+                now_unix_ms(),
+            );
+            return PipelineExecution {
+                outcome: PipelineOutcome::Cancelled,
+                items: item_records,
+            };
         }
 
         if batch.was_services_active {
             let stop_pct = if is_batch { 5 } else { 10 };
             self.update_progress(ModelImportStage::StoppingServices, stop_pct);
-            // 停业务服务前先让 mozart-finder 让位退出，释放空闲内存。
-            self.finder.stop_if_running();
             let stop_result = {
                 let _transition = self.services.transition();
                 stop_business_services_locked(
@@ -967,21 +1153,54 @@ impl ModelImportManager {
                 )
             };
             if let Err((_, reason)) = stop_result {
-                return PipelineOutcome::Failed(
-                    format!("stop business services failed: {reason}"),
-                    ModelImportFailureClass::ResourceOrTimeout,
-                );
+                let err_reason = format!("stop business services failed: {reason}");
+                let sanitized = sanitize_diagnostic_paths(&err_reason);
+                let finished_ms = now_unix_ms();
+                for item in &batch.items {
+                    item_records.push(ExecutedItemRecord {
+                        record: ModelImportHistoryRecord {
+                            job_id: item.job_id.clone(),
+                            batch_id: batch.batch_id.clone(),
+                            model_id: item.model_id.clone(),
+                            display_name: Some(item.display_name.clone()),
+                            item_id: item.item_id.clone(),
+                            state: ModelImportState::Failed,
+                            stage: ModelImportStage::StoppingServices,
+                            failure_class: Some(ModelImportFailureClass::ResourceOrTimeout),
+                            error: Some(sanitized.clone()),
+                            log_tail: None,
+                            started_unix_ms: batch_started_ms,
+                            finished_unix_ms: finished_ms,
+                        },
+                        published: false,
+                    });
+                }
+                return PipelineExecution {
+                    outcome: PipelineOutcome::Failed(
+                        err_reason,
+                        ModelImportFailureClass::ResourceOrTimeout,
+                    ),
+                    items: item_records,
+                };
             }
-        } else {
-            // 业务服务原已停服时，仍让 mozart-finder 让位退出释放内存。
-            self.finder.stop_if_running();
         }
 
         if self.is_cancelled_or_stopping() {
             if is_batch {
                 self.record_remaining_cancelled(&batch.items);
             }
-            return PipelineOutcome::Cancelled;
+            push_cancelled_history_items(
+                &mut item_records,
+                batch.batch_id.as_deref(),
+                &batch.items,
+                initial_stage,
+                batch_started_ms,
+                now_unix_ms(),
+            );
+            return PipelineExecution {
+                outcome: PipelineOutcome::Cancelled,
+                items: item_records,
+            };
         }
 
         // 步骤 B：按序编译、原子发布与写回 [[models]]；批模式单项失败记录归因并清理其暂存后继续剩余条目。
@@ -990,11 +1209,27 @@ impl ModelImportManager {
 
         for (idx, item) in batch.items.iter().enumerate() {
             if self.is_cancelled_or_stopping() {
+                let cancelled_at = now_unix_ms();
                 if is_batch {
                     self.record_remaining_cancelled(&batch.items[idx..]);
                 }
-                return PipelineOutcome::Cancelled;
+                push_cancelled_history_items(
+                    &mut item_records,
+                    batch.batch_id.as_deref(),
+                    &batch.items[idx..],
+                    ModelImportStage::Exporting,
+                    cancelled_at,
+                    cancelled_at,
+                );
+                return PipelineExecution {
+                    outcome: PipelineOutcome::Cancelled,
+                    items: item_records,
+                };
             }
+
+            let item_started_ms = now_unix_ms();
+            let item_log_offset = file_len(&batch.log_path);
+            let item_stage = Arc::new(AtomicU8::new(stage_to_u8(ModelImportStage::Exporting)));
 
             {
                 let mut inner = self.lock_inner();
@@ -1010,12 +1245,32 @@ impl ModelImportManager {
                 );
             }
 
-            let item_outcome = self.execute_single_item(batch, item, is_batch, idx, total);
+            let item_outcome =
+                self.execute_single_item(batch, item, is_batch, idx, total, &item_stage);
+            let item_finished_ms = now_unix_ms();
+            let final_stage = stage_from_u8(item_stage.load(Ordering::Relaxed));
             // 单项结束后立即清理其暂存目录，防止多模型批编译期间暂存累积占满磁盘。
             remove_staging_dir(&item.staging_job_dir);
 
             match item_outcome {
                 PipelineOutcome::Completed => {
+                    item_records.push(ExecutedItemRecord {
+                        record: ModelImportHistoryRecord {
+                            job_id: item.job_id.clone(),
+                            batch_id: batch.batch_id.clone(),
+                            model_id: item.model_id.clone(),
+                            display_name: Some(item.display_name.clone()),
+                            item_id: item.item_id.clone(),
+                            state: ModelImportState::Completed,
+                            stage: final_stage,
+                            failure_class: None,
+                            error: None,
+                            log_tail: None,
+                            started_unix_ms: item_started_ms,
+                            finished_unix_ms: item_finished_ms,
+                        },
+                        published: true,
+                    });
                     if is_batch {
                         self.lock_inner().batch_results.push(ModelImportBatchItemResult {
                             model_id: item.model_id.clone(),
@@ -1027,14 +1282,66 @@ impl ModelImportManager {
                     }
                 }
                 PipelineOutcome::Cancelled => {
+                    let log_tail = capture_sanitized_log_tail(&batch.log_path, item_log_offset);
+                    item_records.push(ExecutedItemRecord {
+                        record: ModelImportHistoryRecord {
+                            job_id: item.job_id.clone(),
+                            batch_id: batch.batch_id.clone(),
+                            model_id: item.model_id.clone(),
+                            display_name: Some(item.display_name.clone()),
+                            item_id: item.item_id.clone(),
+                            state: ModelImportState::Cancelled,
+                            stage: final_stage,
+                            failure_class: None,
+                            error: None,
+                            log_tail,
+                            started_unix_ms: item_started_ms,
+                            finished_unix_ms: item_finished_ms,
+                        },
+                        published: false,
+                    });
+                    if idx + 1 < total {
+                        push_cancelled_history_items(
+                            &mut item_records,
+                            batch.batch_id.as_deref(),
+                            &batch.items[idx + 1..],
+                            ModelImportStage::Exporting,
+                            item_finished_ms,
+                            item_finished_ms,
+                        );
+                    }
                     if is_batch {
                         self.record_remaining_cancelled(&batch.items[idx..]);
                     }
-                    return PipelineOutcome::Cancelled;
+                    return PipelineExecution {
+                        outcome: PipelineOutcome::Cancelled,
+                        items: item_records,
+                    };
                 }
                 PipelineOutcome::Failed(reason, failure_class) => {
+                    let log_tail = capture_sanitized_log_tail(&batch.log_path, item_log_offset);
+                    item_records.push(ExecutedItemRecord {
+                        record: ModelImportHistoryRecord {
+                            job_id: item.job_id.clone(),
+                            batch_id: batch.batch_id.clone(),
+                            model_id: item.model_id.clone(),
+                            display_name: Some(item.display_name.clone()),
+                            item_id: item.item_id.clone(),
+                            state: ModelImportState::Failed,
+                            stage: final_stage,
+                            failure_class: Some(failure_class),
+                            error: Some(sanitize_diagnostic_paths(&reason)),
+                            log_tail,
+                            started_unix_ms: item_started_ms,
+                            finished_unix_ms: item_finished_ms,
+                        },
+                        published: false,
+                    });
                     if !is_batch {
-                        return PipelineOutcome::Failed(reason, failure_class);
+                        return PipelineExecution {
+                            outcome: PipelineOutcome::Failed(reason, failure_class),
+                            items: item_records,
+                        };
                     }
                     failed_count += 1;
                     if first_failure.is_none() {
@@ -1059,10 +1366,16 @@ impl ModelImportManager {
             } else {
                 format!("{failed_count} of {total} models failed (first: {model_id}: {reason})")
             };
-            return PipelineOutcome::Failed(summary, failure_class);
+            return PipelineExecution {
+                outcome: PipelineOutcome::Failed(summary, failure_class),
+                items: item_records,
+            };
         }
 
-        PipelineOutcome::Completed
+        PipelineExecution {
+            outcome: PipelineOutcome::Completed,
+            items: item_records,
+        }
     }
 
     fn record_remaining_cancelled(&self, items: &[PreparedItem]) {
@@ -1085,6 +1398,7 @@ impl ModelImportManager {
         is_batch: bool,
         item_idx: usize,
         batch_total: usize,
+        item_stage: &Arc<AtomicU8>,
     ) -> PipelineOutcome {
         let mut build_cmd = Command::new(&batch.python_bin);
         build_cmd
@@ -1110,11 +1424,13 @@ impl ModelImportManager {
         }
 
         let progress_target = Arc::clone(self);
+        let stage_target = Arc::clone(item_stage);
         let done_event = match self.run_import_subprocess(
             build_cmd,
             batch.timeout,
             &batch.log_path,
             move |stage, percent| {
+                stage_target.store(stage_to_u8(stage), Ordering::Relaxed);
                 progress_target.update_progress(
                     stage,
                     map_item_progress(is_batch, item_idx, batch_total, percent),
@@ -1184,6 +1500,7 @@ impl ModelImportManager {
             return PipelineOutcome::Cancelled;
         }
 
+        item_stage.store(stage_to_u8(ModelImportStage::Publishing), Ordering::Relaxed);
         self.update_progress(
             ModelImportStage::Publishing,
             map_item_progress(is_batch, item_idx, batch_total, 96),
@@ -1287,7 +1604,11 @@ impl ModelImportManager {
         Ok(())
     }
 
-    fn restore_services(&self, succeeded: bool) {
+    fn restore_services(
+        &self,
+        succeeded: bool,
+        published_models: &[String],
+    ) -> Result<(), RestoreError> {
         {
             let mut inner = self.lock_inner();
             if inner.is_active() {
@@ -1301,7 +1622,7 @@ impl ModelImportManager {
         {
             let _transition = self.services.transition();
             if !self.running.load(Ordering::Acquire) || lock_state(&self.state).is_shutting_down() {
-                return;
+                return Ok(());
             }
             let _ = start_business_services_locked(
                 &self.config,
@@ -1312,12 +1633,18 @@ impl ModelImportManager {
             self.services.reset_device_observation();
         }
 
-        // 等业务服务（pre/rvc）拉起且 rvc 轮询就绪，确保导入完成立即可用 `DAEMON_MODEL_LIST`。
-        let timeout_ms = self.config.snapshot().daemon.start_timeout_ms;
+        // 等业务服务（pre/rvc）拉起且 rvc 轮询就绪；使用 >= 30 s 的专属恢复超时，避免真机
+        // TensorRT/模型加载慢于默认 start_timeout_ms 时误判完成。
+        let timeout_ms = self
+            .config
+            .snapshot()
+            .daemon
+            .start_timeout_ms
+            .max(MODEL_IMPORT_POST_RELOAD_READY_TIMEOUT_MIN_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             if !self.running.load(Ordering::Acquire) {
-                return;
+                return Ok(());
             }
             let ready = {
                 let state = lock_state(&self.state);
@@ -1327,16 +1654,101 @@ impl ModelImportManager {
                     && state.rvc_ready()
             };
             if ready {
-                lock_state(&self.state).clear_degraded_prefix(RESTORE_DEGRADED_PREFIX);
-                return;
+                break;
             }
             if Instant::now() >= deadline {
-                lock_state(&self.state).push_degraded(format!(
-                    "{RESTORE_DEGRADED_PREFIX} timed out waiting for business services to recover"
-                ));
-                return;
+                let reason = format!(
+                    "timed out after {timeout_ms} ms waiting for rvc to become ready after model import"
+                );
+                lock_state(&self.state).push_degraded(format!("{RESTORE_DEGRADED_PREFIX} {reason}"));
+                return Err(RestoreError::ReadyTimeout { reason });
             }
             thread::sleep(SERVICE_WAIT_POLL);
+        }
+
+        if published_models.is_empty() {
+            lock_state(&self.state).clear_degraded_prefix(RESTORE_DEGRADED_PREFIX);
+            return Ok(());
+        }
+
+        // 校验 rvc 模型清单确已包含全部本次新发布模型且 exists == true；若首次未列出则主动触发一次
+        // RVC_RELOAD_REGISTRY 后复查，仍缺失则明确失败而不是静默报 Completed。
+        let mut reloaded_once = false;
+        loop {
+            if !self.running.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let check_result = {
+                let _transition = self.services.transition();
+                match services::list_models(&self.services) {
+                    Ok(models) => {
+                        let missing = find_missing_published_models(&models, published_models);
+                        if missing.is_empty() {
+                            Ok(None)
+                        } else if !reloaded_once {
+                            let cfg = self.config.snapshot();
+                            match services::reload_rvc_registry(&self.state, &self.services, &cfg) {
+                                Ok(_) => {
+                                    reloaded_once = true;
+                                    match services::list_models(&self.services) {
+                                        Ok(after_models) => {
+                                            let still_missing = find_missing_published_models(
+                                                &after_models,
+                                                published_models,
+                                            );
+                                            if still_missing.is_empty() {
+                                                Ok(None)
+                                            } else {
+                                                Ok(Some(still_missing))
+                                            }
+                                        }
+                                        Err((_, err_reason)) => Err(err_reason),
+                                    }
+                                }
+                                Err((_, err_reason)) => {
+                                    eprintln!(
+                                        "mozart-daemon: post-import rvc reload failed: {err_reason}"
+                                    );
+                                    Err(err_reason)
+                                }
+                            }
+                        } else {
+                            Ok(Some(missing))
+                        }
+                    }
+                    Err((_, err_reason)) => Err(err_reason),
+                }
+            };
+
+            match check_result {
+                Ok(None) => {
+                    lock_state(&self.state).clear_degraded_prefix(RESTORE_DEGRADED_PREFIX);
+                    return Ok(());
+                }
+                Ok(Some(missing_models)) => {
+                    let reason = format!(
+                        "rvc did not list newly imported model(s) after reload: {}",
+                        missing_models.join(", ")
+                    );
+                    lock_state(&self.state)
+                        .push_degraded(format!("{RESTORE_DEGRADED_PREFIX} {reason}"));
+                    return Err(RestoreError::ModelsMissing {
+                        reason,
+                        missing_models,
+                    });
+                }
+                Err(err_reason) => {
+                    if Instant::now() >= deadline {
+                        let reason = format!(
+                            "rvc failed to verify newly imported model(s) within {timeout_ms} ms: {err_reason}"
+                        );
+                        lock_state(&self.state)
+                            .push_degraded(format!("{RESTORE_DEGRADED_PREFIX} {reason}"));
+                        return Err(RestoreError::ReadyTimeout { reason });
+                    }
+                    thread::sleep(SERVICE_WAIT_POLL);
+                }
+            }
         }
     }
 
@@ -1456,6 +1868,231 @@ enum PipelineOutcome {
     Completed,
     Cancelled,
     Failed(String, ModelImportFailureClass),
+}
+
+struct ExecutedItemRecord {
+    record: ModelImportHistoryRecord,
+    published: bool,
+}
+
+struct PipelineExecution {
+    outcome: PipelineOutcome,
+    items: Vec<ExecutedItemRecord>,
+}
+
+enum RestoreError {
+    ReadyTimeout {
+        reason: String,
+    },
+    ModelsMissing {
+        reason: String,
+        missing_models: Vec<String>,
+    },
+}
+
+fn find_missing_published_models(models: &[ModelEntry], expected_ids: &[String]) -> Vec<String> {
+    expected_ids
+        .iter()
+        .filter(|id| !models.iter().any(|entry| entry.id == **id && entry.exists))
+        .cloned()
+        .collect()
+}
+
+fn push_cancelled_history_items(
+    out: &mut Vec<ExecutedItemRecord>,
+    batch_id: Option<&str>,
+    items: &[PreparedItem],
+    stage: ModelImportStage,
+    started_unix_ms: u64,
+    finished_unix_ms: u64,
+) {
+    for item in items {
+        out.push(ExecutedItemRecord {
+            record: ModelImportHistoryRecord {
+                job_id: item.job_id.clone(),
+                batch_id: batch_id.map(str::to_string),
+                model_id: item.model_id.clone(),
+                display_name: Some(item.display_name.clone()),
+                item_id: item.item_id.clone(),
+                state: ModelImportState::Cancelled,
+                stage,
+                failure_class: None,
+                error: None,
+                log_tail: None,
+                started_unix_ms,
+                finished_unix_ms,
+            },
+            published: false,
+        });
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn stage_to_u8(stage: ModelImportStage) -> u8 {
+    match stage {
+        ModelImportStage::Preflight => 0,
+        ModelImportStage::StoppingServices => 1,
+        ModelImportStage::Exporting => 2,
+        ModelImportStage::CompilingRealtime => 3,
+        ModelImportStage::CompilingFile => 4,
+        ModelImportStage::Publishing => 5,
+        ModelImportStage::RestoringServices => 6,
+    }
+}
+
+fn stage_from_u8(raw: u8) -> ModelImportStage {
+    match raw {
+        0 => ModelImportStage::Preflight,
+        1 => ModelImportStage::StoppingServices,
+        2 => ModelImportStage::Exporting,
+        3 => ModelImportStage::CompilingRealtime,
+        4 => ModelImportStage::CompilingFile,
+        5 => ModelImportStage::Publishing,
+        6 => ModelImportStage::RestoringServices,
+        _ => ModelImportStage::Exporting,
+    }
+}
+
+fn validate_optional_item_id(raw: Option<&str>) -> Result<Option<String>, (String, String)> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > ITEM_ID_MAX_LEN
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err((
+            ctl::CODE_INVALID_ARGUMENT.to_string(),
+            format!(
+                "invalid item_id: must be <= {ITEM_ID_MAX_LEN} chars without control characters or path separators"
+            ),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn load_import_history(path: &Path) -> io::Result<Vec<ModelImportHistoryRecord>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut text = String::new();
+    let read_bytes = file
+        .take(MAX_HISTORY_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if (read_bytes as u64) > MAX_HISTORY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "model import history file exceeds size limit",
+        ));
+    }
+    let mut data: ModelImportHistoryData = serde_json::from_str(&text)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("parse history: {err}")))?;
+    data.records.truncate(MODEL_IMPORT_HISTORY_MAX_RECORDS);
+    Ok(data.records)
+}
+
+fn save_import_history(path: &Path, data: &ModelImportHistoryData) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "history path has no parent"))?;
+    fs::create_dir_all(parent)?;
+
+    let mut bytes = serde_json::to_vec_pretty(data)
+        .map_err(|err| io::Error::other(format!("serialize history: {err}")))?;
+    bytes.push(b'\n');
+
+    let tmp_name = format!(
+        ".model-import-history.json.tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// 截断提取本次失败/取消子进程写入 `model-import.log` 的尾部诊断：
+/// 仅读自 `start_offset` 之后的最后 16 KiB，取末尾至多 20 行，脱敏宿主机绝对路径后按 UTF-8 字符边界限制在 2 KiB 内。
+fn capture_sanitized_log_tail(log_path: &Path, start_offset: u64) -> Option<String> {
+    let mut file = File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= start_offset {
+        return None;
+    }
+    let read_start = start_offset.max(len.saturating_sub(LOG_TAIL_READ_WINDOW_BYTES));
+    file.seek(SeekFrom::Start(read_start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(LOG_TAIL_READ_WINDOW_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if read_start > start_offset {
+        text.split_once('\n').map_or(text.as_ref(), |(_, rest)| rest)
+    } else {
+        text.as_ref()
+    };
+    let mut lines: Vec<&str> = slice.lines().collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let start_line = lines.len().saturating_sub(LOG_TAIL_MAX_LINES);
+    let joined = lines[start_line..].join("\n");
+    let sanitized = sanitize_diagnostic_paths(&joined);
+    let bounded = truncate_tail_utf8(&sanitized, LOG_TAIL_MAX_BYTES);
+    (!bounded.trim().is_empty()).then_some(bounded)
+}
+
+fn truncate_tail_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut start = input.len() - max_bytes;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    input[start..].to_string()
 }
 
 enum LoopOutcome {
@@ -2011,12 +2648,13 @@ struct ResolvedImportSources {
     index_path: Option<String>,
     avatar_path: Option<String>,
     meta: Option<ModelMetaInput>,
+    item_id: Option<String>,
 }
 
 /// 信任 `finder.staging_dir` 内的已整理原料条目，并严格拦截路径穿越与符号链接：
 /// - 若路径落在或试图穿越 `finder.staging_dir`，入口逐段校验无 `..`、无符号链接、规范化后严格位于 `staging_dir` 内部；
 /// - 支持指向已整理条目目录（自动定位其中的单个 `.pth`、可选 `.index`/头像与 `manifest.json`）或直接指向条目内文件；
-/// - 存在 `manifest.json` 且请求未显式指定 `meta.source` 时，自动写入来源站点/仓库/协议摘要。
+/// - 存在 `manifest.json` 且请求未显式指定 `meta.source` 时，自动写入来源站点/仓库/协议摘要；同时提取可选 `item_id`。
 fn resolve_and_validate_import_sources(
     request: &ModelImportSubmitRequest,
     finder_staging_dir: &Path,
@@ -2030,6 +2668,7 @@ fn resolve_and_validate_import_sources(
     let mut index_path = request.index_path.clone();
     let mut avatar_path = request.avatar_path.clone();
     let mut meta = request.meta.clone();
+    let mut item_id = None;
 
     if is_staging_related(&request.source_path, finder_staging_dir, canon_staging.as_deref()) {
         let (canon_source, canon_root) =
@@ -2057,12 +2696,14 @@ fn resolve_and_validate_import_sources(
         };
 
         if let Some(dir) = entry_dir {
-            if let Some(source_summary) = read_staging_manifest_source(&dir) {
+            let hint = read_staging_manifest_hint(&dir);
+            if let Some(source_summary) = hint.source {
                 let target_meta = meta.get_or_insert_with(ModelMetaInput::default);
                 if target_meta.source.is_none() {
                     target_meta.source = Some(source_summary);
                 }
             }
+            item_id = hint.item_id;
         }
     }
 
@@ -2087,6 +2728,7 @@ fn resolve_and_validate_import_sources(
         index_path,
         avatar_path,
         meta,
+        item_id,
     })
 }
 
@@ -2334,22 +2976,38 @@ fn inspect_curated_staging_dir(dir: &Path) -> Result<CuratedDirFiles, (String, S
     })
 }
 
-fn read_staging_manifest_source(entry_dir: &Path) -> Option<String> {
+#[derive(Default)]
+struct StagingManifestHint {
+    source: Option<String>,
+    item_id: Option<String>,
+}
+
+fn read_staging_manifest_hint(entry_dir: &Path) -> StagingManifestHint {
     let manifest_path = entry_dir.join("manifest.json");
-    let md = fs::symlink_metadata(&manifest_path).ok()?;
+    let Ok(md) = fs::symlink_metadata(&manifest_path) else {
+        return StagingManifestHint::default();
+    };
     if md.file_type().is_symlink() || !md.file_type().is_file() || md.len() > MAX_STAGING_MANIFEST_BYTES {
-        return None;
+        return StagingManifestHint::default();
     }
-    let file = OpenOptions::new()
+    let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&manifest_path)
-        .ok()?;
+    else {
+        return StagingManifestHint::default();
+    };
     let mut text = String::new();
-    file.take(MAX_STAGING_MANIFEST_BYTES)
+    if file
+        .take(MAX_STAGING_MANIFEST_BYTES)
         .read_to_string(&mut text)
-        .ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
+        .is_err()
+    {
+        return StagingManifestHint::default();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return StagingManifestHint::default();
+    };
     let non_empty = |key: &str| {
         val.get(key)
             .and_then(Value::as_str)
@@ -2360,18 +3018,25 @@ fn read_staging_manifest_source(entry_dir: &Path) -> Option<String> {
     let repo_id = non_empty("repo_id");
     let license = non_empty("license");
     let page_url = non_empty("page_url");
+    let item_id = validate_optional_item_id(non_empty("item_id"))
+        .ok()
+        .flatten();
 
-    let mut summary = match (source_id, repo_id) {
-        (Some(src), Some(repo)) => format!("{src}: {repo}"),
-        (Some(src), None) => src.to_string(),
-        (None, Some(repo)) => repo.to_string(),
-        (None, None) => page_url?.to_string(),
-    };
-    if let Some(lic) = license {
-        summary.push_str(&format!(" ({lic})"));
+    let source = match (source_id, repo_id) {
+        (Some(src), Some(repo)) => Some(format!("{src}: {repo}")),
+        (Some(src), None) => Some(src.to_string()),
+        (None, Some(repo)) => Some(repo.to_string()),
+        (None, None) => page_url.map(str::to_string),
     }
-    let bounded: String = summary.chars().take(MODEL_SOURCE_MAX_CHARS).collect();
-    (!bounded.is_empty()).then_some(bounded)
+    .and_then(|mut summary| {
+        if let Some(lic) = license {
+            summary.push_str(&format!(" ({lic})"));
+        }
+        let bounded: String = summary.chars().take(MODEL_SOURCE_MAX_CHARS).collect();
+        (!bounded.is_empty()).then_some(bounded)
+    });
+
+    StagingManifestHint { source, item_id }
 }
 
 #[cfg(test)]
@@ -2853,7 +3518,7 @@ mod tests {
 
     #[test]
     fn parse_event_line_maps_only_build_stages_without_preflight_regression() {
-        let inner = RefCell::new(ImportInner::new());
+        let inner = RefCell::new(ImportInner::new(Vec::new()));
         {
             let mut st = inner.borrow_mut();
             st.state = ModelImportState::Running;
@@ -3117,11 +3782,11 @@ mod tests {
         fs::write(&avatar, b"\x89PNG\r\n\x1a\nimg").unwrap();
         fs::write(
             item_dir.join("manifest.json"),
-            r#"{"source_id":"huggingface","repo_id":"example/demo-voice","license":"mit"}"#,
+            r#"{"item_id":"item-demo-1","source_id":"huggingface","repo_id":"example/demo-voice","license":"mit"}"#,
         )
         .unwrap();
 
-        // 1. 指向已整理目录：自动发现 .pth/.index/avatar 并从 manifest.json 写入 meta.source。
+        // 1. 指向已整理目录：自动发现 .pth/.index/avatar 并从 manifest.json 写入 meta.source 与 item_id。
         let dir_req = ModelImportSubmitRequest {
             source_path: item_dir.to_string_lossy().into_owned(),
             index_path: None,
@@ -3129,6 +3794,7 @@ mod tests {
             meta: None,
             avatar_path: None,
             tier: Some("balanced".to_string()),
+            item_id: None,
             confirm_stop_services: true,
         };
         let resolved = resolve_and_validate_import_sources(&dir_req, &staging_root).unwrap();
@@ -3145,6 +3811,7 @@ mod tests {
             resolved.meta.as_ref().and_then(|m| m.source.as_deref()),
             Some("huggingface: example/demo-voice (mit)")
         );
+        assert_eq!(resolved.item_id.as_deref(), Some("item-demo-1"));
 
         // 2. 路径穿越（..）必须被拒绝。
         let outside_pth = outside_dir.join("escape.pth");
@@ -3156,6 +3823,7 @@ mod tests {
             meta: None,
             avatar_path: None,
             tier: None,
+            item_id: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&traversal_req, &staging_root)
@@ -3174,6 +3842,7 @@ mod tests {
             meta: None,
             avatar_path: None,
             tier: None,
+            item_id: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&sym_dir_req, &staging_root)
@@ -3194,6 +3863,7 @@ mod tests {
             meta: None,
             avatar_path: None,
             tier: None,
+            item_id: None,
             confirm_stop_services: true,
         };
         let err = resolve_and_validate_import_sources(&alias_into_staging_req, &staging_root)
@@ -3210,6 +3880,7 @@ mod tests {
             meta: None,
             avatar_path: None,
             tier: None,
+            item_id: None,
             confirm_stop_services: true,
         };
         assert_eq!(
@@ -3231,5 +3902,142 @@ mod tests {
         let c = map_item_progress(true, 1, 2, 0);
         let d = map_item_progress(true, 1, 2, 100);
         assert!(a < b && b <= c && c < d && d <= 99, "{a} {b} {c} {d}");
+    }
+
+    #[test]
+    fn import_history_persists_caps_and_recovers_missing_or_corrupt() {
+        let dir = temp_dir("history");
+        let path = dir.join("state/model-import-history.json");
+
+        // 缺失文件视为空列表。
+        assert!(load_import_history(&path).unwrap().is_empty());
+
+        let mut records = Vec::new();
+        for idx in 0..(MODEL_IMPORT_HISTORY_MAX_RECORDS + 5) {
+            records.push(ModelImportHistoryRecord {
+                job_id: format!("imp-{idx}"),
+                batch_id: None,
+                model_id: format!("voice-{idx}"),
+                display_name: Some(format!("Voice {idx}")),
+                item_id: Some(format!("item-{idx}")),
+                state: ModelImportState::Completed,
+                stage: ModelImportStage::RestoringServices,
+                failure_class: None,
+                error: None,
+                log_tail: None,
+                started_unix_ms: 1_000 + idx as u64,
+                finished_unix_ms: 2_000 + idx as u64,
+            });
+        }
+        save_import_history(&path, &ModelImportHistoryData { records }).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let loaded = load_import_history(&path).unwrap();
+        assert_eq!(loaded.len(), MODEL_IMPORT_HISTORY_MAX_RECORDS);
+        assert_eq!(loaded[0].job_id, "imp-0");
+        assert_eq!(loaded[0].item_id.as_deref(), Some("item-0"));
+
+        // 损坏 JSON 返回明确错误，由调用方记录 degraded 并回退为空列表。
+        fs::write(&path, "{broken json").unwrap();
+        assert!(load_import_history(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_sanitized_log_tail_bounds_lines_bytes_utf8_and_redacts_paths() {
+        let dir = temp_dir("log-tail");
+        let log_path = dir.join("model-import.log");
+        fs::write(&log_path, "old-job-line\n").unwrap();
+        let offset = file_len(&log_path);
+
+        // 无新增日志返回 None。
+        assert!(capture_sanitized_log_tail(&log_path, offset).is_none());
+
+        // 追加 30 行含路径与中文字符的日志：仅截取本次偏移后的最后 20 行并脱敏宿主机路径。
+        let mut appended = String::new();
+        for i in 1..=30 {
+            appended.push_str(&format!(
+                "line-{i}: failed reading /home/example-user/models/.import-staging/job-{i}/voice.pth 中文诊断\n"
+            ));
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap()
+            .write_all(appended.as_bytes())
+            .unwrap();
+
+        let tail = capture_sanitized_log_tail(&log_path, offset).unwrap();
+        assert!(!tail.contains("old-job-line"), "{tail}");
+        assert!(!tail.contains("line-10:"), "{tail}");
+        assert!(tail.contains("line-11:"), "{tail}");
+        assert!(tail.contains("line-30:"), "{tail}");
+        assert!(!tail.contains("/home/example-user"), "{tail}");
+        assert!(tail.contains("<path>/voice.pth"), "{tail}");
+        assert!(tail.len() <= LOG_TAIL_MAX_BYTES, "len={}", tail.len());
+
+        // 超长单行含多字节 UTF-8 截断到 <= 2 KiB 且不 panic。
+        let huge_offset = file_len(&log_path);
+        let huge_line = format!("{}\n", "错".repeat(1200));
+        OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap()
+            .write_all(huge_line.as_bytes())
+            .unwrap();
+        let huge_tail = capture_sanitized_log_tail(&log_path, huge_offset).unwrap();
+        assert!(huge_tail.len() <= LOG_TAIL_MAX_BYTES);
+        assert!(huge_tail.ends_with("错"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_optional_item_id_rejects_traversal_and_control_chars() {
+        assert_eq!(validate_optional_item_id(None).unwrap(), None);
+        assert_eq!(validate_optional_item_id(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_optional_item_id(Some(" item-abc_123 ")).unwrap().as_deref(),
+            Some("item-abc_123")
+        );
+        for bad in ["../escape", "a/b", "a\\b", "bad\nid", &"a".repeat(ITEM_ID_MAX_LEN + 1)] {
+            assert_eq!(
+                validate_optional_item_id(Some(bad)).unwrap_err().0,
+                ctl::CODE_INVALID_ARGUMENT,
+                "item_id={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_missing_published_models_requires_exists_true() {
+        let models = vec![
+            ModelEntry {
+                id: "alpha".to_string(),
+                exists: true,
+                loaded: false,
+                meta: None,
+                capabilities: None,
+            },
+            ModelEntry {
+                id: "ghost".to_string(),
+                exists: false,
+                loaded: false,
+                meta: None,
+                capabilities: None,
+            },
+        ];
+        assert!(find_missing_published_models(&models, &["alpha".to_string()]).is_empty());
+        assert_eq!(
+            find_missing_published_models(
+                &models,
+                &["alpha".to_string(), "ghost".to_string(), "absent".to_string()]
+            ),
+            vec!["ghost".to_string(), "absent".to_string()]
+        );
     }
 }

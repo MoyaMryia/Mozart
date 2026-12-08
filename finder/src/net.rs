@@ -11,7 +11,10 @@ use crate::secrets::SecretsStore;
 use crate::skills::DomainPolicy;
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION,
+    USER_AGENT as HEADER_USER_AGENT,
+};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
 use rig_core::http_client::{
@@ -32,11 +35,13 @@ pub const USER_AGENT: &str = "mozart-finder/0.1";
 pub const MAX_REDIRECT_HOPS: usize = 5;
 pub const HTTP_READ_JSON_LIMIT_BYTES: usize = 64 * 1024;
 pub const HTTP_READ_TEXT_LIMIT_BYTES: usize = 8 * 1024;
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HOST_UNREACHABLE_COOLDOWN: Duration = Duration::from_secs(60);
 const LLM_ERROR_BODY_LIMIT_BYTES: usize = 32 * 1024;
 
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LLM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +62,8 @@ pub enum NetError {
     PrivateIpBlocked { host: String, ip: IpAddr },
     #[error("DNS lookup failed for '{host}': {reason}")]
     DnsFailed { host: String, reason: String },
+    #[error("SourceUnavailable: host '{host}' is temporarily unreachable ({reason}); switch to another enabled source immediately instead of retrying this host")]
+    SourceUnavailable { host: String, reason: String },
     #[error("HTTP method '{0}' is not allowed (only GET, POST, PUT)")]
     MethodNotAllowed(String),
     #[error("header '{0}' cannot be supplied by caller")]
@@ -177,8 +184,20 @@ pub async fn resolve_and_verify_host(host: &str, port: u16) -> Result<Vec<Socket
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
+    let lookup_res = tokio::time::timeout(
+        HTTP_CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| NetError::DnsFailed {
+        host: host.to_string(),
+        reason: format!(
+            "DNS lookup timed out after {}s",
+            HTTP_CONNECT_TIMEOUT.as_secs()
+        ),
+    })?;
+
+    let addrs: Vec<SocketAddr> = lookup_res
         .map_err(|e| NetError::DnsFailed {
             host: host.to_string(),
             reason: e.to_string(),
@@ -317,10 +336,17 @@ pub struct DownloadStream {
     pub content_type: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct UnreachableEntry {
+    until: Instant,
+    reason: String,
+}
+
 pub struct SafeHttpClient {
     api_client: Client,
     download_client: Client,
     rate_limiter: Mutex<HashMap<String, VecDeque<Instant>>>,
+    unreachable_hosts: Mutex<HashMap<String, UnreachableEntry>>,
 }
 
 impl SafeHttpClient {
@@ -350,7 +376,101 @@ impl SafeHttpClient {
             api_client,
             download_client,
             rate_limiter: Mutex::new(HashMap::new()),
+            unreachable_hosts: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 查询某主机当前是否处于不可达熔断冷却期内。
+    pub fn is_host_unreachable(&self, host: &str) -> bool {
+        self.check_host_circuit(host).is_err()
+    }
+
+    /// 清空全部主机不可达熔断状态（例如用户切换网络或刷新数据源后）。
+    pub fn clear_unreachable_hosts(&self) {
+        self.unreachable_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    fn check_host_circuit(&self, host: &str) -> Result<(), NetError> {
+        let key = normalize_circuit_host(host);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut map = self
+            .unreachable_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut expired = false;
+        if let Some(entry) = map.get(&key) {
+            if entry.until > now {
+                let remaining_secs = entry.until.duration_since(now).as_secs().max(1);
+                return Err(NetError::SourceUnavailable {
+                    host: key,
+                    reason: format!(
+                        "temporarily skipped for {remaining_secs}s after {}",
+                        entry.reason
+                    ),
+                });
+            }
+            expired = true;
+        }
+        if expired {
+            map.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn mark_host_unreachable(&self, host: &str, reason: &str) {
+        self.mark_host_unreachable_for(host, reason, HOST_UNREACHABLE_COOLDOWN);
+    }
+
+    fn mark_host_unreachable_for(&self, host: &str, reason: &str, ttl: Duration) {
+        let key = normalize_circuit_host(host);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self
+            .unreachable_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, entry| entry.until > now);
+        map.insert(
+            key,
+            UnreachableEntry {
+                until: now + ttl,
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    async fn resolve_host_or_trip_circuit(&self, host: &str, port: u16) -> Result<(), NetError> {
+        match resolve_and_verify_host(host, port).await {
+            Ok(_) => Ok(()),
+            Err(NetError::DnsFailed { host, reason }) => {
+                let summary = format!("DNS lookup failed: {reason}");
+                self.mark_host_unreachable(&host, &summary);
+                Err(NetError::SourceUnavailable {
+                    host,
+                    reason: summary,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn handle_send_error(&self, host: &str, err: &reqwest::Error) -> NetError {
+        if let Some(reason) = classify_unreachable_reqwest_error(err) {
+            self.mark_host_unreachable(host, &reason);
+            return NetError::SourceUnavailable {
+                host: host.to_string(),
+                reason,
+            };
+        }
+        NetError::Transport(sanitize_reqwest_error(err))
     }
 
     fn check_rate_limit(&self, source_id: &str, rpm: u32) -> Result<(), NetError> {
@@ -397,21 +517,28 @@ impl SafeHttpClient {
         };
 
         let mut current_url = validate_outbound_url(raw_url, policy, UrlMode::ReadApi)?;
+        let caller_headers = build_safe_caller_headers(extra_headers)?;
+
         let initial_host = current_url.host_str().unwrap_or_default().to_ascii_lowercase();
+        self.check_host_circuit(&initial_host)?;
         if let Some(host_policy) = policy.match_api_host(&initial_host) {
             self.check_rate_limit(&host_policy.source_id, host_policy.rate_limit_rpm)?;
         }
 
-        let caller_headers = build_safe_caller_headers(extra_headers)?;
         let mut body_opt = json_body.cloned();
 
         for hop in 0..=MAX_REDIRECT_HOPS {
             let host = current_url.host_str().unwrap_or_default().to_ascii_lowercase();
             let port = current_url.port_or_known_default().unwrap_or(443);
-            resolve_and_verify_host(&host, port).await?;
+            if hop > 0 {
+                self.check_host_circuit(&host)?;
+            }
+            self.resolve_host_or_trip_circuit(&host, port).await?;
 
+            let mut hop_headers = caller_headers.clone();
+            apply_policy_user_agent_header(&mut hop_headers, policy, &host);
             let mut req = self.api_client.request(method.clone(), current_url.clone());
-            req = req.headers(caller_headers.clone());
+            req = req.headers(hop_headers);
 
             // 仅对初始域或同域注入凭据槽位，跨主机重定向不带 Authorization。
             if hop == 0 || host == initial_host {
@@ -426,10 +553,10 @@ impl SafeHttpClient {
                 req = req.json(json);
             }
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| NetError::Transport(sanitize_reqwest_error(&e)))?;
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => return Err(self.handle_send_error(&host, &err)),
+            };
 
             if is_redirect_status(resp.status()) {
                 if hop >= MAX_REDIRECT_HOPS {
@@ -490,9 +617,15 @@ impl SafeHttpClient {
         for hop in 0..=MAX_REDIRECT_HOPS {
             let host = current_url.host_str().unwrap_or_default().to_ascii_lowercase();
             let port = current_url.port_or_known_default().unwrap_or(443);
-            resolve_and_verify_host(&host, port).await?;
+            self.check_host_circuit(&host)?;
+            self.resolve_host_or_trip_circuit(&host, port).await?;
 
+            let mut hop_headers = HeaderMap::new();
+            apply_policy_user_agent_header(&mut hop_headers, policy, &host);
             let mut req = self.download_client.get(current_url.clone());
+            if !hop_headers.is_empty() {
+                req = req.headers(hop_headers);
+            }
 
             // 仅在首跳且命中精确 api_hosts 时携带 Bearer Token，跳转 CDN 时剥离，避免凭据泄露或签名冲突。
             if hop == 0 {
@@ -503,10 +636,10 @@ impl SafeHttpClient {
                 }
             }
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| NetError::Transport(sanitize_reqwest_error(&e)))?;
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => return Err(self.handle_send_error(&host, &err)),
+            };
 
             if is_redirect_status(resp.status()) {
                 if hop >= MAX_REDIRECT_HOPS {
@@ -542,6 +675,57 @@ impl SafeHttpClient {
 
         Err(NetError::TooManyRedirects)
     }
+}
+
+fn normalize_circuit_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn apply_policy_user_agent_header(headers: &mut HeaderMap, policy: &DomainPolicy, host: &str) {
+    if let Some(ua) = policy.user_agent_for_host(host) {
+        if let Ok(val) = HeaderValue::from_str(ua) {
+            headers.insert(HEADER_USER_AGENT, val);
+        }
+    }
+}
+
+fn classify_unreachable_reqwest_error(err: &reqwest::Error) -> Option<String> {
+    let sanitized = sanitize_reqwest_error(err);
+    if sanitized.contains("SSRF blocked") {
+        return None;
+    }
+    if err.is_connect() {
+        if err.is_timeout() || has_io_error_kind(err, io::ErrorKind::TimedOut) {
+            return Some("connection timed out".to_string());
+        }
+        if has_io_error_kind(err, io::ErrorKind::ConnectionRefused) {
+            return Some("connection refused".to_string());
+        }
+        if has_io_error_kind(err, io::ErrorKind::ConnectionReset) {
+            return Some("connection reset during handshake".to_string());
+        }
+        return Some(format!("connection failed: {sanitized}"));
+    }
+    if err.is_timeout() || has_io_error_kind(err, io::ErrorKind::TimedOut) {
+        return Some("request timed out".to_string());
+    }
+    if has_io_error_kind(err, io::ErrorKind::ConnectionRefused) {
+        return Some("connection refused".to_string());
+    }
+    None
+}
+
+fn has_io_error_kind(err: &(dyn std::error::Error + 'static), target: io::ErrorKind) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            if io_err.kind() == target {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
 }
 
 fn build_safe_caller_headers(
@@ -644,7 +828,7 @@ impl ReqwestRigTransport {
             .user_agent(USER_AGENT)
             .https_only(true)
             .redirect(Policy::none())
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .connect_timeout(LLM_CONNECT_TIMEOUT)
             .read_timeout(LLM_READ_TIMEOUT)
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .build()
@@ -766,5 +950,218 @@ impl HttpClientExt for ReqwestRigTransport {
             );
             out.body(stream).map_err(RigHttpError::Protocol)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::{parse_skill_document, SkillOrigin, BROWSER_USER_AGENT};
+    use tempfile::tempdir;
+
+    #[test]
+    fn apply_policy_user_agent_replaces_existing_header_only_for_browser_ua_hosts() {
+        let baike = parse_skill_document(
+            "---\n\
+             name: baike\n\
+             display_name: 百度百科\n\
+             asset_kinds: [avatar]\n\
+             api_hosts: [baike.baidu.com]\n\
+             download_hosts:\n  - bkimg.cdn.bcebos.com\n  - \"*.bcebos.com\"\n\
+             user_agent: browser\n\
+             ---\n\
+             Guide.\n",
+            "baike",
+            SkillOrigin::Builtin,
+        )
+        .unwrap();
+        let modelscope = parse_skill_document(
+            "---\n\
+             name: modelscope\n\
+             display_name: ModelScope\n\
+             asset_kinds: [rvc]\n\
+             api_hosts: [www.modelscope.cn]\n\
+             download_hosts: [www.modelscope.cn]\n\
+             ---\n\
+             Guide.\n",
+            "modelscope",
+            SkillOrigin::Builtin,
+        )
+        .unwrap();
+        let policy = DomainPolicy::compile(&[baike, modelscope]);
+        let client = SafeHttpClient::new().unwrap();
+
+        // Caller-supplied User-Agent must be replaced cleanly (no duplicate User-Agent headers).
+        let mut baike_headers = HeaderMap::new();
+        baike_headers.insert(HEADER_USER_AGENT, HeaderValue::from_static("caller-ua/1.0"));
+        apply_policy_user_agent_header(&mut baike_headers, &policy, "baike.baidu.com");
+        let baike_req = client
+            .api_client
+            .get("https://baike.baidu.com/api/openapi/BaikeLemmaCardApi")
+            .headers(baike_headers)
+            .build()
+            .unwrap();
+        let baike_uas: Vec<&str> = baike_req
+            .headers()
+            .get_all(HEADER_USER_AGENT)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(baike_uas, vec![BROWSER_USER_AGENT]);
+
+        let mut img_headers = HeaderMap::new();
+        apply_policy_user_agent_header(&mut img_headers, &policy, "bkimg.cdn.bcebos.com");
+        let img_req = client
+            .download_client
+            .get("https://bkimg.cdn.bcebos.com/pic/demo")
+            .headers(img_headers)
+            .build()
+            .unwrap();
+        assert_eq!(
+            img_req
+                .headers()
+                .get(HEADER_USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_USER_AGENT)
+        );
+
+        let mut wildcard_headers = HeaderMap::new();
+        apply_policy_user_agent_header(&mut wildcard_headers, &policy, "img0.bcebos.com");
+        let wildcard_req = client
+            .download_client
+            .get("https://img0.bcebos.com/pic/demo")
+            .headers(wildcard_headers)
+            .build()
+            .unwrap();
+        assert_eq!(
+            wildcard_req
+                .headers()
+                .get(HEADER_USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_USER_AGENT)
+        );
+
+        let mut ms_headers = HeaderMap::new();
+        apply_policy_user_agent_header(&mut ms_headers, &policy, "www.modelscope.cn");
+        let ms_req = client
+            .api_client
+            .get("https://www.modelscope.cn/api/v1/dolphin/models")
+            .headers(ms_headers)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            ms_req
+                .headers()
+                .get(HEADER_USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            None | Some(USER_AGENT)
+        ));
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_fast_fails_respects_security_order_and_expires() {
+        let bangumi = parse_skill_document(
+            "---\n\
+             name: bangumi\n\
+             display_name: Bangumi\n\
+             asset_kinds: [avatar]\n\
+             api_hosts: [api.bgm.tv]\n\
+             download_hosts: [lain.bgm.tv]\n\
+             ---\n\
+             Guide.\n",
+            "bangumi",
+            SkillOrigin::Builtin,
+        )
+        .unwrap();
+        let policy = DomainPolicy::compile(&[bangumi]);
+        let dir = tempdir().unwrap();
+        let secrets = SecretsStore::load(dir.path().join("secrets.json")).unwrap();
+        let client = SafeHttpClient::new().unwrap();
+
+        client.mark_host_unreachable_for(
+            "api.bgm.tv",
+            "connection timed out",
+            Duration::from_secs(60),
+        );
+        assert!(client.is_host_unreachable("api.bgm.tv"));
+        assert!(client.is_host_unreachable("API.BGM.TV."));
+        assert!(!client.is_host_unreachable("lain.bgm.tv"));
+
+        // Security checks must still run BEFORE the circuit breaker.
+        assert!(matches!(
+            client
+                .http_read(
+                    &policy,
+                    &secrets,
+                    "GET",
+                    "http://api.bgm.tv/v0/search/characters",
+                    None,
+                    None
+                )
+                .await,
+            Err(NetError::InsecureScheme(_))
+        ));
+        assert!(matches!(
+            client
+                .http_read(
+                    &policy,
+                    &secrets,
+                    "DELETE",
+                    "https://api.bgm.tv/v0/search/characters",
+                    None,
+                    None
+                )
+                .await,
+            Err(NetError::MethodNotAllowed(_))
+        ));
+
+        // Valid HTTPS request to tripped host fails fast with SourceUnavailable.
+        let err = client
+            .http_read(
+                &policy,
+                &secrets,
+                "GET",
+                "https://api.bgm.tv/v0/search/characters",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            NetError::SourceUnavailable { host, reason } => {
+                assert_eq!(host, "api.bgm.tv");
+                assert!(reason.contains("connection timed out"), "unexpected reason: {reason}");
+                assert!(reason.contains("temporarily skipped"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected SourceUnavailable, got {other:?}"),
+        }
+
+        // Download stream also honors circuit breaker.
+        client.mark_host_unreachable_for(
+            "lain.bgm.tv",
+            "connection refused",
+            Duration::from_secs(60),
+        );
+        let dl_err = client
+            .open_download_stream(&policy, &secrets, "https://lain.bgm.tv/pic.jpg")
+            .await
+            .err()
+            .expect("expected SourceUnavailable on tripped download host");
+        assert!(matches!(
+            dl_err,
+            NetError::SourceUnavailable { ref host, .. } if host == "lain.bgm.tv"
+        ));
+
+        // Explicit reset clears entries.
+        client.clear_unreachable_hosts();
+        assert!(!client.is_host_unreachable("api.bgm.tv"));
+        assert!(!client.is_host_unreachable("lain.bgm.tv"));
+
+        // Short TTL expires automatically.
+        client.mark_host_unreachable_for("api.bgm.tv", "timed out", Duration::from_millis(15));
+        assert!(client.is_host_unreachable("api.bgm.tv"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!client.is_host_unreachable("api.bgm.tv"));
+        assert!(client.check_host_circuit("api.bgm.tv").is_ok());
     }
 }

@@ -7,11 +7,12 @@ use mozart_core::ctl::schema::{
     Activity, ConfigGetRequest, ConfigSetRequest, DeviceEntry, DeviceKind, DeviceListRequest,
     DeviceUseRequest, FileCancelRequest, FileFetchRequest, FileJob, FileJobState, FileProgress,
     FileStatusRequest, FileSubmitRequest, ModelCapabilitiesSummary, ModelEntry,
-    ModelImportCancelData, ModelImportCancelRequest, ModelImportFailureClass, ModelImportStage,
-    ModelImportState, ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest,
-    ModelMetaData, ModelMetaGetRequest, ModelMetaInput, ModelMetaSetRequest, ModelReloadData,
-    ModelRemoveData, ModelRemoveRequest, PresetApplyData, PresetListData, ProcessState, Response,
-    RestartRequest, Route, Status, VoiceHint,
+    ModelImportCancelData, ModelImportCancelRequest, ModelImportFailureClass,
+    ModelImportHistoryData, ModelImportHistoryRequest, ModelImportStage, ModelImportState,
+    ModelImportStatus, ModelImportSubmitData, ModelImportSubmitRequest, ModelMetaData,
+    ModelMetaGetRequest, ModelMetaInput, ModelMetaSetRequest, ModelReloadData, ModelRemoveData,
+    ModelRemoveRequest, PresetApplyData, PresetListData, ProcessState, Response, RestartRequest,
+    Route, Status, VoiceHint, MODEL_IMPORT_HISTORY_MAX_RECORDS,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
@@ -280,6 +281,12 @@ enum ModelAction {
     },
     /// 查询模型导入可用性与当前/最近任务状态
     ImportStatus,
+    /// 查询持久化的模型导入终态历史记录（倒序）
+    ImportHistory {
+        /// 最多返回条数（1..=50，默认 20）
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
     /// 取消进行中的模型导入任务
     ImportCancel {
         /// 可选指定要取消的导入任务 id
@@ -868,6 +875,7 @@ fn model_command(config: &Config, action: ModelAction, json_output: bool) -> Res
             json_output,
         ),
         ModelAction::ImportStatus => model_import_status(config, json_output),
+        ModelAction::ImportHistory { limit } => model_import_history(config, limit, json_output),
         ModelAction::ImportCancel { job_id } => model_import_cancel(config, job_id, json_output),
         ModelAction::Meta { action } => match action {
             ModelMetaAction::Get { model_id } => model_meta_get(config, &model_id, json_output),
@@ -1102,6 +1110,7 @@ fn build_import_request(args: ModelImportCliArgs) -> Result<ModelImportSubmitReq
         meta,
         avatar_path,
         tier: args.tier.map(|tier| tier.as_str().to_string()),
+        item_id: None,
         confirm_stop_services: true,
     })
 }
@@ -1156,6 +1165,72 @@ fn model_import_status(config: &Config, json_output: bool) -> Result<(), CliErro
     })?;
     print!("{}", format_model_import_status(&status));
     Ok(())
+}
+
+fn model_import_history(
+    config: &Config,
+    limit: Option<u32>,
+    json_output: bool,
+) -> Result<(), CliError> {
+    if let Some(n) = limit {
+        if n == 0 || (n as usize) > MODEL_IMPORT_HISTORY_MAX_RECORDS {
+            return Err(CliError::new(
+                EXIT_USAGE,
+                format!("limit must be within 1..={MODEL_IMPORT_HISTORY_MAX_RECORDS}"),
+            ));
+        }
+    }
+    let body = body_json(&ModelImportHistoryRequest { limit })?;
+    let data = call(config, ctl::DAEMON_MODEL_IMPORT_HISTORY, &body)?;
+    if json_output {
+        println!("{data}");
+        return Ok(());
+    }
+    let history: ModelImportHistoryData = serde_json::from_value(data).map_err(|err| {
+        CliError::new(
+            EXIT_ERROR,
+            format!("invalid model import history payload: {err}"),
+        )
+    })?;
+    print!("{}", format_model_import_history(&history));
+    Ok(())
+}
+
+fn format_model_import_history(history: &ModelImportHistoryData) -> String {
+    use std::fmt::Write as _;
+    if history.records.is_empty() {
+        return "no model import history\n".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "{:<22} {:<20} {:<10} {:<18} DETAIL",
+        "JOB", "MODEL", "STATE", "STAGE"
+    );
+    for rec in &history.records {
+        let mut detail = String::new();
+        if let Some(class) = rec.failure_class {
+            let _ = write!(&mut detail, "[{}]", import_failure_class_name(class));
+        }
+        if let Some(err) = rec.error.as_deref() {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push_str(err);
+        } else if detail.is_empty() {
+            detail.push('-');
+        }
+        let _ = writeln!(
+            &mut out,
+            "{:<22} {:<20} {:<10} {:<18} {}",
+            rec.job_id,
+            rec.model_id,
+            import_state_name(rec.state),
+            import_stage_name(rec.stage),
+            detail
+        );
+    }
+    out
 }
 
 fn format_model_import_status(status: &ModelImportStatus) -> String {
@@ -2765,6 +2840,20 @@ mod tests {
             parse(&["model", "import-status"]).unwrap().command,
             Action::Model {
                 action: ModelAction::ImportStatus
+            }
+        ));
+        assert!(matches!(
+            parse(&["model", "import-history"]).unwrap().command,
+            Action::Model {
+                action: ModelAction::ImportHistory { limit: None }
+            }
+        ));
+        assert!(matches!(
+            parse(&["model", "import-history", "--limit", "10"])
+                .unwrap()
+                .command,
+            Action::Model {
+                action: ModelAction::ImportHistory { limit: Some(10) }
             }
         ));
         assert!(matches!(
