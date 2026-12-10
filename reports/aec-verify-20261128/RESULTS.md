@@ -7,7 +7,7 @@ AEC 客观对齐、联动与诊断加固（提交 `d48fcfa`）在 Jetson 板端�
 ## 配置与口径
 
 - 提交：`d48fcfa`（降噪后端热切换与 AEC 对齐加固，新增声学录测工具），工作区干净。
-- 设备：Jetson Orin Nano Super 8 GB，JetPack 6，`moyamryia@10.0.0.4`；板端 `~/Mozart` 源码与本地关键文件 MD5 一致（`pre/src/aec.rs`、`pre/src/main.rs`、`aec3/src/mozart_aec3.cpp`、`core/src/ctl/schema.rs`），未重新部署。
+- 设备：Jetson Orin Nano Super 8 GB，JetPack 6（目标 Jetson 板端，由 `MOZART_JETSON` 指定）；板端 `~/Mozart` 源码与本地关键文件 MD5 一致（`pre/src/aec.rs`、`pre/src/main.rs`、`aec3/src/mozart_aec3.cpp`、`core/src/ctl/schema.rs`），未重新部署。
 - 声卡：采集 `plughw:CARD=MIC,DEV=0`（HK MIC，硬件增益 100% / +15.6 dB），播放 `plughw:CARD=Device,DEV=0`（USB PnP Sound Device，PCM 80% / -5.69 dB）。
 - 声学实录：`tools/jetson-aec-acoustic.sh`，每轮 12 s 真实法语 TTS 语音外放，AEC 关/开两轮，禁用降噪/AGC/限幅/音量门；ERLE 取 16 kHz 输出轨第 4 s 至结尾稳态 RMS 之比；对齐与漂移由 `--aec-probe` + `pre/aec-probe/align.py` 估算。
 - 板端功能套件：`tools/jetson-e2e.sh --smoke --file --language`；单元为 `cargo test --workspace -- --test-threads=1`（链接 `libmozart_aec3.so`）与 `ctest --test-dir build/jetson-release`。

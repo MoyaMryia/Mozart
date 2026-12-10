@@ -1,6 +1,6 @@
 # Jetson 开发环境与部署
 
-最后更新：2026-12-01。本文是 Jetson 目录、资产、部署与测试的唯一权威。
+最后更新：2026-12-08。本文是 Jetson 目录、资产、部署与测试的唯一权威。
 连接方式不在仓库记录；部署时用参数或 `MOZART_JETSON` 提供 SSH 目标。
 资产分层与工具链的设计规范见 [SPEC/SPEC-10-env.md](SPEC/SPEC-10-env.md)，TOML 字段见 [config.md](config.md)。
 
@@ -26,7 +26,7 @@
 
 ~/mozart-runtime/             # 运行时根；同一时间只跑这一份
 ├── mozart.toml               # 运行配置（唯一手改入口）
-├── bin/                      # 9 个程序和 examples/rvc_stub
+├── bin/                      # 10 个程序和 examples/rvc_stub
 ├── bin.prev/                 # 上一次部署的二进制（保留文件 capability）
 ├── web.prev/                 # 上一次部署的静态资源
 ├── run/                      # socket、daemon.lock、logs/
@@ -40,8 +40,9 @@
 ├── lib/                      # sherpa、libmozart_aec3、ort/libonnxruntime.so 等共享库
 ├── llama/                    # llama-server 与 .so
 ├── RVC/                      # 上游 RVC 源码树（导出/golden 的 --rvc-source）
+├── finder/                   # 权重检索扩展（skills/、staging/）
 └── models/
-    ├── rvc/<id>/             # 含 presets/default.toml（唯一可写例外）
+    ├── rvc/<id>/             # 含 presets/default.toml 与 meta/（受管可写例外）；模型目录随 import/remove 增删
     ├── asr/<id>/
     ├── asr-review/<id>/
     ├── tts/<id>/
@@ -55,18 +56,19 @@
 └── legacy/                   # 历史实验目录，仅作追溯
 
 # 可选 systemd 托管文件（仅运行 tools/install-jetson-systemd.sh 时写入）
-/etc/systemd/system/mozart-clocks.service  # 开机定频（jetson_clocks）
-/etc/systemd/system/mozart.service         # 运行时自启（普通运行用户前台托管 daemon）
-/etc/sudoers.d/mozart-deploy               # 最小权限免密（仅放行启停/重启 mozart.service）
-/var/lib/mozart/l4t_dfs.conf               # 原动态调频备份（停止 mozart-clocks 时恢复）
+/etc/systemd/system/mozart-clocks.service              # 开机定频（jetson_clocks）
+/etc/systemd/system/mozart.service                     # 运行时自启（普通运行用户前台托管 daemon）
+/etc/sudoers.d/mozart-deploy                           # 最小权限免密（仅放行启停/重启 mozart.service）
+/etc/wireplumber/main.lua.d/51-mozart-disable-usb-audio.lua  # WirePlumber 0.4 USB 音频隔离规则（仅检测到 main.lua.d 时写入）
+/var/lib/mozart/l4t_dfs.conf                           # 原动态调频备份（停止 mozart-clocks 时恢复）
 ```
 
 规则：
 
 - `~/Mozart` 由部署脚本管理，不在设备上手改源码。
 - `~/mozart-runtime` 是唯一运行实例；配置只改 `mozart.toml`。
-- 9 个程序为 `mozart-daemon`、`mozart-ctl`、`mozart-pre`、`mozart-enhance`、`mozart-rvc`、`mozart-asr`、`mozart-tts`、`mozart-bridge` 和 `mozart-web-adapter`（由 `daemon` 统一监管，无独立启动脚本）。
-- `~/mozart-assets` 只读；例外是各 RVC 模型目录内的 `presets/`，由 daemon 写入模型预设（SPEC-11）。其余测试只写 `/tmp/mozart-*` 与 `~/mozart-runtime/{run,state,out}`。
+- 10 个程序为 `mozart-daemon`、`mozart-ctl`、`mozart-pre`、`mozart-enhance`、`mozart-rvc`、`mozart-asr`、`mozart-tts`、`mozart-bridge`、`mozart-web-adapter` 和按需唤醒的 `mozart-finder`（均由 `daemon` 统一监管，无独立启动脚本）。
+- `~/mozart-assets` 默认只读；受管可写例外包括各 RVC 模型目录内的 `presets/`（SPEC-11）与 `meta/`（SPEC-13，daemon 写入）、`models/rvc/<id>/`（经 `model import` / `model remove` 受管增删，SPEC-13），以及 `finder/{skills,staging}/`（用户数据源与检索暂存工作区，SPEC-14）。其余测试只写 `/tmp/mozart-*` 与 `~/mozart-runtime/{run,state,out}`。
 - 当前在役资产示例：`models/asr/` 下流式主模型与复核模型；`models/asr/smart-turn-v3/` 为可选语义断句模型，经 `ORT_DYLIB_PATH` 环境变量指向 `lib/ort/libonnxruntime.so` 加载推理库（只认环境变量，不猜路径）；`models/tts/` 下 PocketTTS 与 MOSS 紧凑资产（`[tts].engine` 切换）。
 - 仓外资产以实际部署为准；双语 zipformer 等备用模型放置同层，不影响默认加载。
 - 历史实验目录只放 `~/mozart-archive/legacy/`；旧报告中的路径视为历史记录。
@@ -113,22 +115,23 @@ MOZART_JETSON=<SSH目标> uv run tools/jetson-audio.py
 | --- | --- |
 | `repo` | 仓库卫生：忽略规则一致、单文件不超过 5 MiB |
 | `lint` | 文档行尾空白、报告“适用范围”一节 |
-| `native` | Python 模型契约与资产发布单测（需 NumPy），再运行 `host-debug` 构建与 CTest |
+| `docs` | 文档机械检查：仓内路径引用、行号区间锚点、规格更新时间 |
+| `native` | Python 模型契约、导出与导入单测，再运行 `host-debug` 构建与 CTest |
 | `rust` | `cargo check` + `cargo test`（全 workspace） |
 | `adapter` | 构建 daemon、ctl 和 core 示例，检查并测试适配器 |
-| `web` | 前端测试与构建；`web/` 未建时跳过 |
+| `web` | 前端单元测试与生产构建（设置 `MOZART_WEB_BROWSER=1` 附加 Playwright 浏览器回归） |
 
 ### 部署行为
 
 `tools/deploy-jetson.sh` 默认保留构建缓存，`--full` 清理缓存后重编。两种模式均在构建前暂停运行时，释放 Jetson 共享内存。
 
-AEC3 为可选构建依赖：部署脚本只编 `mozart-rvc` 与 `mozart-enhance` 两个 C++ 目标，不编 `mozart_aec3`。封装库需预先构建并放入资产 lib 目录（`libmozart_aec3.so`）；部署脚本检测到后导出 `MOZART_AEC3_LIB_DIR` 供 pre 链接真实后端，否则 pre 用未链接桩，`pre.aec.enabled` 开启会报告不可用原因。构建依赖与链接契约见 [SPEC-02](SPEC/SPEC-02-pre.md)。
+AEC3 为可选构建依赖：部署脚本优先配置并构建 `jetson-release`（包含 `mozart-rvc`、`mozart-enhance`，且当板端存在 `webrtc-audio-processing-1` 时一并构建 `mozart_aec3` 并原子更新至资产目录 `$assets/lib/libmozart_aec3.so`）；随后检测到 `$assets/lib/libmozart_aec3.so` 后导出 `MOZART_AEC3_LIB_DIR` 供 `mozart-pre` 链接真实后端，否则回退未链接桩并在开启 `pre.aec.enabled` 时报告不可用原因。构建依赖与链接契约见 [SPEC-02](SPEC/SPEC-02-pre.md)。
 
 1. 通过独立 SSH 会话持有 `flock` 文件锁。创建事务源码快照，并同步到 `~/.mozart-prev`。遇到含 `owner` 的历史锁目录时停止，请先核实旧事务。
 2. rsync 本机仓库到 `~/Mozart`，排除 `target/`、`build/`、`.git/`。默认按内容同步（`--checksum --no-times`）：变更文件落传输时刻的 mtime，未变更文件保持原 mtime，构建缓存保留。`--full` 在设备构建阶段运行 `cargo clean` 和 CMake `--clean-first`。
 3. 源码同步后暂停整栈，释放共享内存；保持停机至安装完成。
 4. 构建 Rust debug 二进制与 `rvc_stub` 示例；构建 `jetson-release` C++ 产物；rvc 对齐到 `target/debug`。增量时 cargo/ninja 只重编受影响部分。
-5. 安装前用新 ctl 的 `config validate --json` 离线校验 `mozart.toml`。备份 `~/mozart-runtime/bin` 到 `bin.prev`，备份 `~/mozart-runtime/web` 到 `web.prev`；安装 9 个程序、静态资源与 `examples/rvc_stub`，并清理旧 `bin/mozart-web-service`。安装用临时文件加原子替换，不打断运行中的进程；若配置低端口（`< 1024`）则对 `mozart-web-adapter` 授予 `cap_net_bind_service`。
+5. 安装前用新 ctl 的 `config validate --json` 离线校验 `mozart.toml`。备份 `~/mozart-runtime/bin` 到 `bin.prev`，备份 `~/mozart-runtime/web` 到 `web.prev`；安装 10 个程序、静态资源与 `examples/rvc_stub`，并清理旧 `bin/mozart-web-service`。安装用临时文件加原子替换，不打断运行中的进程；若配置低端口（`< 1024`）则对 `mozart-web-adapter` 授予 `cap_net_bind_service`。
 6. 用 `mozart.toml` 启动整栈（若设备已启用 `mozart.service`，自动经 `systemctl start mozart.service` 启动，否则经 `mozart-ctl up`），等待 `web`、pre、RVC、配置中的增强链路及原本正常的服务恢复。
 7. 按预检结果检查 RVC 状态。显式选择 `rvc` 且配置了模型时要求 `loaded` 或 `streaming`；默认直出也接受 `idle`。除手动模式下输出模式为空外，等待输出模式应用。探测 `/api/v1/health`。HTTP 返回 `200` 且 `status` 为 `ok` 后写 `deploy.json`。访问源不在非空 `allowed_origins` 中时只告警，不修改配置。
 8. 成功后按修改时间保留最近 3 份源码快照。当前用户的 `/tmp/mozart-deploy.*` 事务目录也保留 3 份，其中必须包含当前事务。
@@ -141,6 +144,7 @@ AEC3 为可选构建依赖：部署脚本只编 `mozart-rvc` 与 `mozart-enhance
 
 - `deploy/systemd/mozart-clocks.service.in`：开机在 `nvpmodel.service` 之后备份原调频配置到 `/var/lib/mozart/l4t_dfs.conf`，并执行 `jetson_clocks` 锁定最高频（默认保留自动调速风扇，需满载可加 `--fan`；不声明 `After=nvfancontrol.service` 以避免 `jetson_clocks --restore` 内部启停 `nvfancontrol` 时触发 systemd 死锁）；停止该服务时自动恢复原调频状态。
 - `deploy/systemd/mozart.service.in`：在 `mozart-clocks.service` 就绪后，以运行用户前台启动 `~/mozart-runtime/bin/mozart-daemon --config ~/mozart-runtime/mozart.toml`，停止时发送 `SIGTERM` 由 daemon 在 30 s 内平滑收尾（`KillMode=mixed`）。
+- `deploy/wireplumber/51-mozart-disable-usb-audio.lua`：检测到 WirePlumber 0.4（`/usr/share/wireplumber/main.lua.d`）时自动安装到 `/etc/wireplumber/main.lua.d/`，禁止 PipeWire/WirePlumber 在停服或 SSH 登录期间接管 Mozart 专用 USB 声卡（`HK MIC` 与 `USB PnP Sound Device`），从而保护 `/var/lib/alsa/asound.state`（经 `sudo alsactl store` 固化）中的低增益硬件采集基线不被重置；非 WirePlumber 设备自动跳过，`--uninstall` 一并移除。
 
 安装、切换策略或卸载均通过 `tools/install-jetson-systemd.sh` 完成（也支持在 Jetson 本机加 `--local` 执行）：
 
@@ -229,14 +233,12 @@ uv run tools/jetson-audio.py <SSH目标> --runtime-dir ~/my-runtime --config ~/m
 | 成品 | `~/mozart-assets/models/rvc/<id>/` | config + 生成器 + 特征引擎引用 + index |
 
 成品目录名 = 模型 id = 文件前缀。加载器按 `<id>` 前缀找文件，同名 `.engine` 优先于 `.onnx`。
-每个 RVC 模型目录内的 `presets/default.toml` 保存该模型的五个会话参数；首次加载自动创建，之后由 `preset save` 更新。`presets/` 是资产树内唯一可写目录。
+每个 RVC 模型目录内的 `presets/default.toml` 保存该模型的五个会话参数；首次加载自动创建，之后由 `preset save` 更新。资产树内的受管可写例外还包括各模型 `meta/`、随 `model import` / `model remove` 受管增删的 `models/rvc/<id>/` 目录，以及 `finder/{skills,staging}/`。
 设备上现有模型以 `mozart-ctl model list --available` 为准，不在文档中维护清单。
 
 ### 共享特征引擎
 
 HuBERT/RMVPE 所有 v2 模型共用，放一处，其余模型引用，不每份复制。文件名约定与自动发现规则见 [config.md](config.md) 与 [SPEC-03](SPEC/SPEC-03-rvc.md)；`[rvc]` 的 `hubert_path` 等显式指向共享目录。换模型只换生成器，特征引擎不动。
-
-#`MOZART_ASR_TAIL_FLUSH_MS` 控制切句前补入的数字静音时长，用于把尚未吐出的尾词冲刷出来。未设置时为 0，保持原有行为；上限 2000 ms，非法值启动即报错退出。
 
 ## 其他资产
 
@@ -244,7 +246,7 @@ HuBERT/RMVPE 所有 v2 模型共用，放一处，其余模型引用，不每份
 
 **SAVA 默认切句模型**：从 [Binu30/sava-onnx 的固定版本](https://huggingface.co/Binu30/sava-onnx/tree/23b9a54d4cd6a5aba4090cd7c9029dbbc655f40f) 取得 `sava_streaming_int8.onnx`。用 SHA-256 `c8b4c6278697086bc0e71bc117625a3876c9d0202022c1dc2533e4ec30dc6503` 核对文件。将文件放入 `[asr].model_dir` 的同级 `sava/` 目录。`ORT_DYLIB_PATH` 指向兼容 ONNX Runtime API 22 的动态库。本机对拍使用 1.23.2。
 
-`MOZART_ASR_TURN_MODEL` 默认取 `sava`（缺 `ORT_DYLIB_PATH` 或模型文件时记录原因并回退 `sherpa endpoint`）；显式设 `MOZART_ASR_TURN_MODEL=sava` 时缺资产直接报错退出。`MOZART_ASR_SAVA_THRESHOLD` 可覆盖默认值 `0.85`，合法范围为 `(0.0, 1.0]`。不要在默认 `sava` 模式下设置 `MOZART_ASR_VALLEY_EARLY=1`；如需切回 Smart Turn v3，设置 `MOZART_ASR_TURN_MODEL=smart-turn` 并重启 ASR。
+`MOZART_ASR_TURN_MODEL` 默认取 `sava`（缺 `ORT_DYLIB_PATH` 或模型文件时记录原因并回退 `sherpa endpoint`）；显式设 `MOZART_ASR_TURN_MODEL=sava` 时缺资产直接报错退出。`MOZART_ASR_SAVA_THRESHOLD` 可覆盖默认值 `0.85`，合法范围为 `(0.0, 1.0]`。不要在默认 `sava` 模式下设置 `MOZART_ASR_VALLEY_EARLY=1`；如需切回 Smart Turn v3，设置 `MOZART_ASR_TURN_MODEL=smart-turn` 并重启 ASR。`MOZART_ASR_TAIL_FLUSH_MS` 控制切句前补入的数字静音时长，未设置时为 `0`（上限 `2000 ms`）；`MOZART_ASR_REVIEW_LANGUAGE` 控制 SenseVoice 离线复核语种（默认 `auto`，支持 `auto`/`zh`/`en`/`ja`/`ko`/`yue`）。
 
 对拍时，将 `SAVA_TEST_MODEL` 指向上述模型文件。在已设置 `ORT_DYLIB_PATH` 的终端运行：
 
@@ -267,7 +269,7 @@ upload_dir = "state/web-uploads"
 按实际访问地址配置 `allowed_origins`。适配器由 daemon 以同一运行用户拉起，高端口默认配置与低端口权限见[部署行为](#部署行为)，网络访问控制由部署提供。运行期子进程环境变量（如 `LD_LIBRARY_PATH`）统一以 [process.env](config.md#processenv) 为唯一来源。
 手动文件变声 harness：`~/mozart-runtime/run-remote.sh`，执行 `ctl up → file submit → file fetch`。
 
-当前运行配置只启用 pre、rvc 与文件转换。未配置 `[process.env]`、`[asr]`、`[tts]`、`[bridge]` 时，`status` 显示 asr/tts/llama 降级属预期；语言链由 e2e 的临时配置验证。
+部署脚本要求已配置 `[web]` 段；可选服务（`[enhance]`、`[asr]`、`[tts]`、`[bridge]`、`[model_import]`、`[finder]`）按配置启用。未配置语言链（`[process.env]`、`[asr]`、`[tts]`、`[bridge]`）时，`status` 显示 `asr`/`tts`/`llama` 未就绪属预期；语言链也可通过 e2e 临时配置独立验证。
 
 ## 工具链
 
@@ -277,16 +279,22 @@ Python 脚本，居仓库 `tools/model/`，直接调用，不做 CLI 封装。
 
 | 脚本 | 作用 |
 | --- | --- |
-| `export_generator_onnx.py` | 生成器 pth → onnx（离线，固定帧数） |
+| `import_model.py` | 单入口模型导入（安全校验、生成 `config.json`、调用离线/实时导出与 `trtexec` 编译） |
+| `export_generator_onnx.py` | 生成器 pth → onnx（离线，固定帧数或动态时间轴） |
 | `export_generator_split_onnx.py` | 生成器 pth → front/decoder onnx（实时拆分） |
+| `export_sculptor_onnx.py` | L2 因果意图塑形器导出与对拍校验 |
 | `export_hubert_onnx.py` | HuBERT base → onnx |
 | `export_rmvpe_onnx.py` | RMVPE → onnx |
+| `export_moss_codec_onnx.py` | MOSS Audio Tokenizer codec 导出（`codec_encode` / `codec_decode_step`） |
 | `build_dynamic_engines.py` | 文件链 onnx → engine（档位预设、trtexec 包装，须在设备上） |
 | `build_realtime_engines.py` | 实时定长 onnx → engine（front/decoder/hubert/rmvpe，设备上） |
+| `realtime_chain_params.py` | 实时几何与编译参数的单一来源读写工具 |
 | `run_reference.py` | PyTorch 参考推理，保存各模型输入张量 |
 | `run_streaming_reference.py` | 流式 PyTorch 参考（golden 流式对拍，24 帧窗） |
 | `verify_golden.py` | golden 对拍校验 |
 | `compare_streaming_quality.py` | 流式输出质量对比（verify_golden 调用） |
+| `gate_compare.py` | 板端实时回录与本机 L2 golden 对拍门 |
+| `setup-export-env.sh` | 在 Jetson 上创建离线导出 Python 虚拟环境 |
 
 ### 外部资产依赖
 

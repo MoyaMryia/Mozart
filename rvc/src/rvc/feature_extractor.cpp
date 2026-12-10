@@ -36,7 +36,8 @@ FeatureExtractor::FeatureExtractor(
     bool mock_rmvpe,
     const std::optional<std::filesystem::path>& realtime_hubert_path,
     const std::optional<std::filesystem::path>& realtime_rmvpe_path,
-    bool defer_quality
+    bool defer_quality,
+    bool defer_realtime
 )
     : hubert_path_(hubert_path)
     , rmvpe_path_(rmvpe_path)
@@ -48,20 +49,31 @@ FeatureExtractor::FeatureExtractor(
     , mock_rmvpe_(mock_rmvpe)
 {
     if (!defer_quality) ensure_quality_engines();
+    if (!defer_realtime) ensure_realtime_engines();
+}
+
+void FeatureExtractor::ensure_realtime_engines() {
+    {
+        std::shared_lock<std::shared_mutex> read_lock(realtime_mutex_);
+        if (realtime_initialized_) return;
+    }
+    std::unique_lock<std::shared_mutex> write_lock(realtime_mutex_);
+    if (realtime_initialized_) return;
 
     const auto rt_geom = derive_realtime_geometry();
+    std::unique_ptr<IEngine> rt_hubert;
     if (realtime_hubert_path_ && std::filesystem::exists(*realtime_hubert_path_)) {
-        realtime_hubert_engine_ = make_engine(*realtime_hubert_path_);
-        if (!realtime_hubert_engine_
-            || dynamic_cast<TrtEngine*>(realtime_hubert_engine_.get()) == nullptr
+        rt_hubert = make_engine(*realtime_hubert_path_);
+        if (!rt_hubert
+            || dynamic_cast<TrtEngine*>(rt_hubert.get()) == nullptr
             || !validate_realtime_engine(
-                *realtime_hubert_engine_, "audio",
+                *rt_hubert, "audio",
                 {1, static_cast<int64_t>(rt_geom.hubert_samples)}, "features",
                 rt_geom.hubert_frames * 768)) {
             spdlog::warn(
                 "Realtime HuBERT requires a healthy TensorRT [1,{}] engine: {}",
                 rt_geom.hubert_samples, realtime_hubert_path_->string());
-            realtime_hubert_engine_.reset();
+            rt_hubert.reset();
         } else {
             spdlog::info("Realtime HuBERT engine loaded: {}",
                          realtime_hubert_path_->string());
@@ -71,12 +83,13 @@ FeatureExtractor::FeatureExtractor(
                      realtime_hubert_path_->string());
     }
 
+    std::unique_ptr<IEngine> rt_rmvpe;
     if (realtime_rmvpe_path_ && std::filesystem::exists(*realtime_rmvpe_path_)) {
-        realtime_rmvpe_engine_ = make_engine(*realtime_rmvpe_path_);
-        if (!realtime_rmvpe_engine_
-            || dynamic_cast<TrtEngine*>(realtime_rmvpe_engine_.get()) == nullptr
+        rt_rmvpe = make_engine(*realtime_rmvpe_path_);
+        if (!rt_rmvpe
+            || dynamic_cast<TrtEngine*>(rt_rmvpe.get()) == nullptr
             || !validate_realtime_engine(
-                *realtime_rmvpe_engine_, "mel",
+                *rt_rmvpe, "mel",
                 {1, static_cast<int64_t>(kRealtimeRmvpeMelBands),
                  static_cast<int64_t>(rt_geom.rmvpe_frames)},
                 "f0", rt_geom.rmvpe_frames * 360)) {
@@ -84,7 +97,7 @@ FeatureExtractor::FeatureExtractor(
                 "Realtime RMVPE requires a healthy TensorRT [1,{},{}] engine: {}",
                 kRealtimeRmvpeMelBands, rt_geom.rmvpe_frames,
                 realtime_rmvpe_path_->string());
-            realtime_rmvpe_engine_.reset();
+            rt_rmvpe.reset();
         } else {
             spdlog::info("Realtime RMVPE engine loaded: {}",
                          realtime_rmvpe_path_->string());
@@ -93,77 +106,112 @@ FeatureExtractor::FeatureExtractor(
         spdlog::warn("Realtime RMVPE path not found: {}",
                      realtime_rmvpe_path_->string());
     }
+
+    realtime_hubert_engine_ = std::move(rt_hubert);
+    realtime_rmvpe_engine_ = std::move(rt_rmvpe);
+    realtime_initialized_ = true;
 }
 
 void FeatureExtractor::ensure_quality_engines() {
-    std::call_once(quality_once_, [&] {
-        std::unique_ptr<IEngine> hubert_engine;
-        std::unique_ptr<IEngine> rmvpe_engine;
-        if (std::filesystem::exists(hubert_path_)) {
-            hubert_engine = make_engine(hubert_path_);
-            // HuBERT accepts either a fixed positive sample length or a dynamic
-            // optimization-profile axis. Other fixed lengths use ONNX fallback.
-            if (auto* trt = dynamic_cast<TrtEngine*>(hubert_engine.get())) {
-                const auto shape = trt->input_shape("audio");
-                const bool ok = shape.empty()
-                    || (shape.size() == 2 && shape[0] == 1 && shape[1] != 0);
-                if (!ok) {
-                    spdlog::warn("HuBERT TRT 引擎形状不符（期望 [1,N]，实际 rank={}），回退 ONNX",
-                                 shape.size());
-                    hubert_engine.reset();
-                }
-            }
-            if (hubert_engine && hubert_engine->loaded()) {
-                const auto shape = hubert_engine->input_shape("audio");
-                if (shape.size() == 2 && shape[1] > 0) {
-                    warmup_zeros(
-                        *hubert_engine, "audio", {1, shape[1]}, "features"
-                    );
-                }
-                spdlog::info("HuBERT engine loaded: {}", hubert_path_.string());
-            }
-        } else {
-            spdlog::warn("HuBERT model not found at {}", hubert_path_.string());
-        }
+    {
+        std::shared_lock<std::shared_mutex> read_lock(quality_mutex_);
+        if (quality_initialized_) return;
+    }
+    std::unique_lock<std::shared_mutex> write_lock(quality_mutex_);
+    if (quality_initialized_) return;
 
-        if (rmvpe_path_ && std::filesystem::exists(*rmvpe_path_)) {
-            rmvpe_engine = make_engine(*rmvpe_path_);
-            // RMVPE accepts fixed T or a dynamic optimization-profile axis.
-            if (auto* trt = dynamic_cast<TrtEngine*>(rmvpe_engine.get())) {
-                const auto shape = trt->input_shape("mel");
-                const bool ok = shape.empty()
-                    || (shape.size() == 3 && shape[0] == 1
-                        && shape[1] == static_cast<int64_t>(kRealtimeRmvpeMelBands)
-                        && shape[2] != 0);
-                if (!ok) {
-                    spdlog::warn("RMVPE TRT 引擎形状不符（期望 [1,128,T]），回退 ONNX");
-                    rmvpe_engine.reset();
-                }
+    std::unique_ptr<IEngine> hubert_engine;
+    std::unique_ptr<IEngine> rmvpe_engine;
+    if (std::filesystem::exists(hubert_path_)) {
+        hubert_engine = make_engine(hubert_path_);
+        // HuBERT accepts either a fixed positive sample length or a dynamic
+        // optimization-profile axis. Other fixed lengths use ONNX fallback.
+        if (auto* trt = dynamic_cast<TrtEngine*>(hubert_engine.get())) {
+            const auto shape = trt->input_shape("audio");
+            const bool ok = shape.empty()
+                || (shape.size() == 2 && shape[0] == 1 && shape[1] != 0);
+            if (!ok) {
+                spdlog::warn("HuBERT TRT 引擎形状不符（期望 [1,N]，实际 rank={}），回退 ONNX",
+                             shape.size());
+                hubert_engine.reset();
             }
-            if (rmvpe_engine && rmvpe_engine->loaded()) {
-                const auto shape = rmvpe_engine->input_shape("mel");
-                if (shape.size() == 3 && shape[2] > 0) {
-                    warmup_zeros(
-                        *rmvpe_engine, "mel",
-                        {1, static_cast<int64_t>(kRealtimeRmvpeMelBands), shape[2]}, "f0"
-                    );
-                }
-                spdlog::info("RMVPE engine loaded: {}", rmvpe_path_->string());
-            }
-        } else if (rmvpe_path_) {
-            spdlog::warn("RMVPE path not found: {}", rmvpe_path_->string());
         }
-        std::lock_guard<std::mutex> lock(quality_mutex_);
-        hubert_engine_ = std::move(hubert_engine);
-        rmvpe_engine_ = std::move(rmvpe_engine);
-        quality_initialized_ = true;
-    });
+        if (hubert_engine && hubert_engine->loaded()) {
+            const auto shape = hubert_engine->input_shape("audio");
+            if (shape.size() == 2 && shape[1] > 0) {
+                warmup_zeros(
+                    *hubert_engine, "audio", {1, shape[1]}, "features"
+                );
+            }
+            spdlog::info("HuBERT engine loaded: {}", hubert_path_.string());
+        }
+    } else {
+        spdlog::warn("HuBERT model not found at {}", hubert_path_.string());
+    }
+
+    if (rmvpe_path_ && std::filesystem::exists(*rmvpe_path_)) {
+        rmvpe_engine = make_engine(*rmvpe_path_);
+        // RMVPE accepts fixed T or a dynamic optimization-profile axis.
+        if (auto* trt = dynamic_cast<TrtEngine*>(rmvpe_engine.get())) {
+            const auto shape = trt->input_shape("mel");
+            const bool ok = shape.empty()
+                || (shape.size() == 3 && shape[0] == 1
+                    && shape[1] == static_cast<int64_t>(kRealtimeRmvpeMelBands)
+                    && shape[2] != 0);
+            if (!ok) {
+                spdlog::warn("RMVPE TRT 引擎形状不符（期望 [1,128,T]），回退 ONNX");
+                rmvpe_engine.reset();
+            }
+        }
+        if (rmvpe_engine && rmvpe_engine->loaded()) {
+            const auto shape = rmvpe_engine->input_shape("mel");
+            if (shape.size() == 3 && shape[2] > 0) {
+                warmup_zeros(
+                    *rmvpe_engine, "mel",
+                    {1, static_cast<int64_t>(kRealtimeRmvpeMelBands), shape[2]}, "f0"
+                );
+            }
+            spdlog::info("RMVPE engine loaded: {}", rmvpe_path_->string());
+        }
+    } else if (rmvpe_path_) {
+        spdlog::warn("RMVPE path not found: {}", rmvpe_path_->string());
+    }
+    hubert_engine_ = std::move(hubert_engine);
+    rmvpe_engine_ = std::move(rmvpe_engine);
+    quality_initialized_ = true;
+}
+
+void FeatureExtractor::release_all_engines() {
+    std::vector<std::unique_ptr<IEngine>> released;
+    released.reserve(6);
+    {
+        std::unique_lock<std::shared_mutex> quality_lock(quality_mutex_);
+        std::unique_lock<std::shared_mutex> realtime_lock(realtime_mutex_);
+        std::lock_guard<std::mutex> fallback_lock(onnx_fallback_mutex_);
+        std::lock_guard<std::mutex> runtime_lock(runtime_mutex_);
+        if (hubert_engine_) released.push_back(std::move(hubert_engine_));
+        if (rmvpe_engine_) released.push_back(std::move(rmvpe_engine_));
+        if (hubert_onnx_engine_) released.push_back(std::move(hubert_onnx_engine_));
+        if (rmvpe_onnx_engine_) released.push_back(std::move(rmvpe_onnx_engine_));
+        if (realtime_hubert_engine_) released.push_back(std::move(realtime_hubert_engine_));
+        if (realtime_rmvpe_engine_) released.push_back(std::move(realtime_rmvpe_engine_));
+        quality_initialized_ = false;
+        realtime_initialized_ = false;
+        active_runtime_.clear();
+    }
+    for (auto& engine : released) {
+        if (engine) engine->unload();
+    }
+    if (!released.empty()) {
+        spdlog::info("Released {} RVC feature engine(s)", released.size());
+    }
 }
 
 FeatureExtractor::~FeatureExtractor() = default;
 
 std::map<std::string, std::string> FeatureExtractor::runtime_info() const {
-    std::lock_guard<std::mutex> quality_lock(quality_mutex_);
+    std::shared_lock<std::shared_mutex> quality_lock(quality_mutex_);
+    std::shared_lock<std::shared_mutex> realtime_lock(realtime_mutex_);
     std::map<std::string, std::string> result;
     const auto append = [&](const char* role, const std::unique_ptr<IEngine>& engine) {
         if (engine) for (const auto& item : engine->runtime_info()) result[std::string(role) + "_" + item.first] = item.second;
@@ -178,6 +226,16 @@ std::map<std::string, std::string> FeatureExtractor::runtime_info() const {
     }
     append("realtime_hubert", realtime_hubert_engine_);
     append("realtime_rmvpe", realtime_rmvpe_engine_);
+    if (!realtime_initialized_) {
+        if (realtime_hubert_path_) {
+            result["realtime_hubert_backend"] = "deferred";
+            result["realtime_hubert_asset"] = realtime_hubert_path_->string();
+        }
+        if (realtime_rmvpe_path_) {
+            result["realtime_rmvpe_backend"] = "deferred";
+            result["realtime_rmvpe_asset"] = realtime_rmvpe_path_->string();
+        }
+    }
     std::lock_guard<std::mutex> lock(runtime_mutex_);
     for (const auto& item : active_runtime_) result[item.first] = item.second;
     return result;
@@ -208,6 +266,7 @@ std::vector<float> FeatureExtractor::run_feature_engine(
 }
 
 bool FeatureExtractor::supports_realtime_hubert_samples(size_t samples) const {
+    std::shared_lock<std::shared_mutex> lock(realtime_mutex_);
     if (!realtime_hubert_engine_ || !realtime_hubert_engine_->loaded()) return false;
     const auto shape = realtime_hubert_engine_->input_shape("audio");
     return shape.size() == 2 && shape[0] == 1
@@ -215,6 +274,7 @@ bool FeatureExtractor::supports_realtime_hubert_samples(size_t samples) const {
 }
 
 bool FeatureExtractor::supports_realtime_rmvpe_frames(size_t frames) const {
+    std::shared_lock<std::shared_mutex> lock(realtime_mutex_);
     if (!realtime_rmvpe_engine_ || !realtime_rmvpe_engine_->loaded()) return false;
     const auto shape = realtime_rmvpe_engine_->input_shape("mel");
     return shape.size() == 3 && shape[0] == 1
@@ -472,7 +532,18 @@ std::vector<float> FeatureExtractor::extract_f0_impl(
         throw std::runtime_error(
             "unsupported f0_method '" + method + "': only 'rmvpe' is implemented");
     }
-    if (!realtime) ensure_quality_engines();
+    std::shared_lock<std::shared_mutex> quality_lock;
+    std::shared_lock<std::shared_mutex> realtime_lock;
+    if (realtime) {
+        realtime_lock = std::shared_lock<std::shared_mutex>(realtime_mutex_);
+    } else {
+        while (true) {
+            ensure_quality_engines();
+            quality_lock = std::shared_lock<std::shared_mutex>(quality_mutex_);
+            if (quality_initialized_) break;
+            quality_lock.unlock();
+        }
+    }
     IEngine* primary_rmvpe = realtime
         ? realtime_rmvpe_engine_.get() : rmvpe_engine_.get();
     if (method == "rmvpe" && primary_rmvpe && primary_rmvpe->loaded()) {
@@ -534,12 +605,14 @@ std::vector<float> FeatureExtractor::extract_f0_impl(
             && padded_frames > static_cast<size_t>(maximum_shape[2]);
         if (!realtime && rmvpe && ((!dynamic_time
                 && static_cast<size_t>(fixed_time) != padded_frames) || outside_profile)
-                && rmvpe_path_
-                && ensure_onnx_fallback(rmvpe_onnx_engine_, *rmvpe_path_)) {
-            spdlog::debug("RMVPE TRT fixed time {} != padded {}; using ONNX fallback",
-                          fixed_time, padded_frames);
-            rmvpe = rmvpe_onnx_engine_.get();
-            dynamic_time = true;
+                && rmvpe_path_) {
+            std::lock_guard<std::mutex> fb_lock(onnx_fallback_mutex_);
+            if (ensure_onnx_fallback(rmvpe_onnx_engine_, *rmvpe_path_)) {
+                spdlog::debug("RMVPE TRT fixed time {} != padded {}; using ONNX fallback",
+                              fixed_time, padded_frames);
+                rmvpe = rmvpe_onnx_engine_.get();
+                dynamic_time = true;
+            }
         }
         if (rmvpe && (dynamic_time
                 || static_cast<size_t>(fixed_time) == padded_frames)
@@ -664,7 +737,18 @@ std::vector<float> FeatureExtractor::extract_features_impl(
     [[maybe_unused]] uint32_t sample_rate,
     bool realtime
 ) {
-    if (!realtime) ensure_quality_engines();
+    std::shared_lock<std::shared_mutex> quality_lock;
+    std::shared_lock<std::shared_mutex> realtime_lock;
+    if (realtime) {
+        realtime_lock = std::shared_lock<std::shared_mutex>(realtime_mutex_);
+    } else {
+        while (true) {
+            ensure_quality_engines();
+            quality_lock = std::shared_lock<std::shared_mutex>(quality_mutex_);
+            if (quality_initialized_) break;
+            quality_lock.unlock();
+        }
+    }
     IEngine* primary_hubert = realtime
         ? realtime_hubert_engine_.get() : hubert_engine_.get();
     if (primary_hubert && primary_hubert->loaded()) {
@@ -681,14 +765,16 @@ std::vector<float> FeatureExtractor::extract_features_impl(
                 const bool outside_profile = maximum.size() == 2 && maximum[1] > 0
                     && n_samples > static_cast<size_t>(maximum[1]);
                 if (((shape.size() == 2 && shape[1] > 0
-                        && static_cast<size_t>(shape[1]) != n_samples) || outside_profile)
-                        && ensure_onnx_fallback(hubert_onnx_engine_, hubert_path_)) {
-                    spdlog::debug("HuBERT TRT fixed length {} != {}; using ONNX fallback",
-                                  shape[1], n_samples);
-                    engine = hubert_onnx_engine_.get();
-                    fallback_reason = outside_profile
-                        ? "TensorRT profile excludes input shape; selected dynamic ONNX"
-                        : "Fixed TensorRT shape differs from input; selected dynamic ONNX";
+                        && static_cast<size_t>(shape[1]) != n_samples) || outside_profile)) {
+                    std::lock_guard<std::mutex> fb_lock(onnx_fallback_mutex_);
+                    if (ensure_onnx_fallback(hubert_onnx_engine_, hubert_path_)) {
+                        spdlog::debug("HuBERT TRT fixed length {} != {}; using ONNX fallback",
+                                      shape[1], n_samples);
+                        engine = hubert_onnx_engine_.get();
+                        fallback_reason = outside_profile
+                            ? "TensorRT profile excludes input shape; selected dynamic ONNX"
+                            : "Fixed TensorRT shape differs from input; selected dynamic ONNX";
+                    }
                 }
             }
         } else if (engine->input_shape("audio")

@@ -7,7 +7,7 @@ mod common;
 use common::{
     call, file_job, status, submit_file, wait_job_state, wait_ready, wait_until, DaemonProcess,
 };
-use mozart_core::ctl::schema::{Activity, FileJobState, OutputMode, Route};
+use mozart_core::ctl::schema::{Activity, FileJobState, OutputMode, OutputPhase, Route};
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -729,4 +729,62 @@ fn read_wav_normalizes_extensible_float_header() {
     assert_eq!(wav.channels, 1);
     assert_eq!(wav.sample_rate, 48000);
     assert_eq!(wav.samples.len(), 1);
+}
+
+#[test]
+fn broadcast_blocks_file_jobs_until_direct_and_direct_unloads_rvc_after_completion() {
+    let h = Harness::new(
+        "worker-bcast-arbitration",
+        "",
+        &[("MOZART_STARTUP_MODE", "direct".to_string())],
+    );
+    assert!(
+        wait_until(POLL_TIMEOUT, || {
+            let s = status(&h.conn);
+            s.output_mode
+                .is_some_and(|m| m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Direct))
+                && s.tts.is_some_and(|t| !t.model_loaded)
+                && s.rvc.is_some_and(|r| r.state == "idle")
+        }),
+        "Direct 启动状态未就绪"
+    );
+
+    let bcast = call(&h.conn, ctl::DAEMON_OUTPUT_MODE_SET, br#"{"mode":"broadcast"}"#);
+    assert_eq!(bcast.status, "ok", "{}", bcast.reason);
+    assert!(
+        wait_until(POLL_TIMEOUT, || {
+            let s = status(&h.conn);
+            s.output_mode.is_some_and(|m| {
+                m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Broadcast)
+            }) && s.tts.is_some_and(|t| t.model_loaded)
+                && s.rvc.is_some_and(|r| r.state == "idle")
+        }),
+        "Broadcast 模式未就绪"
+    );
+
+    // Broadcast 期间提交的文件任务保持 Queued，不得抢占 GPU 或加载 RVC。
+    let (job_id, _pcm) = h.submit("blocked.wav", 1, 16000);
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(file_job(&h.conn, &job_id).state, FileJobState::Queued);
+    let mid = status(&h.conn);
+    assert!(mid.arbiter.gpu.owner.is_none());
+    assert_eq!(mid.rvc.unwrap().state, "idle");
+    assert!(mid.tts.unwrap().model_loaded);
+
+    // 切回 Direct：先卸载 TTS，再自动启动并完成文件任务，完成后卸载 RVC 回到 idle。
+    let direct = call(&h.conn, ctl::DAEMON_OUTPUT_MODE_SET, br#"{"mode":"direct"}"#);
+    assert_eq!(direct.status, "ok", "{}", direct.reason);
+    wait_job_state(&h.conn, &job_id, FileJobState::Completed, JOB_TIMEOUT);
+    h.assert_gpu_free();
+    assert!(
+        wait_until(POLL_TIMEOUT, || {
+            let s = status(&h.conn);
+            s.output_mode
+                .is_some_and(|m| m.phase == OutputPhase::Applied && m.applied == Some(OutputMode::Direct))
+                && s.tts.is_some_and(|t| !t.model_loaded)
+                && s.rvc.is_some_and(|r| r.state == "idle")
+        }),
+        "Direct 文件任务完成后 RVC 必须卸载回 idle：{:?}",
+        status(&h.conn)
+    );
 }

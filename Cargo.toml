@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "dsp", "pre", "daemon", "ctl", "asr", "tts", "bridge", "web-adapter"]
+members = ["core", "dsp", "pre", "daemon", "ctl", "asr", "tts", "bridge", "web-adapter", "finder"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +11,15 @@ license = "MIT"
 # 板端 8 GB 设备编译与链接更快，产物更小（SPEC-09 部署提速）。
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package.mozart-dsp]
+opt-level = 3
+
+[profile.dev.package.mozart-pre]
+opt-level = 3
+
+[profile.dev.package.mozart-asr]
+opt-level = 3
+
+[profile.dev.package.mozart-tts]
+opt-level = 3

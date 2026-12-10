@@ -137,20 +137,50 @@ fn set_error_if_empty(target: &mut Option<String>, msg: String) {
     }
 }
 
-fn read_status_from_mixer(mixer: &Mixer, card_label: Option<&str>) -> PreMicMixerStatus {
+pub(crate) fn volume_percent_from_raw(raw: i64, min: i64, max: i64) -> Option<u8> {
+    if max <= min {
+        return None;
+    }
+    let span = i128::from(max) - i128::from(min);
+    let num = (i128::from(raw) - i128::from(min)) * 100 + span / 2;
+    Some((num / span).clamp(0, 100) as u8)
+}
+
+pub(crate) fn raw_volume_from_percent(pct: u8, min: i64, max: i64) -> Option<i64> {
+    if max <= min {
+        return None;
+    }
+    let span = i128::from(max) - i128::from(min);
+    let target = i128::from(min) + (span * i128::from(pct.min(100)) + 50) / 100;
+    Some(target as i64)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProbeSnapshot {
+    pub status: PreMicMixerStatus,
+    pub raw_range: Option<(i64, i64, i64)>,
+    pub control_name: Option<String>,
+}
+
+fn read_snapshot_from_mixer(mixer: &Mixer, card_label: Option<&str>) -> ProbeSnapshot {
     let mut status = PreMicMixerStatus {
         card_name: card_label.map(str::to_string),
         ..Default::default()
     };
+    let mut raw_range = None;
+    let mut control_name = None;
     if let Some(selem) = find_capture_volume_selem(mixer) {
+        control_name = selem.get_id().get_name().ok().map(str::to_string);
         let (min, max) = selem.get_capture_volume_range();
         let ch = capture_channel(&selem);
         if max > min {
             match selem.get_capture_volume(ch) {
                 Ok(raw) => {
-                    let pct = (((raw - min) * 100 + (max - min) / 2) / (max - min)).clamp(0, 100);
-                    status.supported = true;
-                    status.volume_percent = Some(pct as u8);
+                    if let Some(pct) = volume_percent_from_raw(raw, min, max) {
+                        status.supported = true;
+                        status.volume_percent = Some(pct);
+                        raw_range = Some((raw, min, max));
+                    }
                 }
                 Err(err) => set_error_if_empty(&mut status.error, format!("read capture volume: {err}")),
             }
@@ -175,23 +205,70 @@ fn read_status_from_mixer(mixer: &Mixer, card_label: Option<&str>) -> PreMicMixe
             set_error_if_empty(&mut status.error, msg);
         }
     }
-    status
+    ProbeSnapshot {
+        status,
+        raw_range,
+        control_name,
+    }
+}
+
+pub(crate) fn format_mixer_summary(ctl: Option<&str>, snap: &ProbeSnapshot) -> String {
+    let status = &snap.status;
+    let ctl_str = ctl.unwrap_or("none");
+    let card_str = status.card_name.as_deref().unwrap_or("unknown");
+    let ctrl_str = snap.control_name.as_deref().unwrap_or("unknown");
+    let vol_str = status
+        .volume_percent
+        .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+    let db_str = status
+        .gain_db
+        .map_or_else(|| "n/a".to_string(), |db| format!("{db:+.2} dB"));
+    let db_range_str = match (status.min_db, status.max_db) {
+        (Some(lo), Some(hi)) => format!("{lo:+.2}..{hi:+.2} dB"),
+        _ => "n/a".to_string(),
+    };
+    let raw_str = match snap.raw_range {
+        Some((raw, min, max)) => format!("{raw}/{min}..{max}"),
+        None => "n/a".to_string(),
+    };
+    let agc_str = if status.agc_supported {
+        match status.agc_enabled {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        }
+    } else {
+        "unsupported"
+    };
+    format!(
+        "ctl={ctl_str} card={card_str:?} control={ctrl_str:?} volume={vol_str} gain_db={db_str} range_db={db_range_str} raw={raw_str} agc={agc_str}"
+    )
+}
+
+/// 读取采集卡混音器详细快照（供控制/日志路径使用）。
+pub(crate) fn probe_detailed(ctl_name: Option<&str>, card_label: Option<&str>) -> ProbeSnapshot {
+    let Some(ctl) = ctl_name else {
+        return ProbeSnapshot::default();
+    };
+    match Mixer::new(ctl, false) {
+        Ok(mixer) => read_snapshot_from_mixer(&mixer, card_label),
+        Err(err) => ProbeSnapshot {
+            status: PreMicMixerStatus {
+                supported: false,
+                card_name: card_label.map(str::to_string),
+                error: Some(format!("mixer open ({ctl}): {err}")),
+                ..Default::default()
+            },
+            raw_range: None,
+            control_name: None,
+        },
+    }
 }
 
 /// 读取采集卡混音器快照；无物理声卡时返回 `supported = false`。
+#[allow(dead_code)]
 pub fn probe(ctl_name: Option<&str>, card_label: Option<&str>) -> PreMicMixerStatus {
-    let Some(ctl) = ctl_name else {
-        return PreMicMixerStatus::default();
-    };
-    match Mixer::new(ctl, false) {
-        Ok(mixer) => read_status_from_mixer(&mixer, card_label),
-        Err(err) => PreMicMixerStatus {
-            supported: false,
-            card_name: card_label.map(str::to_string),
-            error: Some(format!("mixer open ({ctl}): {err}")),
-            ..Default::default()
-        },
-    }
+    probe_detailed(ctl_name, card_label).status
 }
 
 /// 调节当前采集卡硬件增益与 AGC 开关，并返回更新后快照（调用方须先校验请求合法性）。
@@ -205,10 +282,8 @@ pub fn apply(
         let selem = find_capture_volume_selem(&mixer)
             .ok_or_else(|| format!("capture device {ctl_name} has no hardware capture volume"))?;
         let (min, max) = selem.get_capture_volume_range();
-        if max <= min {
-            return Err(format!("capture device {ctl_name} has fixed capture volume"));
-        }
-        let target = min + ((max - min) * i64::from(pct) + 50) / 100;
+        let target = raw_volume_from_percent(pct, min, max)
+            .ok_or_else(|| format!("capture device {ctl_name} has fixed capture volume"))?;
         selem
             .set_capture_volume_all(target)
             .map_err(|err| format!("set capture volume: {err}"))?;
@@ -229,7 +304,7 @@ pub fn apply(
             return Err(format!("capture device {ctl_name} AGC switch is read-only"));
         }
     }
-    Ok(read_status_from_mixer(&mixer, card_label))
+    Ok(read_snapshot_from_mixer(&mixer, card_label).status)
 }
 
 #[cfg(test)]
@@ -256,5 +331,65 @@ mod tests {
         assert!((linear_gain(0.0) - 1.0).abs() < 1e-6);
         assert!((linear_gain(-6.0) - 0.501187).abs() < 1e-4);
         assert!((linear_gain(6.0) - 1.995262).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hk_mic_dual_gain_math_and_roundtrip() {
+        let (min, max) = (0, 3996);
+        assert_eq!(raw_volume_from_percent(0, min, max), Some(0));
+        assert_eq!(volume_percent_from_raw(0, min, max), Some(0));
+
+        assert_eq!(raw_volume_from_percent(9, min, max), Some(360));
+        assert_eq!(volume_percent_from_raw(360, min, max), Some(9));
+
+        assert_eq!(raw_volume_from_percent(60, min, max), Some(2398));
+        assert_eq!(volume_percent_from_raw(2398, min, max), Some(60));
+
+        assert_eq!(raw_volume_from_percent(100, min, max), Some(3996));
+        assert_eq!(volume_percent_from_raw(3996, min, max), Some(100));
+
+        // 0..=100 完整单调往返一致。
+        let mut prev_raw = -1;
+        for pct in 0u8..=100 {
+            let raw = raw_volume_from_percent(pct, min, max).unwrap();
+            assert!(raw > prev_raw, "pct {pct}: raw {raw} <= prev {prev_raw}");
+            assert_eq!(volume_percent_from_raw(raw, min, max), Some(pct));
+            prev_raw = raw;
+        }
+
+        // 越界钳位与非法区间。
+        assert_eq!(volume_percent_from_raw(-100, min, max), Some(0));
+        assert_eq!(volume_percent_from_raw(5000, min, max), Some(100));
+        assert_eq!(raw_volume_from_percent(150, min, max), Some(3996));
+        assert_eq!(volume_percent_from_raw(0, 10, 10), None);
+        assert_eq!(volume_percent_from_raw(0, 20, 10), None);
+        assert_eq!(raw_volume_from_percent(50, 10, 10), None);
+        assert_eq!(raw_volume_from_percent(50, 20, 10), None);
+    }
+
+    #[test]
+    fn format_mixer_summary_includes_key_fields() {
+        let snap = ProbeSnapshot {
+            status: PreMicMixerStatus {
+                supported: true,
+                card_name: Some("USB Audio".to_string()),
+                volume_percent: Some(9),
+                gain_db: Some(1.40625),
+                min_db: Some(0.0),
+                max_db: Some(15.6),
+                agc_supported: false,
+                agc_enabled: None,
+                error: None,
+            },
+            raw_range: Some((360, 0, 3996)),
+            control_name: Some("Mic".to_string()),
+        };
+        let text = format_mixer_summary(Some("hw:1"), &snap);
+        assert!(text.contains("ctl=hw:1"));
+        assert!(text.contains("card=\"USB Audio\""));
+        assert!(text.contains("control=\"Mic\""));
+        assert!(text.contains("volume=9%"));
+        assert!(text.contains("raw=360/0..3996"));
+        assert!(text.contains("agc=unsupported"));
     }
 }

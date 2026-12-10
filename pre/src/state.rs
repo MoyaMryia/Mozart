@@ -8,11 +8,16 @@ use mozart_core::denoise::{backend_infos, enhance_required_error, DenoiseBackend
 #[cfg(test)]
 use mozart_core::denoise::DenoiseMode;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const SWITCH_POLL: Duration = Duration::from_millis(20);
+/// 待机设备自动重连退避：覆盖 USB 音频闪断/重枚举窗口，长期缺外设时回落到低频探测。
+const STANDBY_RETRY_INITIAL: Duration = Duration::from_millis(500);
+const STANDBY_RETRY_MAX: Duration = Duration::from_secs(5);
 const DSP_SWITCH_MASK: u64 = 0xF;
 const DENOISE_BACKEND_SHIFT: u32 = 4;
 const DENOISE_BACKEND_MASK: u64 = 0xFF << DENOISE_BACKEND_SHIFT;
@@ -212,6 +217,85 @@ impl DeviceSwitchSlot {
             }
         }
     }
+
+    /// 待机态自动重试打开当前设备；锁外执行 ALSA open，若期间收到显式 `PRE_SET_DEVICE`
+    /// 则放弃本次自动句柄并让位，避免与控制面热切竞态。
+    pub fn try_reconnect_standby<S>(
+        &self,
+        opener: impl FnOnce(&str) -> Result<S, String>,
+        on_success: impl FnOnce(&str, S),
+        on_error: impl FnOnce(&str, &str),
+    ) -> bool {
+        let target = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.request.is_some() {
+                return false;
+            }
+            inner.current.clone()
+        };
+        let stream = match opener(&target) {
+            Ok(stream) => stream,
+            Err(err) => {
+                on_error(&target, &err);
+                return false;
+            }
+        };
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.request.is_some() {
+                drop(inner);
+                drop(stream);
+                return false;
+            }
+            inner.active = true;
+        }
+        on_success(&target, stream);
+        true
+    }
+}
+
+/// 音频线程本地持有的待机重试节拍器：按指数退避触发，时间经参数注入以便单测。
+pub struct StandbyRetry {
+    delay: Duration,
+    next_attempt: Option<Instant>,
+}
+
+impl Default for StandbyRetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StandbyRetry {
+    pub fn new() -> Self {
+        Self {
+            delay: STANDBY_RETRY_INITIAL,
+            next_attempt: None,
+        }
+    }
+
+    /// 首次进入待机按初值排队，到期返回 `true`；不在此处推进退避，避免打开阻塞或让位时误算。
+    pub fn is_due(&mut self, now: Instant) -> bool {
+        match self.next_attempt {
+            None => {
+                self.next_attempt = Some(now + self.delay);
+                false
+            }
+            Some(deadline) => now >= deadline,
+        }
+    }
+
+    /// 本次打开失败后调用：从结束时刻起按加倍间隔（封顶上限）安排下次重试。
+    pub fn record_failure(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).min(STANDBY_RETRY_MAX);
+        self.next_attempt = Some(now + self.delay);
+    }
 }
 
 /// 版本号，Hello 与 GetStatus 一致上报。
@@ -382,6 +466,16 @@ pub struct Shared {
     /// 在线 AEC 开关与遥测（控制线程读写开关，处理线程维护遥测）。
     aec_enabled: AtomicBool,
     aec: std::sync::Arc<crate::aec::AecTelemetry>,
+    /// 播报主动播放期（含 300 ms 声学尾音）到期单调时钟时刻（ns）；0 表示非播报期。
+    /// 与 `speaker_state`（UI/分时状态）独立，仅用于门控 Broadcast 播报期残余回声抑制。
+    tts_echo_until_ns: AtomicU64,
+    /// `[pre.aec]` 策略及经设备类型解析的硬件延时（启动与 `PRE_SET_DEVICE` 时更新，热路径只读原子）。
+    aec_acoustic_delay_override: AtomicI32,
+    aec_closed_loop_delay: AtomicBool,
+    aec_convergence_guard: AtomicBool,
+    aec_capture_is_file: AtomicBool,
+    /// 位 0..15 为 `hw_delay_ms`，位 16 为 `is_physical_audio`，单原子打包避免热切换撕裂。
+    aec_device_delay_packed: AtomicU32,
     /// 软件采集前级数字增益（dB，f32::to_bits；控制线程写，处理线程只读）。
     capture_gain_bits: AtomicU32,
     /// 上次触发 AEC 重置（或初始基线）时的软件增益（dB，仅控制路径读写）。
@@ -460,6 +554,12 @@ impl Shared {
             aec: std::sync::Arc::new(crate::aec::AecTelemetry::new(
                 crate::aec::default_backend_name(),
             )),
+            tts_echo_until_ns: AtomicU64::new(0),
+            aec_acoustic_delay_override: AtomicI32::new(-1),
+            aec_closed_loop_delay: AtomicBool::new(true),
+            aec_convergence_guard: AtomicBool::new(true),
+            aec_capture_is_file: AtomicBool::new(false),
+            aec_device_delay_packed: AtomicU32::new(0),
             capture_gain_bits: AtomicU32::new(0.0f32.to_bits()),
             aec_gain_anchor_bits: AtomicU32::new(0.0f32.to_bits()),
             capture_mixer: Mutex::new(CaptureMixerState::default()),
@@ -697,6 +797,89 @@ impl Shared {
         self.aec_enabled.store(enabled, Ordering::Release);
     }
 
+    pub fn init_aec_config(
+        &self,
+        cfg: &mozart_core::config::PreAecConfig,
+        is_file: bool,
+    ) {
+        self.aec_acoustic_delay_override.store(
+            cfg.acoustic_delay_ms.map(i32::from).unwrap_or(-1),
+            Ordering::Release,
+        );
+        self.aec_closed_loop_delay
+            .store(cfg.closed_loop_delay, Ordering::Release);
+        self.aec_convergence_guard
+            .store(cfg.convergence_guard, Ordering::Release);
+        self.aec_capture_is_file.store(is_file, Ordering::Release);
+        self.refresh_aec_device_delay();
+    }
+
+    pub fn refresh_aec_device_delay(&self) {
+        let ovr = self.aec_acoustic_delay_override.load(Ordering::Acquire);
+        let cfg = mozart_core::config::PreAecConfig {
+            enabled: self.aec_enabled(),
+            acoustic_delay_ms: (ovr >= 0).then_some(ovr as u16),
+            closed_loop_delay: self.aec_closed_loop_delay.load(Ordering::Acquire),
+            convergence_guard: self.aec_convergence_guard.load(Ordering::Acquire),
+        };
+        let capture_dev = self.capture_switch.current();
+        let playback_dev = self.playback_switch.current();
+        let is_file = self.aec_capture_is_file.load(Ordering::Acquire);
+        let (hw_delay_ms, is_physical) = crate::aec::resolve_initial_hw_delay_ms(
+            &cfg,
+            &capture_dev,
+            &playback_dev,
+            is_file,
+        );
+        let packed = u32::from(hw_delay_ms) | (u32::from(is_physical) << 16);
+        self.aec_device_delay_packed
+            .store(packed, Ordering::Release);
+    }
+
+    pub fn aec_device_delay(&self) -> (u16, bool) {
+        let packed = self.aec_device_delay_packed.load(Ordering::Acquire);
+        ((packed & 0xFFFF) as u16, ((packed >> 16) & 1) != 0)
+    }
+
+    #[cfg(test)]
+    pub fn aec_hw_delay_ms(&self) -> u16 {
+        self.aec_device_delay().0
+    }
+
+    #[cfg(test)]
+    pub fn aec_is_physical_audio(&self) -> bool {
+        self.aec_device_delay().1
+    }
+
+    pub fn aec_policy(&self) -> crate::aec::AecPolicy {
+        let (initial_hw_delay_ms, _) = self.aec_device_delay();
+        crate::aec::AecPolicy {
+            initial_hw_delay_ms,
+            closed_loop_delay: self.aec_closed_loop_delay.load(Ordering::Acquire),
+            convergence_guard: self.aec_convergence_guard.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn record_tts_echo_until(&self, until_ns: u64) {
+        self.tts_echo_until_ns.fetch_max(until_ns, Ordering::Release);
+    }
+
+    pub fn clear_tts_echo_window(&self) {
+        self.tts_echo_until_ns.store(0, Ordering::Release);
+    }
+
+    pub fn is_tts_playing_active(&self, now_ns: u64) -> bool {
+        if matches!(
+            self.playout_policy(),
+            PlayoutPolicy::RealtimeOnly | PlayoutPolicy::Silent
+        ) || !self.is_playback_active()
+        {
+            return false;
+        }
+        let until = self.tts_echo_until_ns.load(Ordering::Acquire);
+        until != 0 && now_ns <= until
+    }
+
     pub fn capture_gain_db(&self) -> f32 {
         f32::from_bits(self.capture_gain_bits.load(Ordering::Acquire))
     }
@@ -719,19 +902,96 @@ impl Shared {
 
     pub fn refresh_capture_mixer(&self, pcm: Option<&alsa::pcm::PCM>, device: &str) {
         let ctl = crate::mixer::card_ctl_from_device(pcm, device);
-        let status = crate::mixer::probe(
+        let snap = crate::mixer::probe_detailed(
             ctl.as_ref().map(|(c, _)| c.as_str()),
             ctl.as_ref().map(|(_, l)| l.as_str()),
         );
-        let anchor = (status.volume_percent, status.agc_enabled);
-        let mut guard = self
-            .capture_mixer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.ctl = ctl;
-        guard.status = status;
-        guard.aec_anchor = Some(anchor);
+        self.apply_capture_mixer_refresh(ctl, snap, device);
+    }
+
+    pub(crate) fn apply_capture_mixer_refresh(
+        &self,
+        ctl: Option<(String, String)>,
+        snap: crate::mixer::ProbeSnapshot,
+        device: &str,
+    ) -> MixerRefreshOutcome {
+        let (prev_initialized, prev_status, unexpected_change, should_bump) = {
+            let mut guard = self
+                .capture_mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_initialized = guard.generation != 0;
+            let prev_ctl = guard.ctl.clone();
+            let prev_status = guard.status.clone();
+            let prev_anchor = guard.aec_anchor;
+
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            guard.ctl = ctl.clone();
+            guard.status = snap.status.clone();
+
+            let prev_ctl_id = prev_ctl.as_ref().map(|(c, _)| c.as_str());
+            let new_ctl_id = ctl.as_ref().map(|(c, _)| c.as_str());
+            let same_card = prev_initialized
+                && prev_status.supported
+                && snap.status.supported
+                && prev_ctl_id.is_some()
+                && prev_ctl_id == new_ctl_id;
+
+            let (unexpected_change, should_bump) = if same_card {
+                let changed = prev_status.volume_percent != snap.status.volume_percent
+                    || prev_status.agc_enabled != snap.status.agc_enabled;
+                let anchor = prev_anchor
+                    .unwrap_or((prev_status.volume_percent, prev_status.agc_enabled));
+                let bump = mixer_anchor_changed(anchor, &snap.status);
+                if bump || prev_anchor.is_none() {
+                    guard.aec_anchor =
+                        Some((snap.status.volume_percent, snap.status.agc_enabled));
+                }
+                (changed, bump)
+            } else {
+                guard.aec_anchor = Some((snap.status.volume_percent, snap.status.agc_enabled));
+                (false, false)
+            };
+
+            (prev_initialized, prev_status, unexpected_change, should_bump)
+        };
+
+        let ctl_str = ctl.as_ref().map(|(c, _)| c.as_str());
+        let summary = crate::mixer::format_mixer_summary(ctl_str, &snap);
+        if snap.status.supported {
+            if !prev_initialized {
+                eprintln!("mozart-pre: capture mixer startup ({summary})");
+                if snap.status.volume_percent == Some(100) {
+                    eprintln!(
+                        "mozart-pre: note hardware capture volume is at 100% ceiling on {} ({device}); check WirePlumber/ALSA baseline if unintended",
+                        ctl_str.unwrap_or(device),
+                    );
+                }
+            } else {
+                eprintln!("mozart-pre: capture mixer reopen ({summary})");
+                if unexpected_change {
+                    eprintln!(
+                        "mozart-pre: WARNING capture mixer changed unexpectedly on {}: volume {:?} -> {:?}, agc {:?} -> {:?}{}",
+                        ctl_str.unwrap_or(device),
+                        prev_status.volume_percent,
+                        snap.status.volume_percent,
+                        prev_status.agc_enabled,
+                        snap.status.agc_enabled,
+                        if should_bump { " (resetting AEC)" } else { "" },
+                    );
+                }
+            }
+        } else if let Some(err) = &snap.status.error {
+            eprintln!("mozart-pre: capture mixer unavailable ({device}): {err}");
+        }
+
+        if should_bump {
+            self.bump_aec_gain_epoch();
+        }
+        MixerRefreshOutcome {
+            unexpected_change,
+            bumped_aec_epoch: should_bump,
+        }
     }
 
     pub fn begin_capture_mixer_apply(&self) -> Option<(u64, String, String)> {
@@ -750,34 +1010,121 @@ impl Shared {
         generation: u64,
         status: PreMicMixerStatus,
     ) -> PreMicMixerStatus {
-        let (out, should_bump) = {
+        let (out, log_info, should_bump) = {
             let mut guard = self
                 .capture_mixer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut should_bump = false;
+            let mut log_info = None;
             if guard.generation == generation {
+                let prev = guard.status.clone();
+                let ctl_name = guard.ctl.as_ref().map(|(c, _)| c.clone());
                 guard.status = status;
                 let anchor = guard
                     .aec_anchor
                     .unwrap_or((guard.status.volume_percent, guard.status.agc_enabled));
-                let vol_jumped = match (anchor.0, guard.status.volume_percent) {
-                    (Some(a), Some(b)) => a.abs_diff(b) >= 15,
-                    _ => false,
-                };
-                let agc_toggled = anchor.1 != guard.status.agc_enabled;
-                if vol_jumped || agc_toggled {
+                if mixer_anchor_changed(anchor, &guard.status) {
                     guard.aec_anchor =
                         Some((guard.status.volume_percent, guard.status.agc_enabled));
                     should_bump = true;
                 }
+                log_info = Some((ctl_name, prev, guard.status.clone()));
             }
-            (guard.status.clone(), should_bump)
+            (guard.status.clone(), log_info, should_bump)
         };
+        if let Some((ctl_name, prev, next)) = log_info {
+            let ctl_str = ctl_name.as_deref().unwrap_or("unknown");
+            let fmt_vol = |s: &PreMicMixerStatus| match (s.volume_percent, s.gain_db) {
+                (Some(p), Some(db)) => format!("{p}% ({db:+.2} dB)"),
+                (Some(p), None) => format!("{p}%"),
+                _ => "n/a".to_string(),
+            };
+            eprintln!(
+                "mozart-pre: capture mixer updated via control on {ctl_str}: {} -> {}, agc {:?} -> {:?}{}",
+                fmt_vol(&prev),
+                fmt_vol(&next),
+                prev.agc_enabled,
+                next.agc_enabled,
+                if should_bump { " (resetting AEC)" } else { "" },
+            );
+        }
         if should_bump {
             self.bump_aec_gain_epoch();
         }
         out
+    }
+
+    /// 控制线程低频轮询当前物理采集卡硬件混音器是否被外部进程（如 WirePlumber/amixer）篡改。
+    /// 锁外执行 ALSA probe，提交时校验 `generation` 防止覆盖并发更新。
+    pub fn check_capture_mixer_drift(&self) -> bool {
+        let target = {
+            let guard = self
+                .capture_mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .ctl
+                .as_ref()
+                .map(|(ctl, label)| (guard.generation, ctl.clone(), label.clone()))
+        };
+        let Some((generation, ctl, label)) = target else {
+            return false;
+        };
+        let snap = crate::mixer::probe_detailed(Some(&ctl), Some(&label));
+        self.apply_capture_mixer_drift(generation, &ctl, snap)
+    }
+
+    pub(crate) fn apply_capture_mixer_drift(
+        &self,
+        generation: u64,
+        ctl: &str,
+        snap: crate::mixer::ProbeSnapshot,
+    ) -> bool {
+        if !snap.status.supported {
+            return false;
+        }
+        let drift = {
+            let mut guard = self
+                .capture_mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.generation != generation {
+                return false;
+            }
+            let changed = guard.status.volume_percent != snap.status.volume_percent
+                || guard.status.agc_enabled != snap.status.agc_enabled;
+            if !changed {
+                return false;
+            }
+            let prev = guard.status.clone();
+            guard.status = snap.status.clone();
+            let anchor = guard
+                .aec_anchor
+                .unwrap_or((guard.status.volume_percent, guard.status.agc_enabled));
+            let should_bump = mixer_anchor_changed(anchor, &guard.status);
+            if should_bump {
+                guard.aec_anchor =
+                    Some((guard.status.volume_percent, guard.status.agc_enabled));
+            }
+            Some((prev, should_bump))
+        };
+        let Some((prev, should_bump)) = drift else {
+            return false;
+        };
+        let summary = crate::mixer::format_mixer_summary(Some(ctl), &snap);
+        eprintln!(
+            "mozart-pre: WARNING external capture mixer drift on {ctl}: volume {:?} -> {:?}, agc {:?} -> {:?} ({summary}){}",
+            prev.volume_percent,
+            snap.status.volume_percent,
+            prev.agc_enabled,
+            snap.status.agc_enabled,
+            if should_bump { " (resetting AEC)" } else { "" },
+        );
+        if should_bump {
+            self.bump_aec_gain_epoch();
+        }
+        true
     }
 
     pub fn mic_mixer_status(&self) -> PreMicMixerStatus {
@@ -896,6 +1243,21 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.to_string());
     }
 
+    /// 记录待机自动重连失败原因：相同报错保留既有 `last_error`（不冲掉双侧启动告警也不刷屏），
+    /// 仅在错误原因变化或原告警已被其他事件覆盖时刷新 `last_error` 并输出一条日志。
+    pub fn record_standby_open_error(&self, role: &str, target: &str, err: &str) {
+        let formatted = format!("{role} open ({target}): {err}");
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_deref().is_some_and(|cur| cur.contains(&formatted)) {
+            return;
+        }
+        eprintln!("mozart-pre: {formatted}");
+        *slot = Some(formatted);
+    }
+
     /// 采集与播放双侧均已活跃时，清理启动阶段留下的 `playback/capture open (...)` 待机告警。
     pub fn clear_startup_open_error_if_ready(&self) {
         if !(self.capture_switch.is_active() && self.playback_switch.is_active()) {
@@ -963,6 +1325,8 @@ impl Shared {
             mute: self.mute_target(),
             capture_device: self.capture_switch.current(),
             playback_device: self.playback_switch.current(),
+            capture_active: self.capture_switch.is_active(),
+            playback_active: self.playback_switch.is_active(),
             frames_captured: self.frames_captured.load(Ordering::Relaxed),
             frames_played: self.frames_played.load(Ordering::Relaxed),
             frames_dropped: queue.dropped,
@@ -983,6 +1347,21 @@ impl Shared {
             version: VERSION.to_string(),
         }
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MixerRefreshOutcome {
+    pub unexpected_change: bool,
+    pub bumped_aec_epoch: bool,
+}
+
+fn mixer_anchor_changed(anchor: (Option<u8>, Option<bool>), next: &PreMicMixerStatus) -> bool {
+    let vol_jumped = match (anchor.0, next.volume_percent) {
+        (Some(a), Some(b)) => a.abs_diff(b) >= 15,
+        _ => false,
+    };
+    let agc_toggled = anchor.1 != next.agc_enabled;
+    vol_jumped || agc_toggled
 }
 
 /// 测试便利构造：默认消费者列表（rvc+asr）与默认 DSP 开关。
@@ -1348,5 +1727,281 @@ mod tests {
         assert_eq!(shared.aec_gain_epoch(), 1);
         shared.finish_capture_mixer_apply(1, make(60, true));
         assert_eq!(shared.aec_gain_epoch(), 2);
+    }
+
+    #[test]
+    fn mixer_refresh_detects_same_card_unexpected_jump_small_delta_and_card_switch() {
+        let shared = test_shared("plughw:CARD=MIC,DEV=0", "play", "id");
+        let make_snap = |card: &str, vol: u8, raw: i64| crate::mixer::ProbeSnapshot {
+            status: PreMicMixerStatus {
+                supported: true,
+                card_name: Some(card.to_string()),
+                volume_percent: Some(vol),
+                gain_db: Some(raw as f32 / 256.0),
+                min_db: Some(0.0),
+                max_db: Some(15.6),
+                agc_supported: false,
+                agc_enabled: None,
+                error: None,
+            },
+            raw_range: Some((raw, 0, 3996)),
+            control_name: Some("Mic".to_string()),
+        };
+
+        // 1. 初始启动 9%：无异常变化，不重置 AEC。
+        let init = shared.apply_capture_mixer_refresh(
+            Some(("hw:1".to_string(), "USB Audio".to_string())),
+            make_snap("USB Audio", 9, 360),
+            "plughw:CARD=MIC,DEV=0",
+        );
+        assert_eq!(
+            init,
+            MixerRefreshOutcome {
+                unexpected_change: false,
+                bumped_aec_epoch: false,
+            }
+        );
+        assert_eq!(shared.aec_gain_epoch(), 0);
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(9));
+
+        // 2. 同卡重开微调 9% -> 10%：标记意外变化但不重置 AEC，且保留 9% 基线。
+        let small = shared.apply_capture_mixer_refresh(
+            Some(("hw:1".to_string(), "USB Audio".to_string())),
+            make_snap("USB Audio", 10, 400),
+            "plughw:CARD=MIC,DEV=0",
+        );
+        assert_eq!(
+            small,
+            MixerRefreshOutcome {
+                unexpected_change: true,
+                bumped_aec_epoch: false,
+            }
+        );
+        assert_eq!(shared.aec_gain_epoch(), 0);
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(10));
+
+        // 3. 同卡重开大幅跳变 10% -> 100%（相对基线 9% 差 91% >= 15%）：警告且触发 AEC 重置。
+        let jump = shared.apply_capture_mixer_refresh(
+            Some(("hw:1".to_string(), "USB Audio".to_string())),
+            make_snap("USB Audio", 100, 3996),
+            "plughw:CARD=MIC,DEV=0",
+        );
+        assert_eq!(
+            jump,
+            MixerRefreshOutcome {
+                unexpected_change: true,
+                bumped_aec_epoch: true,
+            }
+        );
+        assert_eq!(shared.aec_gain_epoch(), 1);
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(100));
+
+        // 4. 换卡 hw:1 (100%) -> hw:0 (80%)：不误报同卡意外跳变，也不触发同卡增益 epoch。
+        let switched = shared.apply_capture_mixer_refresh(
+            Some(("hw:0".to_string(), "Device".to_string())),
+            make_snap("Device", 80, 3197),
+            "plughw:CARD=Device,DEV=0",
+        );
+        assert_eq!(
+            switched,
+            MixerRefreshOutcome {
+                unexpected_change: false,
+                bumped_aec_epoch: false,
+            }
+        );
+        assert_eq!(shared.aec_gain_epoch(), 1);
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(80));
+    }
+
+    #[test]
+    fn mixer_drift_poll_checks_generation_and_updates_status_and_epoch() {
+        let shared = test_shared("plughw:CARD=MIC,DEV=0", "play", "id");
+        let make_snap = |vol: u8, raw: i64| crate::mixer::ProbeSnapshot {
+            status: PreMicMixerStatus {
+                supported: true,
+                card_name: Some("USB Audio".to_string()),
+                volume_percent: Some(vol),
+                gain_db: Some(raw as f32 / 256.0),
+                min_db: Some(0.0),
+                max_db: Some(15.6),
+                agc_supported: false,
+                agc_enabled: None,
+                error: None,
+            },
+            raw_range: Some((raw, 0, 3996)),
+            control_name: Some("Mic".to_string()),
+        };
+
+        // 无物理声卡控制入口时 no-op。
+        assert!(!shared.check_capture_mixer_drift());
+
+        shared.apply_capture_mixer_refresh(
+            Some(("hw:1".to_string(), "USB Audio".to_string())),
+            make_snap(9, 360),
+            "plughw:CARD=MIC,DEV=0",
+        );
+        let gen = shared.begin_capture_mixer_apply().unwrap().0;
+
+        // 过期 generation 被安全忽略。
+        assert!(!shared.apply_capture_mixer_drift(gen.wrapping_sub(1), "hw:1", make_snap(100, 3996)));
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(9));
+        assert_eq!(shared.aec_gain_epoch(), 0);
+
+        // 同值无漂移返回 false。
+        assert!(!shared.apply_capture_mixer_drift(gen, "hw:1", make_snap(9, 360)));
+
+        // 外部小幅漂移 9% -> 10%：刷新 status，不重置 AEC。
+        assert!(shared.apply_capture_mixer_drift(gen, "hw:1", make_snap(10, 400)));
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(10));
+        assert_eq!(shared.aec_gain_epoch(), 0);
+
+        // 外部大幅漂移 10% -> 60%（相对基线 9% 差 51%）：刷新 status 且触发 AEC 重置。
+        assert!(shared.apply_capture_mixer_drift(gen, "hw:1", make_snap(60, 2398)));
+        assert_eq!(shared.mic_mixer_status().volume_percent, Some(60));
+        assert_eq!(shared.aec_gain_epoch(), 1);
+    }
+
+    #[test]
+    fn standby_retry_backs_off_exponentially_from_failure_time() {
+        let mut retry = StandbyRetry::new();
+        let t0 = Instant::now();
+        assert!(!retry.is_due(t0));
+        assert!(!retry.is_due(t0 + Duration::from_millis(499)));
+        assert!(retry.is_due(t0 + Duration::from_millis(500)));
+
+        // 模拟打开耗时 200 ms 后在 t0 + 700 ms 失败：下次间隔 1000 ms（t0 + 1700 ms）
+        retry.record_failure(t0 + Duration::from_millis(700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(1699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(1700)));
+
+        // 第 2 次失败：下次间隔 2000 ms（t0 + 3700 ms）
+        retry.record_failure(t0 + Duration::from_millis(1700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(3699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(3700)));
+
+        // 第 3 次失败：下次间隔 4000 ms（t0 + 7700 ms）
+        retry.record_failure(t0 + Duration::from_millis(3700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(7699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(7700)));
+
+        // 达到上限 5000 ms 后保持封顶（t0 + 12700 ms、t0 + 17700 ms）
+        retry.record_failure(t0 + Duration::from_millis(7700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(12699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(12700)));
+        retry.record_failure(t0 + Duration::from_millis(12700));
+        assert!(!retry.is_due(t0 + Duration::from_millis(17699)));
+        assert!(retry.is_due(t0 + Duration::from_millis(17700)));
+    }
+
+    #[test]
+    fn standby_reconnect_recovers_reports_error_and_yields_to_explicit_switch() {
+        let slot = std::sync::Arc::new(DeviceSwitchSlot::new("dev-a".to_string()));
+        slot.mark_standby();
+
+        // 打开失败保持待机并通过 on_error 上报错误原因。
+        let mut observed_err = None;
+        assert!(!slot.try_reconnect_standby(
+            |_| Err::<String, _>("No such device".to_string()),
+            |_, _| panic!("should not succeed"),
+            |target, err| observed_err = Some((target.to_string(), err.to_string())),
+        ));
+        assert!(!slot.is_active());
+        assert_eq!(
+            observed_err,
+            Some(("dev-a".to_string(), "No such device".to_string()))
+        );
+
+        // 自动重连打开期间收到显式热切：自动重连放弃句柄让位给热切。
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reconnect_slot = slot.clone();
+        let reconnect_thread = std::thread::spawn(move || {
+            reconnect_slot.try_reconnect_standby(
+                |target| {
+                    assert_eq!(target, "dev-a");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok("auto-handle".to_string())
+                },
+                |_, _| panic!("must yield when explicit switch is pending"),
+                |_, _| panic!("should not report error on yield"),
+            )
+        });
+        entered_rx.recv().unwrap();
+
+        let switch_slot = slot.clone();
+        let switch_thread = std::thread::spawn(move || {
+            let stop_local = AtomicBool::new(false);
+            switch_slot.request_switch("dev-b", Duration::from_secs(2), &stop_local)
+        });
+        while !slot.has_pending() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release_tx.send(()).unwrap();
+        assert!(!reconnect_thread.join().unwrap());
+        assert!(!slot.is_active());
+
+        slot.apply_pending(
+            |target| Ok(format!("switched:{target}")),
+            |target, handle| {
+                assert_eq!(target, "dev-b");
+                assert_eq!(handle, "switched:dev-b");
+            },
+        );
+        assert_eq!(switch_thread.join().unwrap().unwrap(), "dev-a");
+        assert!(slot.is_active());
+        assert_eq!(slot.current(), "dev-b");
+
+        // 正常待机态自动重连成功，激活槽位并回调。
+        let fresh = DeviceSwitchSlot::new("dev-c".to_string());
+        fresh.mark_standby();
+        let mut installed = None;
+        assert!(fresh.try_reconnect_standby(
+            |target| Ok(format!("auto:{target}")),
+            |target, handle| installed = Some((target.to_string(), handle)),
+            |_, _| panic!("should not report error on success"),
+        ));
+        assert!(fresh.is_active());
+        assert_eq!(installed, Some(("dev-c".to_string(), "auto:dev-c".to_string())));
+
+        // 待机重试错误记录：相同错误保留双侧联合报错，原因变化或被覆盖时刷新。
+        let shared = test_shared("cap-a", "play-a", "id");
+        shared.set_last_error("playback open (play-a): ENODEV; capture open (cap-a): ENODEV");
+        shared.record_standby_open_error("capture", "cap-a", "ENODEV");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("playback open (play-a): ENODEV; capture open (cap-a): ENODEV")
+        );
+        shared.record_standby_open_error("capture", "cap-a", "EBUSY");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("capture open (cap-a): EBUSY")
+        );
+        shared.set_last_error("playback underrun recovered (total 1)");
+        shared.record_standby_open_error("capture", "cap-a", "EBUSY");
+        assert_eq!(
+            shared.status(QueueReadout::default()).last_error.as_deref(),
+            Some("capture open (cap-a): EBUSY")
+        );
+    }
+
+    #[test]
+    fn aec_device_delay_is_packed_atomically_across_device_switches() {
+        let shared = test_shared("plughw:CARD=MIC,DEV=0", "plughw:CARD=Device,DEV=0", "id");
+        shared.init_aec_config(&mozart_core::config::PreAecConfig::default(), false);
+        assert_eq!(shared.aec_device_delay(), (72, true));
+        assert_eq!(shared.aec_hw_delay_ms(), 72);
+        assert!(shared.aec_is_physical_audio());
+
+        shared
+            .capture_switch
+            .inner
+            .lock()
+            .unwrap()
+            .current = "hw:Loopback,0,0".to_string();
+        shared.refresh_aec_device_delay();
+        assert_eq!(shared.aec_device_delay(), (0, false));
+        assert_eq!(shared.aec_hw_delay_ms(), 0);
+        assert!(!shared.aec_is_physical_audio());
     }
 }

@@ -5,9 +5,9 @@
 `config.gpt2_config`），codec 旁路未覆盖；本脚本按已发布 checkpoint 的真实结构
 （`encoder`/`quantizer`/`decoder` 三段，无 gpt2_config）导出三张图：
 
-- `codec_encode.onnx`：波形 [1, 1, N]（48 kHz）→ 音频 token [1, C, T]
-- `codec_decode_full.onnx`：token [1, C, T] → 波形 [1, 1, N]
-- `codec_decode_step.onnx`：单帧流式解码（KV 缓存派生，`chunk_duration` 语义）
+- `codec_encode.onnx`：波形 `[1, 2, N]`（48 kHz 双声道）→ 音频 token `[1, C, T]`
+- `codec_decode_full.onnx`：token `[1, C, T]` → 波形 `[1, 2, N]`
+- `codec_decode_step.onnx`：静态因果窗口解码（默认 5 帧 `[1, 16, 5]` → `[1, 2, 19200]`，供运行期滑窗流式解码）
 
 用法（设备）：
   python export_moss_codec_onnx.py \
@@ -32,7 +32,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output", type=Path, required=True, help="ONNX 输出目录")
     p.add_argument("--opset", type=int, default=17)
     p.add_argument("--sample-seconds", type=float, default=2.0,
-                   help="导出时使用的参考音频时长（秒），决定 encode 图的动态轴基准")
+                   help="导出时使用的参考音频时长（秒），决定 encode/decode_full 的追踪长度")
+    p.add_argument("--step-frames", type=int, default=5,
+                   help="流式 decode_step 静态窗口帧数（因果解码需左上下文；5 帧=L3+1+R1）")
     p.add_argument("--num-quantizers", type=int, default=16, help="RVQ 码本层数")
     return p.parse_args()
 
@@ -95,6 +97,8 @@ def export(module: torch.nn.Module, sample: torch.Tensor, out_path: Path,
 
 def main() -> None:
     args = parse_args()
+    if args.step_frames < 1:
+        raise SystemExit("--step-frames 必须 >= 1")
     ckpt = args.checkpoint.expanduser().resolve()
     out_dir = args.output.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -124,11 +128,11 @@ def main() -> None:
            dynamic={"audio_codes": {2: "num_frames"}, "waveform": {2: "num_samples"}},
            opset=args.opset)
 
-    # decode（单帧流式）：每步 1 帧，供 KV 缓存式增量解码（shape 固定）
-    step_codes = codes[:, :, :1].contiguous()
+    # decode（流式因果窗口）：默认静态 5 帧，保留因果解码所需的左上下文
+    step_codes = torch.zeros((1, args.num_quantizers, args.step_frames), dtype=torch.float32)
     export(dec, step_codes, out_dir / "codec_decode_step.onnx",
            input_names=["audio_codes"], output_names=["waveform"],
-           dynamic={"audio_codes": {2: "num_frames"}, "waveform": {2: "num_samples"}},
+           dynamic={},
            opset=args.opset)
 
     meta = {

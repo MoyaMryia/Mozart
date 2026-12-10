@@ -144,6 +144,8 @@ fn missing_devices_start_in_standby_and_hot_switch_recovers() {
     let control = Seqpacket::connect(&dir.join("pre.sock")).unwrap();
     let status = get_status(&control);
     assert_eq!(status["state"], "running");
+    assert_eq!(status["capture_active"], false);
+    assert_eq!(status["playback_active"], false);
     assert_eq!(status["frames_captured"], 0);
     assert_eq!(status["frames_played"], 0);
     let last_error = status["last_error"].as_str().unwrap_or("");
@@ -181,6 +183,59 @@ fn missing_devices_start_in_standby_and_hot_switch_recovers() {
         Value::Null,
         "双侧热切恢复后应清除启动期待机打开报错"
     );
+
+    sigterm(&child.0);
+    let status = wait_exit(&mut child.0, Duration::from_secs(3));
+    assert!(status.success(), "pre 应优雅退出：{status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_devices_auto_reconnect_without_set_device() {
+    let dir = run_dir("standby-auto-reconnect");
+    let alsa_conf = dir.join("asound.conf");
+    std::fs::write(&alsa_conf, "# initially empty\n").unwrap();
+
+    let config = format!(
+        "[daemon]\nrun_dir = \"{}\"\n[pre]\ncapture_device = \"hotplug_cap\"\nplayback_device = \"hotplug_play\"\n",
+        dir.display(),
+    );
+    let alsa_conf_str = alsa_conf.to_str().unwrap().to_string();
+    let mut child = spawn_pre_with_env(&dir, &config, &[("ALSA_CONFIG_PATH", &alsa_conf_str)]);
+    wait_sockets(&dir);
+
+    let control = Seqpacket::connect(&dir.join("pre.sock")).unwrap();
+    let status = get_status(&control);
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["capture_active"], false);
+    assert_eq!(status["playback_active"], false);
+    assert_eq!(status["frames_captured"], 0);
+    assert_eq!(status["frames_played"], 0);
+    let last_error = status["last_error"].as_str().unwrap_or("");
+    assert!(
+        last_error.contains("playback open (hotplug_play)")
+            && last_error.contains("capture open (hotplug_cap)"),
+        "缺失设备启动应保留可查询故障原因：{last_error:?}"
+    );
+
+    // 模拟设备稍后上线：原子替换 ALSA 配置（新 inode 确保 snd_config_update 重载），
+    // 不发送 PRE_SET_DEVICE，验证采播双侧自动重连并清除启动打开报错。
+    let next_conf = dir.join("asound.conf.next");
+    std::fs::write(
+        &next_conf,
+        "pcm.hotplug_cap { type null }\npcm.hotplug_play { type null }\n",
+    )
+    .unwrap();
+    std::fs::rename(&next_conf, &alsa_conf).unwrap();
+
+    wait_until("待机自动重连应恢复采播计数并清错", Duration::from_secs(7), || {
+        let st = get_status(&control);
+        st["capture_active"] == true
+            && st["playback_active"] == true
+            && st["frames_captured"].as_u64().unwrap_or(0) > 0
+            && st["frames_played"].as_u64().unwrap_or(0) > 0
+            && st["last_error"].is_null()
+    });
 
     sigterm(&child.0);
     let status = wait_exit(&mut child.0, Duration::from_secs(3));

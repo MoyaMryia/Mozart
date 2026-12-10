@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { ModelImportSubmitPayload } from '../api';
-import type { ModelEntry, ModelImportStatus, VoiceHint } from '../contracts';
+import { isModelImportStateActive, type ModelEntry, type ModelImportStatus, type VoiceHint } from '../contracts';
 import {
   MODEL_AVATAR_ACCEPT,
   MODEL_AVATAR_MAX_LABEL,
   MODEL_DISPLAY_NAME_MAX_CHARS,
   MODEL_ID_MAX_LEN,
   MODEL_IMPORT_STAGE_LABELS,
-  MODEL_IMPORT_STATE_LABELS,
   MODEL_IMPORT_UNAVAILABLE_MESSAGE,
   MODEL_INDEX_ACCEPT,
   MODEL_NOTE_MAX_CHARS,
@@ -20,6 +19,7 @@ import {
   formatBytes,
   generateModelId,
   modelDisplayName,
+  modelRemoveBlockedReason,
   parseTagList,
   resolveCurrentModelId,
   revokeLocalPreviewUrl,
@@ -32,11 +32,14 @@ import {
 } from '../models';
 import AlertBanner from './AlertBanner.vue';
 import ModelAvatar from './ModelAvatar.vue';
+import ProgressBar from './ProgressBar.vue';
 
 const props = defineProps<{
   models: ModelEntry[];
   activeModelId: string;
   modelImport: ModelImportStatus | null;
+  fileConversionActive?: boolean;
+  busyFileModelIds?: readonly string[];
   ready: boolean;
   modelsFresh: boolean;
   canSwitch: boolean;
@@ -81,14 +84,16 @@ const confirmDialogRef = ref<HTMLElement | null>(null);
 
 const existingIds = computed(() => new Set(props.models.map(item => item.id)));
 const isAvailable = computed(() => props.modelImport?.available !== false);
-const isRunning = computed(() => props.modelImport?.state === 'running' || props.modelImport?.state === 'cancelling');
+const isRunning = computed(() => isModelImportStateActive(props.modelImport?.state));
 const showProgressCard = computed(() => !!props.modelImport && props.modelImport.state !== 'idle');
 const stageLabel = computed(() => {
+  const state = props.modelImport?.state;
+  if (state === 'completed') return '导入完成，角色已载入列表';
+  if (state === 'cancelling') return '正在取消导入，等待音频与语音服务恢复';
+  if (state === 'cancelled') return '导入已取消，音频与语音服务已恢复';
+  if (state === 'failed') return '导入未完成，音频与语音服务已按原状恢复';
   const stage = props.modelImport?.stage;
   if (stage && stage in MODEL_IMPORT_STAGE_LABELS) return MODEL_IMPORT_STAGE_LABELS[stage];
-  if (props.modelImport?.state === 'completed') return '角色已完成本机适配并载入列表';
-  if (props.modelImport?.state === 'cancelled') return '导入已取消，音频与语音服务已恢复';
-  if (props.modelImport?.state === 'failed') return '本次导入未完成，音频与语音服务已按原状恢复';
   return '正在准备导入任务';
 });
 // status.model_import.error 直接来自状态快照入口，在此单点清洗；props.error 已在 useConsole 入口清洗，不再二次清洗。
@@ -112,7 +117,7 @@ const packageSizeProblem = computed(() => {
   return '';
 });
 
-const uploadDisabled = computed(() => !props.ready || !isAvailable.value || isRunning.value || props.busyImport || props.importBlocked);
+const uploadDisabled = computed(() => !props.ready || !isAvailable.value || isRunning.value || props.busyImport || props.importBlocked || Boolean(props.fileConversionActive));
 const canSubmit = computed(() =>
   !uploadDisabled.value
   && !!packageFile.value
@@ -144,6 +149,10 @@ watch(confirmOpen, async open => {
   } else {
     window.removeEventListener('keydown', onConfirmWindowKeydown);
   }
+});
+
+watch(() => props.fileConversionActive, active => {
+  if (active) confirmOpen.value = false;
 });
 
 onUnmounted(() => {
@@ -289,38 +298,37 @@ const currentModelId = computed(() => resolveCurrentModelId(props.models, props.
 function isModelActive(item: ModelEntry) {
   return item.id === currentModelId.value;
 }
+function removeBlockedReason(item: ModelEntry) {
+  return modelRemoveBlockedReason(item, currentModelId.value, props.busyFileModelIds ?? []);
+}
 </script>
 
 <template>
   <div class="model-import-layout">
     <div class="space-y-4 min-w-0">
     <AlertBanner v-if="modelImport && !modelImport.available" tone="warn" :message="MODEL_IMPORT_UNAVAILABLE_MESSAGE" />
+    <AlertBanner v-if="fileConversionActive" tone="warn" message="当前有文件转换任务正在运行，完成后才可暂停服务并导入模型。" />
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <AlertBanner :message="formError" dismissible :auto-dismiss-ms="8000" @dismiss="formError = ''" />
+    <AlertBanner :message="formError" dismissible @dismiss="formError = ''" />
 
     <!-- 导入任务进度与结果卡 -->
-    <div v-if="showProgressCard && modelImport" class="model-import-status p-3.5 rounded-xl border border-edge bg-surface space-y-2.5">
+    <div v-if="showProgressCard && modelImport" class="model-import-status p-3.5 rounded-xl bg-subtle space-y-2.5">
       <div class="flex items-center justify-between gap-2 min-w-0">
         <div class="min-w-0">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm font-extrabold text-ink truncate">{{ modelImport.display_name || modelImport.model_id || '新角色' }}</span>
-            <span
-              :class="[
-                'chip shrink-0',
-                modelImport.state === 'completed' ? 'chip-ok'
-                  : modelImport.state === 'failed' ? 'chip-err'
-                    : modelImport.state === 'cancelled' ? 'chip-muted' : 'chip-warn',
-              ]"
-            >
-              {{ MODEL_IMPORT_STATE_LABELS[modelImport.state] }}
-            </span>
           </div>
           <p class="text-xs text-ink-2 mt-0.5">{{ stageLabel }}</p>
         </div>
         <span class="text-xs font-mono font-bold text-ink-2 tabular-nums shrink-0">{{ modelImport.percent }}%</span>
       </div>
 
-      <progress :value="modelImport.percent" max="100">{{ modelImport.percent }}%</progress>
+      <ProgressBar
+        size="md"
+        :value="modelImport.percent"
+        :indeterminate="modelImport.state === 'cancelling'"
+        label="模型导入进度"
+      />
 
       <AlertBanner v-if="modelImport.state === 'failed' && sanitizedStatusError" :message="sanitizedStatusError" />
 
@@ -384,7 +392,7 @@ function isModelActive(item: ModelEntry) {
 
       <!-- 可选附件：索引文件 + 角色头像 -->
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div class="p-3 rounded-xl border border-edge bg-surface/70 space-y-1.5">
+        <div class="p-3 rounded-xl bg-subtle space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-bold text-ink">可选索引文件（.index）</span>
             <button v-if="indexFile" type="button" class="link-muted text-micro" :disabled="uploadDisabled" @click="indexFile = null">清除</button>
@@ -396,7 +404,7 @@ function isModelActive(item: ModelEntry) {
           </button>
         </div>
 
-        <div class="p-3 rounded-xl border border-edge bg-surface/70 flex items-center gap-3">
+        <div class="p-3 rounded-xl bg-subtle flex items-center gap-3">
           <ModelAvatar
             :model-id="modelId || 'new'"
             :display-name="displayName || modelId || '新角色'"
@@ -434,10 +442,11 @@ function isModelActive(item: ModelEntry) {
         </div>
         <div>
           <label for="import-voice-hint" class="form-label mb-1">音域提示</label>
-          <select id="import-voice-hint" v-model="voiceHint" class="field w-full px-3 py-2 text-xs" :disabled="uploadDisabled">
+          <select id="import-voice-hint" v-model="voiceHint" aria-describedby="import-voice-hint-help" class="field w-full px-3 py-2 text-xs" :disabled="uploadDisabled">
             <option value="">未标注</option>
             <option v-for="opt in VOICE_HINT_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
+          <p id="import-voice-hint-help" class="text-micro text-ink-3 mt-1">选择声线后将自动配置 Sculptor 自动塑形与试音校准参数</p>
         </div>
       </div>
 
@@ -488,7 +497,7 @@ function isModelActive(item: ModelEntry) {
       </div>
 
       <!-- 折叠高级选项：模型标识（自动生成） -->
-      <div class="rounded-xl border border-edge bg-surface/60">
+      <div class="rounded-xl bg-subtle">
         <button
           type="button"
           class="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-bold text-ink-2"
@@ -556,8 +565,8 @@ function isModelActive(item: ModelEntry) {
             <button
               type="button"
               class="btn btn-outline btn-sm"
-              :title="isModelActive(item) ? '当前使用中的模型不可删除' : '删除此空闲模型'"
-              :disabled="!ready || !modelsFresh || isModelActive(item) || isRunning || busyManage || manageBlocked"
+              :title="removeBlockedReason(item) ?? '删除此空闲模型'"
+              :disabled="!ready || !modelsFresh || removeBlockedReason(item) !== null || isRunning || busyManage || manageBlocked"
               @click="emit('requestRemove', item)"
             >
               删除
@@ -577,7 +586,7 @@ function isModelActive(item: ModelEntry) {
               导入并适配本机需要暂停实时音频、变声与语音服务数分钟，完成后自动恢复。
             </p>
           </div>
-          <dl class="rounded-xl bg-subtle/70 border border-edge p-3 text-xs space-y-1.5">
+          <dl class="rounded-xl bg-subtle p-3 text-xs space-y-1.5">
             <div class="flex justify-between gap-2">
               <dt class="text-ink-3 shrink-0">模型文件</dt>
               <dd class="font-mono text-ink truncate">{{ packageFile?.name }}</dd>
@@ -593,7 +602,7 @@ function isModelActive(item: ModelEntry) {
           </dl>
           <div class="flex items-center justify-end gap-2">
             <button type="button" class="btn btn-outline btn-md" @click="confirmOpen = false">取消</button>
-            <button type="button" class="btn btn-accent btn-md" @click="confirmAndSubmit">确认停服并开始导入</button>
+            <button type="button" class="btn btn-accent btn-md" :disabled="uploadDisabled" @click="confirmAndSubmit">确认停服并开始导入</button>
           </div>
         </div>
       </div>

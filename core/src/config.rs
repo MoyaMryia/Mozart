@@ -23,6 +23,7 @@ pub struct Config {
     pub bridge: BridgeConfig,
     pub file: FileConfig,
     pub model_import: Option<ModelImportConfig>,
+    pub finder: Option<FinderConfig>,
     pub models: Vec<ModelEntry>,
 }
 
@@ -140,6 +141,8 @@ pub struct WebAdapterConfig {
     pub web: WebConfig,
     pub web_configured: bool,
     pub subtitles_path: PathBuf,
+    pub finder_enabled: bool,
+    pub finder_socket: PathBuf,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,6 +151,7 @@ struct AdapterDocument {
     daemon: DaemonConfig,
     web: Option<WebConfig>,
     bridge: AdapterBridge,
+    finder: Option<FinderConfig>,
 }
 
 #[derive(Deserialize)]
@@ -185,11 +189,16 @@ impl WebAdapterConfig {
         let mut web = doc.web.unwrap_or_default();
         web.prepare(path, home.as_deref())?;
         web.validate()?;
+        let finder = doc.finder.unwrap_or_default();
+        validate_socket_name(&finder.socket, "finder.socket")?;
+        let finder_socket = doc.daemon.run_dir.join(&finder.socket);
         Ok(Self {
             daemon: doc.daemon,
             web,
             web_configured,
             subtitles_path: expand_tilde(&doc.bridge.subtitles_path, home.as_deref()),
+            finder_enabled: finder.enabled,
+            finder_socket,
         })
     }
     pub fn daemon_socket(&self) -> PathBuf {
@@ -208,6 +217,7 @@ pub struct ProcessConfig {
     pub bridge_bin: PathBuf,
     pub llama_bin: PathBuf,
     pub web_bin: PathBuf,
+    pub finder_bin: PathBuf,
     pub env: HashMap<String, String>,
 }
 
@@ -276,12 +286,37 @@ pub struct PreConfig {
     pub aec: PreAecConfig,
 }
 
+/// 物理声卡 USB DAC/ADC 与声学传播固有延时默认补偿（ms）。
+pub const DEFAULT_PHYSICAL_ACOUSTIC_DELAY_MS: u16 = 72;
+/// `[pre.aec].acoustic_delay_ms` 允许的最大手工覆盖值（ms）。
+pub const ACOUSTIC_DELAY_MS_MAX: u16 = 400;
+
 /// 回声消除配置（[pre.aec]，SPEC-02）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PreAecConfig {
     /// 是否启用实时声学回声消除（默认 false，可运行时通过 PRE_SET_AEC 切换）。
     pub enabled: bool,
+    /// 硬件播放/采集链路与声学传播固有延时补偿（ms）。
+    /// `None` 表示按设备自动解析：Loopback 或文件采集为 0 ms，物理 ALSA 设备默认 72 ms；
+    /// `Some(v)` 允许 0..=400。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_delay_ms: Option<u16>,
+    /// 是否启用严格门控的闭环延时微调（默认 true，仅物理声卡生效）。
+    pub closed_loop_delay: bool,
+    /// 是否启用启动/重置收敛期保护与 Broadcast 播报期残余回声软抑制（默认 true）。
+    pub convergence_guard: bool,
+}
+
+impl Default for PreAecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            acoustic_delay_ms: None,
+            closed_loop_delay: true,
+            convergence_guard: true,
+        }
+    }
 }
 
 /// 输入支路消费者声明（[[pre.consumers]]，SPEC-02 分发）：一个消费者一个
@@ -501,6 +536,7 @@ impl Default for ProcessConfig {
             bridge_bin: PathBuf::from("mozart-bridge"),
             llama_bin: PathBuf::from("llama-server"),
             web_bin: PathBuf::from("mozart-web-adapter"),
+            finder_bin: PathBuf::from("mozart-finder"),
             env: HashMap::new(),
         }
     }
@@ -800,6 +836,8 @@ pub const MODEL_IMPORT_MAX_UPLOAD_BYTES_DEFAULT: u64 = 536_870_912; // 512 MiB
 pub const MODEL_IMPORT_MAX_EXTRACT_BYTES_DEFAULT: u64 = 1_073_741_824; // 1 GiB
 pub const MODEL_IMPORT_MIN_FREE_DISK_BYTES_DEFAULT: u64 = 2_147_483_648; // 2 GiB
 pub const MODEL_IMPORT_TIMEOUT_MS_DEFAULT: u64 = 1_800_000; // 30 分钟
+/// 模型导入后恢复业务服务并核验 `rvc` 清单的最小就绪等待超时（ms，SPEC-04 / SPEC-13）。
+pub const MODEL_IMPORT_POST_RELOAD_READY_TIMEOUT_MIN_MS: u64 = 30_000;
 
 fn deserialize_optional_nonempty_path<'de, D>(
     deserializer: D,
@@ -896,6 +934,127 @@ impl ModelImportConfig {
     }
 }
 
+/// `[finder]` 非敏感运行配置（SPEC-14）；敏感凭据独立存放在 `secrets_path`（权限 0600）。
+pub const FINDER_MAX_STAGING_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
+pub const FINDER_IDLE_TIMEOUT_SECS_DEFAULT: u64 = 300;
+/// `0` 表示不限制工具步数；`1..=FINDER_MAX_TOOL_STEPS_MAX` 为软预算上限（SPEC-14）。
+pub const FINDER_MAX_TOOL_STEPS_DEFAULT: u32 = 0;
+pub const FINDER_MAX_TOOL_STEPS_MAX: u32 = 200;
+pub const FINDER_MAX_SESSIONS_DEFAULT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FinderConfig {
+    pub enabled: bool,
+    pub socket: String,
+    pub idle_timeout_secs: u64,
+    pub builtin_skills_dir: PathBuf,
+    pub user_skills_dir: PathBuf,
+    pub staging_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    pub secrets_path: PathBuf,
+    pub max_staging_bytes: u64,
+    pub max_tool_steps: u32,
+    pub max_sessions: usize,
+    pub llm_base_url: String,
+    pub llm_model: String,
+    #[serde(default)]
+    pub enabled_sources: Option<Vec<String>>,
+}
+
+impl Default for FinderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: "finder.sock".to_string(),
+            idle_timeout_secs: FINDER_IDLE_TIMEOUT_SECS_DEFAULT,
+            builtin_skills_dir: PathBuf::from("~/Mozart/finder/skills"),
+            user_skills_dir: PathBuf::from("~/mozart-assets/finder/skills"),
+            staging_dir: PathBuf::from("~/mozart-assets/finder/staging"),
+            sessions_dir: PathBuf::from("~/.local/state/mozart/finder/sessions"),
+            secrets_path: PathBuf::from("~/.local/state/mozart/finder-secrets.json"),
+            max_staging_bytes: FINDER_MAX_STAGING_BYTES_DEFAULT,
+            max_tool_steps: FINDER_MAX_TOOL_STEPS_DEFAULT,
+            max_sessions: FINDER_MAX_SESSIONS_DEFAULT,
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            enabled_sources: None,
+        }
+    }
+}
+
+impl FinderConfig {
+    fn prepare(&mut self, path: Option<&Path>, home: Option<&Path>) -> Result<(), ConfigError> {
+        let base = resolve_config_base(path)?;
+        let resolve = |p: &Path| {
+            if p.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                base.join(expand_tilde(p, home))
+            }
+        };
+        self.builtin_skills_dir = resolve(&self.builtin_skills_dir);
+        self.user_skills_dir = resolve(&self.user_skills_dir);
+        self.staging_dir = resolve(&self.staging_dir);
+        self.sessions_dir = resolve(&self.sessions_dir);
+        self.secrets_path = resolve(&self.secrets_path);
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        validate_socket_name(&self.socket, "finder.socket")?;
+        for (name, path) in [
+            ("builtin_skills_dir", &self.builtin_skills_dir),
+            ("user_skills_dir", &self.user_skills_dir),
+            ("staging_dir", &self.staging_dir),
+            ("sessions_dir", &self.sessions_dir),
+            ("secrets_path", &self.secrets_path),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "finder.{name} must not be empty"
+                )));
+            }
+        }
+        if self.max_staging_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "finder.max_staging_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.max_tool_steps > FINDER_MAX_TOOL_STEPS_MAX {
+            return Err(ConfigError::Invalid(format!(
+                "finder.max_tool_steps must be 0 (unlimited) or within 1..={FINDER_MAX_TOOL_STEPS_MAX}"
+            )));
+        }
+        if self.max_sessions == 0 || self.max_sessions > 200 {
+            return Err(ConfigError::Invalid(
+                "finder.max_sessions must be within 1..=200".into(),
+            ));
+        }
+        for (name, value) in [
+            ("llm_base_url", &self.llm_base_url),
+            ("llm_model", &self.llm_model),
+        ] {
+            if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(ConfigError::Invalid(format!(
+                    "finder.{name} must not contain control characters"
+                )));
+            }
+        }
+        if let Some(sources) = &self.enabled_sources {
+            for source in sources {
+                if source.trim().is_empty() || source.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(ConfigError::Invalid(
+                        "finder.enabled_sources entries must be non-empty strings without control characters"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -910,6 +1069,7 @@ impl Default for Config {
             bridge: BridgeConfig::default(),
             file: FileConfig::default(),
             model_import: None,
+            finder: None,
             models: Vec::new(),
         }
     }
@@ -1055,6 +1215,9 @@ impl Config {
         if let Some(model_import) = &mut config.model_import {
             model_import.prepare(path, home.as_deref())?;
         }
+        if let Some(finder) = &mut config.finder {
+            finder.prepare(path, home.as_deref())?;
+        }
         config.validate()?;
         if let Some(enhance) = &mut config.enhance {
             if enhance.model.is_relative() {
@@ -1196,6 +1359,25 @@ impl Config {
         cfg
     }
 
+    /// 生效的 `[finder]` 配置视图（省略时展开默认路径）。
+    pub fn effective_finder(&self) -> FinderConfig {
+        if let Some(cfg) = &self.finder {
+            return cfg.clone();
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut cfg = FinderConfig::default();
+        cfg.builtin_skills_dir = expand_tilde(&cfg.builtin_skills_dir, home.as_deref());
+        cfg.user_skills_dir = expand_tilde(&cfg.user_skills_dir, home.as_deref());
+        cfg.staging_dir = expand_tilde(&cfg.staging_dir, home.as_deref());
+        cfg.sessions_dir = expand_tilde(&cfg.sessions_dir, home.as_deref());
+        cfg.secrets_path = expand_tilde(&cfg.secrets_path, home.as_deref());
+        cfg
+    }
+
+    pub fn finder_socket(&self) -> PathBuf {
+        self.daemon.run_dir.join(self.effective_finder().socket)
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         self.daemon.run_dir.join("logs")
     }
@@ -1211,6 +1393,7 @@ impl Config {
             ("MOZART_BRIDGE_BIN", &mut self.process.bridge_bin),
             ("MOZART_LLAMA_BIN", &mut self.process.llama_bin),
             ("MOZART_WEB_BIN", &mut self.process.web_bin),
+            ("MOZART_FINDER_BIN", &mut self.process.finder_bin),
         ] {
             if let Some(bin) = std::env::var_os(var) {
                 *slot = PathBuf::from(bin);
@@ -1227,6 +1410,9 @@ impl Config {
         if let Some(model_import) = &self.model_import {
             model_import.validate()?;
         }
+        if let Some(finder) = &self.finder {
+            finder.validate()?;
+        }
         validate_socket_name(&self.pre.socket, "pre.socket")?;
         validate_device_name(&self.pre.capture_device, "pre.capture_device")?;
         validate_device_name(&self.pre.playback_device, "pre.playback_device")?;
@@ -1236,6 +1422,13 @@ impl Config {
             ));
         }
         validate_capture_gain_db(self.pre.capture_gain_db)?;
+        if let Some(delay_ms) = self.pre.aec.acoustic_delay_ms {
+            if delay_ms > ACOUSTIC_DELAY_MS_MAX {
+                return Err(ConfigError::Invalid(format!(
+                    "pre.aec.acoustic_delay_ms must be <= {ACOUSTIC_DELAY_MS_MAX}"
+                )));
+            }
+        }
         if let Some(consumers) = &self.pre.consumers {
             let mut names = std::collections::HashSet::new();
             let mut sockets = std::collections::HashSet::new();
@@ -1427,6 +1620,7 @@ impl Config {
             (&self.process.llama_bin, "process.llama_bin"),
             (&self.process.enhance_bin, "process.enhance_bin"),
             (&self.process.web_bin, "process.web_bin"),
+            (&self.process.finder_bin, "process.finder_bin"),
         ] {
             if bin.as_os_str().is_empty() {
                 return Err(ConfigError::Invalid(format!("{field} must not be empty")));
@@ -1974,19 +2168,27 @@ pub fn is_state_key(key: &str) -> bool {
     matches!(key, "bridge.translate_enabled" | "bridge.speech_enabled")
 }
 
-/// 运行时状态文件路径（SPEC-04 持久数据目录）：
-/// `MOZART_STATE_DIR` > `~/.local/state/mozart`，文件名 `state.json`。
-/// HOME 缺失时回退相对目录 `.local/state/mozart`。
-pub fn state_file_path() -> PathBuf {
-    let dir = std::env::var_os("MOZART_STATE_DIR")
+/// 运行时持久化状态目录（SPEC-04 / SPEC-13）：
+/// `MOZART_STATE_DIR` > `~/.local/state/mozart`，HOME 缺失时回退相对目录 `.local/state/mozart`。
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("MOZART_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_default()
                 .join(".local/state/mozart")
-        });
-    dir.join("state.json")
+        })
+}
+
+/// 运行时状态文件路径（SPEC-04 持久数据目录）：`<state_dir>/state.json`。
+pub fn state_file_path() -> PathBuf {
+    state_dir().join("state.json")
+}
+
+/// 模型导入持久化历史文件路径（SPEC-13 / SPEC-14）：`<state_dir>/model-import-history.json`。
+pub fn model_import_history_path() -> PathBuf {
+    state_dir().join("model-import-history.json")
 }
 
 /// config set 的结果（SPEC-04 重启提示契约：restart_required + affected）。
@@ -2133,6 +2335,80 @@ pub fn save_overrides(
     validate_doc(path, &doc)?;
     atomic_write(path, &doc.to_string())?;
     Ok(overrides.len())
+}
+
+/// `DAEMON_FINDER_CONFIG_SET`（SPEC-14）：以 `toml_edit` 保留注释与 `[[models]]` 格式，
+/// 原子写回 `[finder]` 段非敏感字段（严禁写入密钥或令牌）。写入前经 `Config::validate` 整体校验。
+pub fn write_finder_config(
+    path: Option<&Path>,
+    patch: &crate::ctl::schema::DaemonFinderConfigSetRequest,
+) -> Result<bool, ConfigError> {
+    let path = require_path(path)?;
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    let mut doc = load_doc(path)?;
+
+    let needs_finder_table = patch.llm_base_url.is_some()
+        || patch.llm_model.is_some()
+        || patch.idle_timeout_secs.is_some()
+        || patch.max_tool_steps.is_some()
+        || matches!(&patch.enabled_sources, Some(Some(_)));
+
+    if needs_finder_table && doc.get("finder").is_none() {
+        let mut table = toml_edit::Table::new();
+        if !doc.is_empty() && !doc.to_string().ends_with('\n') {
+            table.decor_mut().set_prefix("\n");
+        }
+        doc.insert("finder", toml_edit::Item::Table(table));
+    }
+
+    if let Some(url) = &patch.llm_base_url {
+        set_doc_key(&mut doc, "finder.llm_base_url", toml_edit::value(url.trim()))?;
+    }
+    if let Some(model) = &patch.llm_model {
+        set_doc_key(&mut doc, "finder.llm_model", toml_edit::value(model.trim()))?;
+    }
+    if let Some(idle) = patch.idle_timeout_secs {
+        let idle_i64 = i64::try_from(idle).map_err(|_| {
+            ConfigError::Invalid("finder.idle_timeout_secs exceeds TOML integer range".to_string())
+        })?;
+        set_doc_key(
+            &mut doc,
+            "finder.idle_timeout_secs",
+            toml_edit::value(idle_i64),
+        )?;
+    }
+    if let Some(steps) = patch.max_tool_steps {
+        set_doc_key(
+            &mut doc,
+            "finder.max_tool_steps",
+            toml_edit::value(i64::from(steps)),
+        )?;
+    }
+    if let Some(sources_opt) = &patch.enabled_sources {
+        match sources_opt {
+            Some(list) => {
+                let mut arr = toml_edit::Array::new();
+                for entry in list {
+                    arr.push(entry.trim());
+                }
+                set_doc_key(&mut doc, "finder.enabled_sources", toml_edit::value(arr))?;
+            }
+            None => {
+                if let Some(item) = doc.get_mut("finder") {
+                    let table = item.as_table_mut().ok_or_else(|| {
+                        ConfigError::Invalid("键 finder.enabled_sources 的路径 finder 不是表".to_string())
+                    })?;
+                    table.remove("enabled_sources");
+                }
+            }
+        }
+    }
+
+    validate_doc(path, &doc)?;
+    atomic_write(path, &doc.to_string())?;
+    Ok(true)
 }
 
 /// 状态文件标量值 → TOML 值。null/数组/对象不是配置值，拒绝。
@@ -4095,6 +4371,141 @@ mod tests {
             assert_eq!(parsed.models[0].id, "m1");
             assert_eq!(parsed.models[0].model_type, "rvc");
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pre_aec_config_preserves_legacy_toml_and_validates_delay() {
+        let dir = temp_config_dir("pre-aec-compat");
+        let path = dir.join("mozart.toml");
+
+        // Legacy [pre.aec] with only `enabled` parses cleanly with safe defaults.
+        std::fs::write(&path, "[pre.aec]\nenabled = true\n").unwrap();
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        assert!(cfg.pre.aec.enabled);
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, None);
+        assert!(cfg.pre.aec.closed_loop_delay);
+        assert!(cfg.pre.aec.convergence_guard);
+
+        // Valid explicit override <= 400 ms succeeds.
+        std::fs::write(
+            &path,
+            "[pre.aec]\nenabled = true\nacoustic_delay_ms = 400\nclosed_loop_delay = false\nconvergence_guard = false\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(Some(&path)).unwrap();
+        assert_eq!(cfg.pre.aec.acoustic_delay_ms, Some(400));
+        assert!(!cfg.pre.aec.closed_loop_delay);
+        assert!(!cfg.pre.aec.convergence_guard);
+
+        // Out-of-range acoustic_delay_ms (> 400) is rejected.
+        std::fs::write(&path, "[pre.aec]\nacoustic_delay_ms = 401\n").unwrap();
+        assert!(Config::load_from(Some(&path)).is_err());
+
+        // AecSetRequest serializes as {"enabled": bool} only (backward compatible with pre control).
+        let req = crate::ctl::schema::AecSetRequest { enabled: true };
+        let val = serde_json::to_value(req).unwrap();
+        assert_eq!(val, serde_json::json!({"enabled": true}));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finder_max_tool_steps_defaults_unlimited_and_bounds_soft_cap() {
+        let default_cfg = FinderConfig::default();
+        assert_eq!(default_cfg.max_tool_steps, 0);
+        assert_eq!(FINDER_MAX_TOOL_STEPS_DEFAULT, 0);
+
+        for valid in [0, 1, 12, 200] {
+            let cfg: Config =
+                toml::from_str(&format!("[finder]\nmax_tool_steps = {valid}\n")).unwrap();
+            assert!(cfg.validate().is_ok(), "max_tool_steps={valid} should pass");
+        }
+        let too_high: Config = toml::from_str("[finder]\nmax_tool_steps = 201\n").unwrap();
+        assert!(too_high.validate().is_err());
+
+        let bad_ctrl: Config =
+            toml::from_str("[finder]\nllm_model = \"bad\\nmodel\"\n").unwrap();
+        assert!(bad_ctrl.validate().is_err());
+
+        let empty_src: Config =
+            toml::from_str("[finder]\nenabled_sources = [\"modelscope\", \"  \"]\n").unwrap();
+        assert!(empty_src.validate().is_err());
+
+        assert_eq!(
+            model_import_history_path().file_name().unwrap(),
+            "model-import-history.json"
+        );
+        assert_eq!(
+            model_import_history_path().parent(),
+            state_file_path().parent()
+        );
+    }
+
+    #[test]
+    fn write_finder_config_preserves_comments_models_and_validates() {
+        use crate::ctl::schema::DaemonFinderConfigSetRequest;
+
+        let dir = temp_config_dir("finder-write");
+        let path = dir.join("mozart.toml");
+        let initial = "# 顶部配置注释\n[daemon]\nsocket = \"daemon.sock\"\n\n# 音色模型表\n[[models]]\nid = \"alice\"\ntype = \"rvc\"\npath = \"/assets/models/rvc/alice\"";
+        std::fs::write(&path, initial).unwrap();
+
+        // 1. 空补丁不改文件，无配置文件时报错。
+        assert!(!write_finder_config(Some(&path), &DaemonFinderConfigSetRequest::default()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        assert!(write_finder_config(None, &DaemonFinderConfigSetRequest::default()).is_err());
+
+        // 2. 首次写入新建 [finder] 且不破坏文末无换行、注释与 [[models]]。
+        let patch = DaemonFinderConfigSetRequest {
+            llm_base_url: Some(" https://api.example.invalid/v1 ".to_string()),
+            llm_model: Some("demo-chat".to_string()),
+            enabled_sources: Some(Some(vec![
+                "modelscope".to_string(),
+                "huggingface".to_string(),
+            ])),
+            idle_timeout_secs: Some(600),
+            max_tool_steps: Some(0),
+        };
+        assert!(write_finder_config(Some(&path), &patch).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# 顶部配置注释"), "{text}");
+        assert!(text.contains("# 音色模型表"), "{text}");
+        let loaded = Config::load_from(Some(&path)).unwrap();
+        assert_eq!(loaded.models.len(), 1);
+        assert_eq!(loaded.models[0].id, "alice");
+        let finder = loaded.finder.unwrap();
+        assert_eq!(finder.llm_base_url, "https://api.example.invalid/v1");
+        assert_eq!(finder.llm_model, "demo-chat");
+        assert_eq!(
+            finder.enabled_sources,
+            Some(vec!["modelscope".to_string(), "huggingface".to_string()])
+        );
+        assert_eq!(finder.idle_timeout_secs, 600);
+        assert_eq!(finder.max_tool_steps, 0);
+
+        // 3. 局部更新 + 清除 enabled_sources（Some(None)）保留其余字段与注释。
+        let clear_patch = DaemonFinderConfigSetRequest {
+            enabled_sources: Some(None),
+            max_tool_steps: Some(64),
+            ..Default::default()
+        };
+        assert!(write_finder_config(Some(&path), &clear_patch).unwrap());
+        let reloaded = Config::load_from(Some(&path)).unwrap();
+        let finder2 = reloaded.finder.unwrap();
+        assert_eq!(finder2.llm_model, "demo-chat");
+        assert_eq!(finder2.enabled_sources, None);
+        assert_eq!(finder2.max_tool_steps, 64);
+
+        // 4. 非法 max_tool_steps (> 200) 必须被拒绝且不改磁盘文件。
+        let snapshot = std::fs::read_to_string(&path).unwrap();
+        let invalid_patch = DaemonFinderConfigSetRequest {
+            max_tool_steps: Some(201),
+            ..Default::default()
+        };
+        assert!(write_finder_config(Some(&path), &invalid_patch).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);
 
         let _ = std::fs::remove_dir_all(dir);
     }

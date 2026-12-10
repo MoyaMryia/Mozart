@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { FileJob } from '../contracts';
+import { isFileJobActive, isFileJobCancellable, type FileJob } from '../contracts';
 import AlertBanner from './AlertBanner.vue';
 import PendingResult from './PendingResult.vue';
+import ProgressBar from './ProgressBar.vue';
 import RefreshIcon from './RefreshIcon.vue';
 
 // 文件任务与实时共用右侧选择并已加载的模型；不带 model_id 时后端使用当前模型。
-const props = defineProps<{ jobs: FileJob[]; paused: boolean; ready: boolean; busy: boolean; reloading?: boolean; downloadSupported: boolean; error: string; unknowns: string[]; refreshBlocked?: boolean; ackReady: boolean }>();
+const props = defineProps<{ jobs: FileJob[]; paused: boolean; ready: boolean; busy: boolean; reloading?: boolean; downloadSupported: boolean; error: string; unknowns: string[]; refreshBlocked?: boolean; ackReady: boolean; manualAck?: boolean }>();
 const emit = defineEmits<{ submit: [file: File, modelId: string | undefined]; cancel: [jobId: string]; pause: [paused: boolean]; refresh: []; download: [jobId: string]; acknowledge: []; dismissError: [] }>();
 const dropped = ref('');
 const dragging = ref(false);
 const uploadDisabled = computed(() => props.busy || !props.ready || !!props.unknowns.length);
+const orderedJobs = computed(() => [...props.jobs].reverse());
 const labels: Record<FileJob['state'], string> = { queued: '排队中', processing: '处理中', cancelling: '取消中', completed: '已完成', failed: '失败', cancelled: '已取消' };
 const tone: Record<FileJob['state'], string> = { queued: 'text-ink-3', processing: 'state-warn', cancelling: 'state-warn', completed: 'state-ok', failed: 'state-err', cancelled: 'text-ink-4' };
 // 选择或拖入即开始转换；清空输入以便再次选择同一个文件。
@@ -46,7 +48,7 @@ function onDrop(event: DragEvent) {
       </div>
     </div>
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" label="已核对队列" @acknowledge="emit('acknowledge')" />
+    <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" :manual="manualAck ?? true" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" label="已核对队列" @refresh="emit('refresh')" @acknowledge="emit('acknowledge')" />
     <label
       class="dropzone relative py-8 px-5 md:p-6 flex flex-col items-center justify-center cursor-pointer"
       :class="{ 'opacity-50 cursor-not-allowed': uploadDisabled, 'is-dragging': dragging }"
@@ -60,7 +62,7 @@ function onDrop(event: DragEvent) {
         <path d="M5 16h2v2h10v-2h2v2.25A2.75 2.75 0 0 1 16.25 21h-8.5A2.75 2.75 0 0 1 5 18.25V16Zm7-13a1 1 0 0 1 1 1v8.59l2.29-2.3 1.42 1.42-4.42 4.42-4.42-4.42 1.42-1.42 2.29 2.3V4a1 1 0 0 1 1-1Z"/>
       </svg>
       <span class="block text-xs font-bold text-ink mb-1 text-center">点击或拖拽音频文件开始转换</span>
-      <span class="block text-tiny text-ink-3 max-w-full truncate">{{ dropped || '未选择文件' }}</span>
+      <span v-if="dropped" class="block text-tiny text-ink-3 max-w-full truncate">{{ dropped }}</span>
     </label>
     <div>
       <div class="flex items-center justify-between gap-2 mb-2">
@@ -68,20 +70,20 @@ function onDrop(event: DragEvent) {
           <h3 class="text-xs font-extrabold tracking-wider text-ink uppercase section-title">处理队列</h3>
           <span v-if="paused" class="chip chip-warn">已暂停</span>
         </div>
-        <span class="text-micro font-mono text-ink-3 tabular-nums">{{ jobs.length }} 项</span>
+        <span v-if="jobs.length" class="text-micro font-mono text-ink-3 tabular-nums">{{ jobs.length }} 项</span>
       </div>
       <ul class="bg-surface border-2 border-[color:var(--edge)] rounded-xl card-shadow overflow-hidden max-h-[280px] overflow-y-auto list-none">
         <li v-if="!jobs.length" class="px-3 py-6 text-center text-xs text-ink-3">暂无任务</li>
-        <li v-for="job in jobs" :key="job.job_id" class="border-b border-edge-soft last:border-b-0">
+        <li v-for="job in orderedJobs" :key="job.job_id" class="border-b border-edge-soft last:border-b-0">
           <div class="px-3.5 py-3.5 md:px-3 md:py-2.5">
             <div class="flex items-center gap-2.5 md:gap-3">
               <div class="min-w-0 flex-1">
                 <div class="text-sm font-bold text-ink truncate">{{ job.name }}</div>
-                <div class="text-micro text-ink-3 tabular-nums mt-0.5 truncate"><span>模型 {{ job.model_id }}</span> · {{ job.progress.stage }} · {{ job.progress.percent }}%<template v-if="job.progress.blocks_done !== null && job.progress.blocks_total !== null"> · {{ job.progress.blocks_done }}/{{ job.progress.blocks_total }}</template></div>
+                <div class="text-micro text-ink-3 tabular-nums mt-0.5 truncate"><span>模型 {{ job.model_id }}</span><template v-if="job.state === 'processing'"> · {{ job.progress.percent }}%</template></div>
               </div>
               <span :class="['text-xs font-bold shrink-0 min-w-[3.25rem] text-right', tone[job.state]]">{{ labels[job.state] }}</span>
               <span class="flex w-10 md:w-8 shrink-0 items-center justify-center">
-                <button v-if="job.state === 'queued' || job.state === 'processing'" class="icon-button" :aria-label="'取消 ' + job.name" title="取消任务" :disabled="busy || !ready || !!unknowns.length" @click="emit('cancel', job.job_id)">
+                <button v-if="isFileJobCancellable(job)" class="icon-button" :aria-label="'取消 ' + job.name" title="取消任务" :disabled="busy || !ready || !!unknowns.length" @click="emit('cancel', job.job_id)">
                   <svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                 </button>
                 <button v-else-if="job.state === 'completed' && job.result_ready && downloadSupported" class="icon-button" aria-label="下载" title="下载结果" :disabled="busy || !ready" @click="emit('download', job.job_id)">
@@ -92,7 +94,14 @@ function onDrop(event: DragEvent) {
             </div>
             <AlertBanner v-if="job.error" :message="job.error" class="mt-2" />
           </div>
-          <progress v-if="job.state === 'processing' || job.state === 'cancelling'" class="queue-progress" :value="job.progress.percent" max="100">{{ job.progress.percent }}%</progress>
+          <ProgressBar
+            v-if="isFileJobActive(job)"
+            size="sm"
+            flush
+            :value="job.progress.percent"
+            :indeterminate="job.state === 'cancelling'"
+            :label="`${job.name} 转换进度`"
+          />
         </li>
       </ul>
     </div>

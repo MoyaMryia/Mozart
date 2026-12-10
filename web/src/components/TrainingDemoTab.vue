@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
 import { formatBytes } from '../models';
+import AlertBanner from './AlertBanner.vue';
+import ProgressBar from './ProgressBar.vue';
 
 // 纯前端独立演示页：绝不调用后端 API，绝不修改真实模型列表或设备状态。
 const emit = defineEmits<{ goImport: [] }>();
@@ -110,17 +112,14 @@ function resetDemo() {
 <template>
   <div class="space-y-4 max-w-4xl mx-auto">
     <!-- 醒目演示标识与隔离声明 -->
-    <div class="alert-box alert-box-warn" role="status">
-      <div class="flex-1 min-w-0 space-y-1">
-        <div class="flex items-center gap-2 flex-wrap">
-          <span class="chip chip-warn">演示预览</span>
-          <span class="text-xs font-extrabold">私密音色定制流程预览</span>
-        </div>
-        <p class="text-xs leading-relaxed">
+    <AlertBanner tone="warn">
+      <div class="space-y-1">
+        <p class="text-xs font-extrabold">演示预览 · 私密音色定制流程</p>
+        <p class="alert-text">
           本页仅用于展示私密定制流程，不发起真实训练，不会上传音频，也不会修改设备状态或模型列表。
         </p>
       </div>
-    </div>
+    </AlertBanner>
 
     <!-- 步骤 1：本地干声与声明 -->
     <div class="rounded-xl border border-edge bg-surface/75 p-3.5 space-y-3">
@@ -133,7 +132,7 @@ function resetDemo() {
         </div>
       </div>
 
-      <div v-if="clips.length" class="rounded-lg bg-subtle/70 border border-edge-soft px-3 py-2 space-y-1">
+      <div v-if="clips.length" class="rounded-lg bg-subtle px-3 py-2 space-y-1">
         <div v-for="clip in clips" :key="clip.name" class="flex items-center justify-between gap-2 text-xs">
           <span class="font-mono text-ink truncate">{{ clip.name }}</span>
           <span class="text-micro font-mono text-ink-3 shrink-0">{{ formatBytes(clip.size) }}</span>
@@ -208,17 +207,17 @@ function resetDemo() {
         <span class="text-xs font-mono font-bold text-ink-2 tabular-nums">{{ percent }}%</span>
       </div>
 
-      <progress :value="percent" max="100">{{ percent }}%</progress>
+      <ProgressBar size="md" :value="percent" label="模拟定制进度" />
 
       <ol class="grid grid-cols-1 sm:grid-cols-3 gap-2 list-none">
         <li
           v-for="(step, idx) in DEMO_STEPS"
           :key="step.title"
           :class="[
-            'rounded-lg border px-2.5 py-2 text-micro',
+            'rounded-lg px-2.5 py-2 text-micro',
             phase !== 'idle' && (phase === 'completed' || idx <= stepIndex)
-              ? 'border-[color:var(--state-ok)] bg-[color:var(--ok-bg)] text-[color:var(--ok-text)] font-bold'
-              : 'border-edge bg-subtle/50 text-ink-3',
+              ? 'bg-[color:var(--ok-bg)] text-[color:var(--ok-text)] font-bold'
+              : 'bg-subtle text-ink-3',
           ]"
         >
           {{ idx + 1 }}. {{ step.title }}
@@ -239,10 +238,10 @@ function resetDemo() {
     </div>
 
     <!-- 步骤 4：私有交付预览卡片 -->
-    <div v-if="phase === 'completed'" class="rounded-xl border-2 border-[color:var(--state-ok)] bg-[color:var(--ok-bg)] p-4 space-y-2.5">
+    <div v-if="phase === 'completed'" class="rounded-xl border border-edge bg-surface p-4 space-y-2.5">
       <div class="flex items-center justify-between gap-2 flex-wrap">
-        <span class="text-sm font-extrabold text-[color:var(--ok-text)]">私有交付预览（仅限本人导入，下载后自动销毁）</span>
-        <span class="chip chip-ok">演示预览</span>
+        <span class="text-sm font-extrabold text-ink">私有交付预览（仅限本人导入，下载后自动销毁）</span>
+        <span class="text-micro font-bold state-ok">演示预览</span>
       </div>
       <p class="text-xs text-ink-2 leading-relaxed">
         配方摘要：{{ selectedQualityLabel }} · {{ selectedPlanLabel }} · 自动塑形已启用 · 自备素材 {{ clips.length }} 段。

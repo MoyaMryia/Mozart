@@ -24,16 +24,46 @@ use std::time::{Duration, Instant};
 
 /// 取件轮询步长：让停止标志在宽限期内生效。
 const RECV_POLL: Duration = Duration::from_millis(100);
+/// 跨句/跨用例空闲超时：超过该时长后清空上下文历史，防止无关上文泄漏。
+const CONTEXT_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// 降级原因：翻译重试耗尽（整句成功时解除；具体原因见最近失败原因字段）。
 pub const DEGRADED_TRANSLATE_FAILED: &str = "translation failed";
 
-/// 原文至少含一个目标文字，且不混入其他文字的字母。数字、空白和标点不影响直通。
+const MIN_EN_PASSTHROUGH_ASCII_ALPHA: usize = 2;
+
+/// 英文至少含 2 个 ASCII 字母且无其他非 ASCII 字母；中文允许代码混排短英文词，拒绝其他文字字母。
 fn is_target_language(text: &str, target: TargetLanguage) -> bool {
     match target {
-        TargetLanguage::En => text.chars().any(|c| c.is_ascii_alphabetic())
-            && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic()),
-        TargetLanguage::Zh => crate::checks::only_han_letters(text),
+        TargetLanguage::En => {
+            text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= MIN_EN_PASSTHROUGH_ASCII_ALPHA
+                && !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic())
+        }
+        TargetLanguage::Zh => crate::checks::is_code_switched_han(text),
+    }
+}
+
+fn join_fragments(left: &str, right: &str) -> String {
+    let left = left.trim_end();
+    let right = right.trim_start();
+    if left.is_empty() {
+        return right.to_string();
+    }
+    if right.is_empty() {
+        return left.to_string();
+    }
+    let left_needs_space = left.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '\'')
+    });
+    let right_needs_space = right
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '[' | '"'));
+    if left_needs_space && right_needs_space {
+        format!("{left} {right}")
+    } else {
+        format!("{left}{right}")
     }
 }
 
@@ -49,6 +79,7 @@ pub fn run(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut context: VecDeque<ContextItem> = VecDeque::new();
+    let mut last_translate_at: Option<Instant> = None;
     let mut pending: Option<PendingFragment> = None;
     while !stop.load(Relaxed) {
         let job = match queues.recv_translate(RECV_POLL) {
@@ -84,6 +115,7 @@ pub fn run(
                         retry_max,
                         &glossary,
                         &mut context,
+                        &mut last_translate_at,
                         stop,
                     )?;
                 }
@@ -114,6 +146,7 @@ pub fn run(
                 retry_max,
                 &glossary,
                 &mut context,
+                &mut last_translate_at,
                 stop,
             )?;
             continue;
@@ -125,7 +158,7 @@ pub fn run(
                 let mut ids = held.ids;
                 ids.push(job.utterance_id.clone());
                 PendingFragment {
-                    text: format!("{}{}", held.text, job.text),
+                    text: join_fragments(&held.text, &job.text),
                     speech_generation: held.speech_generation.or(job.speech_generation),
                     ids,
                     since: held.since,
@@ -166,6 +199,7 @@ pub fn run(
             retry_max,
             &glossary,
             &mut context,
+            &mut last_translate_at,
             stop,
         )?;
     }
@@ -212,7 +246,21 @@ fn is_translatable_now(text: &str) -> bool {
     content >= FRAGMENT_MIN_CHARS && trimmed.chars().last().is_some_and(|c| SENTENCE_END.contains(&c))
 }
 
-/// 译文落盘（先于播报）、记入上下文历史并按代次入待播报队列。
+fn expire_stale_context(
+    context: &mut VecDeque<ContextItem>,
+    last_translate_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    if last_translate_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) > CONTEXT_IDLE_TIMEOUT)
+    {
+        context.clear();
+        *last_translate_at = None;
+    }
+}
+
+/// 译文落盘（先于播报）、按需记入上下文历史并按代次入待播报队列。
+#[allow(clippy::too_many_arguments)]
 fn publish_and_enqueue(
     job: &TranslateJob,
     translation: &str,
@@ -221,17 +269,20 @@ fn publish_and_enqueue(
     shared: &Shared,
     store: &SubtitleStore,
     context: &mut VecDeque<ContextItem>,
+    record_context: bool,
 ) -> Result<(), String> {
     // 先落字幕再投递（SPEC-05：译文存档先于播报）。
     store.publish_translation(&job.utterance_id, translation, translate_ms, shared)?;
     shared.translate_stats().add_translated();
-    // 记入上下文供后续句的提示注入与重复检查；容量复用配置上限（单一定义源）。
-    context.push_back(ContextItem {
-        source: job.text.clone(),
-        translation: translation.to_string(),
-    });
-    while context.len() > LLM_CONTEXT_WINDOW_MAX {
-        context.pop_front();
+    if record_context {
+        // 记入上下文供后续句的提示注入与重复检查；容量复用配置上限（单一定义源）。
+        context.push_back(ContextItem {
+            source: job.text.clone(),
+            translation: translation.to_string(),
+        });
+        while context.len() > LLM_CONTEXT_WINDOW_MAX {
+            context.pop_front();
+        }
     }
     if let Some(generation) = job
         .speech_generation
@@ -257,8 +308,10 @@ fn process_job(
     retry_max: u32,
     glossary: &Glossary,
     context: &mut VecDeque<ContextItem>,
+    last_translate_at: &mut Option<Instant>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    expire_stale_context(context, last_translate_at, Instant::now());
     // 字幕线程入队前已完成合并纠错表与术语同音纠错，此处仅做数字归一化与术语提示匹配，
     // 避免重复构建同音索引或以内置表覆盖自定义 corrections_path。
     let text = preprocess::normalize_numbers(&job.text);
@@ -310,6 +363,7 @@ fn process_job(
             shared,
             store,
             context,
+            false,
         )?;
         return Ok(());
     }
@@ -390,12 +444,24 @@ fn process_job(
         context.make_contiguous(),
     );
     if let Err(first_reason) = qc_result {
-        if retries < retry_max && client.qc_retry_has_effect(context.make_contiguous()) {
+        let retry_lowercase = target == TargetLanguage::Zh
+            && first_reason == "translation identical to source"
+            && text.chars().any(|c| c.is_ascii_alphabetic())
+            && !text.chars().any(|c| c.is_ascii_lowercase());
+        if retries < retry_max
+            && (retry_lowercase || client.qc_retry_has_effect(context.make_contiguous()))
+        {
             stats.add_retry();
-            // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常。
+            let retry_text = if retry_lowercase {
+                text.to_ascii_lowercase()
+            } else {
+                text.clone()
+            };
+            // 质检拒绝时去掉历史上下文轻量重试 1 次，防止上下文污染造成重复或长度异常；
+            // 英译中全大写英文回声（如 Zipformer 兜底词 "YET"）改用小写文本重试。
             let retry_request = TranslateRequest {
                 target,
-                text: &text,
+                text: &retry_text,
                 context: &[],
                 glossary: &matched_glossary,
                 continuation: None,
@@ -442,7 +508,9 @@ fn process_job(
         shared,
         store,
         context,
+        true,
     )?;
+    *last_translate_at = Some(Instant::now());
     shared.resolve(DEGRADED_TRANSLATE_FAILED);
     Ok(())
 }
@@ -495,14 +563,19 @@ mod tests {
 
     impl Fixture {
         fn new(tag: &str) -> Self {
+            Self::for_target(tag, TargetLanguage::default())
+        }
+
+        fn for_target(tag: &str, target_language: TargetLanguage) -> Self {
             let dir = temp_dir(tag);
             let path = dir.join("subtitles.jsonl");
-            let shared = Arc::new(Shared::new(
+            let shared = Arc::new(Shared::for_target(
                 Switches {
                     translate_enabled: true,
                     speech_enabled: true,
                 },
                 path.clone(),
+                target_language,
             ));
             let store = Arc::new(SubtitleStore::new(
                 JsonlWriter::open(&path).unwrap(),
@@ -686,6 +759,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -729,6 +803,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -785,6 +860,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -839,6 +915,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -894,6 +971,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -940,6 +1018,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -988,6 +1067,7 @@ mod tests {
             0,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -1022,6 +1102,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -1038,10 +1119,10 @@ mod tests {
 
     #[test]
     fn chinese_passthrough_requires_han_without_other_letters() {
-        for text in ["二十五", "天气：25 ℃。", "𠀀"] {
+        for text in ["二十五", "天气：25 ℃。", "𠀀", "我在用 GPU"] {
             assert!(is_target_language(text, TargetLanguage::Zh), "{text}");
         }
-        for text in ["hello", "今天 OK", "汉あ", "汉한", "汉Я", "123。"] {
+        for text in ["hello", "Today is 今天", "汉あ", "汉한", "汉Я", "123。"] {
             assert!(!is_target_language(text, TargetLanguage::Zh), "{text}");
         }
     }
@@ -1082,6 +1163,7 @@ mod tests {
                 2,
                 &Glossary::empty(),
                 &mut context,
+                &mut None,
                 &fixture.stop,
             )
             .unwrap();
@@ -1117,6 +1199,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -1196,6 +1279,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -1233,6 +1317,7 @@ mod tests {
             2,
             &Glossary::empty(),
             &mut context,
+            &mut None,
             &fixture.stop,
         )
         .unwrap();
@@ -1287,5 +1372,229 @@ mod tests {
             .publish_translation_provisional("missing", "provisional", &shared)
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_fragments_inserts_space_for_ascii_only() {
+        assert_eq!(join_fragments("Yes", "sir"), "Yes sir");
+        assert_eq!(join_fragments("Hello,", "world"), "Hello, world");
+        assert_eq!(join_fragments("Yes", ","), "Yes,");
+        assert_eq!(join_fragments("好", "的"), "好的");
+        assert_eq!(join_fragments("我用", "GPU"), "我用GPU");
+        assert_eq!(join_fragments("Hello ", " world"), "Hello world");
+    }
+
+    #[test]
+    fn code_switched_target_language_passthrough() {
+        assert!(is_target_language("我在用 GPU", TargetLanguage::Zh));
+        assert!(!is_target_language("Today is 今天", TargetLanguage::Zh));
+        assert!(!is_target_language("我在用 TensorFlow", TargetLanguage::Zh));
+        assert!(!is_target_language("A", TargetLanguage::En));
+        assert!(is_target_language("OK", TargetLanguage::En));
+        assert!(is_target_language("3 pm", TargetLanguage::En));
+    }
+
+    #[test]
+    fn passthrough_does_not_pollute_context() {
+        use mozart_core::config::{LlmModelConfig, PromptProfile};
+        let fixture = Fixture::new("tr-pass-ctx");
+        let socket = fixture.dir.join("llama.sock");
+        let mock = MockLlama::bind(&socket);
+        let server = mock.spawn(vec![
+            llama_ok("Let's check the microphone."),
+            llama_ok("System ready."),
+        ]);
+        let model = LlmModelConfig {
+            id: "hymt".to_string(),
+            path: std::path::PathBuf::from("/models/hymt.gguf"),
+            prompt_profile: PromptProfile::HyMt,
+            context_window: 4,
+            ..LlmModelConfig::default()
+        };
+        let client = LlamaClient::with_model(socket, model);
+        let mut context = VecDeque::new();
+        let mut last_translate_at = None;
+
+        fixture.final_record("s:1", "我们先检查一下麦克风。");
+        let job1 = TranslateJob {
+            utterance_id: "s:1".to_string(),
+            text: "我们先检查一下麦克风。".to_string(),
+            speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
+        };
+        process_job(
+            &job1,
+            &fixture.queues,
+            &fixture.shared,
+            &fixture.store,
+            &client,
+            1,
+            &Glossary::empty(),
+            &mut context,
+            &mut last_translate_at,
+            &fixture.stop,
+        )
+        .unwrap();
+        assert_eq!(context.len(), 1);
+        assert!(last_translate_at.is_some());
+
+        // 目标语直通句不得写入上下文，以免后续中文翻译提示注入英文直通上文。
+        fixture.final_record("s:2", "Can we confirm the shipping schedule before Friday?");
+        let job2 = TranslateJob {
+            utterance_id: "s:2".to_string(),
+            text: "Can we confirm the shipping schedule before Friday?".to_string(),
+            speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
+        };
+        process_job(
+            &job2,
+            &fixture.queues,
+            &fixture.shared,
+            &fixture.store,
+            &client,
+            1,
+            &Glossary::empty(),
+            &mut context,
+            &mut last_translate_at,
+            &fixture.stop,
+        )
+        .unwrap();
+        assert_eq!(context.len(), 1);
+        assert!(context
+            .iter()
+            .all(|item| !item.source.contains("shipping schedule")));
+
+        fixture.final_record("s:3", "系统已就绪。");
+        let job3 = TranslateJob {
+            utterance_id: "s:3".to_string(),
+            text: "系统已就绪。".to_string(),
+            speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
+        };
+        process_job(
+            &job3,
+            &fixture.queues,
+            &fixture.shared,
+            &fixture.store,
+            &client,
+            1,
+            &Glossary::empty(),
+            &mut context,
+            &mut last_translate_at,
+            &fixture.stop,
+        )
+        .unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second_req = String::from_utf8(requests[1].clone()).unwrap();
+        assert!(second_req.contains("我们先检查一下麦克风。"));
+        assert!(!second_req.contains("shipping schedule"));
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn context_clears_after_idle_gap_including_before_passthrough() {
+        let now = Instant::now();
+        let mut context = VecDeque::from([ContextItem {
+            source: "上一轮内容".to_string(),
+            translation: "Previous round.".to_string(),
+        }]);
+        let mut last_translate_at = Some(now);
+        // 3 s 未超 4.0 s：保留上下文。
+        expire_stale_context(&mut context, &mut last_translate_at, now + Duration::from_secs(3));
+        assert_eq!(context.len(), 1);
+        assert!(last_translate_at.is_some());
+
+        // 超过 4.0 s：清空上下文与时间戳。
+        expire_stale_context(&mut context, &mut last_translate_at, now + Duration::from_secs(5));
+        assert!(context.is_empty());
+        assert!(last_translate_at.is_none());
+
+        // 端到端验证：隔 > 4.0 s 后即便是直通句也会先清空旧上文。
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(5)) {
+            let fixture = Fixture::new("tr-idle-clear");
+            fixture.final_record("s:1", "Hello again.");
+            let job = TranslateJob {
+                utterance_id: "s:1".to_string(),
+                text: "Hello again.".to_string(),
+                speech_generation: fixture.shared.speech_generation(),
+                provisional: false,
+                append: false,
+            };
+            let client = LlamaClient::new(fixture.dir.join("missing.sock"));
+            let mut ctx = VecDeque::from([ContextItem {
+                source: "旧用例".to_string(),
+                translation: "Old case.".to_string(),
+            }]);
+            let mut last = Some(old);
+            process_job(
+                &job,
+                &fixture.queues,
+                &fixture.shared,
+                &fixture.store,
+                &client,
+                1,
+                &Glossary::empty(),
+                &mut ctx,
+                &mut last,
+                &fixture.stop,
+            )
+            .unwrap();
+            assert!(ctx.is_empty());
+            assert!(last.is_none());
+            let _ = std::fs::remove_dir_all(&fixture.dir);
+        }
+    }
+
+    #[test]
+    fn zh_uppercase_echo_retries_in_lowercase_even_without_context() {
+        let fixture = Fixture::for_target("tr-zh-upper-retry", TargetLanguage::Zh);
+        let socket = fixture.dir.join("llama.sock");
+        let mock = MockLlama::bind(&socket);
+        // 确定性模型且 context 为空：首次原样回显 "YET" 触发质检拒绝，转为小写 "yet" 重试并恢复。
+        let server = mock.spawn(vec![llama_ok("YET"), llama_ok("然而")]);
+        fixture.final_record("s:1", "YET");
+        let job = TranslateJob {
+            utterance_id: "s:1".to_string(),
+            text: "YET".to_string(),
+            speech_generation: fixture.shared.speech_generation(),
+            provisional: false,
+            append: false,
+        };
+        let client = LlamaClient::new(socket);
+        let mut context = VecDeque::new();
+        process_job(
+            &job,
+            &fixture.queues,
+            &fixture.shared,
+            &fixture.store,
+            &client,
+            2,
+            &Glossary::empty(),
+            &mut context,
+            &mut None,
+            &fixture.stop,
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = String::from_utf8(requests[0].clone()).unwrap();
+        let second = String::from_utf8(requests[1].clone()).unwrap();
+        assert!(first.contains("YET"), "首次请求应含原文：{first}");
+        assert!(second.contains("yet") && !second.contains("YET"), "重试请求应转为小写：{second}");
+
+        let status = fixture.shared.status(&fixture.queues);
+        assert_eq!(status.qc_rejected, 0);
+        assert_eq!(status.translate_retried, 1);
+        assert_eq!(status.translated, 1);
+        assert_eq!(fixture.queues.speech_depth(), 1);
+        let lines = fixture.lines();
+        assert_eq!(lines[1]["translation_status"], "completed");
+        assert_eq!(lines[1]["translated_text"], "然而");
+        let _ = std::fs::remove_dir_all(&fixture.dir);
     }
 }

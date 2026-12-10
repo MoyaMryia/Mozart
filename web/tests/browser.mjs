@@ -209,6 +209,13 @@ async function handleApi(req, res) {
     assert.match(raw, /name="file"/); assert.doesNotMatch(raw, /name="audio_file"/);
     jobs = [jobFixture({ job_id: 'job-new' })]; return response(res, { job_id: 'job-new', state: 'queued', queue_position: 1 }, 202);
   }
+  if (path === '/devices/use' && method === 'PUT') {
+    const prev = body.kind === 'capture' ? snapshot.pre.capture_device : snapshot.pre.playback_device;
+    if (body.kind === 'capture') snapshot.pre.capture_device = body.device;
+    else snapshot.pre.playback_device = body.device;
+    broadcastStatus();
+    return response(res, { kind: body.kind, device: body.device, previous_device: prev });
+  }
   if (path === '/config') {
     if (body.key === 'rvc.pitch_shift' && body.value === '-12') return failure(res, 'InvalidArgument', '音高超出范围', 400);
     const restart = body.key.startsWith('pre.');
@@ -241,20 +248,20 @@ try {
   await page.getByText('API 在线', { exact: true }).waitFor(); await page.getByText('Hello', { exact: true }).first().waitFor();
   assert.equal(await card('翻译播报').count(), 0);
   assert.equal(await card('播报设置').count(), 0);
-  await page.getByLabel('路由', { exact: true }).selectOption('rvc');
-  await page.getByText('请求已受理；实际状态以下次查询为准。', { exact: true }).waitFor();
-  await card('路由').getByText('切换路由中', { exact: true }).waitFor();
+  await page.locator('#system-route [data-mode="rvc"]').click();
+  await page.locator('.toast-progress').getByText('正在切换至变声 · 切换路由中', { exact: true }).waitFor();
+  assert.equal(await page.locator('.toast-progress .m3-progress-indeterminate').count(), 1);
   assert.equal(snapshot.output_mode.requested, 'rvc'); assert.equal(snapshot.output_mode.applied, null);
   assert.equal(writes.filter(item => item.path === '/mode').length, 1);
   assert.equal(await card('播报设置').count(), 0);
   assert.equal(writes.some(item => item.path.startsWith('/preprocessor') || item.path.includes('mode/switch')), false);
 
   const broadcastMode = page.waitForResponse(res => res.url().endsWith('/api/v1/mode') && res.request().method() === 'PUT');
-  await page.getByLabel('路由', { exact: true }).selectOption('broadcast');
+  await page.locator('#system-route [data-mode="broadcast"]').click();
   await broadcastMode;
   await card('播报设置').waitFor({ state: 'visible' });
   await card('播报设置').getByRole('button', { name: '清除播报队列', exact: true }).click();
-  await page.getByText('已请求清除播报队列。', { exact: true }).waitFor();
+  await page.locator('.toast-info').getByText('已清空播报队列', { exact: true }).waitFor();
   assert.equal(writes.some(item => item.path === '/speech/clear'), true);
   assert.equal(snapshot.bridge.speech_enabled, true);
   assert.equal(await card('播报设置').isVisible(), true);
@@ -262,20 +269,23 @@ try {
   await card('路由').locator('.translate-toggle').click();
   await card('播报设置').getByText('翻译已关闭，当前不会触发播报。', { exact: true }).waitFor();
   await card('路由').locator('.translate-toggle').click();
-  await page.getByLabel('路由', { exact: true }).selectOption('direct');
+  await page.locator('#system-route [data-mode="direct"]').click();
   await card('播报设置').waitFor({ state: 'detached' });
 
-  const manual = page.getByRole('switch', { name: '手动调参（备用）', exact: true });
-  await page.getByText('自动塑形 · L2 已就绪', { exact: true }).waitFor();
-  assert.equal(await manual.getAttribute('aria-checked'), 'false');
+  const autoOption = page.locator('[data-manual-mode="auto"]');
+  const manualOption = page.locator('[data-manual-mode="manual"]');
+  await autoOption.getByText('自动塑形', { exact: true }).waitFor();
+  assert.equal(await autoOption.getAttribute('aria-checked'), 'true');
+  assert.equal(await manualOption.getAttribute('aria-checked'), 'false');
   assert.equal(await page.getByLabel('音高偏移', { exact: true }).count(), 0);
   assert.equal(await page.locator('.preset-actions').count(), 0);
-  await manual.click();
-  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  await manualOption.click();
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await manualOption.getAttribute('aria-checked'), 'true');
   assert.equal(snapshot.rvc_manual_params, true);
   // 滑块与快捷按钮调节即应用：被拒绝后回到已确认值；有效值写入后出现保存与恢复按钮。
   await card('变声参数').getByRole('button', { name: '-12', exact: true }).click();
-  await page.getByText('InvalidArgument：音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
+  await card('变声参数').getByText('音高超出范围', { exact: true }).waitFor(); assert.equal(snapshot.rvc_params.pitch_shift, 0);
   assert.equal(await page.getByLabel('音高偏移', { exact: true }).inputValue(), '0');
   await page.getByLabel('音高偏移', { exact: true }).fill('3');
   await page.locator('.preset-actions.is-visible').waitFor();
@@ -293,22 +303,22 @@ try {
   await page.locator('.preset-actions.is-visible').waitFor();
   await page.getByRole('button', { name: '恢复 default 预设', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#param-pitch_shift')?.value === '3');
-  await manual.click();
+  await autoOption.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(snapshot.rvc_manual_params, false);
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
   assert.equal(await page.locator('.preset-actions').count(), 0);
 
-  // 一键试音校准（manual_params=false 下可见）-> 采音倒计时 + 锁控件 -> 预览卡（含无 .index 提示与 8 项诊断）-> 应用推荐参数（5 步串行 PUT，不调 preset/save）。
-  const paramsCard = card('变声参数');
+  // 一键试音校准（manual_params=false 下可见）-> 全卡接管采音倒计时 + 锁控件 -> 精简预览卡 -> 应用推荐参数（5 步串行 PUT，不调 preset/save）。
+  const paramsCard = page.locator('section[aria-label="变声参数"]');
   let releaseCalibrate;
   calibrateGate = new Promise(resolve => { releaseCalibrate = resolve; });
   const writesBeforeCalibrate = writes.length;
   await paramsCard.getByRole('button', { name: '一键试音校准', exact: true }).click();
-  await paramsCard.getByText('采音倒计时 5 s', { exact: true }).waitFor();
-  await paramsCard.getByText('采音期间扬声器输出已临时静音', { exact: false }).waitFor();
-  assert.equal(await page.locator('#system-route').isDisabled(), true);
-  assert.equal(await manual.isDisabled(), true);
+  await paramsCard.locator('.calibrate-takeover').waitFor({ state: 'visible' });
+  await paramsCard.getByText('正在采音', { exact: true }).waitFor();
+  await paramsCard.getByText('扬声器已静音', { exact: true }).waitFor();
+  assert.equal(await page.locator('#system-route [data-mode="rvc"]').isDisabled(), true);
   releaseCalibrate();
   calibrateGate = undefined;
 
@@ -317,16 +327,13 @@ try {
   await previewCard.getByText('+4 半音', { exact: true }).waitFor();
   await previewCard.getByText('34%', { exact: true }).waitFor();
   await previewCard.getByText('75%', { exact: true }).waitFor();
-  await previewCard.getByText('你的音高 185.1 Hz → 目标 228.0 Hz', { exact: false }).waitFor();
-  await previewCard.getByText('查看详细检测数据', { exact: true }).click();
-  await previewCard.getByText('185.1 Hz', { exact: true }).waitFor();
-  await previewCard.getByText('缺失', { exact: true }).waitFor();
+  assert.equal(await previewCard.getByText('查看详细检测数据', { exact: true }).count(), 0);
   await previewCard.getByText('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。', { exact: true }).waitFor();
   assert.equal(snapshot.rvc_manual_params, false);
   assert.equal(snapshot.rvc_params.pitch_shift, 3);
 
   await previewCard.getByRole('button', { name: '应用推荐参数', exact: true }).click();
-  await page.getByText('手动调参已开启', { exact: true }).waitFor();
+  await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'visible' });
   await page.locator('.preset-actions.is-visible').waitFor();
   const calibrateApplyWrites = writes.slice(writesBeforeCalibrate);
   assert.deepEqual(
@@ -341,21 +348,41 @@ try {
   );
   assert.equal(calibrateApplyWrites.some(item => item.path === '/preset/save'), false);
   assert.equal(snapshot.rvc_manual_params, true);
-  await manual.click();
+  await autoOption.click();
   await page.getByLabel('音高偏移', { exact: true }).waitFor({ state: 'detached' });
   await page.getByLabel('输入', { exact: true }).selectOption('mic-b'); await card('设备').getByRole('button', { name: '设置输入设备', exact: true }).click();
-  await page.getByText('实际：mic-a · 基线：mic-b', { exact: true }).waitFor();
+  await card('设备').getByText('当前仅临时生效', { exact: true }).waitFor();
+  assert.equal(writes.some(item => item.path === '/devices/use'), true);
+  assert.equal(writes.some(item => item.path === '/services/pre/restart'), false);
+  await card('设备').getByRole('button', { name: '设为默认', exact: true }).click();
+  await card('设备').getByRole('button', { name: '设为默认', exact: true }).waitFor({ state: 'detached' });
   assert.equal(writes.some(item => item.path === '/services/pre/restart'), true);
+  const devicesText = await card('设备').innerText();
+  assert.doesNotMatch(devicesText, /REALTIME|实际：|webrtc-aec3|ERLE/);
+  const paramsText = await card('变声参数').innerText();
+  assert.doesNotMatch(paramsText, /星野示例|未加载|音高提取|L2 已就绪/);
+  const systemText = await card('服务').innerText();
+  assert.doesNotMatch(systemText, /增强后端|算法延迟|GPU 占用/);
 
-  // 两层页面结构回归：顶栏不新增导航，主页上方紧凑卡片只展示当前 1 个模型（大头像、无标签徽章）且实时字幕完整落在首屏视口内。
+  // 两层页面结构回归：顶栏不新增导航，主页上方角色舞台卡片只展示当前 1 个模型（116px 大头像、无标签徽章）并支持主页「快速切换」弹窗直接换模，且实时字幕完整落在首屏视口内。
   assert.equal(await page.locator('header.app-header [role="tablist"]').count(), 0);
   assert.equal(await page.locator('.workspace > #sec-voice').count(), 1);
   const homeVoiceCard = card('变声音色');
   await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
   const homeAvatarBox = await homeVoiceCard.locator('.model-avatar.model-avatar-lg').boundingBox();
-  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 76 && Math.round(homeAvatarBox.height) === 76, `主页头像尺寸应为 76px：${JSON.stringify(homeAvatarBox)}`);
+  assert.ok(homeAvatarBox && Math.round(homeAvatarBox.width) === 116 && Math.round(homeAvatarBox.height) === 116, `主页头像尺寸应为 116px：${JSON.stringify(homeAvatarBox)}`);
   const homeChips = await homeVoiceCard.locator('.chip').allTextContents();
-  assert.deepEqual(homeChips.map(text => text.trim()), ['当前']);
+  assert.deepEqual(homeChips.map(text => text.trim()), []);
+  // Toast 挂载在 body 顶层且 z-index 高于弹窗遮罩层（60 > 50）。
+  const toastLayerCheck = await page.evaluate(() => {
+    const stack = document.querySelector('.toast-stack');
+    return {
+      onBody: stack?.parentElement === document.body,
+      zIndex: stack ? Number(getComputedStyle(stack).zIndex) : 0,
+    };
+  });
+  assert.equal(toastLayerCheck.onBody, true, 'ToastStack 应 Teleport 挂载至 document.body');
+  assert.ok(toastLayerCheck.zIndex >= 60, `ToastStack z-index 应高于弹窗遮罩层(50)，实际：${toastLayerCheck.zIndex}`);
   const homeCardText = await homeVoiceCard.innerText();
   assert.doesNotMatch(homeCardText, /48k|自动塑形|动漫/);
   assert.equal(await page.locator('[data-model-id]').count(), 0);
@@ -369,7 +396,21 @@ try {
   assert.equal(subtitleAboveFold.ok, true, `主页实时字幕被挤出首屏：${JSON.stringify(subtitleAboveFold)}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
-  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 72px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
+  // 点击主页角色头像打开「快速切换」弹窗：居中无遮挡，点击角色直接切换并关闭弹窗。
+  await homeVoiceCard.locator('.voice-avatar-trigger').click();
+  const quickPicker = page.locator('[role="dialog"][aria-label="快速切换角色"]');
+  await quickPicker.waitFor({ state: 'visible' });
+  assert.equal(await quickPicker.evaluate(el => el.closest('.modal-backdrop')?.parentElement === document.body), true);
+  await quickPicker.getByLabel('快速切换模型 model-b', { exact: true }).click();
+  await quickPicker.waitFor({ state: 'detached' });
+  await homeVoiceCard.getByText('晴空男声', { exact: true }).first().waitFor();
+  await homeVoiceCard.locator('.voice-avatar-trigger').click();
+  await quickPicker.waitFor({ state: 'visible' });
+  await quickPicker.getByLabel('快速切换模型 model-a', { exact: true }).click();
+  await quickPicker.waitFor({ state: 'detached' });
+  await homeVoiceCard.getByText('星野示例', { exact: true }).first().waitFor();
+
+  // 点击主页「切换 / 管理」进入独立模型整页：右侧栏、字幕、底栏隐藏，卡片在宽屏为 3 列排布；有图角色展示 88px 大头像，无图角色不渲染头像，且卡片不显示标签徽章。
   await homeVoiceCard.getByRole('button', { name: '切换 / 管理', exact: true }).click();
   const modelsPage = card('变声音色与模型管理');
   await modelsPage.waitFor({ state: 'visible' });
@@ -379,7 +420,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.model-card-grid')).gridTemplateColumns.split(' ').length), 3);
   const gridAvatarBox = await modelsPage.locator('[data-model-id="model-a"] .model-avatar.model-avatar-md').boundingBox();
-  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 72 && Math.round(gridAvatarBox.height) === 72, `卡片头像尺寸应为 72px：${JSON.stringify(gridAvatarBox)}`);
+  assert.ok(gridAvatarBox && Math.round(gridAvatarBox.width) === 88 && Math.round(gridAvatarBox.height) === 88, `卡片头像尺寸应为 88px：${JSON.stringify(gridAvatarBox)}`);
   assert.equal(await modelsPage.locator('[data-model-id="model-b"] .model-avatar').count(), 0);
   assert.deepEqual((await modelsPage.locator('[data-model-id="model-a"] .chip').allTextContents()).map(t => t.trim()), ['当前']);
   assert.equal(await modelsPage.locator('[data-model-id="model-d"] .chip').count(), 0);
@@ -404,7 +445,7 @@ try {
 
   const writesBeforeDemo = writes.length;
   await homeVoiceCard.getByRole('button', { name: '定制训练', exact: true }).click();
-  await modelsPage.getByText('演示预览', { exact: true }).waitFor();
+  await modelsPage.getByText('演示预览 · 私密音色定制流程', { exact: true }).waitFor();
   assert.equal(await page.locator('aside.right-sidebar').count(), 0);
   await modelsPage.getByRole('button', { name: '载入示例干声', exact: true }).click();
   await modelsPage.locator('input[type="checkbox"]').check();
@@ -504,12 +545,29 @@ try {
   await page.setViewportSize({ width: 1366, height: 900 });
 
   await card('文件转换').locator('input[type=file]').setInputFiles({ name: 'sample.wav', mimeType: 'audio/wav', buffer: wav });
-  await page.getByText('已受理 job-new · queued，转换尚未完成。', { exact: true }).waitFor();
+  await page.locator('.toast-info').getByText('已加入转换队列：sample.wav', { exact: true }).waitFor();
   await card('文件转换').getByText('排队中', { exact: true }).waitFor();
-  jobs[0] = jobFixture({ job_id: 'job-new', state: 'completed', result_ready: true, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } });
+  jobs[0] = jobFixture({ job_id: 'job-new', state: 'processing', progress: { stage: 'infer', percent: 40, blocks_done: 2, blocks_total: 5 } });
+  snapshot.arbiter = { gpu: { owner: 'file' }, file_return_pending: false };
+  broadcastStatus();
   await card('文件转换').getByRole('button', { name: '刷新', exact: true }).click();
+  await card('文件转换').getByText('处理中', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), true);
+  assert.equal(await card('变声参数').getByRole('button', { name: '一键试音校准', exact: true }).isDisabled(), true);
+  assert.equal(await card('文件转换').getByRole('button', { name: '取消 sample.wav', exact: true }).isDisabled(), false);
+
+  jobs[0] = jobFixture({ job_id: 'job-new', state: 'completed', result_ready: true, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } });
+  snapshot.arbiter = { gpu: { owner: null }, file_return_pending: false };
+  broadcastStatus();
   const [download] = await Promise.all([page.waitForEvent('download'), card('文件转换').getByRole('button', { name: '下载', exact: true }).click()]);
   assert.equal(download.suggestedFilename(), 'result.wav'); assert.deepEqual(await readFile(await download.path()), wav);
+  assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), false);
+
+  jobs.push(jobFixture({ job_id: 'job-second', name: 'newer.wav', state: 'completed', result_ready: true, created_unix_ms: 2, progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 } }));
+  await card('文件转换').getByRole('button', { name: '刷新', exact: true }).click();
+  await card('文件转换').getByText('newer.wav', { exact: true }).waitFor();
+  const jobNames = await card('文件转换').locator('ul > li .text-sm.font-bold').allTextContents();
+  assert.deepEqual(jobNames.map(text => text.trim()), ['newer.wav', 'sample.wav']);
 
   subtitleHistory.push({ id: 'browser-1:200', record: subtitleFixture({ revision: 2, en: 'Updated translation', translation_status: 'completed', received_at: live.received_at }) });
   let resumeSubtitles;
@@ -536,6 +594,20 @@ try {
   await page.screenshot({ path: join(evidence, 'desktop.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const mobileToastAvoidance = await page.evaluate(() => {
+    const header = document.querySelector('header.app-header');
+    const stack = document.querySelector('.toast-stack');
+    if (!header || !stack) return { ok: false };
+    const hRect = header.getBoundingClientRect();
+    const sRect = stack.getBoundingClientRect();
+    return {
+      ok: stack.classList.contains('is-below-header') && sRect.top >= hRect.bottom - 4,
+      headerBottom: Math.round(hRect.bottom),
+      toastTop: Math.round(sRect.top),
+    };
+  });
+  assert.equal(mobileToastAvoidance.ok, true, `移动端顶部 Toast 应避让三行顶栏：${JSON.stringify(mobileToastAvoidance)}`);
   await page.screenshot({ path: join(evidence, 'mobile.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await page.locator('nav.mobile-nav').count(), 1);
@@ -553,7 +625,9 @@ try {
   await page.getByRole('button', { name: '切换亮暗主题' }).click(); assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.screenshot({ path: join(evidence, 'mobile-dark.png'), fullPage: true });
 
-  await page.getByRole('button', { name: '停止系统', exact: true }).click(); await page.getByText('UpstreamUnavailable：daemon 未运行', { exact: true }).first().waitFor();
+  await page.getByRole('button', { name: '停止系统', exact: true }).click();
+  await page.locator('[aria-label="系统连接状态"]').getByText('后台控制服务未启动', { exact: true }).waitFor();
+  assert.equal(await page.locator('.toast-stack .toast-error').count(), 0);
   assert.equal(await page.getByRole('button', { name: '停止系统', exact: true }).isDisabled(), true);
   await page.getByRole('button', { name: '启动系统', exact: true }).click(); await page.locator('[data-service="pre"][data-state="running"]').waitFor();
   assert.deepEqual(failures, []);

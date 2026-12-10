@@ -1,6 +1,6 @@
 # pipeline：开发与部署流水线
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-11-30。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-10。
 设备目录、部署与测试操作见 [SETUP.md](../SETUP.md)；本文只记录流水线边界、待办与验收口径。
 
 ## 目的
@@ -76,11 +76,11 @@
   - `<路径>:<行号>-<行号>` 必须落在目标文件行数内。`reports/` 是带日期的证据，按当时状态读，不参与判定。
   - 行号引用写成 `路径:起-止@sha`，`sha` 即该区间内容最新的提交（`git blame` 判定）；区间被后续提交改过时提交被打回，`--fix` 写回当前值。当前 132 处区间锚点。最近 30 个提交中只有 3 个涉及被引区间，平均每提交 `0.10` 处。
   - 规格头部「最后更新」不得早于该文件最后一次提交，写回用 `--fix`。不写提交 sha：文件内的 sha 无法等于包含它的提交，必然滞后。
-  - 接入时发现并修正 9 处失效引用、11 份缺失的头部日期与 14 处历史文档的仓外脚本引用；当前 69 个 Markdown 全部通过。
+  - 接入时发现并修正 9 处失效引用、11 份缺失的头部日期与 14 处历史文档的仓外脚本引用；当前全部受跟踪 Markdown 均通过检查。
 - [ ] 原子发布：版本目录加 `current` 链接，失败不破坏上一版。
 - [ ] 可回滚：保留最近若干版本，回滚一条命令。
 - [ ] 可追溯：每次部署记录提交、时间、预设和结果。`deploy.json` 已记录提交、dirty、时间与预设。
-- [ ] 方案 1 成功发布：板端已执行失败部署与回滚；安装后首次回滚遇 systemd 限流，人工启动后恢复。设备在线后补测新栈完整发布，见[部署加固报告](../../reports/deploy-hardening-20261126/RESULTS.md#适用范围)。
+- [ ] 方案 1 成功发布：新栈全量部署及 E2E 已在后续主线迭代中跑通（如 [端到端优化报告](../../reports/pipeline-optimization-20261206/RESULTS.md)）；`deploy-hardening` 专项报告内所列的 `manual` 分支与 `stopping` 中断恢复分项待在专项用例中补齐记录，见[部署加固报告](../../reports/deploy-hardening-20261126/RESULTS.md#适用范围)。
 - [x] 部署锁自动释放与回滚缓存保护（[互斥与回滚实测](../../reports/deploy-hardening-20261126/RESULTS.md)）：将 `tools/deploy-jetson.sh` 的目录锁 `~/.mozart-deploy.lock` 改为绑定会话生命周期的文件锁（`flock`），确保 SSH 断连或进程异常退出时自动释放不留死锁；回滚恢复源码，不清理构建缓存。
 - [x] 安装前使用新 `mozart-ctl config validate` 离线校验 daemon 配置（[实测](../../reports/deploy-hardening-20261126/RESULTS.md)）；配置不兼容时直接回滚，不启动新 daemon，以免触发 systemd 启动限流。
 - [ ] 部署构建与健康检查加固（已实现，[部署成功路径待验收](../../reports/deploy-hardening-20261126/RESULTS.md#适用范围)）：收紧部署健康检查（手动模式允许空输出模式，否则要求输出模式已应用；须有 RVC 状态。启动时预期加载 RVC 则只接受 `loaded` 或 `streaming`，否则也接受 `idle`。核验 `web` 运行且 `/api/v1/health` 返回 HTTP `200`、`status=ok`）；部署末尾按当前 SSH 目标 IP 与端口核对 `[web].allowed_origins`，缺失时明文告警提示而不擅改配置。板端 Rust 构建保持 debug（用户决定：release 全量与增量编译在 8 GB 设备上过慢），不改 `--release`。
@@ -88,6 +88,7 @@
 - [x] 轻量前端部署 `tools/deploy-web.sh`：纯前端改动不必走全栈部署。主机构建 web（按需 `npm ci`，复用 lock stamp）→ 备份设备 `web/dist` 到 `web.prev` → `rsync --checksum --delete` 替换运行位 `web/dist`；不编后端、不停栈、不重启（适配器按请求读盘，立即生效）。SSH 目标由参数或 `MOZART_JETSON` 提供，`MOZART_RUNTIME_DIR` 覆盖运行目录。接口（适配器路由或 daemon schema）变更仍须走 `deploy-jetson.sh`。板端实测：构建 628 ms，替换后适配器立即提供新哈希资源，web/daemon 进程号不变。
 - [x] Jetson 开机定频与 `systemd` 自启模板及部署/E2E 适配：在仓库独立维护两个单元模板 `deploy/systemd/mozart-clocks.service.in`（开机在 `nvpmodel.service` 之后备份原调频状态并执行 `jetson_clocks`，默认保留自动调速风扇、可选 `--fan` 满载，停服恢复）与 `deploy/systemd/mozart.service.in`（在定频完成后以运行用户前台托管 `~/mozart-runtime/bin/mozart-daemon`，`KillMode=mixed` + `SIGTERM` 平滑退场，经 `--restart <on-failure|no>` 可选故障自动重启）；由 `tools/install-jetson-systemd.sh`（支持远程 SSH 落临时脚本 + 按需 PTY 执行，或 `--local`）按当前用户、动态探测二进制路径与运行目录渲染安装，并写入经 `visudo -cf` 校验的最小权限 `/etc/sudoers.d/mozart-deploy`。`tools/deploy-jetson.sh`（含回滚脚本）与 `tools/jetson-e2e.sh` 核对 `WorkingDirectory` 匹配后，对 `active|activating|reloading|deactivating` 状态的 `mozart.service` 自动改走 `systemctl stop / start` 并补最多 `3 s` 进程收割等待；未装 `systemd` 或指向隔离目录时回退 `mozart-ctl down / up`。
 - [x] `systemd` 服务板端实机验收：安装、重启与冷启动见[原报告](../../reports/realtime-quality-latency-20261125/RESULTS.md)。原运行栈的 `jetson-e2e.sh --smoke` 停复往返见[部署加固报告](../../reports/deploy-hardening-20261126/RESULTS.md)。
+- [ ] `pre` / `dsp` 局部编译优化与 `systemd` 实时调度配额：代码与 `systemd` 配置已合入主干——`Cargo.toml` 为 `mozart-dsp`、`mozart-pre`、`mozart-asr` 与 `mozart-tts` 启用 `opt-level = 3`，`deploy/systemd/mozart.service.in` 增加 `LimitRTPRIO=50` 以支持 `mozart-pre` 采播线程申请 `SCHED_FIFO`（见 [SPEC-02](SPEC-02-pre.md)），并已随全栈部署至 Jetson 跑通 23 用例回环与 `jetson-e2e.sh`（`playback_underruns = 0`，见[端到端优化报告](../../reports/pipeline-optimization-20261206/RESULTS.md)）；剩余待核查项：板端 `mozart.service` 启动后用 `chrt` 确认采播线程实时优先级生效及优化前后 CPU 抖动专项对照。
 
 ## 待讨论
 

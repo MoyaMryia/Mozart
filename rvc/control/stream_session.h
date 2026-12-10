@@ -115,6 +115,8 @@ public:
     // 直到新模型换入的原子语义。
     virtual LoadResult load_model(
         const std::string& model_id, bool idle, std::string& reason) = 0;
+    // 卸载全部已加载模型、inferencer 与共享特征引擎，释放 GPU/统一内存。
+    virtual void unload_all() = 0;
     // 当前模型 id / 版本 / 能力；未加载时 id 与 version 为空、capabilities 空。
     virtual std::string current_model_id() const = 0;
     virtual std::string model_version() const = 0;
@@ -172,6 +174,7 @@ private:
     bool has_final_stats_ = false;
 
     mutable std::mutex mutex_;               // 模型元数据与计数缓存的快照锁
+    std::mutex model_op_mutex_;              // 串行化 LoadModel / UnloadModel，不阻塞 GetStatus
     std::string model_id_;
     std::string model_version_;
     std::vector<std::string> capabilities_;
@@ -183,6 +186,7 @@ private:
     std::string last_error_;                 // 建 worker 失败等原因
 
     std::vector<uint8_t> handle_load_model(const nlohmann::json& body);
+    std::vector<uint8_t> handle_unload_model(const nlohmann::json& body);
     std::vector<uint8_t> handle_start_stream(const nlohmann::json& body);
     std::vector<uint8_t> handle_set_params(const nlohmann::json& body);
     std::vector<uint8_t> handle_reload_registry(const nlohmann::json& body);
@@ -217,6 +221,7 @@ public:
 
     LoadResult load_model(
         const std::string& model_id, bool idle, std::string& reason) override;
+    void unload_all() override;
     std::string current_model_id() const override;
     std::string model_version() const override;
     std::vector<std::string> capabilities() const override;

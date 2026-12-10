@@ -13,8 +13,9 @@ mod common;
 use common::{call, call_timeout, example, status, submit_file, wait_ready, wait_until, DaemonProcess};
 use mozart_core::ctl;
 use mozart_core::ctl::schema::{
-    Activity, ModelEntry, ModelImportCancelData, ModelImportStage, ModelImportState,
-    ModelImportStatus, ModelImportSubmitData, ProcessState, VoiceHint,
+    Activity, ModelEntry, ModelImportCancelData, ModelImportFailureClass, ModelImportHistoryData,
+    ModelImportStage, ModelImportState, ModelImportStatus, ModelImportSubmitData, ProcessState,
+    VoiceHint,
 };
 use serde_json::json;
 use std::fs;
@@ -105,11 +106,27 @@ def main():
     p.add_argument("--work-dir", type=Path, default=None)
     p.add_argument("--rvc-source", type=Path, default=None)
     p.add_argument("--trtexec", type=Path, default=None)
+    p.add_argument("--sculptor-json-data", default=None)
+    p.add_argument("--voice-hint", default=None)
+    p.add_argument("--shared-sculptor-dir", type=Path, default=None)
+    p.add_argument("--final-dir", type=Path, default=None)
     p.add_argument("--max-extract-bytes", type=int, default=0)
     p.add_argument("--check-only", action="store_true")
     args = p.parse_args()
 
     ctrl_dir = Path(__file__).resolve().parent / "ctrl"
+    sculptor_record = {
+        "sculptor_json_data": args.sculptor_json_data,
+        "voice_hint": args.voice_hint,
+        "shared_sculptor_dir": str(args.shared_sculptor_dir) if args.shared_sculptor_dir else None,
+        "final_dir": str(args.final_dir) if args.final_dir else None,
+    }
+    record_name = (
+        f"seen_check_sculptor_{args.model_id}.json"
+        if args.check_only
+        else f"seen_build_sculptor_{args.model_id}.json"
+    )
+    (ctrl_dir / record_name).write_text(json.dumps(sculptor_record), encoding="utf-8")
 
     emit({"event": "stage", "stage": "preflight", "percent": 5, "detail": "checking"})
     if not args.source.is_file():
@@ -1108,4 +1125,254 @@ fn build_failure_cleans_staging_and_restores_running_services() {
     assert!(sys.services_active);
     assert_eq!(sys.processes.rvc.state, ProcessState::Running);
     assert!(sys.rvc.is_some());
+}
+
+#[test]
+fn post_install_rvc_verification_reloads_or_fails_when_model_missing() {
+    let env = ImportTestEnv::new("rvc-verify");
+    let alpha_dir = env.models_dir.join("alpha");
+    create_model_assets(&alpha_dir, "alpha", 48_000);
+    let pth = env.write_upload("verify.pth", b"fake-pth");
+
+    // 场景 A：rvc 重启后初始清单漏报新模型（MOZART_RVC_STUB_MODELS = "alpha"），
+    // daemon 主动触发一次 RVC_RELOAD_REGISTRY 后复查成功，导入才落 Completed。
+    {
+        let cfg = env.base_config(
+            &alpha_dir,
+            "\n[process.env]\nMOZART_RVC_STUB_MODELS = \"alpha\"\n",
+        );
+        let daemon = DaemonProcess::start_with_config(
+            "import-rvc-reload-ok",
+            &example("pre_stub"),
+            &example("rvc_stub"),
+            &cfg,
+        );
+        let conn = daemon.connect();
+        wait_ready(&conn);
+
+        let reply = call_timeout(
+            &conn,
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            json!({
+                "source_path": pth.to_str().unwrap(),
+                "model_id": "reloaded-voice",
+                "confirm_stop_services": true
+            })
+            .to_string()
+            .as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(reply.status, "ok", "{reply:?}");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                import_status(&conn).state == ModelImportState::Completed
+            }),
+            "经 RVC_RELOAD_REGISTRY 补刷后应完成：{:?}",
+            import_status(&conn)
+        );
+        assert!(list_models(&conn).iter().any(|m| m.id == "reloaded-voice" && m.exists));
+    }
+
+    // 场景 B：rvc 忽略重载且始终不列出新模型，导入必须在 restoring_services 阶段明确 Failed，
+    // 绝不静默上报 Completed，且历史与 degraded 均记录诊断信息。
+    {
+        let cfg = env.base_config(
+            &alpha_dir,
+            "\n[process.env]\nMOZART_RVC_STUB_MODELS = \"alpha\"\nMOZART_RVC_STUB_IGNORE_RELOAD = \"1\"\n",
+        );
+        let daemon = DaemonProcess::start_with_config(
+            "import-rvc-missing-fail",
+            &example("pre_stub"),
+            &example("rvc_stub"),
+            &cfg,
+        );
+        let conn = daemon.connect();
+        wait_ready(&conn);
+
+        let reply = call_timeout(
+            &conn,
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            json!({
+                "source_path": pth.to_str().unwrap(),
+                "model_id": "ghost-voice",
+                "confirm_stop_services": true
+            })
+            .to_string()
+            .as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(reply.status, "ok", "{reply:?}");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                import_status(&conn).state == ModelImportState::Failed
+            }),
+            "rvc 漏报模型时不得静默 Completed：{:?}",
+            import_status(&conn)
+        );
+
+        let st = import_status(&conn);
+        assert_eq!(st.stage, Some(ModelImportStage::RestoringServices));
+        assert_eq!(st.failure_class, Some(ModelImportFailureClass::ResourceOrTimeout));
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("ghost-voice") && e.contains("did not list")),
+            "{st:?}"
+        );
+        let sys = status(&conn);
+        assert!(
+            sys.degraded
+                .iter()
+                .any(|d| d.contains("model import service restore:") && d.contains("ghost-voice")),
+            "{:?}",
+            sys.degraded
+        );
+
+        let hist_reply = call(&conn, ctl::DAEMON_MODEL_IMPORT_HISTORY, b"{}");
+        assert_eq!(hist_reply.status, "ok", "{hist_reply:?}");
+        let hist: ModelImportHistoryData = serde_json::from_value(hist_reply.data).unwrap();
+        assert_eq!(hist.records.len(), 1);
+        assert_eq!(hist.records[0].model_id, "ghost-voice");
+        assert_eq!(hist.records[0].state, ModelImportState::Failed);
+        assert_eq!(hist.records[0].stage, ModelImportStage::RestoringServices);
+        assert!(hist.records[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("ghost-voice")));
+    }
+}
+
+#[test]
+fn sculptor_params_validation_and_cli_forwarding_end_to_end() {
+    let env = ImportTestEnv::new("sculptor-fwd");
+    let alpha_dir = env.models_dir.join("alpha");
+    create_model_assets(&alpha_dir, "alpha", 48_000);
+
+    let cfg = env.base_config(&alpha_dir, "");
+    let daemon = DaemonProcess::start_with_config(
+        "import-sculptor-fwd",
+        &example("pre_stub"),
+        &example("rvc_stub"),
+        &cfg,
+    );
+    let conn = daemon.connect();
+    wait_ready(&conn);
+    let rvc_pid_before = status(&conn).processes.rvc.pid.unwrap();
+    let pth = env.write_upload("sculptor.pth", b"fake-pth");
+
+    // 1. 非法 sculptor_params 在 RPC 入口当场拒绝（InvalidArgument），绝不停服。
+    for bad_sculptor in [
+        json!({"gender": 0, "target_f0": 230.0, "target_f0_std": 2.6, "softness": 0.7}),
+        json!({"gender": 1, "target_f0": -5.0, "target_f0_std": 2.6, "softness": 0.7}),
+        json!({"gender": 1, "target_f0": 230.0, "target_f0_std": -0.5, "softness": 0.7}),
+        json!({"gender": 1, "target_f0": 230.0, "target_f0_std": 2.6, "softness": 1.2}),
+    ] {
+        let bad = call(
+            &conn,
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            json!({
+                "source_path": pth.to_str().unwrap(),
+                "model_id": "bad-sculptor",
+                "sculptor_params": bad_sculptor,
+                "confirm_stop_services": true
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(bad.status, "error", "{bad:?}");
+        assert_eq!(bad.code, ctl::CODE_INVALID_ARGUMENT, "{bad:?}");
+    }
+    assert_eq!(status(&conn).processes.rvc.pid, Some(rvc_pid_before));
+
+    // 2. 合法 sculptor_params + meta.voice_hint：预检与构建均透传，构建额外透传 shared/final 目录。
+    let r1 = call_timeout(
+        &conn,
+        ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+        json!({
+            "source_path": pth.to_str().unwrap(),
+            "model_id": "sculptor-explicit",
+            "meta": { "voice_hint": "female" },
+            "sculptor_params": {
+                "gender": 1,
+                "target_f0": 244.0,
+                "target_f0_std": 3.0,
+                "softness": 0.68
+            },
+            "confirm_stop_services": true
+        })
+        .to_string()
+        .as_bytes(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(r1.status, "ok", "{r1:?}");
+    assert!(wait_until(Duration::from_secs(10), || {
+        import_status(&conn).state == ModelImportState::Completed
+    }));
+
+    let seen_check: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.ctrl_dir.join("seen_check_sculptor_sculptor-explicit.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seen_check["voice_hint"], "female");
+    let check_params: serde_json::Value =
+        serde_json::from_str(seen_check["sculptor_json_data"].as_str().unwrap()).unwrap();
+    assert_eq!(check_params["gender"], 1);
+    assert_eq!(check_params["target_f0"], 244.0);
+    assert_eq!(check_params["target_f0_std"], 3.0);
+    assert_eq!(check_params["softness"], 0.68);
+    assert!(seen_check["shared_sculptor_dir"].is_null());
+
+    let seen_build: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.ctrl_dir.join("seen_build_sculptor_sculptor-explicit.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seen_build["voice_hint"], "female");
+    let build_params: serde_json::Value =
+        serde_json::from_str(seen_build["sculptor_json_data"].as_str().unwrap()).unwrap();
+    assert_eq!(build_params, check_params);
+    assert_eq!(
+        PathBuf::from(seen_build["shared_sculptor_dir"].as_str().unwrap()),
+        env.models_dir
+    );
+    assert_eq!(
+        PathBuf::from(seen_build["final_dir"].as_str().unwrap()),
+        env.models_dir.join("sculptor-explicit")
+    );
+
+    // 3. 仅传 meta.voice_hint = "child"（省略 sculptor_params）：构建仅透传 --voice-hint child 与目录。
+    let r2 = call_timeout(
+        &conn,
+        ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+        json!({
+            "source_path": pth.to_str().unwrap(),
+            "model_id": "sculptor-child",
+            "meta": { "voice_hint": "child" },
+            "confirm_stop_services": true
+        })
+        .to_string()
+        .as_bytes(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(r2.status, "ok", "{r2:?}");
+    assert!(wait_until(Duration::from_secs(10), || {
+        import_status(&conn).model_id.as_deref() == Some("sculptor-child")
+            && import_status(&conn).state == ModelImportState::Completed
+    }));
+
+    let seen_child: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.ctrl_dir.join("seen_build_sculptor_sculptor-child.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(seen_child["sculptor_json_data"].is_null());
+    assert_eq!(seen_child["voice_hint"], "child");
+    assert_eq!(
+        PathBuf::from(seen_child["shared_sculptor_dir"].as_str().unwrap()),
+        env.models_dir
+    );
+    assert_eq!(
+        PathBuf::from(seen_child["final_dir"].as_str().unwrap()),
+        env.models_dir.join("sculptor-child")
+    );
 }

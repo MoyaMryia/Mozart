@@ -1,6 +1,6 @@
 # Mozart 配置规范（TOML schema）
 
-状态：定稿中。最后更新：2026-12-04。
+状态：定稿中。最后更新：2026-12-08。
 
 本文件是 TOML 配置的唯一 schema 依据：段、键、类型、默认、范围、运行时/重启分类。配置模型（TOML 基线 + 运行时状态文件、`config set`/`config save`、`restart_required` 契约）见 [SPEC-04](SPEC/SPEC-04-daemon.md)，本文件不复述。解析与校验实现于 `core/src/config.rs`，须与本文件一致。
 
@@ -41,7 +41,9 @@
 
 | 键 | 类型 | 默认 | 范围 | 类别 |
 | --- | --- | --- | --- | --- |
-| pre_bin / enhance_bin / rvc_bin / asr_bin / tts_bin / bridge_bin / llama_bin / web_bin | path | 各裸名 | 非空 | S |
+| pre_bin / enhance_bin / rvc_bin / asr_bin / tts_bin / bridge_bin / llama_bin / web_bin / finder_bin | path | 各裸名 | 非空 | S |
+
+可通过 `MOZART_PRE_BIN`、`MOZART_ENHANCE_BIN`、`MOZART_RVC_BIN`、`MOZART_ASR_BIN`、`MOZART_TTS_BIN`、`MOZART_BRIDGE_BIN`、`MOZART_LLAMA_BIN`、`MOZART_WEB_BIN`、`MOZART_FINDER_BIN` 环境变量覆盖对应路径。
 
 ### [process.env]
 
@@ -87,8 +89,11 @@ LD_LIBRARY_PATH = "<资产根>/lib:<资产根>/llama"
 | 键 | 类型 | 默认 | 范围 | 类别 |
 | --- | --- | --- | --- | --- |
 | enabled | bool | false | — | R |
+| acoustic_delay_ms | int | 空（自动解析） | 可选；`0..=400`（ms），缺省时 Loopback/文件取 `0`，物理声卡取 `72` | S |
+| closed_loop_delay | bool | true | — | S |
+| convergence_guard | bool | true | — | S |
 
-声学回声消除（WebRTC AEC3），位序在 80 Hz 高通后、降噪前；契约与可观测指标见 [SPEC-02](SPEC/SPEC-02-pre.md)。构建未链接 AEC3 库时启用会报告 `last_error`，不修改采集。
+声学回声消除（WebRTC AEC3），位序在 80 Hz 高通后、降噪前；契约与可观测指标见 [SPEC-02](SPEC/SPEC-02-pre.md)。构建未链接 AEC3 库时启用会报告 `last_error`，不修改采集。`closed_loop_delay` 在物理声卡启用严格门控的闭环延时微调；`convergence_guard` 启用启动/重置收敛保护及 Broadcast 播报期残余回声软抑制（非播报、AEC 关闭或 RVC 实时模式严格直通）。
 
 ### [enhance]（可选）
 
@@ -210,7 +215,7 @@ path = "<资产根>/models/asr/<模型id>"
 | provider | string | cpu | PocketTTS 沿用 sherpa 取值；MOSS 支持 `cpu`、`cuda` | S |
 | queue_capacity | int | 8 | ≥1 | S |
 
-`moss_dir` 同层放 `tokenizer.model`、`tts_browser_onnx_meta.json` 及其中指定的 `prefill`、`decode_step`、`local_fixed_sampled_frame` 三图。外置权重文件与图保持原相对位置。另放 `codec_encode.onnx`、`codec_decode_step.onnx`；流式合成不加载 `codec_decode_full.onnx`。可用符号链接组合现有资产，不必复制权重。`cuda` 需要带 CUDA 执行提供程序的 ORT。
+`moss_dir` 同层放 `tokenizer.model`、`tts_meta.json` 及其中指定的 `prefill.onnx`、`decode.onnx`、`local_fixed_sampled_frame.onnx` 三图。外置权重文件与图保持原相对位置。另放 `codec_encode.onnx`、`codec_decode_step.onnx`；流式合成不加载 `codec_decode_full.onnx`。可用符号链接组合现有资产，不必复制权重。`cuda` 需要带 CUDA 执行提供程序的 ORT。
 
 ### [bridge]
 
@@ -349,7 +354,32 @@ context_window = 2
 
 前端控制台不暴露此段底层工具链路径，只依据可用性状态展示简明提示；CLI 可直接调用同一导入能力。
 
+### [finder]（可选）
+
+配置 AI 权重检索独立子进程 `mozart-finder`、受管 Skill 目录、原料工作区与会话持久化参数（[SPEC-14](SPEC/SPEC-14-weight-finder.md)）。省略整段时按以下默认值展开；路径支持开头的 `~` 与相对配置文件目录解析。
+
+| 键 | 类型 | 默认 | 范围 | 类别 |
+| --- | --- | --- | --- | --- |
+| enabled | bool | true | — | S |
+| socket | string | finder.sock | 纯文件名 | S |
+| idle_timeout_secs | int | 300 | `≥ 0`（`0` 表示不空闲退出） | R（HTTP API） |
+| builtin_skills_dir | path | ~/Mozart/finder/skills | 非空 | S |
+| user_skills_dir | path | ~/mozart-assets/finder/skills | 非空 | S |
+| staging_dir | path | ~/mozart-assets/finder/staging | 非空 | S |
+| sessions_dir | path | ~/.local/state/mozart/finder/sessions | 非空 | S |
+| secrets_path | path | ~/.local/state/mozart/finder-secrets.json | 非空；权限 `0600` | S |
+| max_staging_bytes | int | 2147483648（2 GiB） | `> 0` | S |
+| max_tool_steps | int | 0（不限制） | `0`（不限制）或 `1..=200`（软预算，达到后停止新工具调用并强制输出终结汇总/卡片） | R（HTTP API） |
+| max_sessions | int | 20 | `1..=200` | S |
+| llm_base_url | string | 空 | 空或合法 `https://` 地址（接口写时校验） | R（HTTP API） |
+| llm_model | string | 空 | — | R（HTTP API） |
+| enabled_sources | array<string> | 未设置（按各 Skill 的 `default_enabled` 启用） | 可选数据源 ID 列表（未设置或空列表按 `default_enabled = true` 生效；显式指定非空列表时仅启用指定源） | R（HTTP API） |
+
+敏感凭据（云端 LLM `api_key` 与数据源只读 Token）独立存放在 `secrets_path`（权限 `0600`），严禁写入 `mozart.toml`。`mozart-ctl config set` 不操作 `[finder].*`；运行中通过 `PUT /api/v1/finder/config` 修改 `llm_base_url`、`llm_model`、`enabled_sources`、`idle_timeout_secs` 与 `max_tool_steps` 时即时生效，并通过 `DAEMON_FINDER_CONFIG_SET`（`0x0132`）由 `daemon` 在 `toml_lock` 下以保留注释方式原子写回 `mozart.toml` 的 `[finder]` 段，避免剥离注释或与 `[[models]]` 写回竞态。修改 `enabled` 或 `socket` 需重启 `daemon` 与 `web` 生效（`daemon` 按配置按需拉起 `mozart-finder`，且 `mozart-ctl restart` 不支持直接重启 `finder`）。
+
 ## 特殊机制说明
+
+- **enhance 重启键**：`config set` 支持写入 `enhance.*` 与 `process.enhance_bin`，直接原子落盘 TOML 并返回 `restart_required = true`、`affected = ["enhance", "pre"]`。
 
 - **RVC 参数**：`config set` 与 `preset use` 写 TOML 持久基线。`manual_params` 经 `SetParams`（`0x0308`）在下一推理块边界无中断生效；已启动的文件任务保留原快照。其他参数的生效时机、失败恢复与状态语义见 [SPEC-04](SPEC/SPEC-04-daemon.md)。
 - **模型预设与展示元数据**（SPEC-11、SPEC-13）：每个 RVC 模型目录 `presets/default.toml` 保存五个会话参数，`meta/` 保存展示名称、标签、备注与头像。模型切换时 daemon 载入预设到 `[rvc]` 并应用；`presets/` 与 `meta/` 是资产树受管可写目录，daemon 是唯一写者，原子写。命令细节见 [SPEC-11](SPEC/SPEC-11-preset.md) 与 [SPEC-13](SPEC/SPEC-13-model-management.md)。

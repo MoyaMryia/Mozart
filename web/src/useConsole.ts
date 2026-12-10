@@ -1,15 +1,32 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue';
 import { ApiError, client, deviceNow, downloadResult, type ModelImportSubmitPayload, type ModelMetaPatch } from './api';
-import { statusSchema, subtitleSchema, type ConnectionState, type DeviceEntry, type FileJob, type Health, type ModelEntry, type ModelImportState, type RvcCalibrateData, type Service, type Status } from './contracts';
-import { denoiseModeLabel } from './denoise';
-import { sanitizeImportError } from './models';
+import {
+  isFileJobActive,
+  isFileJobUnfinished,
+  isModelImportStateActive,
+  isStatusFileConversionActive,
+  statusSchema,
+  subtitleSchema,
+  type ConnectionState,
+  type DeviceEntry,
+  type DeviceKind,
+  type FileJob,
+  type Health,
+  type ModelEntry,
+  type ModelImportState,
+  type RvcCalibrateData,
+  type Service,
+  type Status,
+} from './contracts';
+import { formatApiError, serviceLabel } from './messages';
+import { modelDisplayName } from './models';
 import { clamp, formatCalibrateError } from './rvcParams';
 import { SubtitleStore, subscribeStream } from './streams';
 import type { SubtitleRecord } from './contracts';
 
 const REFRESH_MS = 3000;
-const NOTICE_MS = 5000;
-export const ERROR_AUTO_DISMISS_MS = 8000;
+const POST_IMPORT_MODEL_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
+export const NOTICE_MS = 3500;
 export const CALIBRATE_COUNTDOWN_S = 5;
 export type CalibrationPhase = 'idle' | 'capturing' | 'analyzing' | 'preview' | 'applying';
 /** 打开页面前这段时间内收到的字幕仍算当前内容，保留正在说的那句。 */
@@ -26,27 +43,21 @@ const AREA_OF_LOCK: Record<Lock, ActionArea> = {
   modelOps: 'modelOps', modelMeta: 'modelOps', modelManage: 'modelOps', modelImport: 'modelImport',
 };
 export type ErrorKey = Lock | 'connection' | 'status' | 'models' | 'preset' | 'deviceList' | 'fileList' | 'captureBaseline' | 'playbackBaseline' | 'theme';
-/** 一次性操作类错误到期自动消隐；连接与列表读取类错误保持显示直至恢复读取或手动关闭。 */
-const AUTO_DISMISS_ERRORS: ReadonlySet<ErrorKey> = new Set<ErrorKey>([
-  'system', 'files', 'devices', 'params', 'speech',
-  'mute', 'route', 'translate', 'model', 'lifecycle',
-  'modelOps', 'modelMeta', 'modelManage', 'modelImport', 'theme',
-]);
 /** 状态与健康之外，按需重读的数据。 */
 type Resource = 'files' | 'models' | 'preset' | 'devices' | 'baselines';
 /**
- * poll：定时补查，状态过期才重读。
+ * poll：定时补查，状态过期或待确认时经 HTTP 补读。
  * write：写入后确认结果；总是经 HTTP 重读状态并保留当前显示，同一控件的重复提交由写锁拦住。
- * full：手动刷新；先作废当前状态再重读，并重读全部资源。
+ * full：手动刷新或恢复；经 HTTP 重读状态并按指定范围刷新资源。
  */
 type Mode = 'poll' | 'write' | 'full';
 interface Scope { mode: Mode; resources: readonly Resource[] }
-const POLL: Scope = { mode: 'poll', resources: ['files'] };
-const FULL: Scope = { mode: 'full', resources: ['files', 'models', 'preset', 'devices', 'baselines'] };
-/** 写入后除状态外还要重读的资源：预设的当前模型与差异标记，模型列表的已加载与元数据标记。 */
+const FULL_RESOURCES: readonly Resource[] = ['files', 'models', 'preset', 'devices', 'baselines'];
+const FULL: Scope = { mode: 'full', resources: FULL_RESOURCES };
+const ACTION_AREAS: readonly ActionArea[] = ['system', 'files', 'devices', 'params', 'speech', 'modelOps', 'modelImport'];
+/** 写入后除状态外还要重读的资源：仅重拉受该写操作直接影响的资源，不并发重拉设备与模型列表。 */
 const REREAD: Partial<Record<Lock, readonly Resource[]>> = {
-  lifecycle: ['preset', 'models'],
-  model: ['preset', 'models'],
+  model: ['preset'],
   params: ['preset'],
   modelMeta: ['models'],
   modelManage: ['models'],
@@ -88,7 +99,19 @@ export function useConsole() {
   // 每次修订都会重写接收时间，被过滤的句子要按编号记住，它的后续修订同样不显示。
   const archivedIds = new Set<string>();
   const records = ref<SubtitleRecord[]>(restored ?? []);
-  const unknowns = ref<Record<ActionArea, string[]>>({ system: [], files: [], devices: [], params: [], speech: [], modelOps: [], modelImport: [] });
+  interface UnknownEntry { message: string; manualConfirm: boolean }
+  const unknownEntries = ref<Record<ActionArea, UnknownEntry[]>>({
+    system: [], files: [], devices: [], params: [], speech: [], modelOps: [], modelImport: [],
+  });
+  const unknowns = computed<Record<ActionArea, string[]>>(() => ({
+    system: unknownEntries.value.system.map(item => item.message),
+    files: unknownEntries.value.files.map(item => item.message),
+    devices: unknownEntries.value.devices.map(item => item.message),
+    params: unknownEntries.value.params.map(item => item.message),
+    speech: unknownEntries.value.speech.map(item => item.message),
+    modelOps: unknownEntries.value.modelOps.map(item => item.message),
+    modelImport: unknownEntries.value.modelImport.map(item => item.message),
+  }));
   const busy = ref<Record<Lock, boolean>>({
     system: false, files: false, devices: false, params: false, speech: false,
     mute: false, route: false, translate: false, model: false, lifecycle: false,
@@ -97,6 +120,10 @@ export function useConsole() {
   const writing = computed(() => Object.values(busy.value).some(Boolean));
   const reloading = ref(false);
   const notice = ref('');
+  const noticeId = ref(0);
+  const lifecycleAction = ref<'up' | 'down' | null>(null);
+  const restartingService = ref<Service | null>(null);
+  const switchingModelName = ref<string | null>(null);
   const errors = ref<Record<ErrorKey, string>>({
     system: '', lifecycle: '', route: '', mute: '', model: '', files: '', devices: '', params: '', speech: '', translate: '',
     modelOps: '', modelMeta: '', modelImport: '', modelManage: '',
@@ -106,28 +133,45 @@ export function useConsole() {
   const statusStreamState = ref<ConnectionState>('connecting');
   const subtitleError = ref('');
   const subtitleStorageError = ref('');
+  const subtitleStreamDegraded = ref('');
   const statusStreamError = ref('');
+  const statusStreamDegraded = ref('');
   const filesFresh = ref(false);
   const devicesFresh = ref(false);
   const modelsFresh = ref(false);
   const presetFresh = ref(false);
   const uploadGeneration = ref(0);
-  const baselines = ref<Partial<Record<'capture' | 'playback', string>>>({});
+  const baselines = ref<Partial<Record<DeviceKind, string>>>({});
   const ready = computed(() => adapterOnline.value && statusFresh.value);
   const downloadSupported = computed(() => status.value?.api_capabilities.includes('file_fetch_safe_errors_v1') ?? false);
   const modelImport = computed(() => status.value?.model_import ?? null);
-  const modelImportActive = computed(() => modelImport.value?.state === 'running' || modelImport.value?.state === 'cancelling');
+  const modelImportActive = computed(() => isModelImportStateActive(modelImport.value?.state));
+  const fileConversionActive = computed(() =>
+    ready.value && (isStatusFileConversionActive(status.value) || jobs.value.some(isFileJobActive)),
+  );
+  const busyFileModelIds = computed(() =>
+    [...new Set(jobs.value.filter(isFileJobUnfinished).map(job => job.model_id))],
+  );
   let disposed = false;
-  let statusRevision = 0;
+  // 状态数据版本号（SSE 与 HTTP 共享，防旧快照或迟到错误倒灌）与 HTTP 主动读取版本号（不随 SSE 推进）解耦。
+  let statusDataRevision = 0;
+  let statusReadRevision = 0;
   let invalidated = 0;
+  let wasOffline = false;
+  let statusWasDown = false;
   let filesRevision = 0;
   let modelsRevision = 0;
   let baselineRevision = 0;
   let initializedImportState = false;
   let lastImportState: ModelImportState | null = null;
+  let initializedFileActive = false;
+  let lastFileActive = false;
   let handledTerminalJobId: string | null = null;
+  const importCompletedRevision = ref(0);
+  let postImportRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let postImportRetryToken = 0;
   const baselineFresh = ref({ capture: false, playback: false });
-  const requiredBaselines = ref<Array<'capture' | 'playback'>>([]);
+  const requiredBaselines = ref<DeviceKind[]>([]);
   const calibrationPhase = ref<CalibrationPhase>('idle');
   const calibrationCountdown = ref(CALIBRATE_COUNTDOWN_S);
   const calibrationResult = ref<RvcCalibrateData | null>(null);
@@ -142,6 +186,9 @@ export function useConsole() {
   let inFlight: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let noticeRemainingMs = 0;
+  let noticeStartedAt = 0;
+  let noticePaused = false;
   let stopStatus: (() => void) | undefined;
   let stopSubtitles: (() => void) | undefined;
   const reads = new AbortController();
@@ -152,34 +199,66 @@ export function useConsole() {
       calibrateTimer = undefined;
     }
   }
+  function scheduleNoticeDismiss(delayMs: number) {
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    noticeRemainingMs = delayMs;
+    noticeStartedAt = Date.now();
+    noticeTimer = setTimeout(() => {
+      notice.value = '';
+      noticeTimer = undefined;
+      noticeRemainingMs = 0;
+      noticePaused = false;
+    }, delayMs);
+  }
   function setNotice(message: string) {
     clearTimeout(noticeTimer);
     noticeTimer = undefined;
+    noticePaused = false;
+    noticeRemainingMs = 0;
     notice.value = message;
     if (message && !disposed) {
-      noticeTimer = setTimeout(() => { notice.value = ''; noticeTimer = undefined; }, NOTICE_MS);
+      noticeId.value += 1;
+      scheduleNoticeDismiss(NOTICE_MS);
     }
   }
-  const errorTimers = new Map<ErrorKey, ReturnType<typeof setTimeout>>();
-  function clearErrorTimer(key: ErrorKey) {
-    const existing = errorTimers.get(key);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      errorTimers.delete(key);
-    }
+  function pauseNotice() {
+    if (!notice.value || noticePaused || noticeTimer === undefined) return;
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    const elapsed = Date.now() - noticeStartedAt;
+    noticeRemainingMs = Math.max(0, noticeRemainingMs - elapsed);
+    noticePaused = true;
+  }
+  function resumeNotice() {
+    if (disposed || !notice.value || !noticePaused) return;
+    noticePaused = false;
+    scheduleNoticeDismiss(noticeRemainingMs > 0 ? noticeRemainingMs : 400);
   }
   function setError(key: ErrorKey, message: string) {
-    clearErrorTimer(key);
     errors.value[key] = message;
-    if (message && !disposed && AUTO_DISMISS_ERRORS.has(key)) {
-      errorTimers.set(key, setTimeout(() => {
-        errorTimers.delete(key);
-        if (!disposed && errors.value[key] === message) errors.value[key] = '';
-      }, ERROR_AUTO_DISMISS_MS));
-    }
   }
   function dismissNotice() { setNotice(''); }
   function dismissError(key: ErrorKey) { setError(key, ''); }
+
+  async function refreshFiles() {
+    const revision = ++filesRevision;
+    try {
+      const value = await client.files(reads.signal);
+      if (disposed || revision !== filesRevision) return;
+      // 队列内容未变时保留原数组，文件面板不因轮询重渲染。
+      if (JSON.stringify(jobs.value) !== JSON.stringify(value.jobs)) jobs.value = value.jobs;
+      paused.value = value.paused;
+      filesFresh.value = true;
+      errors.value.fileList = '';
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (!disposed && revision === filesRevision) {
+        errors.value.fileList = describe(error);
+        filesFresh.value = false;
+      }
+    }
+  }
 
   async function refreshModels() {
     const revision = ++modelsRevision;
@@ -198,6 +277,33 @@ export function useConsole() {
     }
   }
 
+  function clearPostImportModelRetry() {
+    postImportRetryToken += 1;
+    clearTimeout(postImportRetryTimer);
+    postImportRetryTimer = undefined;
+  }
+
+  async function refreshModelsAfterImport(expectedModelIds: readonly string[]) {
+    clearPostImportModelRetry();
+    const token = postImportRetryToken;
+    const isSatisfied = () =>
+      modelsFresh.value
+      && expectedModelIds.every(id => models.value.some(item => item.id === id && item.exists));
+    await refreshModels();
+    if (disposed || token !== postImportRetryToken || isSatisfied()) return;
+    for (const delayMs of POST_IMPORT_MODEL_RETRY_DELAYS_MS) {
+      await new Promise<void>(resolve => {
+        postImportRetryTimer = setTimeout(() => {
+          postImportRetryTimer = undefined;
+          resolve();
+        }, delayMs);
+      });
+      if (disposed || token !== postImportRetryToken) return;
+      await refreshModels();
+      if (disposed || token !== postImportRetryToken || isSatisfied()) return;
+    }
+  }
+
   const acceptStatus = (value: Status) => {
     const prevImportState = lastImportState;
     const nextImport = value.model_import ?? null;
@@ -207,6 +313,11 @@ export function useConsole() {
     const firstSnapshot = !initializedImportState;
     initializedImportState = true;
     lastImportState = nextImportState;
+    const prevFileActive = lastFileActive;
+    const nextFileActive = isStatusFileConversionActive(value);
+    const firstFileSnapshot = !initializedFileActive;
+    initializedFileActive = true;
+    lastFileActive = nextFileActive;
     if (firstSnapshot && isTerminal && nextJobId) {
       handledTerminalJobId = nextJobId;
     }
@@ -214,23 +325,31 @@ export function useConsole() {
     statusFresh.value = true;
     adapterOnline.value = true;
     errors.value.status = '';
-    statusRevision++;
+    statusDataRevision++;
     lastStatusAt = Date.now();
+    if (!firstFileSnapshot && prevFileActive && !nextFileActive) {
+      void refreshFiles();
+    }
     const transitionedFromActive = prevImportState === 'running' || prevImportState === 'cancelling';
     const unseenTerminalJob = !firstSnapshot && isTerminal && nextJobId !== null && nextJobId !== handledTerminalJobId;
     if (isTerminal && (unseenTerminalJob || (transitionedFromActive && nextJobId === null))) {
       if (nextJobId) handledTerminalJobId = nextJobId;
-      void refreshModels();
       if (nextImportState === 'completed') {
+        importCompletedRevision.value += 1;
+        const expectedIds = [
+          nextImport?.model_id,
+          ...(nextImport?.batch_results ?? []).filter(item => item.state === 'completed').map(item => item.model_id),
+        ].filter((id): id is string => Boolean(id));
+        void refreshModelsAfterImport([...new Set(expectedIds)]);
         const label = nextImport?.display_name?.trim() || nextImport?.model_id || '新角色';
-        setNotice(`模型导入完成：${label}`);
+        setNotice(`「${label}」导入完成`);
+      } else {
+        void refreshModels();
       }
     }
   };
-  const describe = (error: ApiError, sanitize = false) => {
-    const detail = sanitize ? sanitizeImportError(error.message) : error.message;
-    return `${error.code}：${detail}${error.resultUnknown ? '；执行结果未知，请先刷新状态，不要重复提交。' : ''}`;
-  };
+  const describe = (error: ApiError, sanitize = false) =>
+    formatApiError(error, { sanitizeImport: sanitize });
 
   async function read<T>(load: () => Promise<T>, accept: (value: T) => void, area: keyof typeof errors.value) {
     try {
@@ -244,6 +363,38 @@ export function useConsole() {
     }
   }
 
+  function invalidateStatus() {
+    statusDataRevision++;
+    statusReadRevision++;
+    invalidated++;
+    statusFresh.value = false;
+    statusReadFresh.value = false;
+  }
+
+  function isAreaBusy(area: ActionArea) {
+    return (Object.keys(AREA_OF_LOCK) as Lock[]).some(lock => AREA_OF_LOCK[lock] === area && busy.value[lock]);
+  }
+
+  function canConfirm(area: ActionArea) {
+    if (isAreaBusy(area)) return false;
+    if (area === 'files') return filesFresh.value && ready.value;
+    if (area === 'modelImport') return statusReadFresh.value && ready.value;
+    if (area === 'modelOps') return statusReadFresh.value && ready.value && (modelsFresh.value || modelImportActive.value);
+    return statusReadFresh.value && ready.value && (area !== 'devices' || requiredBaselines.value.every(key => baselineFresh.value[key]));
+  }
+
+  function settleIdempotentUnknowns() {
+    for (const area of ACTION_AREAS) {
+      const entries = unknownEntries.value[area];
+      if (!entries.some(item => !item.manualConfirm)) continue;
+      if (!canConfirm(area)) continue;
+      unknownEntries.value[area] = entries.filter(item => item.manualConfirm);
+      if (area === 'devices' && unknownEntries.value.devices.length === 0) {
+        requiredBaselines.value = [];
+      }
+    }
+  }
+
   // 适配器不可达时整体离线，本轮不再读取其他数据。
   async function readHealth() {
     try {
@@ -252,17 +403,30 @@ export function useConsole() {
       update(health, value);
       adapterOnline.value = true;
       errors.value.connection = '';
-      if (fresh && openedAt === undefined) { openedAt = deviceNow(); for (const queued of replayQueue.splice(0)) acceptSubtitle(...queued); }
+      if (fresh && openedAt === undefined) {
+        openedAt = deviceNow();
+        let lastCursor: string | undefined;
+        let flushed = false;
+        for (const [record, cursor] of replayQueue.splice(0)) {
+          flushed = true;
+          if (cursor) lastCursor = cursor;
+          ingestSubtitle(record);
+        }
+        if (flushed) persistSubtitles(lastCursor);
+      }
       return true;
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       if (disposed) return false;
+      wasOffline = true;
       adapterOnline.value = false;
       statusFresh.value = false;
+      statusReadFresh.value = false;
       filesFresh.value = false;
       devicesFresh.value = false;
       modelsFresh.value = false;
       presetFresh.value = false;
+      baselineFresh.value = { capture: false, playback: false };
       health.value = null;
       errors.value.connection = describe(error);
       return false;
@@ -272,14 +436,24 @@ export function useConsole() {
   function refresh(scope: Scope): Promise<void> {
     if (inFlight) return inFlight;
     inFlight = (async () => {
+      const recoveredFromOffline = wasOffline;
       if (!await readHealth()) return;
-      const { mode, resources } = scope;
-      const stale = statusStreamState.value !== 'online' || !statusFresh.value || Date.now() - lastStatusAt >= REFRESH_MS;
+      const { mode } = scope;
+      const resourceSet = new Set<Resource>(scope.resources);
+      if (recoveredFromOffline) {
+        wasOffline = false;
+        for (const item of FULL_RESOURCES) resourceSet.add(item);
+      }
+      const stale = statusStreamState.value !== 'online'
+        || !statusFresh.value
+        || !statusReadFresh.value
+        || Date.now() - lastStatusAt >= REFRESH_MS;
       if (mode !== 'poll' || stale) {
-        if (mode !== 'write') statusFresh.value = false;
         // 其他区域的写入结果未知会作废在途读取；写入后的确认读取重新发起，不静默丢弃。
         for (let attempt = 0; ; attempt++) {
-          const revision = statusRevision; const epoch = invalidated;
+          const readRevision = ++statusReadRevision;
+          const dataRevision = statusDataRevision;
+          const epoch = invalidated;
           try {
             const value = await client.status(reads.signal);
             if (disposed) return;
@@ -289,42 +463,35 @@ export function useConsole() {
               if (!disposed) errors.value.status = '写入后的状态确认连续被打断，请刷新状态。';
               break;
             }
-            if (statusRevision === revision) {
-              acceptStatus(value);
+            if (readRevision === statusReadRevision && epoch === invalidated) {
+              if (dataRevision === statusDataRevision || !statusFresh.value) {
+                acceptStatus(value);
+              }
               statusReadFresh.value = true;
+              if (statusWasDown) {
+                statusWasDown = false;
+                for (const item of FULL_RESOURCES) resourceSet.add(item);
+              }
             }
           } catch (error) {
             if (!(error instanceof ApiError)) throw error;
-            if (!disposed && statusRevision === revision) {
+            if (!disposed && dataRevision === statusDataRevision) {
               errors.value.status = describe(error);
               statusFresh.value = false;
+              statusReadFresh.value = false;
+              statusWasDown = true;
             }
           }
           break;
         }
       }
-      const fileRevision = filesRevision;
+      const resources = [...resourceSet];
       if (resources.includes('files')) {
-        try {
-          const value = await client.files(reads.signal);
-          if (!disposed && fileRevision === filesRevision) {
-            // 队列内容未变时保留原数组，文件面板不因轮询重渲染。
-            if (JSON.stringify(jobs.value) !== JSON.stringify(value.jobs)) jobs.value = value.jobs;
-            paused.value = value.paused;
-            filesFresh.value = true;
-            errors.value.fileList = '';
-          }
-        } catch (error) {
-          if (!(error instanceof ApiError)) throw error;
-          if (!disposed && fileRevision === filesRevision) {
-            errors.value.fileList = describe(error);
-            filesFresh.value = false;
-          }
-        }
+        await refreshFiles();
       }
-      if (resources.length) {
+      if (resources.some(item => item !== 'files')) {
         const revision = baselineRevision;
-        const readBaseline = async (key: 'capture' | 'playback') => {
+        const readBaseline = async (key: DeviceKind) => {
           const area = key === 'capture' ? 'captureBaseline' : 'playbackBaseline';
           try {
             const value = await client.deviceConfig(`pre.${key}_device`);
@@ -351,6 +518,7 @@ export function useConsole() {
         if (resources.includes('preset')) presetFresh.value = !errors.value.preset;
         if (resources.includes('devices')) devicesFresh.value = !errors.value.deviceList;
       }
+      if (!disposed) settleIdempotentUnknowns();
     })().finally(() => { inFlight = undefined; });
     return inFlight;
   }
@@ -361,117 +529,173 @@ export function useConsole() {
     await refresh(scope);
   }
   let reloadPending = 0;
-  async function reload() {
+  async function runReload(scope: Scope) {
     reloadPending++;
     reloading.value = true;
-    try { await settle(FULL); }
+    try { await settle(scope); }
     finally {
       reloadPending--;
       reloading.value = reloadPending > 0;
     }
   }
+  const reload = () => runReload(FULL);
+  const reloadFiles = () => runReload({ mode: 'full', resources: ['files'] });
 
   async function perform(
     lock: Lock,
     operation: () => Promise<unknown>,
-    options: { message?: string; context?: string; baseline?: 'capture' | 'playback'; resources?: readonly Resource[]; allowWhenUnknown?: boolean } = {},
+    options: {
+      message?: string;
+      context?: string;
+      baseline?: DeviceKind | 'none';
+      resources?: readonly Resource[];
+      allowWhenUnknown?: boolean;
+      manualConfirm?: boolean;
+      onStart?: () => void;
+      onFinish?: () => void;
+    } = {},
   ) {
     const area = AREA_OF_LOCK[lock];
-    const { message = '请求已受理；实际状态以下次查询为准。', context = '本次操作', allowWhenUnknown = false } = options;
-    if (busy.value[lock] || (!allowWhenUnknown && unknowns.value[area].length)) return false;
+    const { message = '', context = '本次操作', allowWhenUnknown = false, manualConfirm = false, onStart, onFinish } = options;
+    if (busy.value[lock] || (!allowWhenUnknown && unknownEntries.value[area].length)) return false;
     busy.value[lock] = true;
+    onStart?.();
     setNotice('');
     setError(lock, '');
     try {
       await operation();
       if (disposed) return false;
       if (message) setNotice(message);
-      const resources: Resource[] = area === 'files' ? ['files'] : [];
-      resources.push(...(REREAD[lock] ?? []), ...(options.resources ?? []));
-      await settle({ mode: 'write', resources });
+      const resources = new Set<Resource>(area === 'files' ? ['files'] : []);
+      for (const item of REREAD[lock] ?? []) resources.add(item);
+      for (const item of options.resources ?? []) resources.add(item);
+      await settle({ mode: 'write', resources: [...resources] });
       return true;
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       if (!disposed) {
         const sanitize = lock === 'modelImport' || lock === 'modelManage';
         if (error.resultUnknown) {
-          unknowns.value[area].push(`${context}：${describe(error, sanitize)}`);
+          unknownEntries.value[area].push({
+            message: `${context}：${describe(error, sanitize)}`,
+            manualConfirm,
+          });
           if (area === 'files') { filesRevision++; filesFresh.value = false; }
           else {
-            statusRevision++;
-            invalidated++;
-            statusFresh.value = false;
-            statusReadFresh.value = false;
+            invalidateStatus();
             if (area === 'modelOps') {
               modelsRevision++;
               modelsFresh.value = false;
             }
-            if (area === 'devices') {
+            if (area === 'devices' && options.baseline !== 'none') {
               baselineRevision++;
               baselineFresh.value = { capture: false, playback: false };
-              requiredBaselines.value = options.baseline ? [options.baseline] : ['capture', 'playback'];
+              const needed: DeviceKind[] = options.baseline ? [options.baseline] : ['capture', 'playback'];
+              requiredBaselines.value = [...new Set([...requiredBaselines.value, ...needed])];
             }
           }
         } else setError(lock, describe(error, sanitize));
       }
       return false;
-    } finally { busy.value[lock] = false; }
+    } finally {
+      busy.value[lock] = false;
+      onFinish?.();
+    }
   }
 
-  // 重启推理进程会改变模型列表里的已加载标记。
-  const restart = (service: Service) => perform('system', () => client.restart(service), { resources: service === 'rvc' ? ['models'] : undefined });
+  function modelNameFor(id: string): string {
+    const matched = models.value.find(item => item.id === id);
+    return matched ? modelDisplayName(matched) : id;
+  }
+
+  function deviceNameFor(kind: DeviceKind, id: string): string {
+    return devices.value.find(item => item.kind === kind && item.id === id)?.label ?? id;
+  }
+
+  const systemUp = () => perform('lifecycle', client.up, {
+    resources: FULL_RESOURCES,
+    context: '启动系统',
+    onStart: () => { lifecycleAction.value = 'up'; },
+    onFinish: () => { lifecycleAction.value = null; },
+  });
+  const systemDown = () => perform('lifecycle', client.down, {
+    context: '停止系统',
+    onStart: () => { lifecycleAction.value = 'down'; },
+    onFinish: () => { lifecycleAction.value = null; },
+  });
+  const useModel = (id: string) => {
+    const label = modelNameFor(id);
+    return perform('model', () => client.useModel(id), {
+      message: `已切换至「${label}」`,
+      resources: ['models'],
+      context: '切换角色',
+      onStart: () => { switchingModelName.value = label; },
+      onFinish: () => { switchingModelName.value = null; },
+    });
+  };
+  // 重启推理进程会改变模型列表里的已加载标记并恢复默认预设。
+  const restart = (service: Service) => perform('system', () => client.restart(service), {
+    resources: service === 'rvc' ? ['models', 'preset'] : undefined,
+    context: `重启${serviceLabel(service)}`,
+    onStart: () => { restartingService.value = service; },
+    onFinish: () => { restartingService.value = null; },
+  });
 
   const saveModelMeta = (id: string, patch: ModelMetaPatch) =>
     perform('modelMeta', () => client.setModelMeta(id, patch), {
-      message: '角色资料已保存。',
+      message: '角色资料已保存',
       context: `保存角色 ${id} 资料`,
     });
 
   const uploadModelAvatar = (id: string, file: File) =>
     perform('modelMeta', () => client.uploadModelAvatar(id, file), {
-      message: '角色头像已更新。',
+      message: '角色头像已更新',
       context: `上传角色 ${id} 头像`,
     });
 
   const clearModelAvatar = (id: string) =>
     perform('modelMeta', () => client.clearModelAvatar(id), {
-      message: '角色头像已清除。',
+      message: '角色头像已清除',
       context: `清除角色 ${id} 头像`,
     });
 
   const submitModelImport = (payload: ModelImportSubmitPayload) =>
     perform('modelImport', async () => {
       const result = await client.submitModelImport(payload);
-      setNotice(`已开始导入角色 ${result.model_id}，请等待适配完成。`);
+      const label = payload.display_name?.trim() || result.model_id;
+      setNotice(`已开始导入「${label}」，完成后自动恢复服务`);
     }, {
       message: '',
       context: `导入模型 ${payload.display_name || payload.file.name}`,
+      manualConfirm: true,
     });
 
   const cancelModelImport = (jobId?: string) =>
     perform('modelImport', () => client.cancelModelImport(jobId), {
-      message: '已请求取消导入，正在清理并恢复服务。',
+      message: '已取消导入，正在恢复服务',
       context: '取消模型导入',
       // 提交结果未知但状态已确认任务在跑时，允许按明确 job_id 触发取消止损。
       allowWhenUnknown: Boolean(jobId && modelImport.value?.state === 'running'),
     });
 
-  const removeModel = (id: string) =>
-    perform('modelManage', async () => {
+  const removeModel = (id: string) => {
+    const label = modelNameFor(id);
+    return perform('modelManage', async () => {
       const result = await client.removeModel(id);
-      setNotice(result.deleted_files ? `已删除模型 ${result.model_id} 及其本地文件。` : `已从列表移除模型 ${result.model_id}（保留外部目录）。`);
+      setNotice(result.deleted_files ? `已删除角色「${label}」` : `已从列表移除「${label}」（保留外部文件）`);
     }, {
       message: '',
-      context: `删除模型 ${id}`,
+      context: `删除角色 ${label}`,
     });
+  };
 
   const reloadModels = () =>
     perform('modelManage', async () => {
       const result = await client.reloadModels();
-      setNotice(`模型列表已重载（共 ${result.count} 个模型）。`);
+      setNotice(`已刷新角色列表（共 ${result.count} 个）`);
     }, {
       message: '',
-      context: '重载模型列表',
+      context: '刷新角色列表',
     });
 
   async function setConfig(key: string, value: string, area: 'devices' | 'params') {
@@ -481,21 +705,26 @@ export function useConsole() {
       if (baseline) baselines.value[baseline] = value;
       if (effect.restart_required && effect.affected.length) {
         for (const service of effect.affected) await client.restart(service as Service);
-        setNotice(`已写入基线并重启：${effect.affected.join('、')}`);
-      } else if (key === 'pre.aec.enabled') {
-        setNotice(value === 'true' ? '回声消除已开启。' : '回声消除已关闭。');
-      } else if (key === 'pre.dsp.denoise_mode') {
-        setNotice(value === 'off' ? '降噪已关闭。' : `降噪模型已切换为 ${denoiseModeLabel(status.value?.pre, value)}。`);
-      } else if (key === 'pre.capture_gain_db' || key.startsWith('pre.dsp.')) {
-        setNotice('麦克风参数已应用并保存。');
-      } else if (area === 'devices') setNotice('基线已写入；文件任务使用各自的参数快照。');
-    }, { message: '', baseline });
+        setNotice(`已设为默认设备，并重启${effect.affected.map(serviceLabel).join('、')}`);
+      } else if (baseline) {
+        setNotice(`已设为默认${baseline === 'capture' ? '输入' : '输出'}设备`);
+      }
+    }, { message: '', baseline: baseline ?? 'none', resources: baseline ? ['baselines'] : undefined });
+  }
+
+  async function useDevice(kind: DeviceKind, device: string) {
+    const label = kind === 'capture' ? '输入' : '输出';
+    await perform('devices', async () => {
+      const result = await client.useDevice(kind, device);
+      setNotice(`已切换${label}设备：${deviceNameFor(kind, result.device)}`);
+    }, { message: '', context: `切换${label}设备`, baseline: 'none' });
   }
 
   async function setMicMixer(payload: { volume_percent?: number; agc_enabled?: boolean }) {
     await perform('devices', () => client.setMicMixer(payload), {
-      message: '硬件混音设置已应用。',
+      message: '',
       context: '调节麦克风混音器',
+      baseline: 'none',
     });
   }
 
@@ -590,11 +819,11 @@ export function useConsole() {
       if (!disposed) {
         calibrationPhase.value = 'idle';
         if (error.resultUnknown) {
-          unknowns.value.params.push(`一键试音校准：${formatCalibrateError(error.code, error.message, true)}`);
-          statusRevision++;
-          invalidated++;
-          statusFresh.value = false;
-          statusReadFresh.value = false;
+          unknownEntries.value.params.push({
+            message: `一键试音校准：${formatCalibrateError(error.code, error.message, true)}`,
+            manualConfirm: false,
+          });
+          invalidateStatus();
         } else {
           setError('params', formatCalibrateError(error.code, error.message, false));
           await settle({ mode: 'write', resources: [] });
@@ -658,7 +887,7 @@ export function useConsole() {
           await client.setConfig(key, value);
           if (disposed) return false;
         }
-        setNotice('已应用推荐参数；如需持久化请手动保存为 default 预设。');
+        setNotice('已应用推荐参数，点击保存按钮可设为默认');
         await settle({ mode: 'write', resources: ['preset'] });
         if (!disposed) {
           calibrationResult.value = null;
@@ -670,11 +899,11 @@ export function useConsole() {
         if (!(error instanceof ApiError)) throw error;
         if (!disposed) {
           if (error.resultUnknown) {
-            unknowns.value.params.push(`应用推荐参数：${describe(error)}`);
-            statusRevision++;
-            invalidated++;
-            statusFresh.value = false;
-            statusReadFresh.value = false;
+            unknownEntries.value.params.push({
+              message: `应用推荐参数：${describe(error)}`,
+              manualConfirm: false,
+            });
+            invalidateStatus();
             calibrationPhase.value = 'preview';
           } else {
             setError('params', describe(error));
@@ -703,9 +932,9 @@ export function useConsole() {
 
   async function submit(file: File, modelId?: string) {
     const accepted = await perform('files', async () => {
-      const result = await client.submit(file, modelId);
-      setNotice(`已受理 ${result.job_id} · ${result.state}，转换尚未完成。`);
-    }, { message: '', context: `提交 ${file.name}` });
+      await client.submit(file, modelId);
+      setNotice(`已加入转换队列：${file.name}`);
+    }, { message: '', context: `提交 ${file.name}`, manualConfirm: true });
     if (accepted) uploadGeneration.value++;
   }
 
@@ -717,7 +946,6 @@ export function useConsole() {
       const anchor = document.createElement('a');
       anchor.href = url; anchor.download = name; anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
-      setNotice('下载已交给浏览器。');
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       setError('files', describe(error));
@@ -729,21 +957,32 @@ export function useConsole() {
     // 推送每收到一条记录都会清空推送错误，存储提示单独保存。
     subtitleStorageError.value = subtitles.save(cursor, records.value) ? '' : '浏览器拒绝保存字幕进度；刷新后只显示新字幕。';
   }
-  function acceptSubtitle(value: SubtitleRecord, cursor?: string) {
-    if (fresh) {
-      // 设备时钟尚未探测到时先排队，探测后再判断新旧。
-      if (openedAt === undefined) { replayQueue.push([value, cursor]); return; }
+  function ingestSubtitle(value: SubtitleRecord) {
+    if (fresh && typeof openedAt === 'number') {
       // 存档回放只推进游标，不进入显示。
-      const archived = openedAt !== null && value.received_at < openedAt - LIVE_CONTEXT_S;
-      if (archived && openedAt! - value.received_at <= REVISION_WINDOW_S) archivedIds.add(value.utterance_id);
-      if (archived || archivedIds.has(value.utterance_id)) { persistSubtitles(cursor); return; }
+      const archived = value.received_at < openedAt - LIVE_CONTEXT_S;
+      if (archived && openedAt - value.received_at <= REVISION_WINDOW_S) archivedIds.add(value.utterance_id);
+      if (archived || archivedIds.has(value.utterance_id)) return;
     }
     records.value = subtitles.accept(value);
+  }
+  function acceptSubtitle(value: SubtitleRecord, cursor?: string) {
+    if (fresh && openedAt === undefined) {
+      replayQueue.push([value, cursor]);
+      return;
+    }
+    ingestSubtitle(value);
     persistSubtitles(cursor);
   }
 
+  function pollScope(): Scope {
+    const resources: Resource[] = ['files'];
+    if (unknownEntries.value.devices.length && requiredBaselines.value.length) resources.push('baselines');
+    if (unknownEntries.value.modelOps.length) resources.push('models');
+    return { mode: 'poll', resources };
+  }
   async function tick() {
-    await refresh(POLL);
+    await refresh(pollScope());
     if (!disposed) timer = setTimeout(() => void tick(), REFRESH_MS);
   }
   onMounted(() => {
@@ -752,48 +991,50 @@ export function useConsole() {
       path: '/events/status', event: 'status', schema: statusSchema, accept: acceptStatus,
       state: state => { statusStreamState.value = state; if (state === 'offline') statusFresh.value = false; },
       error: reason => { statusStreamError.value = reason; },
+      degraded: reason => { statusStreamDegraded.value = reason; },
     });
     stopSubtitles = subscribeStream({
-      path: '/events/subtitles', event: 'subtitle', schema: subtitleSchema, cursor: subtitles.current,
+      path: '/events/subtitles', event: 'subtitle', schema: subtitleSchema, cursor: subtitles.current, tail: true,
       accept: acceptSubtitle,
       reset: () => { subtitles.clear(); records.value = []; replayQueue.length = 0; archivedIds.clear(); },
-      state: state => { subtitleState.value = state; }, error: reason => { subtitleError.value = reason; },
+      state: state => { subtitleState.value = state; },
+      error: reason => { subtitleError.value = reason; },
+      degraded: reason => { subtitleStreamDegraded.value = reason; },
     });
   });
   onUnmounted(() => {
     disposed = true;
     clearTimeout(timer);
     clearTimeout(noticeTimer);
-    for (const handle of errorTimers.values()) clearTimeout(handle);
-    errorTimers.clear();
+    clearPostImportModelRetry();
     stopCalibrateTimer();
     reads.abort();
     stopStatus?.(); stopSubtitles?.();
   });
 
+  function needsManualAck(area: ActionArea) {
+    return unknownEntries.value[area].some(item => item.manualConfirm);
+  }
+
   function canAcknowledge(area: ActionArea) {
-    if (!unknowns.value[area].length) return false;
-    if (area === 'modelImport') {
-      return !busy.value.modelImport && statusReadFresh.value && ready.value;
-    }
-    if (area === 'modelOps') {
-      if (busy.value.modelOps || busy.value.modelMeta || busy.value.modelManage) return false;
-      return statusReadFresh.value && ready.value && (modelsFresh.value || modelImportActive.value);
-    }
-    if (busy.value[area]) return false;
-    if (area === 'files') return filesFresh.value && ready.value;
-    return statusReadFresh.value && ready.value && (area !== 'devices' || requiredBaselines.value.every(key => baselineFresh.value[key]));
+    return unknownEntries.value[area].length > 0 && canConfirm(area);
   }
 
   return {
-    status, health, adapterOnline, ready, jobs, paused, models, preset, devices, records, busy, writing, reloading, errors, notice,
-    subtitleState, subtitleError, subtitleStorageError, statusStreamState, statusStreamError, downloadSupported,
+    status, health, adapterOnline, ready, jobs, paused, models, preset, devices, records, busy, writing, reloading, errors, notice, noticeId,
+    lifecycleAction, restartingService, switchingModelName,
+    subtitleState, subtitleError, subtitleStorageError, subtitleStreamDegraded, statusStreamState, statusStreamError, statusStreamDegraded, downloadSupported,
     uploadGeneration, baselines, filesFresh, devicesFresh, modelsFresh, presetFresh, unknowns,
-    modelImport, modelImportActive,
+    modelImport, modelImportActive, fileConversionActive, busyFileModelIds, importCompletedRevision,
+    needsManualAck,
     canAcknowledge,
-    acknowledge: (area: ActionArea) => { if (canAcknowledge(area)) unknowns.value[area] = []; },
-    dismissNotice, dismissError, setError,
-    reload, refreshModels, perform, restart, setConfig, setMicMixer, setParam, manualPending, setManualParams, submit, download,
+    acknowledge: (area: ActionArea) => {
+      if (!canAcknowledge(area)) return;
+      unknownEntries.value[area] = [];
+      if (area === 'devices') requiredBaselines.value = [];
+    },
+    dismissNotice, pauseNotice, resumeNotice, dismissError, setError, setNotice,
+    reload, reloadFiles, refreshModels, perform, systemUp, systemDown, useModel, restart, setConfig, useDevice, setMicMixer, setParam, manualPending, setManualParams, submit, download,
     calibrationPhase, calibrationCountdown, calibrationResult, calibrationBusy, calibrate, applyCalibration, dismissCalibration,
     saveModelMeta, uploadModelAvatar, clearModelAvatar, submitModelImport, cancelModelImport, removeModel, reloadModels,
   };

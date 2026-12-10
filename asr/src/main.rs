@@ -3,7 +3,7 @@
 //! → 复核（独立队列容量 2，SenseVoice 离线）；输出线程独占事件 SEQPACKET（桥连接），
 //! 控制线程独立服务 asr.sock。计数全部原子，控制只读。
 //! 停止：SIGTERM/SIGINT 置停止标志；解码喂 0.3 s 静音切出最后 final，复核限时 1 s 排空、
-//! 剩余标 skipped。句音频缓冲超 700 帧即致命退出，由 daemon 重启。
+//! 剩余标 skipped。句音频缓冲超 1500 帧（30 s）即致命退出，由 daemon 重启。
 
 mod control;
 mod decoder;
@@ -107,6 +107,25 @@ const TAIL_FLUSH_ENV: &str = "MOZART_ASR_TAIL_FLUSH_MS";
 const TAIL_FLUSH_DEFAULT_MS: u32 = 0;
 /// 上限：超过 2 s 只会拖慢字幕，不会改善识别。
 const TAIL_FLUSH_MAX_MS: u32 = 2000;
+/// SenseVoice 离线复核语言配置环境变量（默认 auto 自动语种识别）。
+const REVIEW_LANGUAGE_ENV: &str = "MOZART_ASR_REVIEW_LANGUAGE";
+const REVIEW_LANGUAGE_DEFAULT: &str = "auto";
+const REVIEW_LANGUAGES: &[&str] = &["auto", "zh", "en", "ja", "ko", "yue"];
+
+fn parse_review_language(get: impl Fn(&str) -> Option<OsString>) -> Result<String, String> {
+    let Some(raw) = get(REVIEW_LANGUAGE_ENV) else {
+        return Ok(REVIEW_LANGUAGE_DEFAULT.to_string());
+    };
+    raw.to_str()
+        .filter(|lang| REVIEW_LANGUAGES.contains(lang))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "{REVIEW_LANGUAGE_ENV}={raw:?} 不合法，合法取值：{}",
+                REVIEW_LANGUAGES.join(" | ")
+            )
+        })
+}
 
 /// 缺省项保留默认值；已设置的项（包括非 UTF-8 值）不得静默回退。
 fn turn_value<T: std::str::FromStr>(
@@ -267,6 +286,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let (valley, valley_overridden) = parse_valley_tuning(|name| std::env::var_os(name))?;
     let (turn, overridden) = parse_turn_backend(|name| std::env::var_os(name), &valley)?;
     let tail_flush = parse_tail_flush(|name| std::env::var_os(name))?;
+    let review_language = parse_review_language(|name| std::env::var_os(name))?;
     decoder::set_tail_flush(tail_flush);
     if tail_flush > 0 {
         eprintln!(
@@ -303,6 +323,28 @@ fn run(cli: Cli) -> Result<(), String> {
     // 容量已由配置校验保证 ≥ 1。
     let ring = Arc::new(Ring::<Inbox>::new(config.asr.ring_capacity as usize));
 
+    let (events_tx, events_rx) = mpsc::sync_channel::<event::Event>(event::EVENT_QUEUE_CAPACITY);
+    let review_enabled = !config.asr.review_model_dir.as_os_str().is_empty();
+    let (review_tx, review_rx) = if review_enabled {
+        let (tx, rx) = mpsc::sync_channel::<review::ReviewJob>(review::QUEUE_CAPACITY);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    // 先加载在线识别器与 SAVA 再绑定数据面 socket，消除启动期输入环溢出丢帧。
+    let decoder = decoder::prepare(
+        &config.asr,
+        turn,
+        valley,
+        review_tx,
+        events_tx.clone(),
+        shared.clone(),
+    )?;
+    if STOP.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     let listener = bind_socket(&cli.socket)?;
     listener.listen(4).map_err(|err| format!("listen：{err}"))?;
     let input = FrameSocket::<InputFrame>::bind(
@@ -313,21 +355,13 @@ fn run(cli: Cli) -> Result<(), String> {
     let events_listener = output::EventListener::bind(&config.asr_events_socket())
         .map_err(|err| format!("绑定 {}：{err}", config.asr_events_socket().display()))?;
 
-    let (events_tx, events_rx) = mpsc::sync_channel::<event::Event>(event::EVENT_QUEUE_CAPACITY);
-    let review_enabled = !config.asr.review_model_dir.as_os_str().is_empty();
-    let (review_tx, review_rx) = if review_enabled {
-        let (tx, rx) = mpsc::sync_channel::<review::ReviewJob>(review::QUEUE_CAPACITY);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
     eprintln!(
-        "mozart-asr: startup_id={} input={} events={} review={}",
+        "mozart-asr: startup_id={} input={} events={} review={} review_lang={}",
         shared.startup_id,
         config.asr_input_socket().display(),
         config.asr_events_socket().display(),
         review_enabled,
+        review_language,
     );
 
     let receiver_handle = {
@@ -342,21 +376,9 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     let decoder_handle = {
         let ring = ring.clone();
-        let shared = shared.clone();
-        let events = events_tx.clone();
-        let asr_config = config.asr.clone();
         spawn_thread("mozart-asr-decode", move || {
             stop_on_fatal(guard_panic(move || {
-                decoder::run(
-                    ring,
-                    &asr_config,
-                    turn,
-                    valley,
-                    review_tx,
-                    events,
-                    shared,
-                    &STOP,
-                )
+                decoder::run_with(decoder, ring, &STOP)
             }))
         })
         .map_err(|err| format!("启动解码线程：{err}"))?
@@ -370,7 +392,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Some(
                 spawn_thread("mozart-asr-review", move || {
                     guard_panic(move || {
-                        review::run(rx, model_dir, threads, events, shared, &STOP);
+                        review::run(rx, model_dir, threads, review_language, events, shared, &STOP);
                         Ok(())
                     })
                 })
@@ -547,6 +569,25 @@ mod cli_tests {
         assert!(parse(&[(TAIL_FLUSH_ENV, "2001")]).unwrap_err().contains(TAIL_FLUSH_ENV));
         assert!(parse(&[(TAIL_FLUSH_ENV, "abc")]).unwrap_err().contains(TAIL_FLUSH_ENV));
         assert!(parse(&[(TAIL_FLUSH_ENV, "-1")]).unwrap_err().contains(TAIL_FLUSH_ENV));
+    }
+
+    #[test]
+    fn review_language_defaults_to_auto_and_validates() {
+        let parse = |vars: &[(&str, &str)]| {
+            parse_review_language(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, val)| OsString::from(val))
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), "auto");
+        for valid in ["auto", "zh", "en", "ja", "ko", "yue"] {
+            assert_eq!(parse(&[(REVIEW_LANGUAGE_ENV, valid)]).unwrap(), valid);
+        }
+        for invalid in ["", "fr", "ZH", "auto "] {
+            let err = parse(&[(REVIEW_LANGUAGE_ENV, invalid)]).unwrap_err();
+            assert!(err.contains(REVIEW_LANGUAGE_ENV), "{err}");
+        }
     }
 
     #[test]

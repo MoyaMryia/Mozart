@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import { API_ROOT, ApiError, parsePayload } from './api';
 import { envelopeSchema, subtitleSchema, type ConnectionState, type SubtitleRecord } from './contracts';
+import { formatApiError } from './messages';
 
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
+const PERSISTENT_DATA_ERROR_THRESHOLD = 3;
 export const SUBTITLE_HISTORY_LIMIT = 50;
 const resetSchema = z.object({ generation: z.string().min(1) });
 const cursorSchema = z.string().regex(/^[^:\s]+:\d+$/);
@@ -48,7 +50,7 @@ const snapshotSchema = z.object({ cursor: cursorSchema, records: z.array(subtitl
 const storageDenied = (error: unknown) => error instanceof DOMException && (error.name === 'SecurityError' || error.name === 'QuotaExceededError');
 
 /**
- * 读模型与游标作为同一快照存入 sessionStorage：页面重建时接续，新打开的标签页从头回放。
+ * 读模型与游标作为同一快照存入 sessionStorage：页面重建时接续，新打开的标签页按服务端回放策略起推。
  * 存储不可用时放弃持久化，由调用方按返回值提示。
  */
 export class SubtitleStore {
@@ -85,21 +87,26 @@ export interface StreamOptions<T> {
   path: '/events/status' | '/events/subtitles';
   event: 'status' | 'subtitle';
   schema: z.ZodType<T>;
-  /** 已保存的游标：有则从断点接续，没有则由服务端从头回放。 */
+  /** 已保存的游标：有则从断点接续，没有则由服务端按回放策略推送。 */
   cursor?: string;
+  /** 字幕流启用尾部窗口回放（无游标或代号重置时仅从末尾窗口起推）。 */
+  tail?: boolean;
   accept(value: T, cursor?: string): void;
   state(value: ConnectionState): void;
   error(reason: string): void;
+  degraded?(reason: string): void;
   reset?(): void;
 }
 
-// 游标与读模型由 SubtitleStore 作为同一快照保存；没有可恢复的快照时，服务端从头回放。
+// 游标与读模型由 SubtitleStore 作为同一快照保存；没有可恢复的快照时，服务端按回放策略推送。
 export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: string) => new EventSource(url)) {
   let source: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cursor = options.cursor;
   let dataError: string | undefined;
+  let consecutiveDataErrors = 0;
   let reconnectDelay = RECONNECT_MIN_MS;
+  let closed = false;
 
   const disconnect = () => {
     if (source) {
@@ -108,10 +115,22 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
     }
   };
   const fail = (message: string, fromData = false) => {
-    if (fromData) dataError = message;
+    if (fromData) {
+      dataError = message;
+      consecutiveDataErrors += 1;
+    } else if (!dataError) {
+      consecutiveDataErrors = 0;
+    }
     disconnect();
     options.state('offline');
-    options.error(dataError ?? message);
+    const persistent = consecutiveDataErrors >= PERSISTENT_DATA_ERROR_THRESHOLD;
+    const display = persistent && dataError ? `${dataError}（持续异常，已降级为低频重试）` : (dataError ?? message);
+    options.error(display);
+    if (persistent) {
+      options.degraded?.(display);
+      reconnectDelay = RECONNECT_MAX_MS;
+    }
+    if (closed) return;
     const delay = reconnectDelay;
     reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
     timer = setTimeout(connect, delay);
@@ -127,7 +146,10 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
   };
   const connect = () => {
     options.state('connecting');
-    const suffix = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    const params: string[] = [];
+    if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+    if (options.tail) params.push('tail=true');
+    const suffix = params.length ? `?${params.join('&')}` : '';
     const next = factory(`${API_ROOT}${options.path}${suffix}`);
     source = next;
     next.onopen = () => {
@@ -153,8 +175,10 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
       }
       options.accept(value, nextCursor);
       dataError = undefined;
+      consecutiveDataErrors = 0;
       reconnectDelay = RECONNECT_MIN_MS;
       cursor = nextCursor;
+      options.degraded?.('');
       options.error('');
       options.state('online');
     });
@@ -167,7 +191,13 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
         return;
       }
       cursor = undefined;
+      dataError = undefined;
+      consecutiveDataErrors = 0;
+      reconnectDelay = RECONNECT_MIN_MS;
       options.reset?.();
+      options.degraded?.('');
+      options.error('');
+      options.state('online');
     });
     next.onerror = event => {
       if (source !== next) return;
@@ -176,7 +206,7 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
         try {
           const envelope = decode(event, envelopeSchema);
           if (envelope.status !== 'error') throw new ApiError('error 事件没有携带错误信封', 'InvalidResponse');
-          message = `${envelope.code}：${envelope.reason}`;
+          message = formatApiError({ message: envelope.reason, resultUnknown: false });
         } catch (error) {
           if (!(error instanceof ApiError)) throw error;
           message = error.message;
@@ -189,7 +219,9 @@ export function subscribeStream<T>(options: StreamOptions<T>, factory = (url: st
   };
   connect();
   return () => {
+    closed = true;
     clearTimeout(timer);
+    timer = undefined;
     disconnect();
   };
 }

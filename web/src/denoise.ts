@@ -40,8 +40,3 @@ export function buildDenoiseOptions(pre: Status['pre'] | null | undefined, enhan
 export function isEnhanceIpcStage(stage?: string | null): boolean {
   return stage === ENHANCE_STAGE;
 }
-
-export function denoiseModeLabel(pre: Status['pre'] | null | undefined, mode: string): string {
-  const matched = buildDenoiseOptions(pre, false).find(opt => opt.id === mode);
-  return matched?.label ?? mode;
-}

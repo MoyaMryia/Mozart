@@ -92,6 +92,8 @@ struct State {
     fail_start_after: Option<u32>,
     /// 置位时 StopStream 应答成功但不结束流，模拟停流未生效。
     stop_keep_stream: bool,
+    /// 置位时 ReloadRegistry 应答成功但不更新 state.models，模拟重载后仍缺失模型。
+    ignore_reload: bool,
     /// 文件存在时 GetStatus 回错，模拟 rvc 不可达。
     status_fail_file: Option<PathBuf>,
     /// 文件存在时 StartStream 回 InferenceFailed，删除后恢复。
@@ -138,6 +140,8 @@ fn main() {
         .and_then(|value| value.parse::<u32>().ok());
     let stop_keep_stream =
         std::env::var("MOZART_RVC_STUB_STOP_KEEP_STREAM").is_ok_and(|value| value == "1");
+    let ignore_reload =
+        std::env::var("MOZART_RVC_STUB_IGNORE_RELOAD").is_ok_and(|value| value == "1");
     let status_fail_file = std::env::var_os("MOZART_RVC_STUB_STATUS_FAIL_FILE").map(PathBuf::from);
     let start_fail_file = std::env::var_os("MOZART_RVC_STUB_START_FAIL_FILE").map(PathBuf::from);
     let calibrate_delay = std::env::var("MOZART_RVC_STUB_CALIBRATE_DELAY_MS")
@@ -203,6 +207,7 @@ fn main() {
         fail_set_params_pitch,
         fail_start_after,
         stop_keep_stream,
+        ignore_reload,
         status_fail_file,
         start_fail_file,
         calibrate_delay,
@@ -273,6 +278,7 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
         ctl::RVC_SET_PARAMS,
         ctl::RVC_RELOAD_REGISTRY,
         ctl::RVC_CALIBRATE,
+        ctl::RVC_UNLOAD_MODEL,
     ];
     if let Err(reply) = expect_known(msg, &known) {
         return reply;
@@ -306,6 +312,13 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                 "model_handle": 1,
                 "capabilities": ["realtime", "file"]
             }))
+        }
+        ctl::RVC_UNLOAD_MODEL => {
+            if state.streaming {
+                return fail(ctl::CODE_BUSY, "stream already active");
+            }
+            state.model = None;
+            ok(json!({}))
         }
         ctl::RVC_START_STREAM => {
             if state.model.is_none() {
@@ -493,6 +506,9 @@ fn handle(msg: &Message, state: &mut State) -> Vec<u8> {
                     );
                 }
                 ids.push(entry.id);
+            }
+            if state.ignore_reload {
+                return ok(json!({ "count": state.models.len() as u32 }));
             }
             let count = ids.len() as u32;
             state.models = ids;

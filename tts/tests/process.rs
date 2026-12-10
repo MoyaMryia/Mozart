@@ -36,6 +36,10 @@ fn run_dir(tag: &str) -> PathBuf {
 
 /// 写配置并拉起进程；tts_extra 追加 [tts] 段键值。
 fn spawn_tts(dir: &Path, tts_extra: &str) -> ChildGuard {
+    spawn_tts_args(dir, tts_extra, &[])
+}
+
+fn spawn_tts_args(dir: &Path, tts_extra: &str, extra_args: &[&str]) -> ChildGuard {
     let config = dir.join("mozart.toml");
     std::fs::write(
         &config,
@@ -50,11 +54,26 @@ fn spawn_tts(dir: &Path, tts_extra: &str) -> ChildGuard {
         .arg("--socket")
         .arg(dir.join("tts.sock"))
         .arg("--config")
-        .arg(&config)
+        .arg(&config);
+    for arg in extra_args {
+        command.arg(arg);
+    }
+    command
         .env_remove("MOZART_CONFIG")
         .env_remove("MOZART_RUN_DIR")
         .env("MOZART_TTS_STUB", "1");
     ChildGuard(command.spawn().expect("启动 mozart-tts"))
+}
+
+/// 控制面原始请求：返回完整信封。
+fn call_raw(conn: &Seqpacket, type_: u16, request_id: u32, body: &[u8]) -> Value {
+    conn.send(type_, request_id, body).unwrap();
+    let reply = conn.recv(Some(Duration::from_secs(5))).unwrap();
+    let reply_type = reply.header.type_;
+    let reply_request = reply.header.request_id;
+    assert_eq!(reply_type, type_);
+    assert_eq!(reply_request, request_id);
+    serde_json::from_slice(&reply.body).unwrap()
 }
 
 fn wait_until(what: &str, timeout: Duration, pred: impl Fn() -> bool) {
@@ -418,6 +437,86 @@ fn reference_wav_loads_at_startup() {
     wait_until("合成完成", Duration::from_secs(5), || {
         get_status(&control)["synthesized"] == 1
     });
+
+    sigterm(&child.0);
+    let status = wait_exit(&mut child.0, Duration::from_secs(2));
+    assert!(status.success(), "退出状态：{status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defer_load_lifecycle_gates_jobs_and_rejects_unload_when_busy() {
+    let dir = run_dir("defer-load");
+    let rx = FrameSocket::<SpeechFrame>::bind(&dir.join("tts-out.sock"), 16).unwrap();
+    let mut child = spawn_tts_args(&dir, "queue_capacity = 16\n", &["--defer-load"]);
+    wait_sockets(&dir);
+
+    let control = Seqpacket::connect(&dir.join("tts.sock")).unwrap();
+    let jobs = Seqpacket::connect(&dir.join("tts-jobs.sock")).unwrap();
+
+    // 1. --defer-load 启动后初始 model_loaded == false，且提交任务返回 NotReady。
+    let status = get_status(&control);
+    assert_eq!(status["model_loaded"], false);
+    assert_eq!(status["state"], "idle");
+
+    let rejected = submit_job(
+        &jobs,
+        1,
+        &json!({"text": "Not ready yet", "utterance_id": "dl:0"}),
+    );
+    assert_eq!(rejected["status"], "error");
+    assert_eq!(rejected["code"], ctl::CODE_NOT_READY);
+    assert!(rejected["reason"].as_str().unwrap().contains("not loaded"));
+
+    // 2. TTS_LOAD_MODEL 后 model_loaded == true，任务可正常合成。
+    let load_reply = call_ok(&control, ctl::TTS_LOAD_MODEL, 2);
+    assert_eq!(load_reply["model_loaded"], true);
+    assert_eq!(get_status(&control)["model_loaded"], true);
+
+    let ok_reply = submit_job(
+        &jobs,
+        3,
+        &json!({"text": "Now loaded", "utterance_id": "dl:1"}),
+    );
+    assert_eq!(ok_reply["status"], "ok");
+    wait_until("首句合成完成", Duration::from_secs(5), || {
+        get_status(&control)["synthesized"] == 1
+    });
+    for _ in 0..5 {
+        assert!(rx.recv(Some(Duration::from_secs(2))).is_ok());
+    }
+
+    // 3. 多句在途/排队播放期间 TTS_UNLOAD_MODEL 返回 Busy。
+    for idx in 2..12u32 {
+        let reply = submit_job(
+            &jobs,
+            idx + 10,
+            &json!({"text": "Busy sentence", "utterance_id": format!("dl:{idx}")}),
+        );
+        assert_eq!(reply["status"], "ok");
+    }
+    let busy_reply = call_raw(&control, ctl::TTS_UNLOAD_MODEL, 99, b"{}");
+    assert_eq!(busy_reply["status"], "error", "在途期间卸载应返回 Busy: {busy_reply}");
+    assert_eq!(busy_reply["code"], ctl::CODE_BUSY);
+    assert_eq!(get_status(&control)["model_loaded"], true);
+
+    wait_until("队列排空", Duration::from_secs(10), || {
+        let st = get_status(&control);
+        st["synthesized"] == 11 && st["state"] == "idle" && st["queue_depth"] == 0
+    });
+
+    // 4. 空闲后 TTS_UNLOAD_MODEL 成功，model_loaded == false，后续任务再次被拒。
+    let unload_reply = call_ok(&control, ctl::TTS_UNLOAD_MODEL, 100);
+    assert_eq!(unload_reply["model_loaded"], false);
+    assert_eq!(get_status(&control)["model_loaded"], false);
+
+    let rejected_after = submit_job(
+        &jobs,
+        101,
+        &json!({"text": "After unload", "utterance_id": "dl:12"}),
+    );
+    assert_eq!(rejected_after["status"], "error");
+    assert_eq!(rejected_after["code"], ctl::CODE_NOT_READY);
 
     sigterm(&child.0);
     let status = wait_exit(&mut child.0, Duration::from_secs(2));

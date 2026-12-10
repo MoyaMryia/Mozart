@@ -297,7 +297,7 @@ case "$svc_state" in
 esac
 # 停栈后留短暂收割缓冲（最多 3 s），避免 systemd/子进程退出竞态误报残留；
 # 只检查实际进程名，不匹配包含命令文本的 ssh/bash 进程；Linux comm 限 15 字节，mozart-web-adapter 截断为 mozart-web-adap。
-process_names=(mozart-daemon mozart-pre mozart-enhance mozart-rvc mozart-asr mozart-tts mozart-bridge mozart-web-adap llama-server)
+process_names=(mozart-daemon mozart-pre mozart-enhance mozart-rvc mozart-asr mozart-tts mozart-bridge mozart-web-adap mozart-finder llama-server)
 for _wait in 1 2 3 4 5 6; do
   lingering=""
   for name in "${process_names[@]}"; do
@@ -319,22 +319,31 @@ set -euo pipefail
 cd "$HOME/Mozart"
 assets=${MOZART_ASSETS_DIR:-$HOME/mozart-assets}
 if [ -e "$assets/lib/libsherpa-onnx-c-api.so" ]; then export SHERPA_ONNX_LIB_DIR="$assets/lib"; fi
-if [ -e "$assets/lib/libmozart_aec3.so" ]; then export MOZART_AEC3_LIB_DIR="$assets/lib"; fi
 export LD_LIBRARY_PATH="$assets/lib:$assets/llama${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+t1=$SECONDS
+cmake --preset jetson-release -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+targets=(mozart-rvc mozart-enhance)
+if [ -f build/jetson-release/build.ninja ] && ninja -C build/jetson-release -t targets all 2>/dev/null | grep -q '^mozart_aec3:'; then
+  targets+=(mozart_aec3)
+fi
+# 部署不跑测试：只编运行时目标，不随部署编测试程序。
+if [ "$FULL" = 1 ]; then
+  cmake --build --preset jetson-release --parallel 2 --clean-first --target "${targets[@]}"
+else
+  cmake --build --preset jetson-release --parallel 2 --target "${targets[@]}"
+fi
+echo "-- 耗时 cmake：$((SECONDS - t1)) s"
+if [ -e build/jetson-release/aec3/libmozart_aec3.so ]; then
+  mkdir -p "$assets/lib"
+  install -m 755 build/jetson-release/aec3/libmozart_aec3.so "$assets/lib/libmozart_aec3.so.new"
+  mv -f "$assets/lib/libmozart_aec3.so.new" "$assets/lib/libmozart_aec3.so"
+fi
+if [ -e "$assets/lib/libmozart_aec3.so" ]; then export MOZART_AEC3_LIB_DIR="$assets/lib"; fi
 if [ "$FULL" = 1 ]; then cargo clean; fi
 t0=$SECONDS
 # 部署只安装 rvc_stub 一个桩，不编其余 examples（SPEC-09 部署提速）。
 cargo build --workspace --bins --example rvc_stub --jobs 2 --locked
 echo "-- 耗时 cargo：$((SECONDS - t0)) s"
-t1=$SECONDS
-cmake --preset jetson-release -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
-# 部署不跑测试：只编运行时两个可执行目标，不随部署编测试程序。
-if [ "$FULL" = 1 ]; then
-  cmake --build --preset jetson-release --parallel 2 --clean-first --target mozart-rvc mozart-enhance
-else
-  cmake --build --preset jetson-release --parallel 2 --target mozart-rvc mozart-enhance
-fi
-echo "-- 耗时 cmake：$((SECONDS - t1)) s"
 cp build/jetson-release/rvc/mozart-rvc target/debug/mozart-rvc
 cp build/jetson-release/enhance/mozart-enhance target/debug/mozart-enhance
 BUILD
@@ -345,7 +354,7 @@ echo '== 4/5 安装并启动 =='
 set -euo pipefail
 read -r root < "$TRANSACTION/runtime"
 cd "$HOME/Mozart"
-for name in ctl daemon pre enhance rvc asr tts bridge web-adapter; do
+for name in ctl daemon pre enhance rvc asr tts bridge web-adapter finder; do
   [ -x "target/debug/mozart-$name" ] || { echo "缺少 mozart-$name" >&2; exit 1; }
 done
 [ -x target/debug/examples/rvc_stub ]
@@ -373,7 +382,7 @@ install_binary() {
   install -m 755 "$1" "$2.new"
   mv -f "$2.new" "$2"
 }
-for name in ctl daemon pre enhance rvc asr tts bridge web-adapter; do
+for name in ctl daemon pre enhance rvc asr tts bridge web-adapter finder; do
   install_binary "target/debug/mozart-$name" "$root/bin/mozart-$name"
 done
 mkdir -p "$root/bin/examples" "$root/web/dist"

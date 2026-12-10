@@ -9,6 +9,7 @@ mod control;
 mod ffi;
 mod jobs;
 mod moss;
+mod moss_cuda;
 mod output;
 mod resample;
 mod state;
@@ -50,6 +51,9 @@ struct Cli {
     /// 配置文件；缺省按 MOZART_CONFIG、./mozart.toml 顺序查找
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// 延迟加载模型：启动时不加载推理图，等待 TTS_LOAD_MODEL 按需加载
+    #[arg(long)]
+    defer_load: bool,
 }
 
 /// 线程致命错误传播：绑定本进程全局 STOP（逻辑见 core::thread）。
@@ -88,13 +92,18 @@ fn run(cli: Cli) -> Result<(), String> {
 
     // 容量已由配置校验保证 ≥ 1。
     let (tasks_tx, tasks_rx) = mpsc::sync_channel::<jobs::Job>(config.tts.queue_capacity as usize);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<synth::SynthCmd>();
+    if !cli.defer_load {
+        shared.set_model_loading(true);
+    }
 
     eprintln!(
-        "mozart-tts: jobs={} output={} queue_capacity={} reference={}",
+        "mozart-tts: jobs={} output={} queue_capacity={} reference={} defer_load={}",
         config.tts_jobs_socket().display(),
         config.tts_output_socket().display(),
         config.tts.queue_capacity,
         config.tts.reference_wav.display(),
+        cli.defer_load,
     );
 
     let jobs_handle = {
@@ -110,15 +119,39 @@ fn run(cli: Cli) -> Result<(), String> {
     let synth_handle = {
         let shared = shared.clone();
         let tts = config.tts;
+        let defer_load = cli.defer_load;
         spawn_thread("mozart-tts-synth", move || {
             stop_on_fatal(guard_panic(move || {
                 use mozart_core::config::TtsEngine;
-                let engine = match tts.engine {
-                    TtsEngine::Pocket => ffi::load(&tts.model_dir, tts.threads, &tts.provider)?,
-                    TtsEngine::Moss => moss::load(&tts, reference.as_ref())?,
+                let load_engine = |cached_ref_codes: &mut Option<Vec<i32>>| {
+                    match tts.engine {
+                        TtsEngine::Pocket => {
+                            ffi::load(&tts.model_dir, tts.threads, &tts.provider)
+                        }
+                        TtsEngine::Moss => {
+                            moss::load_with_cache(&tts, reference.as_ref(), cached_ref_codes)
+                        }
+                    }
                 };
-                shared.set_model_loaded(true);
-                synth::run_with(tasks_rx, engine.as_ref(), reference.as_ref(), &mut writer, &shared, &STOP);
+                let mut initial_cache = None;
+                let initial_engine = if defer_load {
+                    None
+                } else {
+                    let loaded = load_engine(&mut initial_cache);
+                    shared.set_model_loading(false);
+                    Some(loaded?)
+                };
+                synth::run_managed(
+                    tasks_rx,
+                    cmd_rx,
+                    initial_engine,
+                    initial_cache,
+                    load_engine,
+                    reference.as_ref(),
+                    &mut writer,
+                    &shared,
+                    &STOP,
+                );
                 Ok(())
             }))
         })
@@ -128,7 +161,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let shared = shared.clone();
         spawn_thread("mozart-tts-control", move || {
             guard_panic(move || {
-                control::serve(listener, shared, &STOP);
+                control::serve(listener, shared, cmd_tx, &STOP);
                 Ok(())
             })
         })
@@ -165,6 +198,7 @@ mod tests {
         let cli = Cli::try_parse_from(["mozart-tts", "--socket", "/run/mozart/tts.sock"]).unwrap();
         assert_eq!(cli.socket, PathBuf::from("/run/mozart/tts.sock"));
         assert!(cli.config.is_none());
+        assert!(!cli.defer_load);
 
         let cli = Cli::try_parse_from([
             "mozart-tts",
@@ -172,9 +206,11 @@ mod tests {
             "tts.sock",
             "--config",
             "mozart.toml",
+            "--defer-load",
         ])
         .unwrap();
         assert_eq!(cli.config, Some(PathBuf::from("mozart.toml")));
+        assert!(cli.defer_load);
 
         assert!(Cli::try_parse_from(["mozart-tts"]).is_err());
         assert!(Cli::try_parse_from(["mozart-tts", "--socket"]).is_err());

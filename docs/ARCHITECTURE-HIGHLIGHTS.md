@@ -11,7 +11,7 @@
 8 GB 统一内存的板端既要保证音频采集播放不卡顿，又要同时跑变声、降噪、识别、翻译、合成等多个模型。我们把系统拆成四个层次，数据流与控制流彻底分开（交互式详图见 `docs/architecture/mozart-new-architecture.html`）：
 
 ```text
-[用户接入层]   Web 控制台 (Vue) ──HTTP/SSE──► mozart-web-adapter ──┐
+[用户接入层]   Web 控制台 (Vue) ──HTTP/SSE──► mozart-web-adapter ──┬──► mozart-finder（按需检索·原料工作区）
                命令行工具 mozart-ctl ───────────────────────────────┼──► mozart-daemon（唯一控制权威·监管子进程）
                                                                     │      │ 仅经 Unix Socket 发控制信令，不碰音频流
                                                                     ▼      ▼
@@ -37,7 +37,7 @@
 | 硬件与音频实时层 | `mozart-pre`（Rust） | 全系统唯一打开声卡的进程。48 kHz 采一次音，经降噪、回声消除与重采样后一路直出、一路恒发给变声与识别；播放固定 48 kHz，按模式分时输出，实时线程不分配内存、不阻塞 |
 | 独立推理层 | `mozart-rvc`、`mozart-enhance`、`llama-server`（C++） | 隔离 GPU / TensorRT / ONNX 等重算力推理；Python 退出常驻运行时，只用于离线导出与按需导入 |
 | 语言与字幕层 | `mozart-asr`、`mozart-bridge`、`mozart-tts`（Rust） | 复用 `pre` 送出的 16 kHz 音频，完成流式识别与句末复核、翻译质检、字幕落盘及参考音色合成播报 |
-| 控制与接入层 | `mozart-daemon`、`mozart-web-adapter`、`mozart-ctl`（Rust） | `daemon` 是唯一控制权威，监管其余所有子进程并维护状态；网页适配器与命令行同级，全部经 `daemon.sock` 操作，不让浏览器直接编排推理与播放 |
+| 控制与接入层 | `mozart-daemon`、`mozart-web-adapter`、`mozart-ctl`、`mozart-finder`（Rust） | `daemon` 是唯一控制权威，监管其余所有子进程并维护状态；网页适配器与命令行同级，全部经 `daemon.sock` 操作；`mozart-finder` 按需唤醒并受严格域名策略与原料工作区隔离，不让浏览器直接编排推理与播放 |
 
 依赖方向单向收口：`core` 居最底层，只放跨语言契约和传输，不依赖其他组件；其余组件只依赖 `core`，彼此通过本机 Unix Socket 通信，不产生链接依赖。
 
@@ -65,7 +65,7 @@
 
 - **算法位可配置切换**：`pre` 的消费者列表、同层降噪与 WebRTC AEC3、ASR 语义断句后端（Smart Turn / SAVA，缺失自动回退）、多翻译模型与 TTS 引擎（PocketTTS / MOSS）均通过配置选择。实时变声与文件转换共用帧契约、推理进程和可选塑形器（见 [SPEC-03](SPEC/SPEC-03-rvc.md#塑形与备用手动调参)）。配置分“运行时生效”和“重启生效”，后者明确返回 `restart_required` 与受影响模块。
 - **模型预设与断流换模**：每个模型目录自带 `presets/default.toml` 保存五项会话参数，实时链与文件链共用载入路径，文件链在 GPU 交接后才取快照防串参。实时换模型走 `model use` 断流切换防双引擎爆内存，自动载入预设并写回基线，失败整体回退旧模型和旧参数。
-- **共享特征与一键安全导入**：HuBERT / RMVPE 共享特征引擎全机只存一份，多模型复用省内存省空间；成品模型目录自包含且默认只读，仅 `presets/` 与 `meta/`（展示名、标签、头像）由 `daemon` 原子写入。新增音色支持上传 `.pth` / `.zip`，由 `daemon` 托管 `tools/model/import_model.py` 完成转化与编译；停服前先做磁盘空间、解压防炸弹、权重唯一性与安全反序列化（`weights_only=True`）预检，发布后经 `RVC_RELOAD_REGISTRY` 热刷注册表，不中断活动流也不重载共享特征引擎（见 [SPEC-13](SPEC/SPEC-13-model-management.md)）。
+- **共享特征、一键导入与 AI 权重检索**：HuBERT / RMVPE 共享特征引擎全机只存一份，多模型复用省内存省空间；成品模型目录自包含且默认只读，仅 `presets/` 与 `meta/`（展示名、标签、头像）由 `daemon` 原子写入。新增音色支持网页 AI 检索整理原料（`mozart-finder` 独立按需子进程，基于单文件数据源 Skill 与只读域名白名单，见 [SPEC-14](SPEC/SPEC-14-weight-finder.md)）或本地上传 `.pth` / `.zip`，统一由 `daemon` 托管 `tools/model/import_model.py` 完成单次停服批编译发布；停服前先做磁盘空间、解压防炸弹、权重唯一性与安全反序列化（`weights_only=True`）预检，发布后经 `RVC_RELOAD_REGISTRY` 热刷注册表，不中断活动流也不重载共享特征引擎（见 [SPEC-13](SPEC/SPEC-13-model-management.md)）。
 
 ## 2 开发流程与运维体系：AI 协同与嵌入式 DevOps
 

@@ -1444,6 +1444,58 @@ fn model_import_status_and_cancel_round_trip() {
 }
 
 #[test]
+fn model_import_history_command_round_trips_and_validates_limit() {
+    let env = CtlEnv::new("model-import-history-ctl");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![(
+            ctl::DAEMON_MODEL_IMPORT_HISTORY,
+            ok_body(json!({
+                "records": [
+                    {
+                        "job_id": "import_12",
+                        "model_id": "demo-fail",
+                        "display_name": "Demo Fail",
+                        "item_id": "item-12",
+                        "state": "failed",
+                        "stage": "restoring_services",
+                        "failure_class": "resource_or_timeout",
+                        "error": "rvc did not list newly imported model(s) after reload: demo-fail",
+                        "log_tail": "stderr tail",
+                        "started_unix_ms": 1000,
+                        "finished_unix_ms": 2000
+                    }
+                ]
+            })),
+        )],
+    );
+
+    let bad_zero = env.run(&["model", "import-history", "--limit", "0"]);
+    assert_eq!(bad_zero.status.code(), Some(2));
+    let bad_hi = env.run(&["model", "import-history", "--limit", "51"]);
+    assert_eq!(bad_hi.status.code(), Some(2));
+
+    let hist_json = env.run(&["model", "import-history", "--limit", "5", "--json"]);
+    assert_eq!(stdout_json(&hist_json)["records"][0]["job_id"], "import_12");
+
+    let hist_human = env.run(&["model", "import-history"]);
+    assert_success(&hist_human);
+    let text = String::from_utf8_lossy(&hist_human.stdout);
+    assert!(
+        text.contains("import_12")
+            && text.contains("demo-fail")
+            && text.contains("restoring_services")
+            && text.contains("[resource_or_timeout]"),
+        "stdout: {text}"
+    );
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0], (ctl::DAEMON_MODEL_IMPORT_HISTORY, json!({"limit": 5})));
+    assert_eq!(reqs[1], (ctl::DAEMON_MODEL_IMPORT_HISTORY, json!({})));
+}
+
+#[test]
 fn model_meta_and_avatar_commands_serialize_and_render() {
     let env = CtlEnv::new("model-meta-cli");
     let meta_reply = json!({
@@ -1631,4 +1683,467 @@ fn model_remove_reload_and_enriched_list_render() {
         (ctl::DAEMON_MODEL_REMOVE, json!({"model_id": "old-voice"}))
     );
     assert_eq!(reqs[2], (ctl::DAEMON_MODEL_RELOAD, json!({})));
+}
+
+// ---- SPEC-14：model import --tier 与 finder 子命令（Unix socket HTTP/1.1 + SSE + 自动唤醒） ----
+
+#[test]
+fn model_import_forwards_tier_and_rejects_invalid_tier() {
+    let env = CtlEnv::new("model-import-tier");
+    let stub = StubDaemon::start(
+        &env.socket(),
+        vec![(
+            ctl::DAEMON_MODEL_IMPORT_SUBMIT,
+            ok_body(json!({
+                "job_id": "import_77",
+                "model_id": "demo-voice",
+                "state": "running"
+            })),
+        )],
+    );
+
+    let bad = env.run(&["model", "import", "/tmp/demo.pth", "--tier", "ultra", "--yes"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stub.requests().is_empty());
+
+    let ok = env.run(&[
+        "model",
+        "import",
+        "/tmp/demo.pth",
+        "--id",
+        "demo-voice",
+        "--tier",
+        "compact",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(
+        stdout_json(&ok),
+        json!({"job_id": "import_77", "model_id": "demo-voice", "state": "running"})
+    );
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].0, ctl::DAEMON_MODEL_IMPORT_SUBMIT);
+    assert_eq!(reqs[0].1["tier"], "compact");
+    assert_eq!(reqs[0].1["model_id"], "demo-voice");
+    assert_eq!(reqs[0].1["confirm_stop_services"], true);
+}
+
+struct MockFinderHttp {
+    requests: Arc<Mutex<Vec<(String, String, Value)>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockFinderHttp {
+    fn start(socket: &Path) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reqs_ref = Arc::clone(&requests);
+        let stop_ref = Arc::clone(&stop);
+
+        let thread = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut parts = req_line.trim().split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut content_len: usize = 0;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = h.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let mut raw_body = vec![0u8; content_len];
+                        if content_len > 0 {
+                            let _ = reader.read_exact(&mut raw_body);
+                        }
+                        let body_json = if raw_body.is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::from_slice(&raw_body).unwrap_or(Value::Null)
+                        };
+                        reqs_ref
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), path.clone(), body_json));
+
+                        let response = match (method.as_str(), path.as_str()) {
+                            ("GET", "/api/v1/finder/config") => http_ok_envelope(json!({
+                                "enabled": true,
+                                "llm_base_url": "https://api.example.invalid/v1",
+                                "llm_model": "demo-chat",
+                                "api_key_configured": true,
+                                "api_key_hint": "sk-...demo",
+                                "max_staging_bytes": 2_147_483_648u64
+                            })),
+                            ("GET", "/api/v1/finder/staging") => http_ok_envelope(json!({
+                                "used_bytes": 10_485_760u64,
+                                "max_bytes": 2_147_483_648u64,
+                                "max_staging_bytes": 2_147_483_648u64,
+                                "items": [
+                                    {
+                                        "item_id": "item-1",
+                                        "model_id": "demo-voice-1",
+                                        "display_name": "Demo Voice One",
+                                        "total_bytes": 5_242_880u64,
+                                        "preflight": "ok",
+                                        "preflight_ok": true,
+                                        "preflight_detail": {"status": "ok", "compatible": true},
+                                        "installed": false
+                                    },
+                                    {
+                                        "item_id": "item-2",
+                                        "model_id": "demo-voice-2",
+                                        "display_name": "Demo Voice Two",
+                                        "total_bytes": 5_242_880u64,
+                                        "preflight": "incompatible",
+                                        "preflight_ok": false,
+                                        "preflight_detail": {"status": "failed", "compatible": false, "detail": "unsupported version"},
+                                        "installed": false
+                                    }
+                                ],
+                                "download": null,
+                                "active_download": {
+                                    "active": false,
+                                    "bytes_downloaded": 0,
+                                    "downloaded_bytes": 0,
+                                    "files_done": 0,
+                                    "files_total": 0
+                                }
+                            })),
+                            ("GET", "/api/v1/finder/sources") => http_ok_envelope(json!({
+                                "sources": [
+                                    {
+                                        "name": "huggingface",
+                                        "display_name": "Hugging Face",
+                                        "asset_kinds": ["rvc"],
+                                        "enabled": true
+                                    },
+                                    {
+                                        "name": "wikimedia",
+                                        "display_name": "Wikimedia",
+                                        "asset_kinds": ["avatar"],
+                                        "enabled": true
+                                    }
+                                ],
+                                "rejected": []
+                            })),
+                            ("POST", "/api/v1/finder/sources/reload") => http_ok_envelope(json!({
+                                "reloaded": true,
+                                "sources": [
+                                    {"name": "huggingface", "display_name": "Hugging Face", "asset_kinds": ["rvc"], "enabled": true},
+                                    {"name": "wikimedia", "display_name": "Wikimedia", "asset_kinds": ["avatar"], "enabled": true}
+                                ],
+                                "rejected": []
+                            })),
+                            ("POST", "/api/v1/finder/chat") => {
+                                let chunks = [
+                                    "event: status_hint\ndata: {\"text\":\"Searching sources\"}\n\n",
+                                    "event: text_delta\ndata: {\"delta\":\"Found \"}\n\n",
+                                    "event: text_delta\ndata: {\"delta\":\"a matching voice.\"}\n\n",
+                                    "event: cards\ndata: {\"cards\":[{\"candidate_id\":\"cand-1\",\"display_name\":\"Demo Voice One\",\"source_id\":\"huggingface\",\"repo_id\":\"example/demo-voice\",\"license\":\"mit\",\"size_bytes\":5242880,\"page_url\":\"https://example.invalid/demo\"}]}\n\n",
+                                    "event: action_proposal\ndata: {\"proposal_id\":\"prop-1\",\"action_type\":\"install_models\",\"summary\":\"Install Demo Voice One\"}\n\n",
+                                    "event: done\ndata: {\"session_id\":\"sess-1\",\"message\":\"Found a matching voice.\"}\n\n",
+                                ];
+                                let mut out = String::from(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                );
+                                for chunk in chunks {
+                                    out.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+                                }
+                                out.push_str("0\r\n\r\n");
+                                out.into_bytes()
+                            }
+                            ("POST", "/api/v1/finder/staging/item-1/install") => {
+                                http_ok_envelope(json!({
+                                    "job_id": "import_101",
+                                    "model_id": "demo-voice-1",
+                                    "state": "running"
+                                }))
+                            }
+                            ("POST", "/api/v1/finder/staging/install-batch") => {
+                                http_ok_envelope(json!({
+                                    "batch_id": "batch_202",
+                                    "jobs": [
+                                        {"job_id": "import_201", "model_id": "demo-voice-1", "state": "running"},
+                                        {"job_id": "import_202", "model_id": "demo-voice-2", "state": "running"}
+                                    ]
+                                }))
+                            }
+                            ("DELETE", "/api/v1/finder/staging/item-1") => http_ok_envelope(json!({
+                                "item_id": "item-1",
+                                "deleted": true,
+                                "freed_bytes": 5_242_880u64
+                            })),
+                            _ => {
+                                let body = json!({
+                                    "status": "error",
+                                    "code": "NotFound",
+                                    "reason": format!("unhandled {method} {path}"),
+                                    "data": null
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .into_bytes()
+                            }
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<(String, String, Value)> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockFinderHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn http_ok_envelope(data: Value) -> Vec<u8> {
+    let body = json!({
+        "status": "ok",
+        "code": "Ok",
+        "reason": "",
+        "data": data
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn finder_commands_over_unix_http_socket_and_chunked_sse() {
+    let env = CtlEnv::new("finder-http");
+    let finder_sock = env.dir.join("finder.sock");
+    let mock = MockFinderHttp::start(&finder_sock);
+
+    // 1. status（人读 + --json）；active_download.active=false 时不得误报下载中。
+    let status_human = env.run(&["finder", "status"]);
+    assert_success(&status_human);
+    let text = String::from_utf8_lossy(&status_human.stdout);
+    assert!(
+        text.contains("demo-chat")
+            && text.contains("sk-...demo")
+            && text.contains("items=2")
+            && !text.contains("download "),
+        "stdout: {text}"
+    );
+    let status_json = stdout_json(&env.run(&["finder", "status", "--json"]));
+    assert_eq!(status_json["config"]["llm_model"], "demo-chat");
+    assert_eq!(status_json["staging"]["items"].as_array().unwrap().len(), 2);
+
+    // 2. sources list / reload。
+    let src_human = env.run(&["finder", "sources", "list"]);
+    assert_success(&src_human);
+    let src_text = String::from_utf8_lossy(&src_human.stdout);
+    assert!(src_text.contains("huggingface") && src_text.contains("wikimedia"), "{src_text}");
+    let reload = env.run(&["finder", "sources", "reload"]);
+    assert_success(&reload);
+    assert!(String::from_utf8_lossy(&reload.stdout).contains("sources reloaded: 2"));
+
+    // 3. ask（chunked SSE：人读自然语言 + 卡片 + 提案，以及 --json 逐事件 JSON）。
+    let ask_human = env.run(&["finder", "ask", "find a clear voice"]);
+    assert_success(&ask_human);
+    let ask_out = String::from_utf8_lossy(&ask_human.stdout);
+    assert!(
+        ask_out.contains("Found a matching voice.")
+            && ask_out.contains("Demo Voice One")
+            && ask_out.contains("cand-1")
+            && ask_out.contains("[proposal prop-1] install_models: Install Demo Voice One"),
+        "stdout: {ask_out}"
+    );
+    assert!(stderr_text(&ask_human).contains("[status] Searching sources"));
+
+    let ask_json = env.run(&["finder", "ask", "find a clear voice", "--json"]);
+    assert_success(&ask_json);
+    let events: Vec<Value> = String::from_utf8_lossy(&ask_json.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[1]["event"], "text_delta");
+    assert_eq!(events[1]["data"]["delta"], "Found ");
+    assert_eq!(events[3]["event"], "cards");
+    assert_eq!(events[4]["event"], "action_proposal");
+    assert_eq!(events[5]["event"], "done");
+
+    // 4. staging list：准确展示真实 preflight 状态（ok / incompatible），不得误报 ready。
+    let st_list = env.run(&["finder", "staging", "list"]);
+    assert_success(&st_list);
+    let st_text = String::from_utf8_lossy(&st_list.stdout);
+    assert!(
+        st_text.contains("item-1")
+            && st_text.contains(" ok\n")
+            && st_text.contains("demo-voice-2")
+            && st_text.contains(" incompatible\n")
+            && !st_text.contains("ready"),
+        "{st_text}"
+    );
+
+    // 5. staging install（非交互缺 --yes 退出 2；单条走 /{id}/install；多条走 /install-batch）。
+    let count_before = mock.requests().len();
+    let no_yes = env.run(&["finder", "staging", "install", "item-1"]);
+    assert_eq!(no_yes.status.code(), Some(2));
+    assert_eq!(mock.requests().len(), count_before);
+
+    let single = stdout_json(&env.run(&[
+        "finder",
+        "staging",
+        "install",
+        "item-1",
+        "--tier",
+        "balanced",
+        "--yes",
+        "--json",
+    ]));
+    assert_eq!(single["job_id"], "import_101");
+
+    let batch = env.run(&[
+        "finder",
+        "staging",
+        "install",
+        "item-1",
+        "item-2",
+        "--tier",
+        "compact",
+        "--yes",
+    ]);
+    assert_success(&batch);
+    let batch_out = String::from_utf8_lossy(&batch.stdout);
+    assert!(
+        batch_out.contains("batch_202") && batch_out.contains("demo-voice-2"),
+        "{batch_out}"
+    );
+
+    // 6. staging remove（非交互缺 --yes 退出 2；传 --yes 发 DELETE）。
+    let rm_no_yes = env.run(&["finder", "staging", "remove", "item-1"]);
+    assert_eq!(rm_no_yes.status.code(), Some(2));
+    let rm = env.run(&["finder", "staging", "remove", "item-1", "--yes"]);
+    assert_success(&rm);
+    assert!(String::from_utf8_lossy(&rm.stdout).contains("staging removed: item-1"));
+
+    // 核对发出的 HTTP 请求路径与请求体（含 compliance_confirmed）。
+    let reqs = mock.requests();
+    assert!(reqs.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p == "/api/v1/finder/staging/item-1/install"
+            && *b == json!({"confirm_stop_services": true, "compliance_confirmed": true, "tier": "balanced"})
+    }));
+    assert!(reqs.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p == "/api/v1/finder/staging/install-batch"
+            && *b == json!({"item_ids": ["item-1", "item-2"], "confirm_stop_services": true, "compliance_confirmed": true, "tier": "compact"})
+    }));
+    assert!(reqs.iter().any(|(m, p, _)| m == "DELETE" && p == "/api/v1/finder/staging/item-1"));
+}
+
+#[test]
+fn finder_auto_wakes_via_daemon_when_socket_absent() {
+    let env = CtlEnv::new("finder-autowake");
+    let finder_sock = env.dir.join("finder.sock");
+    assert!(!finder_sock.exists());
+
+    // 启动自定义 daemon 桩：收到 DAEMON_FINDER_WAKE 时才在 finder.sock 启动 MockFinderHttp。
+    let listener = Seqpacket::bind(&env.socket()).unwrap();
+    listener.listen(4).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let woke = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let woke_ref = Arc::clone(&woke);
+    let sock_for_thread = finder_sock.clone();
+
+    let daemon_thread = std::thread::spawn(move || {
+        let mut _mock_holder: Option<MockFinderHttp> = None;
+        while !stop_ref.load(Ordering::Acquire) {
+            if listener
+                .wait_readable(Some(Duration::from_millis(50)))
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(conn) = listener.accept() else {
+                continue;
+            };
+            while let Ok(msg) = conn.recv(Some(Duration::from_secs(1))) {
+                let reply = if msg.header.type_ == ctl::DAEMON_FINDER_WAKE {
+                    woke_ref.store(true, Ordering::Release);
+                    if _mock_holder.is_none() {
+                        _mock_holder = Some(MockFinderHttp::start(&sock_for_thread));
+                    }
+                    ok_body(json!({
+                        "socket_path": sock_for_thread.to_string_lossy(),
+                        "state": "running"
+                    }))
+                } else {
+                    error_body(ctl::CODE_UNKNOWN_COMMAND, "unexpected command")
+                };
+                if conn
+                    .send(msg.header.type_, msg.header.request_id, &reply)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let out = env.run(&["finder", "sources", "list", "--json"]);
+    let data = stdout_json(&out);
+    assert!(woke.load(Ordering::Acquire), "ctl 必须先调 DAEMON_FINDER_WAKE");
+    assert_eq!(data["sources"][0]["name"], "huggingface");
+
+    stop.store(true, Ordering::Release);
+    let _ = daemon_thread.join();
 }

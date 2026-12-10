@@ -26,8 +26,8 @@ tools/jetson-e2e.sh <SSH目标> [套件]      # 部署后测试
 
 ## 前端
 
-`web/` 提供 Vue/TypeScript 控制台，沿用旧界面的亮暗主题与分栏布局。
-独立 Rust 进程 `mozart-web-adapter` 托管静态页面，并通过 HTTP/SSE 连接 daemon。
+`web/` 提供 Vue/TypeScript 控制台，沿用旧界面的亮暗主题与分栏布局，并整合模型资产管理（[SPEC-13](docs/SPEC/SPEC-13-model-management.md)）与 AI 找音色（[SPEC-14](docs/SPEC/SPEC-14-weight-finder.md)）。
+独立 Rust 进程 `mozart-web-adapter` 托管静态页面，并通过 HTTP/SSE 连接 daemon；`/api/v1/finder/*` 请求按需唤醒并透传至独立子进程 `mozart-finder`。
 开发入口见 [web/README.md](web/README.md) 和 [web-adapter/README.md](web-adapter/README.md)，接口及命令面欠账见 [SPEC-06](docs/SPEC/SPEC-06-web.md)。
 本机适配器阶段包含真实 daemon、真实 ctl 和协议桩的集成测试，不执行实际 RVC 推理。
 板端已完成真实 RVC 文件、字幕恢复和翻译播报联调，见 [适配器报告](reports/web-adapter-20261117/RESULTS.md)。

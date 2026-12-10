@@ -42,6 +42,13 @@ async fn boundary_routes_and_static() {
     assert_eq!(router.clone().oneshot(oversized).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     let dup = router.clone().oneshot(request("GET", "/api/v1/devices?all=true&all=false", "localhost:8080", "")).await.unwrap();
     assert_eq!(dup.status(), StatusCode::BAD_REQUEST);
+    let bad_tail = router.clone().oneshot(request("GET", "/api/v1/events/subtitles?tail=yes", "localhost:8080", "")).await.unwrap();
+    assert_eq!(bad_tail.status(), StatusCode::BAD_REQUEST);
+    let ok_tail = router.clone().oneshot(request("GET", "/api/v1/events/subtitles?tail=true", "localhost:8080", "")).await.unwrap();
+    assert_eq!(ok_tail.status(), StatusCode::OK);
+    assert_eq!(ok_tail.headers()[header::CONTENT_TYPE], "text/event-stream");
+    drop(ok_tail);
+    app.streams.shutdown();
     let nav = Request::builder().uri("/some-page").header(header::HOST, "localhost:8080").header(header::ACCEPT, "text/html").body(Body::empty()).unwrap();
     let page = router.clone().oneshot(nav).await.unwrap();
     assert_eq!(&to_bytes(page.into_body(), 1024).await.unwrap()[..], b"page");
@@ -297,6 +304,175 @@ async fn capture_mixer_relays_to_daemon_and_checks_method() {
         )).await.unwrap();
         assert_eq!(resp.status(), status, "{method} {body}");
     }
+}
+
+#[tokio::test]
+async fn device_use_relays_and_validates_http_boundaries() {
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup(&dir).await;
+    let listener = Seqpacket::bind(&dir.path().join("test.sock")).unwrap();
+    listener.listen(8).unwrap();
+    let server = std::thread::spawn(move || {
+        let cases = [
+            (
+                json!({"kind":"capture","device":"plughw:CARD=MIC,DEV=0"}),
+                json!({"status":"ok","code":"Ok","reason":"","data":{"kind":"capture","device":"plughw:CARD=MIC,DEV=0","previous_device":"default"}}),
+            ),
+            (
+                json!({"kind":"playback","device":"default"}),
+                json!({"status":"ok","code":"Ok","reason":"","data":{"kind":"playback","device":"default","previous_device":"plughw:CARD=SPK,DEV=0"}}),
+            ),
+            (
+                json!({"kind":"capture","device":"missing"}),
+                json!({"status":"error","code":"InvalidArgument","reason":"device not found","data":null}),
+            ),
+            (
+                json!({"kind":"playback","device":"default"}),
+                json!({"status":"error","code":"NotReady","reason":"services stopped","data":null}),
+            ),
+        ];
+        for (expected, reply) in cases {
+            let conn = listener.accept().unwrap();
+            let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
+            let type_ = msg.header.type_;
+            assert_eq!(type_, ctl::DAEMON_DEVICE_USE);
+            assert!(serde_json::from_slice::<ctl::schema::DeviceUseRequest>(&msg.body).is_ok());
+            assert_eq!(serde_json::from_slice::<Value>(&msg.body).unwrap(), expected);
+            conn.send(ctl::DAEMON_DEVICE_USE, msg.header.request_id, &serde_json::to_vec(&reply).unwrap()).unwrap();
+        }
+    });
+
+    for (body, status, expected) in [
+        (
+            r#"{"kind":"capture","device":"plughw:CARD=MIC,DEV=0"}"#,
+            StatusCode::OK,
+            json!({"status":"ok","code":"Ok","reason":"","data":{"kind":"capture","device":"plughw:CARD=MIC,DEV=0","previous_device":"default"}}),
+        ),
+        (
+            r#"{"kind":"playback","device":"default"}"#,
+            StatusCode::OK,
+            json!({"status":"ok","code":"Ok","reason":"","data":{"kind":"playback","device":"default","previous_device":"plughw:CARD=SPK,DEV=0"}}),
+        ),
+        (
+            r#"{"kind":"capture","device":"missing"}"#,
+            StatusCode::BAD_REQUEST,
+            json!({"status":"error","code":"InvalidArgument","reason":"device not found","data":null}),
+        ),
+        (
+            r#"{"kind":"playback","device":"default"}"#,
+            StatusCode::CONFLICT,
+            json!({"status":"error","code":"NotReady","reason":"services stopped","data":null}),
+        ),
+    ] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(web_request("PUT", "/api/v1/devices/use", "application/json", body.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{body}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let actual: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(actual, expected);
+    }
+    server.join().unwrap();
+
+    for m in ["GET", "POST", "DELETE"] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(request(m, "/api/v1/devices/use", "localhost:8080", ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{m}");
+        assert_eq!(resp.headers()[header::ALLOW], "PUT", "{m}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{m}");
+    }
+
+    for ct in ["", "text/plain"] {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/devices/use")
+            .header(header::HOST, "localhost:8080");
+        if !ct.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        let resp = app
+            .router
+            .clone()
+            .oneshot(builder.body(Body::from(r#"{"kind":"capture","device":"default"}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "ct={ct}");
+    }
+
+    let query_resp = app
+        .router
+        .clone()
+        .oneshot(web_request(
+            "PUT",
+            "/api/v1/devices/use?foo=1",
+            "application/json",
+            br#"{"kind":"capture","device":"default"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(query_resp.status(), StatusCode::BAD_REQUEST);
+
+    for bad_body in [
+        "{}",
+        r#"{"kind":"duplex","device":"default"}"#,
+        r#"{"kind":"capture"}"#,
+        r#"{"kind":"capture","device":"default","extra":1}"#,
+        r#"{"kind":"capture","device":123}"#,
+        "[]",
+        "not json",
+    ] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(web_request(
+                "PUT",
+                "/api/v1/devices/use",
+                "application/json",
+                bad_body.as_bytes().to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+    }
+
+    // Disconnect after send returns 502 with unknown-result reason and does not retry.
+    let drop_dir = tempfile::tempdir().unwrap();
+    let drop_app = setup(&drop_dir).await;
+    let drop_listener = Seqpacket::bind(&drop_dir.path().join("test.sock")).unwrap();
+    drop_listener.listen(8).unwrap();
+    let drop_server = std::thread::spawn(move || {
+        let conn = drop_listener.accept().unwrap();
+        let msg = conn.recv(Some(Duration::from_secs(2))).unwrap();
+        let type_ = msg.header.type_;
+        assert_eq!(type_, ctl::DAEMON_DEVICE_USE);
+        drop(conn);
+        let mut fd = libc::pollfd { fd: drop_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 500) }, 0, "unexpected retry connection");
+    });
+    let resp = drop_app
+        .router
+        .clone()
+        .oneshot(web_request(
+            "PUT",
+            "/api/v1/devices/use",
+            "application/json",
+            br#"{"kind":"capture","device":"default"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("执行结果未知"));
+    drop_server.join().unwrap();
 }
 
 async fn setup_with_rpc_timeout(dir: &tempfile::TempDir, rpc_timeout_ms: u64) -> mozart_web_adapter::Application {

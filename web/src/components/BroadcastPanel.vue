@@ -17,6 +17,14 @@ const badge = computed(() => {
   }
   return { text: '播报中', tone: 'chip-ok' };
 });
+const queueSummary = computed(() => {
+  const b = props.status?.bridge;
+  if (!b) return '';
+  const parts: string[] = [];
+  if (b.speech_queue_depth > 0) parts.push(`播报队列 ${b.speech_queue_depth}`);
+  if (b.translate_failed > 0) parts.push(`翻译失败 ${b.translate_failed}`);
+  return parts.join(' · ');
+});
 </script>
 
 <template>
@@ -28,7 +36,7 @@ const badge = computed(() => {
     <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
     <AlertBanner v-if="status?.bridge && !status.bridge.translate_enabled" message="翻译已关闭，当前不会触发播报。" tone="warn" />
     <template v-if="status?.bridge">
-      <p class="text-xs md:text-micro text-ink-3 tabular-nums">播报队列 {{ status.bridge.speech_queue_depth }} · 翻译队列 {{ status.bridge.translate_queue_depth }} · 失败 {{ status.bridge.translate_failed }}</p>
+      <p v-if="queueSummary" class="text-xs md:text-micro text-ink-3 tabular-nums">{{ queueSummary }}</p>
       <div v-if="status.bridge.degraded.length" class="space-y-1.5">
         <AlertBanner v-for="reason in status.bridge.degraded" :key="reason" :message="reason" tone="warn" />
       </div>

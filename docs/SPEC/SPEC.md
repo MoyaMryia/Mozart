@@ -1,6 +1,6 @@
 # SPEC 索引
 
-状态：讨论中。最后更新：2026-12-05。
+状态：讨论中。最后更新：2026-12-10。
 
 ## 总体
 
@@ -34,6 +34,7 @@
 | 11 | [SPEC-11-preset.md](SPEC-11-preset.md) | 模型预设（按模型持久化会话参数） | 已实现 |
 | 12 | [SPEC-12-file-chain-params.md](SPEC-12-file-chain-params.md) | 文件链参数与档位单一来源 | 讨论中 |
 | 13 | [SPEC-13-model-management.md](SPEC-13-model-management.md) | 模型展示元数据、本地导入转化、注册表热重载与前端展示/定制演示页 | 已实现 |
+| 14 | [SPEC-14-weight-finder.md](SPEC-14-weight-finder.md) | AI 开源权重检索、单文件数据源 Skill、原料工作区整理与安装衔接 | 已完成板端单测与线上检索/续流实测，真实 PyTorch/trtexec 编译装机闭环待测 |
 
 阅读顺序按数据流：core → pre → rvc → daemon。语言、前端、设备、验证按需插入。
 
@@ -80,13 +81,15 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 2. **运行时状态归属**（已实现）：daemon 统一管运行时状态文件 `state.json`，桥不再自写 `bridge-state.json`。
 3. **对外控制面**（已定）：Rust 独立适配器进程，全包静态文件 + REST + SSE + 文件上传下载。进程生命周期已按方案 1 归 `daemon` 监管（与业务子进程同级），控制面角色与 `mozart-ctl` 同级——一切控制读写均经 `daemon.sock` 单一权威，不直控业务子进程（仅字幕流只读 `subtitles.jsonl`）。循环等待已破。
 4. **部署布局**（已定）：固定运行位 `~/mozart-runtime/bin` 为唯一部署目录，子进程同目录解析不变。releases 版本目录 + 原子切换为后续增强（SPEC-09 待办），不破坏同目录前提。
-5. **pre 分发消费者**（已定）：配置化，允许多支路，按统一规范声明消费者。待实现。
+5. **pre 分发消费者**（已实现）：配置化，允许多支路，按统一规范声明消费者（`[[pre.consumers]]`，见 `core/src/config.rs` 与 `pre/src/ai.rs`）。
 6. **控制信封对齐**（已实现）：TTS 任务应答改标准信封，type 回显请求号、体 `status`/`code`/`reason`/`data`，`utterance_id` 放 `data`。
 
 - [x] 实时与文件变声统一选择自动塑形或备用手动调参；保留五键模型预设，贯通配置、状态与控制台（[SPEC-03](SPEC-03-rvc.md#塑形与备用手动调参)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)、[SPEC-11](SPEC-11-preset.md)）。
 - [x] 修复默认塑形复审项：资产发布、实时参数对账、意图帧轴及控制台切换竞态（[SPEC-03](SPEC-03-rvc.md)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)）。
 - [x] 本机 `all` 检查显式运行独立的 `adapter` 阶段（`tools/ci-local.sh`）。
 - [x] 变声手动参数正向百分比滑块交互与 5 s 闭环一键试音校准（[SPEC-03](SPEC-03-rvc.md)、[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)）：`DAEMON_RVC_CALIBRATE`（`0x012E`，控制面总预算 `>= 20_000 ms`）经 `PRE_SET_MUTE` 停输出不停进程（不改 `State::mute`，无论成功、报错或超时均无条件恢复），由 `rvc` 的 `RVC_CALIBRATE`（`0x030A`，`daemon` 内部超时 `15_000 ms`）直绑 `rvc-in.sock` 采集 250 帧（5.0 s）16 kHz 干声闭环评分并返回推荐四参数与 8 项诊断摘要，不改 [SPEC-02](SPEC-02-pre.md) 协议、不写回 TOML/预设；前端仅在用户点击「应用推荐参数」后先写四参数再置 `manual_params = true`（不自动保存预设）；多预设继续归 [SPEC-11](SPEC-11-preset.md) 独立后续项（不阻塞主线）。
+- [x] AI 找音色全栈可靠性与国内外数据源升级（[SPEC-04](SPEC-04-daemon.md)、[SPEC-06](SPEC-06-web.md)、[SPEC-13](SPEC-13-model-management.md)、[SPEC-14](SPEC-14-weight-finder.md)、[config.md](../config.md)）：导入编译期保留 `mozart-finder` 在线（仅停重型推理/音频服务、不拦截 `DAEMON_FINDER_WAKE`），新增持久化有界导入历史（`DAEMON_MODEL_IMPORT_HISTORY` `0x0131`）与保注释 `[finder]` 配置写回（`DAEMON_FINDER_CONFIG_SET` `0x0132`），修复装后 `rvc` 就绪及目标 `model_id` 校验与前端退避刷新；`max_tool_steps` 默认改为 `0`（不限制，软预算 `1..=200` 强制终结汇总轮），补齐 8 站独立国内外数据源/头像 Skill 与短超时熔断、并发只读工具、后端解耦执行（`ActiveRunManager`）与增量落盘/断点续流、后端驱动卡片确认自动续跑、工作区硬链接去重与孤儿清理、安全 Markdown 渲染以及自动恢复活跃会话。
+- [x] 模型导入与找音色 Sculptor 自动装配（[SPEC-13](SPEC-13-model-management.md)、[SPEC-14](SPEC-14-weight-finder.md)）：`ModelImportSubmitRequest` 与找音色工作区/Agent 贯通可选四维 `sculptor_params`，未自带成对资产时按 `sculptor_params` 或 `meta.voice_hint`（含 `female`/`male`/`child`/`neutral`）单一来源基线写入 `sculptor.json` 并按 `--final-dir` 相对符号链接兼容共享 `sculptor.onnx`/`sculptor.engine`（零额外 GPU 编译，两者均未提供时不编造）。
 
 ### 输出模式转换研究
 
@@ -105,6 +108,20 @@ git log -S <已换掉的方案名> --oneline               # 该方案的来龙�
 只做索引：一行写日期、对象与动词，不复述方案内容；换方案的理由写在提交说明正文里。
 取全文用 `git log -S <关键词>`，按日取用 `git log --grep=2026-11-12`。
 
+- 2026-12-08：完成模型导入与找音色 Sculptor 自动装配（`ModelImportSubmitRequest.sculptor_params`、`voice_hint` 四声线基线派生、按 `--final-dir` 相对符号链接共享 `sculptor.onnx`/`sculptor.engine` 与无参数不编造不变量；SPEC-13、SPEC-14）。
+- 2026-12-08：精简主控制台交互并接入头像主色动态主题（横向模式与调参分段栏、变声参数置顶、点击头像切角、校准全卡接管、头像 WCAG AA 27 项主题变量与舞台动态流光），同时补齐找音色下载衔接结果追踪、`raw_files`/失败历史上下文与 `.is-conversing` 条件雾色舞台（SPEC-06、SPEC-13、SPEC-14）。
+- 2026-12-08：完成 AI 找音色全栈可靠性、国内外 8 源独立 Skill、编译期保活、导入历史（`0x0131`）、保注释 `[finder]` 配置写回（`0x0132`）与后端解耦断点续流/自动续跑升级（SPEC-04、SPEC-06、SPEC-13、SPEC-14、config）。
+- 2026-12-08：同步全仓文档、配置规范、规格待办与架构图以对齐最新代码与实测状态（补齐 `[finder]`、`[process].finder_bin`、`[pre.aec]` 新键及 `SPEC-01/02/03/04/05/06/08/09/10/13/14` 更新；全局）。
+- 2026-12-08：精简前端冗余 `.chip` 徽章，将全站 Toast 与告警横幅统一为无亮边高对比实心表面，去掉内嵌填充框多余边框，并将 Toast 提至 `body` 最顶层补强移动端避让与滑动关闭（SPEC-06）。
+- 2026-12-07：优化前端提示体系与文案，分离系统常驻状态横幅与过程性 M3 Snackbar，并统一全站告警横幅与线形进度条（SPEC-06）。
+- 2026-12-07：修复 Broadcast 防自激（新增 `[pre.aec]` 物理延时补偿、闭环延时微调与播报活跃窗残余抑制）、卸载 TTS 后进程回收释放显存，以及按发音单元估算时长与静音早停（SPEC-02、SPEC-04、SPEC-05）。
+- 2026-12-07：归档双阶段端到端管线优化实测与全量验收结果（23 用例回环、6 步显存互斥与板端 4 套件 E2E；SPEC-04、SPEC-05、SPEC-09）。
+- 2026-12-06：合入 M2/M3 优化：启用 `dsp`/`pre`/`asr`/`tts` 局部 `opt-level = 3` 与 `SCHED_FIFO`、SAVA 自适应底噪与 VAD 门控、中英文断句/质检修复，以及 `RVC_UNLOAD_MODEL`/`TTS_LOAD_MODEL`/`TTS_UNLOAD_MODEL` 8 GB 显存互斥（SPEC-02、SPEC-03、SPEC-04、SPEC-05、SPEC-09）。
+- 2026-12-06：完成 SPEC-14 全栈实现与主机协议桩闭环验收（`mozart-finder`、`daemon` 批编译与按需监管、`ctl`、`web-adapter` 与前端「AI 找音色」页；SPEC-14）。
+- 2026-12-06：定稿 AI 权重检索与原料工作区规格（基于 rig-core 的独立子进程 mozart-finder、单文件 Skill 域名策略注入、7 个正交工具、原料工作区解析整理、单次停服批编译安装与极简 AI 质感前端；SPEC-14）。
+- 2026-12-06：精简前端控制台冗余小字、重复模型徽章与常驻设备/技术标签（SPEC-06）。
+- 2026-12-06：前端修复手动调参开关未启用态外观，新增主页「快速切换」选角弹窗并升级角色舞台头像与名称视觉层级（SPEC-06、SPEC-13）。
+- 2026-12-06：立项实时变声链路两项无损提效待办：`pre` / `dsp` 局部 `opt-level = 3` 与采播线程实时调度（SPEC-02、SPEC-09），以及 RVC 特征与塑形链 `cudaMemcpy2DAsync` GPU 驻留串联（SPEC-03）。
 - 2026-12-05：实现并完成变声参数正向百分比滑块与 5 s 闭环一键试音校准本机全链验收（SPEC-03、SPEC-04、SPEC-06）。
 - 2026-12-04：定稿变声参数正向百分比滑块交互与 5 s 闭环一键试音校准规格（SPEC-03、SPEC-04、SPEC-06；`RVC_CALIBRATE` `0x030A`、`DAEMON_RVC_CALIBRATE` `0x012E` 与 `rvc-in.sock` 干声直采）。
 - 2026-12-04：新增模型资产管理规格（`meta/` 元数据与头像、`.pth`/`.zip` 导入转化流水线、`RVC_RELOAD_REGISTRY` 热重载、左侧模型区与线上训练演示页边界；SPEC-13、SPEC-03、SPEC-04、SPEC-06、SPEC-10、config）。

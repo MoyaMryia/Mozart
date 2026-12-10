@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ApiError, client, type ModelMetaPatch } from '../api';
 import type { ModelEntry, ModelMetaInfo, VoiceHint } from '../contracts';
+import { formatApiError } from '../messages';
 import {
   MODEL_AVATAR_ACCEPT,
   MODEL_AVATAR_MAX_LABEL,
@@ -23,9 +24,10 @@ import PendingResult from './PendingResult.vue';
 const props = defineProps<{
   model: ModelEntry;
   busy: boolean;
+  reloading?: boolean;
+  refreshBlocked?: boolean;
   error?: string;
   unknowns: string[];
-  ackReady: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -33,7 +35,7 @@ const emit = defineEmits<{
   saveMeta: [id: string, patch: ModelMetaPatch, done: (ok: boolean) => void];
   uploadAvatar: [id: string, file: File, done: (ok: boolean) => void];
   clearAvatar: [id: string, done: (ok: boolean) => void];
-  acknowledge: [];
+  refreshStatus: [];
   dismissError: [];
 }>();
 
@@ -127,7 +129,7 @@ onMounted(async () => {
     applySnapshot(snapshotFromInfo(data.meta));
   } catch (error) {
     if (initialFetchCancelled || fetchController.signal.aborted) return;
-    if (error instanceof ApiError) loadError.value = `${error.code}：${error.message}`;
+    if (error instanceof ApiError) loadError.value = formatApiError(error);
     else throw error;
   } finally {
     loading.value = false;
@@ -266,13 +268,13 @@ function onSubmit() {
         </button>
       </div>
 
-      <PendingResult :messages="unknowns" :enabled="ackReady" :busy="busy" @acknowledge="emit('acknowledge')" />
+      <PendingResult :messages="unknowns" :manual="false" :can-refresh="true" :reloading="reloading" :refresh-blocked="refreshBlocked" @refresh="emit('refreshStatus')" />
       <AlertBanner :message="error" dismissible @dismiss="emit('dismissError')" />
-      <AlertBanner :message="loadError" tone="warn" dismissible :auto-dismiss-ms="8000" @dismiss="loadError = ''" />
-      <AlertBanner :message="localError" dismissible :auto-dismiss-ms="8000" @dismiss="localError = ''" />
+      <AlertBanner :message="loadError" tone="warn" dismissible @dismiss="loadError = ''" />
+      <AlertBanner :message="localError" dismissible @dismiss="localError = ''" />
 
       <form class="space-y-3.5" @submit.prevent="onSubmit">
-        <div class="flex items-center gap-3.5 p-3 rounded-xl bg-subtle/60 border border-edge">
+        <div class="flex items-center gap-3.5 p-3 rounded-xl bg-subtle">
           <ModelAvatar
             :model-id="model.id"
             :display-name="previewDisplayName"

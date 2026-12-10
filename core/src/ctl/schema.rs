@@ -252,6 +252,12 @@ pub struct PreStatus {
     pub mute: bool,
     pub capture_device: String,
     pub playback_device: String,
+    /// 采集设备当前是否已打开并活跃（false 表示缺设备待机）。旧快照缺此字段按 true 还原。
+    #[serde(default = "default_true")]
+    pub capture_active: bool,
+    /// 播放设备当前是否已打开并活跃（false 表示缺设备待机）。旧快照缺此字段按 true 还原。
+    #[serde(default = "default_true")]
+    pub playback_active: bool,
     pub frames_captured: u64,
     pub frames_played: u64,
     pub frames_dropped: u64,
@@ -284,6 +290,10 @@ pub struct PreStatus {
     pub startup_id: String,
     pub last_error: Option<String>,
     pub version: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,7 +664,7 @@ pub struct DenoiseSetRequest {
 }
 
 /// 声学回声消除开关请求体（PRE_SET_AEC）：{"enabled": bool}。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AecSetRequest {
     pub enabled: bool,
@@ -902,6 +912,28 @@ pub enum ModelImportStage {
     RestoringServices,
 }
 
+/// 模型导入结构化失败归因（SPEC-14）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelImportFailureClass {
+    IncompatibleWeight,
+    ResourceOrTimeout,
+    ToolchainUnavailable,
+}
+
+/// 顺序批编译队列单项结果摘要（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportBatchItemResult {
+    pub model_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub state: ModelImportState,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub failure_class: Option<ModelImportFailureClass>,
+}
+
 /// 模型导入可用性与当前/最近任务快照（DAEMON_MODEL_IMPORT_STATUS / Status.model_import）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelImportStatus {
@@ -923,11 +955,51 @@ pub struct ModelImportStatus {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub failure_class: Option<ModelImportFailureClass>,
+    #[serde(default)]
     pub max_upload_bytes: u64,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub batch_index: Option<u32>,
+    #[serde(default)]
+    pub batch_total: Option<u32>,
+    #[serde(default)]
+    pub batch_results: Vec<ModelImportBatchItemResult>,
 }
 
-/// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Sculptor 音色塑形与 5 s 快速校准所需的四维韵律目标参数（SPEC-03 / SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SculptorParamsInput {
+    pub gender: i32,
+    pub target_f0: f64,
+    pub target_f0_std: f64,
+    pub softness: f64,
+}
+
+impl SculptorParamsInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.gender != 1 && self.gender != -1 {
+            return Err("sculptor_params.gender must be +1 or -1".to_string());
+        }
+        if !self.target_f0.is_finite() || self.target_f0 <= 0.0 {
+            return Err("sculptor_params.target_f0 must be finite and > 0".to_string());
+        }
+        if !self.target_f0_std.is_finite() || self.target_f0_std < 0.0 {
+            return Err("sculptor_params.target_f0_std must be finite and >= 0".to_string());
+        }
+        if !self.softness.is_finite() || !(0.0..=1.0).contains(&self.softness) {
+            return Err(
+                "sculptor_params.softness must be finite and within [0.0, 1.0]".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// DAEMON_MODEL_IMPORT_SUBMIT 请求体（SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelImportSubmitRequest {
     pub source_path: String,
@@ -939,7 +1011,174 @@ pub struct ModelImportSubmitRequest {
     pub meta: Option<ModelMetaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sculptor_params: Option<SculptorParamsInput>,
     pub confirm_stop_services: bool,
+}
+
+/// 模型导入历史持久化容量与查询默认上限（单一定义源，SPEC-13 / SPEC-14）。
+pub const MODEL_IMPORT_HISTORY_MAX_RECORDS: usize = 50;
+pub const MODEL_IMPORT_HISTORY_DEFAULT_LIMIT: u32 = 20;
+
+/// DAEMON_MODEL_IMPORT_HISTORY 请求体（SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelImportHistoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// 单条已落终态的模型导入历史记录（SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportHistoryRecord {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub state: ModelImportState,
+    pub stage: ModelImportStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<ModelImportFailureClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+    pub started_unix_ms: u64,
+    pub finished_unix_ms: u64,
+}
+
+/// DAEMON_MODEL_IMPORT_HISTORY 成功 data（SPEC-13 / SPEC-14）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportHistoryData {
+    pub records: Vec<ModelImportHistoryRecord>,
+}
+
+fn deserialize_optional_string_list_patch<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<Vec<String>>::deserialize(deserializer)?))
+}
+
+/// DAEMON_FINDER_CONFIG_SET 请求体（SPEC-14）：仅含 `[finder]` 非敏感字段，严禁接收任何密钥/令牌。
+/// `enabled_sources` 采用三态补丁语义：省略（`None`）保持不变、`null`（`Some(None)`）移除显式白名单回归默认源、
+/// 数组（`Some(Some([...]))`）写入显式启用源列表。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonFinderConfigSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string_list_patch"
+    )]
+    pub enabled_sources: Option<Option<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_steps: Option<u32>,
+}
+
+impl DaemonFinderConfigSetRequest {
+    pub fn is_empty(&self) -> bool {
+        self.llm_base_url.is_none()
+            && self.llm_model.is_none()
+            && self.enabled_sources.is_none()
+            && self.idle_timeout_secs.is_none()
+            && self.max_tool_steps.is_none()
+    }
+}
+
+/// DAEMON_FINDER_CONFIG_SET 成功 data（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonFinderConfigSetData {
+    pub updated: bool,
+}
+
+/// 脱敏诊断文本中的本机绝对路径（SPEC-13）：保留清晰错误上下文与末段文件名（`/home/<user>` 等用户目录除外），
+/// 屏蔽宿主目录结构与用户名，同时完整保留 `https://` 等 URL 与普通错误文本。
+pub fn sanitize_diagnostic_paths(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices().peekable();
+    let mut prev: Option<char> = None;
+
+    while let Some((idx, ch)) = chars.next() {
+        let is_delim = prev.is_none()
+            || prev.is_some_and(|c| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '(' | '[' | '{' | '=' | ',' | ';' | '<' | ':')
+            });
+        if ch == '/' && is_delim && !raw[idx..].starts_with("//") && !raw[..idx].ends_with(":/") {
+            let mut end = idx + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace()
+                    || matches!(next_ch, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | ':')
+                {
+                    break;
+                }
+                end = next_idx + next_ch.len_utf8();
+                chars.next();
+            }
+            let token = &raw[idx..end];
+            if let Some(redacted) = redact_abs_path_token(token) {
+                out.push_str(&redacted);
+            } else {
+                out.push_str(token);
+            }
+            prev = token.chars().last();
+        } else {
+            out.push(ch);
+            prev = Some(ch);
+        }
+    }
+    out
+}
+
+fn redact_abs_path_token(token: &str) -> Option<String> {
+    let rest = token.strip_prefix('/')?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let first = segments[0];
+    let valid_first = first
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '.')
+        && first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid_first {
+        return None;
+    }
+    if token.ends_with('/') {
+        return Some("<path>".to_string());
+    }
+    let is_user_home_root = matches!(first, "home" | "Users");
+    if is_user_home_root && segments.len() <= 2 {
+        return Some("<path>".to_string());
+    }
+    let last = *segments.last().unwrap();
+    if last == "." || last == ".." {
+        return Some("<path>".to_string());
+    }
+    Some(format!("<path>/{last}"))
 }
 
 /// DAEMON_MODEL_IMPORT_SUBMIT 成功 data（SPEC-13）。
@@ -948,6 +1187,28 @@ pub struct ModelImportSubmitData {
     pub job_id: String,
     pub model_id: String,
     pub state: ModelImportState,
+}
+
+/// DAEMON_MODEL_IMPORT_BATCH_SUBMIT 请求体（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelImportBatchSubmitRequest {
+    pub items: Vec<ModelImportSubmitRequest>,
+    pub confirm_stop_services: bool,
+}
+
+/// DAEMON_MODEL_IMPORT_BATCH_SUBMIT 成功 data（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelImportBatchSubmitData {
+    pub batch_id: String,
+    pub jobs: Vec<ModelImportSubmitData>,
+}
+
+/// DAEMON_FINDER_WAKE 成功 data（SPEC-14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonFinderWakeData {
+    pub socket_path: String,
+    pub state: String,
 }
 
 /// DAEMON_MODEL_IMPORT_CANCEL 请求体（SPEC-13）。
@@ -1884,7 +2145,12 @@ mod tests {
             stage: Some(ModelImportStage::CompilingRealtime),
             percent: 45,
             error: None,
+            failure_class: None,
             max_upload_bytes: 536_870_912,
+            batch_id: None,
+            batch_index: None,
+            batch_total: None,
+            batch_results: Vec::new(),
         };
         round_trip(&import_status);
 
@@ -2026,5 +2292,191 @@ mod tests {
         assert_eq!(data_json["rms_mix_rate"], 0.25);
         assert_eq!(data_json["diagnostics"]["has_index"], false);
         assert_eq!(data_json["diagnostics"]["voiced_frames"], 158);
+    }
+
+    #[test]
+    fn model_import_history_and_finder_config_set_schemas_round_trip() {
+        // ModelImportSubmitRequest 向后兼容省略 item_id，也接受显式 item_id。
+        let without_item: ModelImportSubmitRequest = serde_json::from_str(
+            r#"{"source_path":"/tmp/m.pth","confirm_stop_services":true}"#,
+        )
+        .unwrap();
+        assert_eq!(without_item.item_id, None);
+        let with_item: ModelImportSubmitRequest = serde_json::from_str(
+            r#"{"source_path":"/tmp/m.pth","item_id":"item-abc","confirm_stop_services":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_item.item_id.as_deref(), Some("item-abc"));
+        let wire = round_trip(&with_item);
+        assert_eq!(wire["item_id"], "item-abc");
+
+        // ModelImportHistoryRequest / Record / Data 往返与严格未知键拒绝。
+        let hist_default: ModelImportHistoryRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(hist_default.limit, None);
+        let hist_lim: ModelImportHistoryRequest = serde_json::from_str(r#"{"limit":15}"#).unwrap();
+        assert_eq!(hist_lim.limit, Some(15));
+        assert!(serde_json::from_str::<ModelImportHistoryRequest>(r#"{"limit":10,"x":1}"#).is_err());
+
+        let record = ModelImportHistoryRecord {
+            job_id: "import_1".to_string(),
+            batch_id: Some("batch_1".to_string()),
+            model_id: "voice-1".to_string(),
+            display_name: Some("示例音色".to_string()),
+            item_id: Some("item-1".to_string()),
+            state: ModelImportState::Failed,
+            stage: ModelImportStage::CompilingFile,
+            failure_class: Some(ModelImportFailureClass::ResourceOrTimeout),
+            error: Some("trtexec out of memory".to_string()),
+            log_tail: Some("OOM while building engine".to_string()),
+            started_unix_ms: 1_700_000_000_000,
+            finished_unix_ms: 1_700_000_060_000,
+        };
+        let hist_data = ModelImportHistoryData {
+            records: vec![record],
+        };
+        let hist_json = round_trip(&hist_data);
+        assert_eq!(hist_json["records"][0]["job_id"], "import_1");
+        assert_eq!(hist_json["records"][0]["item_id"], "item-1");
+        assert_eq!(hist_json["records"][0]["state"], "failed");
+        assert_eq!(hist_json["records"][0]["stage"], "compiling_file");
+        assert_eq!(
+            hist_json["records"][0]["failure_class"],
+            "resource_or_timeout"
+        );
+
+        // DaemonFinderConfigSetRequest：三态 enabled_sources 与严禁密钥字段。
+        let empty: DaemonFinderConfigSetRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.enabled_sources, None);
+
+        let clear_sources: DaemonFinderConfigSetRequest =
+            serde_json::from_str(r#"{"enabled_sources":null,"max_tool_steps":0}"#).unwrap();
+        assert!(!clear_sources.is_empty());
+        assert_eq!(clear_sources.enabled_sources, Some(None));
+        assert_eq!(clear_sources.max_tool_steps, Some(0));
+        let clear_json = round_trip(&clear_sources);
+        assert!(clear_json["enabled_sources"].is_null());
+        assert_eq!(clear_json["max_tool_steps"], 0);
+
+        let set_sources: DaemonFinderConfigSetRequest = serde_json::from_str(
+            r#"{"llm_base_url":"https://api.example.invalid/v1","llm_model":"demo","enabled_sources":["modelscope","huggingface"],"idle_timeout_secs":600,"max_tool_steps":40}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set_sources.enabled_sources,
+            Some(Some(vec![
+                "modelscope".to_string(),
+                "huggingface".to_string()
+            ]))
+        );
+        round_trip(&set_sources);
+        round_trip(&DaemonFinderConfigSetData { updated: true });
+
+        for forbidden in [
+            r#"{"llm_api_key":"sk-secret"}"#,
+            r#"{"api_key":"sk-secret"}"#,
+            r#"{"source_tokens":{"github":"tok"}}"#,
+            r#"{"unknown":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<DaemonFinderConfigSetRequest>(forbidden).is_err(),
+                "DaemonFinderConfigSetRequest 必须拒绝敏感或未知字段：{forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_diagnostic_paths_redacts_host_paths_while_preserving_urls_and_context() {
+        assert_eq!(
+            sanitize_diagnostic_paths(
+                r#"File "/home/alice/Mozart/tools/model/import_model.py", line 42, in export"#
+            ),
+            r#"File "<path>/import_model.py", line 42, in export"#
+        );
+        assert_eq!(
+            sanitize_diagnostic_paths("failed reading /home/alice and /home/alice/"),
+            "failed reading <path> and <path>"
+        );
+        assert_eq!(
+            sanitize_diagnostic_paths("trtexec /usr/src/tensorrt/bin/trtexec: OOM on step 1/2"),
+            "trtexec <path>/trtexec: OOM on step 1/2"
+        );
+        assert_eq!(
+            sanitize_diagnostic_paths(
+                "download https://hf-mirror.com/org/repo/resolve/main/a.pth failed (HTTP 502)"
+            ),
+            "download https://hf-mirror.com/org/repo/resolve/main/a.pth failed (HTTP 502)"
+        );
+        assert_eq!(
+            sanitize_diagnostic_paths("unsupported RVC version 'v1'; Mozart requires 'v2'"),
+            "unsupported RVC version 'v1'; Mozart requires 'v2'"
+        );
+    }
+
+    #[test]
+    fn sculptor_params_input_validates_bounds_and_round_trips() {
+        let valid = SculptorParamsInput {
+            gender: 1,
+            target_f0: 244.0,
+            target_f0_std: 3.0,
+            softness: 0.68,
+        };
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            SculptorParamsInput {
+                gender: -1,
+                target_f0: 100.0,
+                target_f0_std: 0.0,
+                softness: 0.0,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(SculptorParamsInput {
+            gender: 1,
+            target_f0: 260.0,
+            target_f0_std: 2.5,
+            softness: 1.0,
+        }
+        .validate()
+        .is_ok());
+
+        for bad in [
+            SculptorParamsInput { gender: 0, ..valid },
+            SculptorParamsInput { gender: 2, ..valid },
+            SculptorParamsInput { target_f0: 0.0, ..valid },
+            SculptorParamsInput { target_f0: -10.0, ..valid },
+            SculptorParamsInput { target_f0: f64::NAN, ..valid },
+            SculptorParamsInput { target_f0: f64::INFINITY, ..valid },
+            SculptorParamsInput { target_f0_std: -0.1, ..valid },
+            SculptorParamsInput { target_f0_std: f64::NAN, ..valid },
+            SculptorParamsInput { softness: -0.01, ..valid },
+            SculptorParamsInput { softness: 1.01, ..valid },
+            SculptorParamsInput { softness: f64::INFINITY, ..valid },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        // Backwards compatible when omitted; round-trips cleanly when set; rejects unknown keys.
+        let omitted: ModelImportSubmitRequest =
+            serde_json::from_str(r#"{"source_path":"/tmp/a.pth","confirm_stop_services":true}"#)
+                .unwrap();
+        assert_eq!(omitted.sculptor_params, None);
+        let omitted_wire = serde_json::to_value(&omitted).unwrap();
+        assert!(omitted_wire.get("sculptor_params").is_none());
+
+        let with_sculptor: ModelImportSubmitRequest = serde_json::from_str(
+            r#"{"source_path":"/tmp/a.pth","sculptor_params":{"gender":1,"target_f0":244.0,"target_f0_std":3.0,"softness":0.68},"confirm_stop_services":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_sculptor.sculptor_params, Some(valid));
+        let wire = round_trip(&with_sculptor);
+        assert_eq!(wire["sculptor_params"]["gender"], 1);
+        assert_eq!(wire["sculptor_params"]["target_f0"], 244.0);
+
+        assert!(serde_json::from_str::<SculptorParamsInput>(
+            r#"{"gender":1,"target_f0":220.0,"target_f0_std":2.5,"softness":0.5,"extra":1}"#
+        )
+        .is_err());
     }
 }

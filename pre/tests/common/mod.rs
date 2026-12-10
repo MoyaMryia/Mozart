@@ -32,6 +32,12 @@ pub fn run_dir(tag: &str) -> PathBuf {
 
 /// 写配置并拉起 pre；采集/播放用 ALSA null 设备（无硬件依赖）。
 pub fn spawn_pre(dir: &Path, config_text: &str) -> ChildGuard {
+    spawn_pre_with_env(dir, config_text, &[])
+}
+
+/// 写配置并附带额外环境变量拉起 pre。
+#[allow(dead_code)]
+pub fn spawn_pre_with_env(dir: &Path, config_text: &str, envs: &[(&str, &str)]) -> ChildGuard {
     let config = dir.join("mozart.toml");
     std::fs::write(&config, config_text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_mozart-pre"));
@@ -42,6 +48,9 @@ pub fn spawn_pre(dir: &Path, config_text: &str) -> ChildGuard {
         .arg(&config)
         .env_remove("MOZART_CONFIG")
         .env_remove("MOZART_RUN_DIR");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     ChildGuard(command.spawn().expect("启动 mozart-pre"))
 }
 

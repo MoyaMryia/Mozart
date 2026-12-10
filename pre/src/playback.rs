@@ -8,7 +8,7 @@
 
 use crate::alsa_stream::{self, Op, StreamError};
 use crate::route::{FadeIn, Mute, Router, FADE_SAMPLES};
-use crate::state::{Shared, Speaker};
+use crate::state::{Shared, Speaker, StandbyRetry};
 use alsa::Direction;
 use mozart_core::ctl::schema::{PlayoutPolicy, PlayoutSetRequest, Route};
 use mozart_core::ring::Ring;
@@ -26,6 +26,48 @@ const PLAYBACK_JITTER_WAIT: Duration = Duration::from_millis(4);
 /// 播报空窗保持时长：TTS 环空后等待后续播报帧的窗口，期间静音实时；
 /// 窗口耗尽恢复实时（SPEC-05 播报投递「播完恢复」）。
 const BROADCAST_HOLDOFF: Duration = Duration::from_millis(200);
+/// 判定当前播报帧或最终扬声器输出是否处于可感回声幅度的下限（-80 dBFS）。
+const TTS_ECHO_ACTIVE_RMS: f32 = 1e-4;
+/// 播报最后非静音帧离开 ALSA DAC 后的房间/USB 声学尾音窗口（300 ms）。
+const TTS_ACOUSTIC_TAIL_NS: u64 = 300_000_000;
+
+fn frame_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let power: f32 = samples.iter().map(|&s| s * s).sum();
+    (power / samples.len() as f32).sqrt()
+}
+
+fn is_tts_frame_audible(tts_allowed: bool, tts_frame: Option<&OutputFrame>) -> bool {
+    tts_allowed
+        && tts_frame.is_some_and(|frame| {
+            let valid = (frame.valid_samples as usize).min(OUTPUT_SAMPLES);
+            if valid == 0 {
+                return false;
+            }
+            let pcm = frame.pcm;
+            frame_rms(&pcm[..valid]) > TTS_ECHO_ACTIVE_RMS
+        })
+}
+
+fn update_tts_echo_state(
+    shared: &Shared,
+    policy: PlayoutPolicy,
+    tts_frame_non_silent: bool,
+    mono: &[f32; RAW_SAMPLES],
+    render_at_ns: u64,
+) -> bool {
+    if !matches!(policy, PlayoutPolicy::Legacy | PlayoutPolicy::BroadcastOnly) {
+        shared.clear_tts_echo_window();
+        return false;
+    }
+    let tts_echo_now = tts_frame_non_silent && frame_rms(mono) > TTS_ECHO_ACTIVE_RMS;
+    if tts_echo_now {
+        shared.record_tts_echo_until(render_at_ns.saturating_add(TTS_ACOUSTIC_TAIL_NS));
+    }
+    tts_echo_now
+}
 
 /// 扬声器分时调度（纯逻辑，不触碰设备与环）：播报优先，播报空窗 holdoff
 /// 后恢复实时。时间经参数注入，便于逐分支单测。
@@ -470,8 +512,42 @@ fn runtime_render_delay_ms(pcm: &alsa::pcm::PCM, fallback_ms: u16) -> u16 {
         .unwrap_or(fallback_ms)
 }
 
+fn is_unpaced_null_playback_device(device: &str) -> bool {
+    device.trim().eq_ignore_ascii_case("null")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_playback_pcm(
+    pcm: &mut Option<alsa::pcm::PCM>,
+    probe: &mut Option<crate::aec_probe::Stream>,
+    playback_delay_ms: &mut u16,
+    is_null_playback: &mut bool,
+    target: &str,
+    ref_tx: &mut crate::aec::RefSender,
+    fade_in: &mut FadeIn,
+    shared: &Shared,
+    new_pcm: alsa::pcm::PCM,
+) {
+    if let Some(probe) = probe.as_mut() {
+        probe.discontinuity();
+    }
+    *is_null_playback = is_unpaced_null_playback_device(target);
+    *playback_delay_ms = if *is_null_playback {
+        0
+    } else {
+        buffer_delay_ms(&new_pcm)
+    };
+    *pcm = Some(new_pcm);
+    shared.set_playback_active(true);
+    shared.refresh_aec_device_delay();
+    ref_tx.discontinuity();
+    fade_in.trigger();
+    shared.clear_startup_open_error_if_ready();
+}
+
 /// 播放线程主体。启动阶段若指定播放设备未就绪（`pcm == None`），按 20 ms 节拍继续排空
-/// 音频环并响应路线/静音确认与 `PRE_SET_DEVICE` 热切接入；运行中遇致命流错误仍返回 `Err`。
+/// 音频环、响应路线/静音确认与 `PRE_SET_DEVICE` 热切，并按指数退避自动重连当前设备；
+/// 运行中遇致命流错误仍返回 `Err`。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     mut pcm: Option<alsa::pcm::PCM>,
@@ -483,6 +559,7 @@ pub fn run(
     mut probe: Option<crate::aec_probe::Stream>,
     mut ref_tx: crate::aec::RefSender,
 ) -> Result<(), String> {
+    crate::enable_realtime_scheduling("playback", &shared);
     let mut stereo = [0i16; RAW_SAMPLES * 2];
     let mut router = Router::new(Route::Direct);
     let mut mute = Mute::new();
@@ -491,9 +568,15 @@ pub fn run(
     let mut previous_speaker = Speaker::Realtime;
     let mut previous_policy = PlayoutPolicy::Silent;
     let mut rvc_resampler = BoundaryResampler::new();
-    let mut playback_delay_ms = pcm.as_ref().map(buffer_delay_ms).unwrap_or(0);
+    let mut is_null_playback = is_unpaced_null_playback_device(&shared.playback_switch.current());
+    let mut playback_delay_ms = if is_null_playback {
+        0
+    } else {
+        pcm.as_ref().map(buffer_delay_ms).unwrap_or(0)
+    };
     let mut underruns = 0u64;
     let mut reported = 0u64;
+    let mut retry = StandbyRetry::new();
     shared.set_playback_active(pcm.is_some());
     loop {
         let frame_start = Instant::now();
@@ -510,16 +593,18 @@ pub fn run(
                         timestamp,
                     )
                 },
-                |_, new_pcm| {
-                    if let Some(probe) = &mut probe {
-                        probe.discontinuity();
-                    }
-                    playback_delay_ms = buffer_delay_ms(&new_pcm);
-                    pcm = Some(new_pcm);
-                    shared.set_playback_active(true);
-                    ref_tx.discontinuity();
-                    fade_in.trigger();
-                    shared.clear_startup_open_error_if_ready();
+                |target, new_pcm| {
+                    install_playback_pcm(
+                        &mut pcm,
+                        &mut probe,
+                        &mut playback_delay_ms,
+                        &mut is_null_playback,
+                        target,
+                        &mut ref_tx,
+                        &mut fade_in,
+                        &shared,
+                        new_pcm,
+                    );
                 },
             );
         }
@@ -532,6 +617,9 @@ pub fn run(
             shared.playback_ack.store(request_id, Ordering::SeqCst);
         }
         previous_policy = policy;
+        if !matches!(policy, PlayoutPolicy::Legacy | PlayoutPolicy::BroadcastOnly) {
+            shared.clear_tts_echo_window();
+        }
 
         // 播报优先：仅播报连续发帧期给微抖动等待，holdoff 空窗期与实时态零等待。
         let tts_allowed = matches!(policy, PlayoutPolicy::Legacy | PlayoutPolicy::BroadcastOnly);
@@ -554,19 +642,54 @@ pub fn run(
 
         let Some(active_pcm) = pcm.as_ref() else {
             shared.set_playback_active(false);
+            shared.clear_tts_echo_window();
             // 无有效播放设备时仅按 20 ms 节拍排空环而不累加 tts_frames_played / rvc_playout_gap 等实播计数。
             let _ = trunk.pop(Some(Duration::ZERO));
             drain_rvc_skipped(&rvc, &shared);
             rvc_resampler.reset();
-            if let Some(remaining) = REALTIME_FRAME_WAIT.checked_sub(frame_start.elapsed()) {
-                std::thread::sleep(remaining);
-            }
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if !shared.playback_switch.has_pending() && retry.is_due(Instant::now()) {
+                let timestamp = probe.is_some();
+                if shared.playback_switch.try_reconnect_standby(
+                    |target| {
+                        alsa_stream::open_and_verify_io(
+                            "playback",
+                            target,
+                            Direction::Playback,
+                            timestamp,
+                        )
+                    },
+                    |target, new_pcm| {
+                        install_playback_pcm(
+                            &mut pcm,
+                            &mut probe,
+                            &mut playback_delay_ms,
+                            &mut is_null_playback,
+                            target,
+                            &mut ref_tx,
+                            &mut fade_in,
+                            &shared,
+                            new_pcm,
+                        );
+                    },
+                    |target, err| {
+                        retry.record_failure(Instant::now());
+                        shared.record_standby_open_error("playback", target, err);
+                    },
+                ) || shared.playback_switch.has_pending()
+                {
+                    continue;
+                }
+            }
+            if let Some(remaining) = REALTIME_FRAME_WAIT.checked_sub(frame_start.elapsed()) {
+                std::thread::sleep(remaining);
             }
             continue;
         };
 
+        let tts_frame_non_silent = is_tts_frame_audible(tts_allowed, tts_frame.as_ref());
         let mut mono = match state {
             Speaker::Broadcast => step_broadcast(
                 prev,
@@ -615,11 +738,30 @@ pub fn run(
         match transfer_res {
             Ok(()) => {
                 shared.add_played(1);
-                if shared.aec_enabled() {
-                    let delay_ms = runtime_render_delay_ms(active_pcm, playback_delay_ms);
+                let aec_on = shared.aec_enabled();
+                if aec_on || tts_frame_non_silent {
+                    let delay_ms = if is_null_playback {
+                        0
+                    } else {
+                        runtime_render_delay_ms(active_pcm, playback_delay_ms)
+                    };
                     let render_at_ns =
                         crate::capture::now_ns() + u64::from(delay_ms) * 1_000_000;
-                    ref_tx.push_timed(&mono, delay_ms, render_at_ns);
+                    let tts_echo_now = update_tts_echo_state(
+                        &shared,
+                        policy,
+                        tts_frame_non_silent,
+                        &mono,
+                        render_at_ns,
+                    );
+                    if aec_on {
+                        ref_tx.push_timed_broadcast(&mono, delay_ms, render_at_ns, tts_echo_now);
+                    }
+                }
+                if is_null_playback {
+                    if let Some(remaining) = REALTIME_FRAME_WAIT.checked_sub(frame_start.elapsed()) {
+                        std::thread::sleep(remaining);
+                    }
                 }
             }
             Err(StreamError::Cancelled) => return Ok(()),
@@ -639,6 +781,13 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unpaced_null_playback_device_detected_case_insensitively() {
+        assert!(super::is_unpaced_null_playback_device("null"));
+        assert!(super::is_unpaced_null_playback_device(" NULL "));
+        assert!(!super::is_unpaced_null_playback_device("plughw:CARD=Device,DEV=0"));
+        assert!(!super::is_unpaced_null_playback_device("dmix:CARD=Device,DEV=0"));
+    }
     #[test]
     fn speech_fence_rejects_delayed_old_frame_and_accepts_new() {
         let frame = || {
@@ -1201,5 +1350,75 @@ mod tests {
             "10 ms 抖动不得超过实时变声等待预算"
         );
         assert!(out.iter().all(|&sample| (sample - 0.35).abs() < 1e-6));
+    }
+
+    #[test]
+    fn active_tts_window_separates_broadcast_silence_tail_and_realtime_only() {
+        let shared = crate::state::test_shared("cap", "play", "startup");
+        let meta = FrameMeta {
+            pts_ns: 0,
+            frame_idx: 0,
+            vad_flag: 1,
+            energy_db: 0,
+            conf: 0,
+            segment_id: 0,
+        };
+        let now_ns = 10_000_000_000u64;
+
+        // 1. BroadcastOnly silence: speaker_state can be Broadcast, but tts_playing_active MUST be false.
+        shared.set_playout_policy(PlayoutPolicy::BroadcastOnly);
+        shared.set_speaker_state(Speaker::Broadcast);
+        assert_eq!(
+            shared.status(crate::state::QueueReadout::default()).speaker_state,
+            "broadcast"
+        );
+        assert!(!is_tts_frame_audible(true, None));
+        assert!(!shared.is_tts_playing_active(now_ns));
+
+        // 2. Zero-valid or zero-PCM TTS frame does not activate echo window.
+        let mut zero_valid = OutputFrame::new_48k(meta, [0.25; OUTPUT_SAMPLES]);
+        zero_valid.valid_samples = 0;
+        assert!(!is_tts_frame_audible(true, Some(&zero_valid)));
+        let zero_pcm = OutputFrame::new_48k(meta, [0.0; OUTPUT_SAMPLES]);
+        assert!(!is_tts_frame_audible(true, Some(&zero_pcm)));
+
+        // 3. Muted post-fade mono does not activate echo window.
+        let active_tts = OutputFrame::new_48k(meta, [0.20; OUTPUT_SAMPLES]);
+        assert!(is_tts_frame_audible(true, Some(&active_tts)));
+        assert!(!update_tts_echo_state(
+            &shared,
+            PlayoutPolicy::BroadcastOnly,
+            true,
+            &[0.0; RAW_SAMPLES],
+            now_ns,
+        ));
+        assert!(!shared.is_tts_playing_active(now_ns));
+
+        // 4. Non-silent Broadcast TTS activates window through render_at_ns + 300 ms, then expires at +301 ms.
+        assert!(update_tts_echo_state(
+            &shared,
+            PlayoutPolicy::BroadcastOnly,
+            true,
+            &[0.20; RAW_SAMPLES],
+            now_ns,
+        ));
+        assert!(shared.is_tts_playing_active(now_ns));
+        assert!(shared.is_tts_playing_active(now_ns + TTS_ACOUSTIC_TAIL_NS));
+        assert!(!shared.is_tts_playing_active(now_ns + TTS_ACOUSTIC_TAIL_NS + 1_000_000));
+
+        // 5. Switching to RealtimeOnly (rvc) clears and suppresses active TTS window immediately.
+        shared.set_playout_policy(PlayoutPolicy::RealtimeOnly);
+        assert!(!update_tts_echo_state(
+            &shared,
+            PlayoutPolicy::RealtimeOnly,
+            true,
+            &[0.20; RAW_SAMPLES],
+            now_ns,
+        ));
+        assert!(!shared.is_tts_playing_active(now_ns));
+
+        // Even switching back to BroadcastOnly does not revive a cleared window until fresh TTS arrives.
+        shared.set_playout_policy(PlayoutPolicy::BroadcastOnly);
+        assert!(!shared.is_tts_playing_active(now_ns));
     }
 }

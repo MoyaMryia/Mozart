@@ -1,10 +1,14 @@
 import { z } from 'zod';
 import {
-  configEffectSchema, configSchema, deviceListSchema, envelopeSchema, fileListSchema,
-  healthSchema, lifecycleSchema, modelImportCancelDataSchema, modelImportStatusSchema,
+  configEffectSchema, configSchema, deviceListSchema, deviceUseDataSchema, envelopeSchema, fileListSchema,
+  finderActionProposalSchema, finderCardSchema, finderCleanupOrphansDataSchema, finderConfigSchema,
+  finderDownloadResponseSchema, finderInstallResponseSchema, finderProposalResultSchema, finderSessionDetailSchema,
+  finderSessionListSchema, finderSourcesDataSchema, finderSseCardsSchema, finderSseDoneSchema, finderSseErrorSchema,
+  finderSseSessionSchema, finderSseStatusHintSchema, finderSseTextDeltaSchema, finderStagingDataSchema,
+  healthSchema, lifecycleSchema, modelImportCancelDataSchema, modelImportHistoryDataSchema, modelImportStatusSchema,
   modelImportSubmitDataSchema, modelListSchema, modelMetaDataSchema, modelReloadDataSchema,
   modelRemoveDataSchema, outputModeStatusSchema, rvcCalibrateDataSchema, statusSchema, submitSchema, paramsSchema,
-  type OutputMode, type Route, type Service, type VoiceHint,
+  type DeviceKind, type FinderChatEvent, type OutputMode, type Route, type Service, type VoiceHint,
 } from './contracts';
 
 export const API_ROOT = '/api/v1';
@@ -30,8 +34,56 @@ export interface ModelImportSubmitPayload {
   confirm_stop_services: true;
 }
 
+export interface FinderConfigPatch {
+  llm_base_url?: string;
+  llm_model?: string;
+  api_key?: string | null;
+  max_tool_steps?: number;
+  enabled_sources?: string[];
+  tokens?: Record<string, string | null>;
+}
+
+export interface FinderChatPayload {
+  session_id?: string | null;
+  message: string;
+  display_message?: string;
+}
+
+export interface FinderDownloadPayload {
+  candidate_id: string;
+  session_id?: string | null;
+  auto_install?: boolean;
+  confirm_stop_services?: boolean;
+  handoff_to_agent?: boolean;
+  confirm_compliance: true;
+  tier?: string;
+}
+
+export interface FinderInstallPayload {
+  session_id?: string | null;
+  confirm_stop_services: true;
+  confirm_compliance?: true;
+  tier?: string;
+  item_ids?: string[];
+}
+
+export interface FinderProposalConfirmPayload {
+  session_id?: string | null;
+  confirm_stop_services?: boolean;
+  confirm_compliance?: boolean;
+}
+
+export interface FinderProposalRejectPayload {
+  session_id?: string | null;
+}
+
 export function modelAvatarUrl(id: string, version: string) {
   return `${API_ROOT}/models/${encodeURIComponent(id)}/avatar?v=${encodeURIComponent(version)}`;
+}
+
+export function finderStagingAvatarUrl(itemId: string, version?: string | null) {
+  const base = `${API_ROOT}/finder/staging/${encodeURIComponent(itemId)}/avatar`;
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base;
 }
 let deviceClock: number | null = null;
 /** 最近一次响应时设备时钟的秒数，取自 Date 头；响应不带该头时为 null。 */
@@ -88,7 +140,7 @@ async function send(path: string, init: RequestInit) {
   try { response = await fetch(`${API_ROOT}${path}`, { ...init, cache: 'no-store' }); }
   catch (error) {
     if (!isTransportFailure(error)) throw error;
-    throw new ApiError(error.name === 'AbortError' ? '请求已中断' : '无法连接 HTTP 适配器', 'NetworkUnavailable', 0, write);
+    throw new ApiError(error.name === 'AbortError' ? '请求已中断' : '无法连接到设备服务，请检查设备是否在线', 'NetworkUnavailable', 0, write);
   }
   const date = Date.parse(response.headers.get('date') ?? '');
   if (!Number.isNaN(date)) deviceClock = date / 1000;
@@ -124,6 +176,8 @@ export const client = {
   clearModelAvatar: (id: string) => request(`/models/${encodeURIComponent(id)}/avatar`, modelMetaDataSchema, { method: 'DELETE' }),
   modelAvatarUrl,
   modelImportStatus: (signal?: AbortSignal) => request('/models/import', modelImportStatusSchema, { signal }),
+  modelImportHistory: (limit = 20, signal?: AbortSignal) =>
+    request(`/models/import/history?limit=${encodeURIComponent(String(limit))}`, modelImportHistoryDataSchema, { signal }),
   submitModelImport: (payload: ModelImportSubmitPayload) => {
     const body = new FormData();
     body.append('file', payload.file);
@@ -162,6 +216,7 @@ export const client = {
   speechClear: () => request('/speech/clear', objectSchema, json('POST', {})),
   restart: (service: Service) => request(`/services/${service}/restart`, objectSchema, json('POST', {})),
   setConfig: (key: string, value: string) => request('/config', configEffectSchema, json('PUT', { key, value })),
+  useDevice: (kind: DeviceKind, device: string) => request('/devices/use', deviceUseDataSchema, json('PUT', { kind, device })),
   setMicMixer: (payload: { volume_percent?: number; agc_enabled?: boolean }) =>
     request('/devices/capture-mixer', objectSchema, json('PUT', payload)),
   submit: (file: File, modelId?: string) => {
@@ -172,7 +227,203 @@ export const client = {
   },
   cancel: (jobId: string) => request(`/files/${encodeURIComponent(jobId)}/cancel`, objectSchema, json('POST', {})),
   pause: (paused: boolean) => request(`/files/${paused ? 'pause' : 'resume'}`, objectSchema, json('POST', {})),
+  finderConfig: (signal?: AbortSignal) => request('/finder/config', finderConfigSchema, { signal }),
+  setFinderConfig: (patch: FinderConfigPatch) => request('/finder/config', finderConfigSchema, json('PUT', patch)),
+  finderSources: (signal?: AbortSignal) => request('/finder/sources', finderSourcesDataSchema, { signal }),
+  reloadFinderSources: () => request('/finder/sources/reload', finderSourcesDataSchema, json('POST', {})),
+  finderSessions: (signal?: AbortSignal) => request('/finder/sessions', finderSessionListSchema, { signal }),
+  finderSession: (id: string, signal?: AbortSignal) => request(`/finder/sessions/${encodeURIComponent(id)}`, finderSessionDetailSchema, { signal }),
+  finderCancelSession: (id: string) => request(`/finder/sessions/${encodeURIComponent(id)}/cancel`, objectSchema, json('POST', {})),
+  deleteFinderSession: (id: string) => request(`/finder/sessions/${encodeURIComponent(id)}`, objectSchema, { method: 'DELETE' }),
+  finderStaging: (signal?: AbortSignal) => request('/finder/staging', finderStagingDataSchema, { signal }),
+  finderDownload: (payload: FinderDownloadPayload) => request('/finder/staging/download', finderDownloadResponseSchema, json('POST', payload)),
+  finderCancelDownload: () => request('/finder/staging/cancel', objectSchema, json('POST', {})),
+  finderCleanupOrphans: () => request('/finder/staging/cleanup-orphans', finderCleanupOrphansDataSchema, json('POST', {})),
+  finderInstallStaging: (itemId: string, payload: FinderInstallPayload) =>
+    request(`/finder/staging/${encodeURIComponent(itemId)}/install`, finderInstallResponseSchema, json('POST', payload)),
+  finderDeleteStaging: (itemId: string) => request(`/finder/staging/${encodeURIComponent(itemId)}`, objectSchema, { method: 'DELETE' }),
+  finderConfirmProposal: (proposalId: string, payload: FinderProposalConfirmPayload = {}) =>
+    request(`/finder/proposals/${encodeURIComponent(proposalId)}/confirm`, finderProposalResultSchema, json('POST', payload)),
+  finderRejectProposal: (proposalId: string, payload: FinderProposalRejectPayload = {}) =>
+    request(`/finder/proposals/${encodeURIComponent(proposalId)}/reject`, finderProposalResultSchema, json('POST', payload)),
+  finderStagingAvatarUrl,
 };
+
+function decodeFinderEvent(eventName: string, rawData: string, seq?: number): FinderChatEvent | null {
+  const dataText = rawData.trim();
+  if (!dataText) return null;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(dataText);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new ApiError('对话推送事件不是有效 JSON', 'InvalidResponse');
+  }
+  const withSeq = <T extends FinderChatEvent>(event: T): T =>
+    seq !== undefined ? { ...event, seq } : event;
+  switch (eventName) {
+    case 'session':
+      return withSeq({ type: 'session', data: parsePayload(finderSseSessionSchema, parsedJson) });
+    case 'status_hint':
+      return withSeq({ type: 'status_hint', data: parsePayload(finderSseStatusHintSchema, parsedJson) });
+    case 'text_delta': {
+      const payload = parsePayload(finderSseTextDeltaSchema, parsedJson);
+      return withSeq({ type: 'text_delta', data: { delta: payload.delta ?? payload.text ?? '' } });
+    }
+    case 'cards': {
+      const cards = Array.isArray(parsedJson)
+        ? parsePayload(z.array(finderCardSchema), parsedJson)
+        : parsePayload(finderSseCardsSchema, parsedJson).cards;
+      return withSeq({ type: 'cards', data: { cards } });
+    }
+    case 'action_proposal':
+      return withSeq({ type: 'action_proposal', data: parsePayload(finderActionProposalSchema, parsedJson) });
+    case 'done':
+      return withSeq({ type: 'done', data: parsePayload(finderSseDoneSchema, parsedJson) });
+    case 'error': {
+      const err = parsePayload(finderSseErrorSchema, parsedJson);
+      return withSeq({ type: 'error', data: { code: err.code || 'Error', reason: err.reason || err.message || '请求未能完成' } });
+    }
+    default:
+      return null;
+  }
+}
+
+function flushSseBlock(block: string, onEvent: (event: FinderChatEvent) => void) {
+  let eventName = 'message';
+  let seq: number | undefined;
+  const dataLines: string[] = [];
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line || line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value.trim();
+    else if (field === 'id') {
+      const parsed = Number(value.trim());
+      if (Number.isInteger(parsed) && parsed >= 0) seq = parsed;
+    } else if (field === 'data') dataLines.push(value);
+  }
+  if (!dataLines.length) return;
+  const event = decodeFinderEvent(eventName, dataLines.join('\n'), seq);
+  if (event) onEvent(event);
+}
+
+async function readFinderSseResponse(
+  response: Response,
+  onEvent: (event: FinderChatEvent) => void,
+  write: boolean,
+): Promise<void> {
+  const date = Date.parse(response.headers.get('date') ?? '');
+  if (!Number.isNaN(date)) deviceClock = date / 1000;
+
+  const contentType = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() ?? '';
+  if (!response.ok || contentType === 'application/json') {
+    await readEnvelope(response, write);
+    throw new ApiError(`检索接口未返回事件流（HTTP ${response.status}）`, 'InvalidResponse', response.status, write);
+  }
+  if (contentType !== 'text/event-stream') {
+    throw new ApiError(`检索接口响应类型无效（HTTP ${response.status}）`, 'InvalidResponse', response.status, write);
+  }
+  if (!response.body) {
+    throw new ApiError('检索事件流为空', 'InvalidResponse', response.status, write);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      }
+      let sep = buffer.indexOf('\n\n');
+      while (sep !== -1) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        flushSseBlock(block, onEvent);
+        sep = buffer.indexOf('\n\n');
+      }
+    }
+    buffer += decoder.decode().replace(/\r\n/g, '\n');
+    if (buffer.trim()) {
+      flushSseBlock(buffer, onEvent);
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('已停止本次检索', 'Aborted', response.status, false);
+    }
+    if (isTransportFailure(error)) {
+      throw new ApiError('对话流传输已中断', 'NetworkUnavailable', response.status, write);
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function streamFinderChat(
+  payload: FinderChatPayload,
+  onEvent: (event: FinderChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_ROOT}/finder/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('已停止本次检索', 'Aborted', 0, false);
+    }
+    if (!isTransportFailure(error)) throw error;
+    throw new ApiError('无法连接检索服务', 'NetworkUnavailable', 0, true);
+  }
+  await readFinderSseResponse(response, onEvent, true);
+}
+
+export async function streamFinderSession(
+  sessionId: string,
+  onEvent: (event: FinderChatEvent) => void,
+  options: { after?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  const after = typeof options.after === 'number' && Number.isFinite(options.after) && options.after >= 0
+    ? Math.floor(options.after)
+    : undefined;
+  const query = after !== undefined ? `?after=${after}` : '';
+  const headers: Record<string, string> = { Accept: 'text/event-stream' };
+  if (after !== undefined && after > 0) {
+    headers['Last-Event-ID'] = String(after);
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${API_ROOT}/finder/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+      signal: options.signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('已断开对话流连接', 'Aborted', 0, false);
+    }
+    if (!isTransportFailure(error)) throw error;
+    throw new ApiError('无法连接检索服务', 'NetworkUnavailable', 0, false);
+  }
+  await readFinderSseResponse(response, onEvent, false);
+}
 
 export async function downloadResult(jobId: string) {
   const response = await send(`/files/${encodeURIComponent(jobId)}/result`, {});

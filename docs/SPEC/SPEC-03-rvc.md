@@ -1,6 +1,6 @@
 # rvc：变声
 
-状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-05。
+状态：讨论中。2026-11-15 起为待办清单，`[x]` 已实现、`[ ]` 未实现，记法见 [SPEC.md](SPEC.md)。最后更新：2026-12-10。
 
 ## 边界
 
@@ -89,7 +89,7 @@
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）。第一版不加 `UnloadModel` 和 `Shutdown`；退出用 SIGTERM。（`core/include/mozart/ctl.h:112-120@f5889a0`、`rvc/control/stream_session.cpp`、`rvc/main.cpp:100-101@02eaeb7`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）、`UnloadModel`（`RVC_UNLOAD_MODEL`，`0x030B`）。不提供 `Shutdown` 命令；退出用 SIGTERM。（`core/src/ctl.rs:186-204@ab3ae70`、`rvc/control/stream_session.cpp:159-205@ab3ae70`、`rvc/main.cpp`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体（错误响应遵循 `core/src/ctl/schema.rs`，`data` 恒为 `null`，数值诊断写入 `reason`）。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
@@ -115,7 +115,7 @@ TOML 顶层 `[[models]]` 数组声明可用模型，每项含 `id`、`type`（rv
 
 实时几何、资产形状与编译参数的单一来源是 `tools/model/realtime_chain_params.json`，三段：`model_contract` 只读训练常量、`geometry` 自由参数、`compile` 编译参数。运行时门控与导出/编译脚本镜像同一套公式，取代「C++ 常量、CLI 手填、门控字面量」三处手动同步。会话五参数归参数边界与 [SPEC-11](SPEC-11-preset.md) 预设（两链共用、按模型存）；文件链几何归 [SPEC-12](SPEC-12-file-chain-params.md)；`[rvc.realtime]` 旋钮文件链不读不扫。
 
-`geometry` 段还定义四个非形状旋钮的默认值（`crossfade_ms`、`sola_search_ms`、`startup_delay_ms`、`skip_silence`）与启动缓冲上限 `startup_delay_max_ms`。C++ 侧常量、默认值、上限与整除模数集中在 `rvc/include/rvc/realtime_geometry.hpp`，`validate_realtime_knobs` 单点判定范围、整除与 overlap 定值，`StartStream` 入口与 `AudioWorker` 默认值都引用它。Rust 侧 `core/src/config.rs:140-158@27627ff` 镜像同一套值。两侧由对拍测试钉住：`tests/test_rvc_realtime_params.cpp` 运行时读 JSON 逐项比对 C++ 常量、按 32k/40k/48k 独立重算几何，并校验 `validate_realtime_knobs` 的接受与拒绝分支；`core/src/config.rs` 的 `realtime_knobs_mirror_params_json` 读同一 JSON 比对 Rust 常量。
+`geometry` 段还定义四个非形状旋钮的默认值（`crossfade_ms`、`sola_search_ms`、`startup_delay_ms`、`skip_silence`）与启动缓冲上限 `startup_delay_max_ms`。C++ 侧常量、默认值、上限与整除模数集中在 `rvc/include/rvc/realtime_geometry.hpp`，`validate_realtime_knobs` 单点判定范围、整除与 overlap 定值，`StartStream` 入口与 `AudioWorker` 默认值都引用它。Rust 侧 `core/src/config.rs:390-408@e99a033` 镜像同一套值。两侧由对拍测试钉住：`tests/test_rvc_realtime_params.cpp` 运行时读 JSON 逐项比对 C++ 常量、按 32k/40k/48k 独立重算几何，并校验 `validate_realtime_knobs` 的接受与拒绝分支；`core/src/config.rs` 的 `realtime_knobs_mirror_params_json` 读同一 JSON 比对 Rust 常量。
 
 ### 推导公式
 
@@ -257,7 +257,8 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 
 **Jetson 算力与超时预算**：依据 `reports/sculptor-golden-parity-20261128/RESULTS.md` FP16 TensorRT 实测口径与 `reports/rvc-calibrate-20261204/RESULTS.md`（仿真工具 `tools/simulate_rvc_calibrate.py`），5.0 s 干声单次特征 + 索引提取加 `8–9` 次局部合成在 Jetson Orin Nano Super 8 GB FP16 TRT 下约 **`0.95–1.10 s`**（动态 ONNX 回退约 **`2.5–3.2 s`**），加上 5.0 s 采音总耗时仍远低于 `daemon` `15,000 ms` 内部调用超时预算。
 
-- [ ] `RVC_CALIBRATE`（`0x030A`）生产验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`；Jetson 板端实测 5.0 s 推理耗时 `< 3.5 s`（连采音预算上限 `15 s`）。
+- [x] `RVC_CALIBRATE`（`0x030A`）主机验收：C++ 单测与控制桩覆盖 `sculptor.json` 缺失/含布尔值畸形返回 `NotReady`（不回退 `228.0f`）、无 `.index` 回退 `0.0 / 0.33`、`protect = 0.0` 保持实时 `apply_realtime_protect` 极性、`rvc-in.sock` 250 帧超时返回 `NotReady`、320 对齐 / 静音 / 削波 / 不足 `0.50 s` / 低 SNR（含数字静音缺口陡降保护、自适应 `G_quiet` 无 `< 0.05` 截断、连续清唱边界与 `limit_peak` 前 `P_clip`）按契约拒绝 `InvalidArgument`（见 `tests/test_rvc_calibrate.cpp`、`tests/test_rvc_control.cpp`）。
+- [ ] `RVC_CALIBRATE`（`0x030A`）板端在线闭环验收：Jetson 板端离线 C++ 单测 `rvc_calibrate` 已随 [pipeline-optimization-20261206](../../reports/pipeline-optimization-20261206/RESULTS.md) 通过，但在线 `Broadcast` 模式经 `DAEMON_RVC_CALIBRATE` 的 5.0 s 实机连采音与推理耗时 `< 3.5 s` 尚未完成闭环测时（预算上限 `15 s`）。阻塞原因：缺少板端在线真人干声闭环实测记录；解除条件：切入 `Broadcast` 后实测 `POST /api/v1/rvc/calibrate` 并记录分段耗时。
 
 ## 改进点
 
@@ -281,11 +282,11 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
 - [ ] front/decoder 的 ONNX 实时回退耗时：日常板端使用 TensorRT，没有同设备的 ONNX 测量。解除条件：用同一模型和音频在目标板端对比两个后端的块耗时。
 - 板端已实测（2026-11-18，接入 `SetParams` 后）：`tools/jetson-e2e.sh --unit --smoke --preset --realtime-mm --file` 全部通过（设备端 `cargo test` 30 套 647 项、`ctest` 10/10 全部通过；三进程冒烟与 `--file` 通过；`--preset` 8 场景含实时 `preset use` 通过；`--realtime-mm` 10 场景全过，含新增 `SetParams 在线调参不断流` 场景：6 次调参均落入 `rvc.log`、`StartStream` 计数未增、`frames_in` 与 `blocks` 单调递增、`帧守恒=94`、`last_error=None`）。
 - 本机已实测（2026-11-18，接入 `SetParams` 后）：`tools/ci-local.sh all` 通过（repo、lint、native、rust 等全部本地检查；含 C++ `RVCInferencer`/`RealRVCPipeline`/`StreamSession` 与 Rust `rvc_params`/`preset` 在线调参用例）。
-- [ ] Python 镜像单测接入检查入口：`tools/model/test_realtime_chain_params.py` 覆盖 32k/40k 几何与旋钮边界，但 `tools/ci-local.sh` 与 CTest 都未调用它，目前只能人工运行。解除条件：在检查脚本加一个 Python 单测调用。
+- [x] Python 镜像单测接入检查入口：`tools/model/test_realtime_chain_params.py` 已接入 `tools/ci-local.sh` 的 `native` 阶段，覆盖 32k/40k 几何与旋钮边界。
 - [ ] 长文件改分块，限制内存。（FUTURE）正文已定推迟（分块流式见 FUTURE），本条同步标推迟。
 - [x] 离线推理三条路径共用输出增益、重采样和峰值限幅。
 - [ ] 多说话人模型缺 per-job 选说话人：`spk_id` 只从 config 读，202 个说话人只用到 0。需每任务参数（与 SetParams 协同）。（`rvc/src/rvc/inferencer.cpp`）
-- [ ] `apply_rms_mix` 逐样本计算 `std::pow`，可在 RMS 网格计算后插值。
+- [ ] 离线文件 `apply_rms_mix` 仍逐样本计算 `std::pow`，可在 RMS 网格计算后插值（实时侧 `apply_realtime_rms_mix_pre_limit` 已改为网格计算后插值）。
 
 ## 实时变声衔接自然度与延迟分步优化
 
@@ -377,4 +378,8 @@ RMVPE 前端 mel 128 带、n_fft 1024、hop 160、30–8000 Hz、HTK Slaney（�
   - 导出图盘点：hubert-realtime 含全序列位置卷积（k=128 s=1 group=16）与全局注意力（MatMul/Softmax），感受野 `41039/44800` 样本盖满整窗，每帧输出依赖全部输入；逐块增量缓存不可行。流式注意力变体（分块 KV 或限看历史）需重导出并重过 golden 门，移入 [FUTURE](../FUTURE.md)。f0 窗内 HuBERT 的并行墙钟收益维持现状（并行窗 `13.5 ms`，GPU 占空比 `11%`）。
 - [x] **O3-c：意图缓存与中间缓冲复用等微优化**
   - 已随 O3-a 契约简化落地（适配后特征直接拷贝替代逐帧加法）；意图信号计算与缓存推进经黄金夹具与板端单测验证无新增开销项，其余候选微优化在 `26.7 ms` 占空比 `11%` 下无收益，不再单列。
+- [ ] **O3-d（同精度降内存争抢）：特征与塑形链 GPU 驻留串联（纯 `cudaMemcpy2DAsync`，零 `nvcc`）**
+  - 背景与目标：保持现有 ONNX / TensorRT 引擎资产与 CMake 链路不变（不引入 `nvcc`、不重导模型），在 `rvc/include/rvc/trt_engine.hpp`、`rvc/src/rvc/trt_engine.cpp`、`rvc/src/rvc/inferencer.cpp` 打通 `hubert → sculptor / front → decoder` 显存内直连，消除每块约 `840 KB` 内容特征的多次 CPU↔GPU 折返与 `SculptorWindow` 每块堆分配，降低 Jetson `8 GB` 统一内存总线竞争与 CPU L2 缓存冲刷。
+  - 方案：1）`hubert` 显存输出 `[1, 139, 768]` 通过跨步 `cudaMemcpy2DAsync`（Device-to-Device）直接在显存内 2 倍上采样并补齐末帧为 `[1, 280, 768]`，不回拷 CPU；2）自动塑形路径中，`sculptor` 输出 `[1, 280, 771]` 经 `cudaMemcpy2DAsync` 仅回拷前 3 列元数据（`3.36 KB`）到锁页内存供 CPU 计算 `f0_to_pitch` 与增益平滑，后 768 列（`840 KB`）在显存内整理为连续 `[1, 280, 768]` 并直绑 `front` 输入；3）手动路径中，`index_rate == 0` 时特征全程驻留 GPU，`index_rate > 0` 时仅回拷新块尾部待检索帧（约 `14` 帧 / `43 KB`）在 CPU 执行 `IndexSearch` 与 `protect` 后写回显存尾部；非 TRT 回退路径沿用原 CPU 实现。
+  - 验收：本机 `tools/ci-local.sh all` 通过（覆盖 mock / CPU 回退路径与边界回归）；板端用 `MOZART_RVC_PROFILE=1` 对比改前后单块各阶段耗时（均值 / P95）与并发抖动，并在固定起点直驱下核验与原实现数值等价且通过 golden 门。
 - [ ] **O4（板端实测收口）**：本机回归以模拟引擎覆盖这轮改动，不能测真实 TensorRT 性能与听感。解除条件：在 Jetson 用正式资产做净延迟物理回录、60 s 零欠载零缺帧长跑与听感对照。达标后记录报告并向正式模型扩展 Sculptor 资产。

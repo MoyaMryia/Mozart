@@ -32,6 +32,25 @@ pub(crate) fn sanitize_status_for_http(status: &mut Value) {
     }
 }
 
+/// 脱敏 HTTP 出口的 `ModelImportHistoryData`（SPEC-13）：
+/// 保留阶段/错误摘要与日志诊断文本，将可能残留的宿主机绝对路径替换为 `<path>/...`。
+pub(crate) fn sanitize_model_import_history_for_http(history: &mut Value) {
+    let Some(records) = history.get_mut("records").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for record in records {
+        let Some(obj) = record.as_object_mut() else {
+            continue;
+        };
+        for field in ["error", "log_tail"] {
+            if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                let sanitized = schema::sanitize_diagnostic_paths(text);
+                obj.insert(field.to_string(), Value::String(sanitized));
+            }
+        }
+    }
+}
+
 fn bad(reason: impl Into<String>) -> ApiError { ApiError::code("BadRequest", reason) }
 fn forbidden() -> ApiError { ApiError::code("Forbidden", "origin or host is not allowed") }
 fn parse_origin(s: &str) -> Option<url::Url> {
@@ -82,22 +101,50 @@ fn decode(s: &str) -> Result<String, ApiError> {
     if v.is_empty() || v.contains('/') || v.contains('\\') || v.chars().any(char::is_control) { return Err(bad("invalid path segment")); }
     Ok(v)
 }
+pub(crate) fn validate_query_encoding(q: &str) -> Result<(), ApiError> {
+    let bytes = q.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() || !bytes[i+1].is_ascii_hexdigit() || !bytes[i+2].is_ascii_hexdigit() {
+                return Err(bad("invalid query encoding"));
+            }
+            i += 3;
+        } else {
+            if bytes[i].is_ascii_control() {
+                return Err(bad("invalid query parameter"));
+            }
+            i += 1;
+        }
+    }
+    let decoded = percent_encoding::percent_decode_str(q)
+        .decode_utf8()
+        .map_err(|_| bad("invalid query encoding"))?;
+    if decoded.chars().any(char::is_control) {
+        return Err(bad("invalid query parameter"));
+    }
+    Ok(())
+}
 fn query(q: Option<&str>, allowed: &[&str]) -> Result<std::collections::HashMap<String,String>, ApiError> {
     let mut out = std::collections::HashMap::new();
     if let Some(q) = q {
-        let bytes = q.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() { if bytes[i] == b'%' { if i + 2 >= bytes.len() || !bytes[i+1].is_ascii_hexdigit() || !bytes[i+2].is_ascii_hexdigit() { return Err(bad("invalid query encoding")); } i += 3; } else { i += 1; } }
-        percent_encoding::percent_decode_str(q).decode_utf8().map_err(|_| bad("invalid query encoding"))?;
+        validate_query_encoding(q)?;
         for (k,v) in url::form_urlencoded::parse(q.as_bytes()) {
         if !allowed.contains(&k.as_ref()) || out.insert(k.into_owned(), v.into_owned()).is_some() { return Err(bad("unknown or duplicate query parameter")); }
     }}
     Ok(out)
 }
+fn parse_bool_query(q: &std::collections::HashMap<String, String>, name: &str) -> Result<bool, ApiError> {
+    match q.get(name).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err(bad(format!("invalid {name} parameter"))),
+    }
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-fn ensure_json_content_type(ct: &str) -> Result<(), ApiError> {
+pub(crate) fn ensure_json_content_type(ct: &str) -> Result<(), ApiError> {
     if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
         return Err(ApiError::code("UnsupportedMediaType", "expected application/json"));
     }
@@ -144,6 +191,12 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     let parts: Vec<String> = path.split('/').skip(1).map(decode).collect::<Result<_,_>>()?;
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" { return Err(ApiError::code("NotFound", "API route not found")); }
     let p: Vec<&str> = parts[2..].iter().map(String::as_str).collect();
+    if p.first() == Some(&"finder") {
+        if p.iter().any(|seg| *seg == "." || *seg == "..") {
+            return Err(forbidden());
+        }
+        return crate::finder_proxy::proxy(s, req).await;
+    }
     let m = req.method().clone();
     let allow = match p.as_slice() {
         ["preset", "save" | "use"]
@@ -158,10 +211,11 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
         | ["rvc", "calibrate"] => "POST",
         ["health" | "status" | "models" | "devices" | "preset" | "logs"]
         | ["events", "status" | "subtitles"]
+        | ["models", "import", "history"]
         | ["files", _, "result"]
         | ["files", _] => "GET",
         ["route" | "mute" | "translate" | "speech" | "model" | "mode"]
-        | ["devices", "capture-mixer"] => "PUT",
+        | ["devices", "capture-mixer" | "use"] => "PUT",
         ["config"] | ["models", _, "meta"] => "GET, PUT",
         ["files"] | ["models", "import"] => "GET, POST",
         ["models", _, "avatar"] => "GET, PUT, DELETE",
@@ -172,18 +226,23 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
     let keys: &[&str] = match p.as_slice() {
         ["devices"] => &["all"],
         ["config"] if m == Method::GET => &["key"],
-        ["events", "subtitles"] => &["cursor"],
+        ["events", "subtitles"] => &["cursor", "tail"],
         ["logs"] => &["name"],
+        ["models", "import", "history"] => &["limit"],
         ["models", _, "avatar"] if m == Method::GET => &["v"],
         _ => &[],
     };
     let q = query(req.uri().query(), keys)?;
     match (m, p.as_slice()) {
-        (Method::GET, ["health"]) => Ok(ok(json!({"adapter":"running", "uploads":s.uploads.health(), "transport":crate::transport::health()}))),
+        (Method::GET, ["health"]) => {
+            s.uploads.trigger_reconcile();
+            Ok(ok(json!({"adapter":"running", "uploads":s.uploads.health(), "transport":crate::transport::health()})))
+        }
         (Method::GET, ["events", "status"]) => s.streams.status_for(transport).await,
         (Method::GET, ["events", "subtitles"]) => {
             let id = req.headers().get("last-event-id").map(|h| h.to_str().map(str::to_owned).map_err(|_| bad("invalid Last-Event-ID"))).transpose()?.or_else(|| q.get("cursor").cloned());
-            s.streams.subtitles_for(id, transport).await
+            let tail = parse_bool_query(&q, "tail")?;
+            s.streams.subtitles_with_options(id, tail, transport).await
         }
         (Method::POST, ["files"]) => s.uploads.clone().handle(req).await,
         (Method::POST, ["models", "import"]) => s.uploads.clone().handle_model_import(req).await,
@@ -198,6 +257,22 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::GET, ["status"]) => (ctl::DAEMON_GET_STATUS, json!({})),
                 (Method::GET, ["models"]) => (ctl::DAEMON_MODEL_LIST, json!({})),
                 (Method::GET, ["models", "import"]) => (ctl::DAEMON_MODEL_IMPORT_STATUS, json!({})),
+                (Method::GET, ["models", "import", "history"]) => {
+                    let payload = match q.get("limit") {
+                        None => json!({}),
+                        Some(raw) => {
+                            let n: u32 = raw.parse().map_err(|_| bad("invalid limit parameter"))?;
+                            if n == 0 || (n as usize) > schema::MODEL_IMPORT_HISTORY_MAX_RECORDS {
+                                return Err(bad(format!(
+                                    "limit must be within 1..={}",
+                                    schema::MODEL_IMPORT_HISTORY_MAX_RECORDS
+                                )));
+                            }
+                            json!({ "limit": n })
+                        }
+                    };
+                    (ctl::DAEMON_MODEL_IMPORT_HISTORY, payload)
+                }
                 (Method::POST, ["models", "import", "cancel"]) => (ctl::DAEMON_MODEL_IMPORT_CANCEL, body::<schema::ModelImportCancelRequest>(req).await?),
                 (Method::POST, ["models", "reload"]) => { body::<Empty>(req).await?; (ctl::DAEMON_MODEL_RELOAD, json!({})) },
                 (Method::POST, ["rvc", "calibrate"]) => { body::<Empty>(req).await?; (ctl::DAEMON_RVC_CALIBRATE, json!({})) },
@@ -238,13 +313,14 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 (Method::PUT, ["mode"]) => (ctl::DAEMON_OUTPUT_MODE_SET, body::<schema::OutputModeSetRequest>(req).await?),
                 (Method::POST, ["preset", "save"]) => { body::<Empty>(req).await?; (ctl::DAEMON_PRESET_SAVE, json!({})) },
                 (Method::POST, ["preset", "use"]) => { body::<Empty>(req).await?; (ctl::DAEMON_PRESET_USE, json!({})) },
-                (Method::GET, ["devices"]) => { let all = match q.get("all").map(String::as_str) { None | Some("false") => false, Some("true") => true, _ => return Err(bad("invalid all parameter")) }; (ctl::DAEMON_DEVICE_LIST, json!({"all":all})) },
+                (Method::GET, ["devices"]) => { let all = parse_bool_query(&q, "all")?; (ctl::DAEMON_DEVICE_LIST, json!({"all":all})) },
                 (Method::GET, ["config"]) => (ctl::DAEMON_CONFIG_GET, match q.get("key") { Some(k) => json!({"key":k}), None => json!({}) }),
                 (Method::GET, ["files"]) => (ctl::DAEMON_FILE_LIST, json!({})),
                 (Method::GET, ["files", id]) => (ctl::DAEMON_FILE_STATUS, json!({"job_id":id})),
                 (Method::PUT, ["route"]) => (ctl::DAEMON_ROUTE_SET, body::<schema::RouteSetRequest>(req).await?),
                 (Method::PUT, ["mute"]) => (ctl::DAEMON_MUTE_SET, body::<schema::MuteSetRequest>(req).await?),
                 (Method::PUT, ["devices", "capture-mixer"]) => (ctl::DAEMON_MIC_MIXER_SET, body::<schema::MicMixerSetRequest>(req).await?),
+                (Method::PUT, ["devices", "use"]) => (ctl::DAEMON_DEVICE_USE, body::<schema::DeviceUseRequest>(req).await?),
                 (Method::PUT, ["translate"]) => (ctl::DAEMON_TRANSLATE_SET, body::<schema::SwitchSetRequest>(req).await?),
                 (Method::PUT, ["speech"]) => (ctl::DAEMON_SPEECH_SET, body::<schema::SwitchSetRequest>(req).await?),
                 (Method::PUT, ["config"]) => (ctl::DAEMON_CONFIG_SET, body::<schema::ConfigSetRequest>(req).await?),
@@ -262,6 +338,9 @@ async fn serve(s: &State, req: Request, api: bool) -> Result<Response, ApiError>
                 match cmd {
                     ctl::DAEMON_GET_STATUS => sanitize_status_for_http(&mut response.data),
                     ctl::DAEMON_MODEL_IMPORT_STATUS => sanitize_model_import_for_http(&mut response.data),
+                    ctl::DAEMON_MODEL_IMPORT_HISTORY => {
+                        sanitize_model_import_history_for_http(&mut response.data)
+                    }
                     _ => {}
                 }
             }

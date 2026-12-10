@@ -87,6 +87,11 @@ enum {
     MOZART_CTL_DAEMON_MODEL_RELOAD        = 0x012C, // 体 {}（空），data {"count":u32}
     MOZART_CTL_DAEMON_MODEL_AVATAR_FETCH  = 0x012D, // 体 {"model_id"}，data {"model_id","avatar_path","mime","sha256"}
     MOZART_CTL_DAEMON_RVC_CALIBRATE       = 0x012E, // 体 {}（空），data RvcCalibrateData；5 s 闭环试音校准（SPEC-04）
+    // AI 权重检索与批编译扩展（SPEC-14）
+    MOZART_CTL_DAEMON_FINDER_WAKE               = 0x012F, // 体 {}（空），按需唤醒 mozart-finder 子进程，data {"socket_path","state"}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_BATCH_SUBMIT = 0x0130, // 体 {"items":[ModelImportSubmitRequest],"confirm_stop_services":bool}，data {"batch_id","jobs":[...]}
+    MOZART_CTL_DAEMON_MODEL_IMPORT_HISTORY      = 0x0131, // 体 {"limit"?:u32}，查询持久化模型导入历史，data {"records":[ModelImportHistoryRecord]}
+    MOZART_CTL_DAEMON_FINDER_CONFIG_SET         = 0x0132, // 体 DaemonFinderConfigSetRequest，持 toml_lock 保注释原子写回 [finder] 非敏感配置，data {"updated":bool}
 
     MOZART_CTL_PRE_HELLO      = 0x0201,
     MOZART_CTL_PRE_SET_ROUTE  = 0x0202,
@@ -124,6 +129,8 @@ enum {
     MOZART_CTL_RVC_RELOAD_REGISTRY = 0x0309,
     // 体 {}（空），直采 rvc-in.sock 250 帧干声并闭环评分，返回推荐四参数与 8 项 diagnostics（SPEC-03）。
     MOZART_CTL_RVC_CALIBRATE       = 0x030A,
+    // 体 {}（空），停流门控后释放当前 RVC 模型、inferencer 与共享特征引擎，状态回 idle。
+    MOZART_CTL_RVC_UNLOAD_MODEL    = 0x030B,
 
     MOZART_CTL_ASR_HELLO      = 0x0401,
     MOZART_CTL_ASR_GET_STATUS = 0x0402,
@@ -135,8 +142,10 @@ enum {
     MOZART_CTL_BRIDGE_SPEECH_STOP   = 0x0505,  // 体 {}（空）
     MOZART_CTL_BRIDGE_SPEECH_CLEAR  = 0x0506,  // 体 {}（空）或 {"fenced":true}；清队列、保持开关不变
 
-    MOZART_CTL_TTS_HELLO      = 0x0601,
-    MOZART_CTL_TTS_GET_STATUS = 0x0602,
+    MOZART_CTL_TTS_HELLO        = 0x0601,
+    MOZART_CTL_TTS_GET_STATUS   = 0x0602,
+    MOZART_CTL_TTS_LOAD_MODEL   = 0x0603,
+    MOZART_CTL_TTS_UNLOAD_MODEL = 0x0604,
     // 任务面（tts-jobs.sock，标准信封：响应 type 回显请求号，体 {"status","code","reason","data"}）：
     MOZART_CTL_TTS_JOB_SUBMIT = 0x0610,  // 桥→TTS，体 {"text","utterance_id","voice_params"?}；受理应答 data {"utterance_id"}
     MOZART_CTL_TTS_JOB_REPLY  = 0x0611,  // 受理应答：submitted→ok/Ok、队满→error/Busy、无效→error；type 回显请求号（0x0610/0x0612）

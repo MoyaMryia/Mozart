@@ -93,7 +93,7 @@ describe('命名 SSE', () => {
     });
     sources[0].emit('error', { status: 'error', code: 'SourceUnavailable', reason: '字幕坏行', data: null });
     vi.advanceTimersByTime(1000); sources[1].onopen?.(new Event('open'));
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：字幕坏行');
+    expect(error).toHaveBeenLastCalledWith('字幕坏行');
     expect(state).toHaveBeenLastCalledWith('connecting');
     sources[1].emit('subtitle', subtitleFixture(), 'g:100');
     expect(error).toHaveBeenLastCalledWith(''); expect(state).toHaveBeenLastCalledWith('online'); stop();
@@ -104,7 +104,7 @@ describe('命名 SSE', () => {
       const source = new Source(url); sources.push(source); return source as unknown as EventSource;
     });
     sources[0].emit('error', { status: 'error', code: 'SourceUnavailable', reason: '坏行', data: null });
-    expect(error).toHaveBeenLastCalledWith('SourceUnavailable：坏行');
+    expect(error).toHaveBeenLastCalledWith('坏行');
     vi.advanceTimersByTime(1000); sources[0].emit('subtitle', subtitleFixture(), 'g:99');
     expect(accept).not.toHaveBeenCalled(); stop(); vi.advanceTimersByTime(10000); expect(sources).toHaveLength(2);
   });
@@ -135,6 +135,135 @@ describe('命名 SSE', () => {
     sources.at(-1)!.onerror?.(new Event('error'));
     vi.advanceTimersByTime(1000);
     expect(sources).toHaveLength(afterRecovery + 1);
+    stop();
+  });
+  it('持久数据错误达到阈值后单独降级提示并切为 10 s 低频重试，恢复数据后清除', () => {
+    const sources: Source[] = [];
+    const error = vi.fn();
+    const degraded = vi.fn();
+    const stop = subscribeStream({
+      path: '/events/subtitles',
+      event: 'subtitle',
+      schema: subtitleSchema,
+      accept: vi.fn(),
+      state: vi.fn(),
+      error,
+      degraded,
+    }, url => {
+      const source = new Source(url); sources.push(source); return source as unknown as EventSource;
+    });
+    const emitDataErr = () => sources.at(-1)!.emit('error', { status: 'error', code: 'SourceUnavailable', reason: '字幕坏行', data: null });
+
+    // 第 1 次数据错误：1 s 重试，尚未进入持久降级。
+    emitDataErr();
+    expect(degraded).not.toHaveBeenCalled();
+    expect(error).toHaveBeenLastCalledWith('字幕坏行');
+    vi.advanceTimersByTime(1000);
+    expect(sources).toHaveLength(2);
+
+    // 第 2 次数据错误：2 s 重试，仍未进入持久降级。
+    emitDataErr();
+    expect(degraded).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2000);
+    expect(sources).toHaveLength(3);
+
+    // 第 3 次数据错误：触发持久降级提示，并立即切换至上限 10 s 低频重试。
+    emitDataErr();
+    expect(degraded).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
+    expect(error).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
+    vi.advanceTimersByTime(9999);
+    expect(sources).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(sources).toHaveLength(4);
+
+    // 收到有效字幕后清除降级提示并重置退避间隔。
+    sources.at(-1)!.emit('subtitle', subtitleFixture(), 'g1:10');
+    expect(degraded).toHaveBeenLastCalledWith('');
+    expect(error).toHaveBeenLastCalledWith('');
+    sources.at(-1)!.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources).toHaveLength(5);
+    stop();
+  });
+  it('收到有效 reset 时清除持久降级状态并恢复在线与 1 s 退避起点', () => {
+    const sources: Source[] = [];
+    const error = vi.fn();
+    const degraded = vi.fn();
+    const state = vi.fn();
+    const reset = vi.fn();
+    const stop = subscribeStream({
+      path: '/events/subtitles',
+      event: 'subtitle',
+      schema: subtitleSchema,
+      accept: vi.fn(),
+      state,
+      error,
+      degraded,
+      reset,
+    }, url => {
+      const source = new Source(url); sources.push(source); return source as unknown as EventSource;
+    });
+    const emitDataErr = () => sources.at(-1)!.emit('error', { status: 'error', code: 'SourceUnavailable', reason: '字幕坏行', data: null });
+    emitDataErr(); vi.advanceTimersByTime(1000);
+    emitDataErr(); vi.advanceTimersByTime(2000);
+    emitDataErr();
+    expect(degraded).toHaveBeenLastCalledWith('字幕坏行（持续异常，已降级为低频重试）');
+    vi.advanceTimersByTime(10000);
+
+    // 服务端重建空字幕文件后仅推送 reset：应清除持久降级告警并切回 online。
+    sources.at(-1)!.emit('reset', { generation: 'g-rebuilt' });
+    expect(reset).toHaveBeenCalledOnce();
+    expect(degraded).toHaveBeenLastCalledWith('');
+    expect(error).toHaveBeenLastCalledWith('');
+    expect(state).toHaveBeenLastCalledWith('online');
+
+    // 退避起点重置为 1 s。
+    const countBefore = sources.length;
+    sources.at(-1)!.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources).toHaveLength(countBefore + 1);
+    stop();
+  });
+  it('在错误或降级回调内调用 stop() 不得残留悬空重连定时器', () => {
+    const sources: Source[] = [];
+    let stop!: () => void;
+    stop = subscribeStream({
+      path: '/events/subtitles',
+      event: 'subtitle',
+      schema: subtitleSchema,
+      accept: vi.fn(),
+      state: vi.fn(),
+      error: () => { stop(); },
+    }, url => {
+      const source = new Source(url); sources.push(source); return source as unknown as EventSource;
+    });
+    sources[0].onerror?.(new Event('error'));
+    vi.advanceTimersByTime(60000);
+    expect(sources).toHaveLength(1);
+  });
+  it('启用 tail 选项时首连与重连始终携带 tail=true，收到游标后一并接续', () => {
+    const sources: Source[] = [];
+    const stop = subscribeStream({
+      path: '/events/subtitles',
+      event: 'subtitle',
+      schema: subtitleSchema,
+      tail: true,
+      accept: vi.fn(),
+      state: vi.fn(),
+      error: vi.fn(),
+      reset: vi.fn(),
+    }, url => {
+      const source = new Source(url); sources.push(source); return source as unknown as EventSource;
+    });
+    expect(sources[0].url).toBe('/api/v1/events/subtitles?tail=true');
+    sources[0].emit('subtitle', subtitleFixture(), 'g1:256');
+    sources[0].onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources[1].url).toBe('/api/v1/events/subtitles?cursor=g1%3A256&tail=true');
+    sources[1].emit('reset', { generation: 'g2' });
+    sources[1].onerror?.(new Event('error'));
+    vi.advanceTimersByTime(1000);
+    expect(sources[2].url).toBe('/api/v1/events/subtitles?tail=true');
     stop();
   });
 });

@@ -8,7 +8,7 @@ import ModelAvatar from '../src/components/ModelAvatar.vue';
 import ParamsPanel from '../src/components/ParamsPanel.vue';
 import SystemPanel from '../src/components/SystemPanel.vue';
 import { statusSchema } from '../src/contracts';
-import { generateModelId, MODEL_IMPORT_STAGE_LABELS, sanitizeImportError } from '../src/models';
+import { generateModelId, MODEL_IMPORT_STAGE_LABELS, sanitizeFinderError, sanitizeFinderHint, sanitizeImportError } from '../src/models';
 import { clamp, formatCalibrateError, RVC_PARAM_FIELDS, RVC_PARAM_MAP } from '../src/rvcParams';
 import { statusFixture, healthFixture, jobFixture, subtitleFixture, modelFixture, modelImportFixture, jsonResponse, errorResponse, envelope } from './fixtures';
 import type { FileJob, ModelEntry, SubtitleRecord } from '../src/contracts';
@@ -34,9 +34,27 @@ function iconButton(root: ParentNode, label: string) {
   const found = root.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
   if (!found) throw new Error(`没有图标按钮：${label}`); return found;
 }
+function routeButton(root: ParentNode, mode: 'direct' | 'rvc' | 'broadcast') {
+  const found = root.querySelector<HTMLButtonElement>(`#system-route [data-mode="${mode}"]`);
+  if (!found) throw new Error(`没有路由模式按钮：${mode}`); return found;
+}
+function routeButtons(root: ParentNode) {
+  return [...root.querySelectorAll<HTMLButtonElement>('#system-route [data-mode]')];
+}
+function manualOption(root: ParentNode, mode: 'auto' | 'manual') {
+  const found = root.querySelector<HTMLButtonElement>(`[data-manual-mode="${mode}"]`);
+  if (!found) throw new Error(`没有调参方式按钮：${mode}`); return found;
+}
+function avatarTrigger(root: ParentNode) {
+  const found = root.querySelector<HTMLButtonElement>('.voice-avatar-trigger');
+  if (!found) throw new Error('没有角色头像切换触发按钮'); return found;
+}
 function section(root: HTMLElement, title: string) {
   const found = [...root.querySelectorAll('section')].find(item => item.querySelector('h2')?.textContent === title);
   if (!found) throw new Error(`没有卡片：${title}`); return found;
+}
+function toastStack() {
+  return document.body.querySelector<HTMLElement>('.toast-stack');
 }
 
 function mockBackend(manual = false, initialModels?: ModelEntry[]) {
@@ -83,6 +101,7 @@ function mockBackend(manual = false, initialModels?: ModelEntry[]) {
     if (path === '/api/v1/models') return jsonResponse({ models: modelList });
     if (path === '/api/v1/models/reload' && method === 'POST') return jsonResponse({ count: modelList.length });
     if (path === '/api/v1/models/import' && method === 'GET') return jsonResponse(snapshot.model_import ?? modelImportFixture());
+    if (path.startsWith('/api/v1/models/import/history') && method === 'GET') return jsonResponse({ records: [] });
     if (path === '/api/v1/models/import' && method === 'POST') {
       const form = init.body as FormData;
       const mid = String(form.get('model_id') || 'imported-voice');
@@ -188,14 +207,22 @@ function mockBackend(manual = false, initialModels?: ModelEntry[]) {
         },
       });
     }
-    if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }] });
+    if (path === '/api/v1/devices') return jsonResponse({ devices: [{ id: 'mic-a', label: '麦克风 A', kind: 'capture' }, { id: 'mic-b', label: '麦克风 B', kind: 'capture' }, { id: 'speaker-a', label: '扬声器 A', kind: 'playback' }, { id: 'speaker-b', label: '扬声器 B', kind: 'playback' }] });
+    if (path === '/api/v1/devices/use' && method === 'PUT') {
+      const prev = body.kind === 'capture' ? snapshot.pre!.capture_device : snapshot.pre!.playback_device;
+      if (body.kind === 'capture') snapshot.pre!.capture_device = body.device;
+      else snapshot.pre!.playback_device = body.device;
+      return jsonResponse({ kind: body.kind, device: body.device, previous_device: prev });
+    }
     if (path === '/api/v1/config?key=pre.capture_device') return jsonResponse({ value: baseline.capture });
     if (path === '/api/v1/config?key=pre.playback_device') return jsonResponse({ value: baseline.playback });
     if (path === '/api/v1/config' && method === 'PUT') {
       if (body.key === 'pre.capture_device') { baseline.capture = body.value; snapshot.pending_restart = ['pre']; }
+      if (body.key === 'pre.playback_device') { baseline.playback = body.value; snapshot.pending_restart = ['pre']; }
       if (body.key === 'rvc.manual_params') snapshot.rvc_manual_params = body.value === 'true';
       else if (body.key.startsWith('rvc.')) { const params = snapshot.rvc_params! as unknown as Record<string, unknown>; params[body.key.slice(4)] = Number(body.value); }
-      return jsonResponse({ ...body, restart_required: body.key.startsWith('pre.'), affected: body.key.startsWith('pre.') ? ['pre'] : [] });
+      const restartRequired = body.key === 'pre.capture_device' || body.key === 'pre.playback_device';
+      return jsonResponse({ ...body, restart_required: restartRequired, affected: restartRequired ? ['pre'] : [] });
     }
     if (path === '/api/v1/files' && method === 'POST') {
       if (submitFailure) throw new TypeError('connection lost');
@@ -220,7 +247,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function openModelsPage(root: HTMLElement, entry: '切换 / 管理' | '导入' | '定制训练' = '切换 / 管理') {
+function openModelsPage(root: HTMLElement, entry: '切换 / 管理' | 'AI 找音色' | '导入' | '定制训练' = '切换 / 管理') {
   const card = section(root, '变声音色');
   const btn = [...card.querySelectorAll('button')].find(item => item.textContent?.trim() === entry || (entry === '导入' && item.textContent?.includes('导入中')));
   if (!btn) throw new Error(`主页变声音色卡没有入口按钮：${entry}`);
@@ -247,7 +274,7 @@ describe('控制台', () => {
   it('新打开的页面只显示打开之后收到的字幕，存档回放不显示', async () => {
     const backend = mockBackend(); withDeviceClock(backend); const root = mount(); await flush();
     const now = Date.now() / 1000;
-    expect(subtitleStream().url).not.toContain('cursor=');
+    expect(subtitleStream().url).toBe('/api/v1/events/subtitles?tail=true');
     subtitleStream().dispatchEvent(new MessageEvent('reset', { data: JSON.stringify({ generation: 'g1' }) }));
     sendSubtitle('g1:100', { utterance_id: 'old:1', received_at: now - 3600, zh: '上次的句子', en: 'old', translation_status: 'completed' });
     sendSubtitle('g1:200', { utterance_id: 'old:2', seq: 2, received_at: now - 3600, zh: '上次的第二句', en: 'old 2', translation_status: 'completed' });
@@ -269,6 +296,31 @@ describe('控制台', () => {
     sendSubtitle('g1:600', { utterance_id: 'boot-b:2', seq: 2, received_at: now + 2, zh: '之后的句子', en: 'later', translation_status: 'completed' });
     await nextTick();
     expect(subtitlesOf(root)).not.toContain('打开前 20 秒'); expect(subtitlesOf(root)).toContain('之后的句子');
+  });
+  it('设备时钟就绪前积压的多条回放字幕在冲刷时只落盘一次 sessionStorage', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveHealth!: (response: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/health') {
+        return new Promise<Response>(resolve => { resolveHealth = resolve; });
+      }
+      return original(path, init);
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    mount();
+    await nextTick();
+    const now = Date.now() / 1000;
+    sendSubtitle('g1:100', { utterance_id: 'old:1', seq: 1, received_at: now - 3600, zh: '旧一', en: 'o1', translation_status: 'completed' });
+    sendSubtitle('g1:200', { utterance_id: 'old:2', seq: 2, received_at: now - 3500, zh: '旧二', en: 'o2', translation_status: 'completed' });
+    sendSubtitle('g1:300', { utterance_id: 'live:1', seq: 3, received_at: now, zh: '新句', en: 'live', translation_status: 'completed' });
+    expect(setItemSpy).not.toHaveBeenCalled();
+    resolveHealth(new Response(JSON.stringify(envelope(healthFixture)), { headers: { 'Content-Type': 'application/json', Date: new Date().toISOString() } }));
+    await flush();
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(sessionStorage.getItem('mozart-subtitles')!);
+    expect(saved.cursor).toBe('g1:300');
+    expect(saved.records).toHaveLength(1);
   });
   it('INFO 展开后尾随服务日志，收起后停止轮询', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
@@ -329,15 +381,18 @@ describe('控制台', () => {
     backend.fetcher.mockImplementation(original); iconButton(root, '刷新').click(); await flush();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
   });
-  it('未知结果刷新后仍需确认，边界拒绝重复写入且不自动重试', async () => {
+  it('幂等写入未知结果刷新前拒绝重复写入，主动 HTTP 拉回状态后自动解锁且不自动重试', async () => {
     mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const operation = vi.fn().mockRejectedValue(new ApiError('断开', 'Network', 0, true));
-    await ui.perform('system', operation); await ui.reload();
-    expect(ui.ready.value).toBe(true);
+    await ui.perform('system', operation);
+    expect(ui.unknowns.value.system).toHaveLength(1);
     await ui.perform('system', operation);
     expect(operation).toHaveBeenCalledTimes(1);
-    ui.acknowledge('system'); await ui.perform('system', operation);
+    await ui.reload();
+    expect(ui.ready.value).toBe(true);
+    expect(ui.unknowns.value.system).toHaveLength(0);
+    await ui.perform('system', operation);
     expect(operation).toHaveBeenCalledTimes(2);
   });
   it('未知结果使在途状态查询失效', async () => {
@@ -352,28 +407,46 @@ describe('控制台', () => {
     expect(ui.canAcknowledge('system')).toBe(false);
     ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(1);
   });
-  it('未知结果后 SSE 不能替代成功的 HTTP 状态查询', async () => {
+  it('未知结果后 SSE 不能替代 HTTP 查询，但 HTTP 在途遇较新 SSE 不丢弃确认且不倒灌旧快照', async () => {
     const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const stream = sources.find(item => item.url.endsWith('/events/status'))!;
-    const sendStatus = () => stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(statusFixture()) }));
-    sendStatus();
+    const sendStatus = (cpu = 12) => {
+      const next = statusFixture();
+      next.hw!.cpu_percent = cpu;
+      stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(next) }));
+    };
+    sendStatus(20);
+    // 1. 幂等写（system）与非幂等写（modelImport）分别进入未知结果态。
     await ui.perform('system', () => Promise.reject(new ApiError('断开', 'Network', 0, true)));
-    sendStatus();
+    await ui.perform('modelImport', () => Promise.reject(new ApiError('断开', 'Network', 0, true)), { manualConfirm: true });
+    // 仅收到 SSE 推送（未发起主动 HTTP 状态查询）：绝不能解锁，也不可人工确认。
+    sendStatus(30);
     expect(ui.ready.value).toBe(true);
+    expect(ui.unknowns.value.system).toHaveLength(1);
     expect(ui.canAcknowledge('system')).toBe(false);
+    expect(ui.canAcknowledge('modelImport')).toBe(false);
     ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(1);
+    ui.acknowledge('modelImport'); expect(ui.unknowns.value.modelImport).toHaveLength(1);
+
+    // 2. 发起主动 HTTP GET /status，在途期间 SSE 推送较新状态（cpu=88），随后较老 HTTP（cpu=44）返回：
+    //    - 状态保留较新 SSE 的 cpu=88，不被旧 HTTP 倒灌；
+    //    - HTTP 确认标记仍置位：幂等 system 自动解锁，非幂等 modelImport 变为可人工确认但不自动清零。
     const original = backend.fetcher.getMockImplementation()!; let complete!: (value: Response) => void;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/status'
       ? new Promise<Response>(resolve => { complete = resolve; }) : original(path, init));
     const reload = ui.reload(); await flush();
-        sendStatus(); complete(jsonResponse(statusFixture())); await reload;
-    expect(ui.canAcknowledge('system')).toBe(false);
-    backend.fetcher.mockImplementation(original); await ui.reload();
-    expect(ui.canAcknowledge('system')).toBe(true);
-    ui.acknowledge('system'); expect(ui.unknowns.value.system).toHaveLength(0);
+    sendStatus(88);
+    const staleHttp = statusFixture();
+    staleHttp.hw!.cpu_percent = 44;
+    complete(jsonResponse(staleHttp)); await reload;
+    expect(ui.status.value?.hw?.cpu_percent).toBe(88);
+    expect(ui.unknowns.value.system).toHaveLength(0);
+    expect(ui.unknowns.value.modelImport).toHaveLength(1);
+    expect(ui.canAcknowledge('modelImport')).toBe(true);
+    ui.acknowledge('modelImport'); expect(ui.unknowns.value.modelImport).toHaveLength(0);
   });
-  it('设备未知结果后 SSE 和旧基线不能代替重新读取', async () => {
+  it('设备未知结果后 SSE 和旧基线不能代替重新读取，重新拉取后自动解锁', async () => {
     const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
     mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
     const original = backend.fetcher.getMockImplementation()!; let complete!: (value: Response) => void;
@@ -386,24 +459,32 @@ describe('控制台', () => {
     expect(ui.canAcknowledge('devices')).toBe(false);
     ui.acknowledge('devices'); expect(ui.unknowns.value.devices).toHaveLength(1);
     backend.fetcher.mockImplementation(original); await ui.reload();
-    expect(ui.canAcknowledge('devices')).toBe(true);
+    expect(ui.unknowns.value.devices).toHaveLength(0);
   });
   it('根据生效开关显示手动参数，不把开关计入预设差异', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
-    const panel = section(root, '参数');
-    const manual = button(panel, '手动调参（备用）');
-    expect(panel.textContent).toContain('自动塑形 · L2 已就绪');
-    expect(manual.getAttribute('aria-checked')).toBe('false');
+    const panel = section(root, '变声参数');
+    const autoBtn = manualOption(panel, 'auto');
+    const manualBtn = manualOption(panel, 'manual');
+    expect(autoBtn.textContent?.trim()).toBe('自动塑形');
+    expect(autoBtn.getAttribute('aria-checked')).toBe('true');
+    expect(manualBtn.getAttribute('aria-checked')).toBe('false');
+    expect(panel.textContent).not.toContain('L2 已就绪');
     expect(panel.querySelector('input')).toBeNull();
     expect(panel.querySelector('.preset-actions')).toBeNull();
-    manual.click(); await flush();
-    expect(manual.getAttribute('aria-checked')).toBe('true');
+    // 点击已选中的「自动塑形」不发起写请求。
+    autoBtn.click(); await flush();
+    expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(0);
+    manualBtn.click(); await flush();
+    expect(manualBtn.getAttribute('aria-checked')).toBe('true');
+    expect(autoBtn.getAttribute('aria-checked')).toBe('false');
     expect(panel.querySelectorAll('input[type=range]')).toHaveLength(4);
     expect(panel.querySelector('.preset-actions.is-visible')).toBeNull();
     backend.snapshot.rvc!.capabilities = ['file'];
-    manual.click(); await flush();
-    expect(panel.textContent).toContain('默认基线');
-    expect(manual.getAttribute('aria-checked')).toBe('false');
+    autoBtn.click(); await flush();
+    expect(autoBtn.textContent?.trim()).toBe('自动默认');
+    expect(autoBtn.getAttribute('aria-checked')).toBe('true');
+    expect(manualBtn.getAttribute('aria-checked')).toBe('false');
     expect(panel.querySelector('input')).toBeNull();
     const writes = backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT');
     expect(writes.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
@@ -415,11 +496,12 @@ describe('控制台', () => {
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
       ? Promise.resolve(errorResponse('InferenceFailed', '切换失败', 500)) : original(path, init));
     const root = mount(); await flush();
-    const panel = section(root, '参数');
-    const manual = button(panel, '手动调参（备用）');
+    const panel = section(root, '变声参数');
+    const manual = manualOption(panel, 'manual');
     manual.click(); await flush();
     expect(manual.getAttribute('aria-checked')).toBe('false');
-    expect(panel.textContent).toContain('InferenceFailed：切换失败');
+    expect(panel.textContent).toContain('切换失败');
+    expect(panel.textContent).not.toContain('InferenceFailed');
     expect(panel.querySelector('input')).toBeNull();
   });
   it('关闭请求在途时锁定手动输入并取消防抖，明确拒绝则恢复已确认值', async () => {
@@ -432,14 +514,16 @@ describe('控制台', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
-    const manual = button(panel, '手动调参（备用）');
+    const panel = section(root, '变声参数');
+    const autoBtn = manualOption(panel, 'auto');
+    const manualBtn = manualOption(panel, 'manual');
     const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     const confirmed = pitch.value;
     pitch.value = '6'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
     pitch.dispatchEvent(new Event('blur')); await nextTick();
-    manual.click(); await flush();
-    expect(manual.disabled).toBe(true);
+    autoBtn.click(); await flush();
+    expect(autoBtn.disabled).toBe(true);
+    expect(manualBtn.disabled).toBe(true);
     expect(pitch.disabled).toBe(true);
     expect(panel.textContent).toContain('切换中');
     await vi.advanceTimersByTimeAsync(250); await flush();
@@ -447,13 +531,13 @@ describe('控制台', () => {
     expect(writes().map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ key: 'rvc.manual_params', value: 'false' }]);
     reply(errorResponse('InferenceFailed', '拒绝关闭', 500)); await flush();
     await vi.advanceTimersByTimeAsync(250); await flush();
-    expect(manual.getAttribute('aria-checked')).toBe('true');
+    expect(manualBtn.getAttribute('aria-checked')).toBe('true');
     expect(pitch.disabled).toBe(false);
     expect(pitch.value).toBe(confirmed);
     expect(panel.textContent).toContain('拒绝关闭');
     expect(writes()).toHaveLength(1);
   });
-  it('关闭应答丢失后先核对生效模式，不重发开关或已取消的旋钮写入', async () => {
+  it('关闭应答丢失后刷新拉回生效模式自动解锁，不重发开关或已取消的旋钮写入', async () => {
     const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     backend.fetcher.mockImplementation(async (path, init) => {
       if (path === '/api/v1/config' && JSON.parse(String(init?.body ?? '{}')).key === 'rvc.manual_params') {
@@ -463,22 +547,22 @@ describe('控制台', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const pitch = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
     pitch.value = '8'; pitch.dispatchEvent(new Event('input', { bubbles: true }));
-    const manual = button(panel, '手动调参（备用）');
-    manual.click(); await flush();
-    expect(manual.disabled).toBe(true);
+    const autoBtn = manualOption(panel, 'auto');
+    const manualBtn = manualOption(panel, 'manual');
+    autoBtn.click(); await flush();
+    expect(autoBtn.disabled).toBe(true);
+    expect(manualBtn.disabled).toBe(true);
     expect(pitch.disabled).toBe(true);
-    const acknowledge = button(root, '已核对状态');
-    expect(acknowledge.disabled).toBe(true);
+    expect(root.textContent).toContain('执行结果未知');
+    expect([...root.querySelectorAll('button')].some(item => item.textContent?.trim() === '已核对状态')).toBe(false);
     iconButton(root, '刷新').click(); await flush();
-    expect(manual.getAttribute('aria-checked')).toBe('false');
+    expect(manualBtn.getAttribute('aria-checked')).toBe('false');
+    expect(autoBtn.getAttribute('aria-checked')).toBe('true');
     expect(panel.querySelector('input')).toBeNull();
-    expect(manual.disabled).toBe(true);
-    expect(acknowledge.disabled).toBe(false);
-    acknowledge.click(); await flush();
-    expect(manual.disabled).toBe(false);
+    expect(manualBtn.disabled).toBe(false);
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.fetcher.mock.calls.filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')).toHaveLength(1);
   });
@@ -503,25 +587,35 @@ describe('控制台', () => {
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/preset/use')).toBe(true);
     expect(actions().classList.contains('is-visible')).toBe(false);
   });
-  it('显示增强状态并请求重启增强进程', async () => {
+  it('显示增强故障并请求重启增强进程，工程遥测收拢至 INFO 面板', async () => {
     const restart = vi.fn();
     const base = statusFixture();
     const status = statusSchema.parse({ ...base, processes: { ...base.processes, enhance: { ...base.processes.pre, state: 'running' } }, enhance: { backend: 'test', frames_in: 3, frames_out: 2, sessions: 1, algorithm_delay_samples: 64, last_error: '故障' } });
     const root = mount(defineComponent({ render: () => h(SystemPanel, { status, connected: true, busy: false, onRestart: restart }) }));
-    expect(root.textContent).toContain('增强后端：test');
     expect(root.textContent).toContain('故障');
+    expect(root.textContent).not.toContain('增强后端：');
+    expect(root.textContent).not.toContain('GPU 占用：');
     root.querySelector<HTMLButtonElement>('[aria-label="重启 enhance"]')!.click();
     expect(restart).toHaveBeenCalledWith('enhance');
   });
   it('实际路由与请求意图分开显示，不在浏览器编排播放设备', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
-    const route = root.querySelector<HTMLSelectElement>('#system-route')!;
-    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
+    const routeGroup = root.querySelector('#system-route')!;
+    expect(routeGroup.getAttribute('role')).toBe('radiogroup');
+    expect(routeButton(root, 'direct').getAttribute('aria-checked')).toBe('true');
+    // 点击已选中的模式不触发写请求。
+    routeButton(root, 'direct').click(); await flush();
+    expect(backend.fetcher.mock.calls.filter(([, init]) => init?.method && init.method !== 'GET')).toHaveLength(0);
+    routeButton(root, 'rvc').click(); await flush();
     expect(backend.snapshot.output_mode?.requested).toBe('rvc'); expect(backend.snapshot.output_mode?.applied).toBeNull();
-    expect(route.value).toBe('rvc');
+    expect(routeButton(root, 'rvc').getAttribute('aria-checked')).toBe('true');
+    expect(routeButton(root, 'direct').getAttribute('aria-checked')).toBe('false');
     const routeCardText = section(root, '路由').textContent ?? '';
-    expect(routeCardText).toContain('切换路由中');
     expect(routeCardText).not.toContain('实际：变声');
+    const stack = toastStack()!;
+    expect(stack.parentElement).toBe(document.body);
+    expect(stack.textContent).toContain('正在切换至变声 · 切换路由中');
+    expect(stack.querySelector('.toast-progress .m3-progress-indeterminate')).not.toBeNull();
     const writes = backend.fetcher.mock.calls.filter(([, init]) => init?.method && init.method !== 'GET');
     expect(writes).toHaveLength(1); expect(writes[0][0]).toBe('/api/v1/mode');
   });
@@ -529,9 +623,11 @@ describe('控制台', () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
     backend.fetcher.mockImplementation((path, init) => path === '/api/v1/mode'
       ? Promise.resolve(errorResponse('NotReady', '模型未就绪', 409)) : original(path, init));
-    const root = mount(); await flush(); const route = root.querySelector<HTMLSelectElement>('#system-route')!;
-    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('NotReady：模型未就绪'); expect(route.value).toBe('direct');
+    const root = mount(); await flush();
+    routeButton(root, 'rvc').click(); await flush();
+    expect(root.textContent).toContain('模型未就绪'); expect(root.textContent).not.toContain('NotReady：');
+    expect(routeButton(root, 'direct').getAttribute('aria-checked')).toBe('true');
+    expect(routeButton(root, 'rvc').getAttribute('aria-checked')).toBe('false');
   });
   it('迟到的状态查询错误不能覆盖较新的 SSE 成功状态', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
@@ -543,7 +639,7 @@ describe('控制台', () => {
     source.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(statusFixture()) })); await nextTick();
     complete(errorResponse('UpstreamUnavailable', '过期的查询错误', 503)); await flush();
     expect(root.textContent).not.toContain('过期的查询错误'); expect(root.querySelector('[data-service="pre"][data-state="running"]')).not.toBeNull();
-    expect(root.querySelector<HTMLSelectElement>('#system-route')!.disabled).toBe(false);
+    expect(routeButtons(root).every(btn => !btn.disabled)).toBe(true);
   });
   it('静音被拒绝后复选框仍显示后端实际值', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
@@ -552,7 +648,8 @@ describe('控制台', () => {
     const root = mount(); await flush();
     const mute = section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!;
     mute.click(); await flush();
-    expect(root.textContent).toContain('NotReady：处理器不可达');
+    expect(root.textContent).toContain('处理器不可达');
+    expect(root.textContent).not.toContain('NotReady：');
     expect(mute.checked).toBe(false); expect(backend.snapshot.mute).toBe(false);
   });
   it('静音后只经 HTTP 确认状态，不重拉资源列表，也不闪成未知', async () => {
@@ -580,7 +677,7 @@ describe('控制台', () => {
   it('写入只锁本控件：设备设置进行中，其他控件的写入照常可用', async () => {
     const backend = mockBackend(true); const original = backend.fetcher.getMockImplementation()!;
     let finish!: () => void;
-    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/config' && init?.method === 'PUT'
+    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/devices/use' && init?.method === 'PUT'
       ? new Promise<Response>(resolve => { finish = () => resolve(original(path, init)); }) : original(path, init));
     const root = mount(); await flush();
     const select = root.querySelector<HTMLSelectElement>('#device-capture')!;
@@ -594,13 +691,13 @@ describe('控制台', () => {
     iconButton(section(root, '设备'), '设置输入设备').click(); await flush();
     expect(devButtons.map(item => item.disabled)).toEqual([true, true, true, true]);
     expect(root.querySelector<HTMLSelectElement>('#device-playback')!.disabled).toBe(true);
-    const others = [button(root, '启动系统'), iconButton(root, '暂停队列'), root.querySelector<HTMLSelectElement>('#system-route')!,
+    const others = [button(root, '启动系统'), iconButton(root, '暂停队列'), routeButton(root, 'rvc'),
       root.querySelector<HTMLInputElement>('#param-pitch_shift')!, section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!];
     expect(others.map(item => (item as HTMLButtonElement).disabled)).toEqual([false, false, false, false, false]);
     finish(); await flush();
     expect(devButtons.map(item => item.disabled)).toEqual([false, false, false, false]);
   });
-  it('其他控件的写入结果未知时，重新发起本控件的确认读取', async () => {
+  it('其他控件的写入结果未知时，重新发起本控件的确认读取并在新状态拉回后自动解锁幂等锁', async () => {
     const backend = mockBackend(); const original = backend.fetcher.getMockImplementation()!;
     let holdStatus = false; let finish!: (value: Response) => void;
     backend.fetcher.mockImplementation((path, init) => {
@@ -613,9 +710,11 @@ describe('控制台', () => {
     select.value = 'mic-b'; select.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     iconButton(section(root, '设备'), '设置输入设备').click(); await flush();
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
-    finish(jsonResponse(statusFixture())); await flush();
-    expect(backend.fetcher.mock.calls.filter(([path]) => path === '/api/v1/status')).toHaveLength(2);
     expect(root.textContent).toContain('执行结果未知');
+    finish(jsonResponse(statusFixture())); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(backend.fetcher.mock.calls.filter(([path]) => path === '/api/v1/status')).toHaveLength(2);
+    expect(root.textContent).not.toContain('执行结果未知');
   });
   it('内容相同的状态推送不改动 DOM，数值变化只改对应文本', async () => {
     mockBackend(); const root = mount(); await flush();
@@ -654,7 +753,10 @@ describe('控制台', () => {
   it('daemon 停止后页面和启动操作仍在，停止不伪装成健康', async () => {
     mockBackend(); const root = mount(); await flush();
     button(root, '停止系统').click(); await flush();
-    expect(root.textContent).toContain('daemon 未运行'); expect(root.textContent).toContain('API 在线');
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('后台控制服务未启动');
+    expect(toastStack()?.textContent ?? '').not.toContain('后台控制服务未启动');
+    expect(root.textContent).toContain('API 在线');
     expect(button(root, '停止系统').disabled).toBe(true);
     button(root, '启动系统').click(); await flush(); expect(root.querySelector('[data-service="pre"][data-state="running"]')).not.toBeNull();
   });
@@ -662,7 +764,8 @@ describe('控制台', () => {
     const backend = mockBackend(); const root = mount(); await flush();
     pickFile(section(root, '文件转换'), 'sample.wav'); await flush();
     const files = section(root, '文件转换');
-    expect(root.textContent).toContain('已受理 job-new'); expect(root.textContent).toContain('转换尚未完成');
+    expect(toastStack()?.textContent).toContain('已加入转换队列：sample.wav');
+    expect(root.textContent).not.toContain('job-new');
     expect(files.textContent).toContain('排队中'); expect(files.textContent).not.toContain('已完成');
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/route' || path === '/api/v1/mode')).toBe(false);
     expect(files.querySelector<HTMLInputElement>('input[type=file]')!.files!.length).toBe(0);
@@ -747,31 +850,56 @@ describe('控制台', () => {
     index.value = '90'; index.dispatchEvent(new Event('input', { bubbles: true }));
     // 只让音高那次写入发生并被拒绝；索引比例仍在挂起，错误横幅可见。
     await vi.advanceTimersByTimeAsync(130); await flush();
-    expect(section(root, '参数').textContent).toContain('InvalidArgument：音高超出范围');
+    expect(section(root, '变声参数').textContent).toContain('音高超出范围');
+    expect(section(root, '变声参数').textContent).not.toContain('InvalidArgument：');
     expect(pitch.value).toBe('0');
     expect(index.value).toBe('90');
     await vi.advanceTimersByTimeAsync(150); await flush();
     expect(backend.snapshot.rvc_params!.index_rate).toBe(0.9);
   });
-  it('设备写入后自动重启 pre，并显示基线与实际差异', async () => {
+  it('设备切换默认走热切换 PUT /devices/use，与基线不同时显示「设为默认」并可写回基线', async () => {
     const backend = mockBackend(); const root = mount(); await flush();
+    const panel = section(root, '设备');
+    expect([...panel.querySelectorAll('button')].some(item => item.textContent?.trim() === '设为默认')).toBe(false);
+    backend.fetcher.mockClear();
     const select = root.querySelector<HTMLSelectElement>('#device-capture')!;
     select.value = 'mic-b'; select.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
-    iconButton(section(root, '设备'), '设置输入设备').click(); await flush();
-    expect(section(root, '设备').textContent).toContain('实际：mic-a · 基线：mic-b');
-    expect(section(root, '设备').textContent).toContain('待重启');
+    iconButton(panel, '设置输入设备').click(); await flush();
+    // 1. 热切换调用 PUT /api/v1/devices/use，不重启 pre、不重拉设备/模型/基线列表，立即生效并提示。
+    expect(backend.fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/v1/devices/use', '/api/v1/health', '/api/v1/status']);
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(false);
+    expect(toastStack()?.textContent).toContain('已切换输入设备：麦克风 B');
+    expect(panel.textContent).toContain('当前仅临时生效');
+    expect(panel.textContent).not.toContain('REALTIME');
+    expect(panel.textContent).not.toContain('实际：');
+    // 2. 与已保存基线不同，显示「设为默认」按钮；点击后写 PUT /api/v1/config 保存基线并按 restart_required 重启 pre。
+    const saveDefault = button(panel, '设为默认');
+    backend.fetcher.mockClear();
+    saveDefault.click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([path, init]) =>
+      path === '/api/v1/config' && init?.method === 'PUT'
+      && init.body === JSON.stringify({ key: 'pre.capture_device', value: 'mic-b' }),
+    )).toBe(true);
     expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/services/pre/restart')).toBe(true);
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/devices' || path === '/api/v1/models')).toBe(false);
+    expect(panel.textContent).not.toContain('当前仅临时生效');
+    expect(panel.textContent).toContain('待重启');
+    expect([...panel.querySelectorAll('button')].some(item => item.textContent?.trim() === '设为默认')).toBe(false);
   });
   it('状态推送中断立即禁止业务写入，保留查询错误', async () => {
     mockBackend(); const root = mount(); await flush();
     const source = sources.find(item => item.url.endsWith('/events/status'))!;
     source.onerror?.(new Event('error')); await nextTick();
-    expect(root.querySelector<HTMLSelectElement>('#system-route')!.disabled).toBe(true);
+    expect(routeButtons(root).every(btn => btn.disabled)).toBe(true);
     expect(section(root, '服务').textContent).toContain('未连接');
   });
   it('没有适配器时显示未连接，不填入模拟状态', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>Vite</html>')));
-    const root = mount(); await flush(); expect(root.textContent).toContain('HTTP 适配器未连接');
+    const root = mount(); await flush();
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('服务没有返回 JSON 响应');
+    expect(banner.querySelectorAll('.alert-box')).toHaveLength(1);
+    expect(toastStack()?.querySelectorAll('.toast')).toHaveLength(0);
     expect(root.textContent).toContain('CPU —'); expect(root.querySelector('[data-service="pre"]')?.getAttribute('data-state')).toBe('unknown');
   });
   it('错误按控件归属展示在对应卡片内，且可手动关闭', async () => {
@@ -783,13 +911,15 @@ describe('控制台', () => {
     });
     const root = mount(); await flush();
     section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
-    expect(section(root, '设备').textContent).toContain('NotReady：静音拒绝');
+    expect(section(root, '设备').textContent).toContain('静音拒绝');
+    expect(section(root, '设备').textContent).not.toContain('NotReady：');
     expect(section(root, '路由').textContent).not.toContain('静音拒绝');
     openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
-    expect(section(root, '变声音色与模型管理').textContent).toContain('NotLoaded：模型损坏');
+    expect(section(root, '变声音色与模型管理').textContent).toContain('模型损坏');
+    expect(section(root, '变声音色与模型管理').textContent).not.toContain('NotLoaded：');
     button(root, '返回控制台').click(); await nextTick();
-    expect(section(root, '变声音色').textContent).toContain('NotLoaded：模型损坏');
+    expect(section(root, '变声音色').textContent).toContain('模型损坏');
     expect(section(root, '路由').textContent).not.toContain('模型损坏');
     iconButton(section(root, '变声音色'), '关闭提示').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
@@ -810,13 +940,13 @@ describe('控制台', () => {
     input.value = '4'; input.dispatchEvent(new Event('input', { bubbles: true }));
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(iconButton(root, '保存为 default 预设').disabled).toBe(false);
-    button(section(root, '参数'), '+12').click();
+    button(section(root, '变声参数'), '+12').click();
     await vi.advanceTimersByTimeAsync(250); await flush();
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(12);
   });
   it('参数滑块使用正百分比与半音边界，快捷按钮合并防抖写回', async () => {
     const backend = mockBackend(true); const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
     const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
@@ -885,18 +1015,31 @@ describe('控制台', () => {
     expect(details.querySelector('pre')!.textContent).toContain('pre 日志第一行');
     expect(details.querySelector('pre')!.textContent).not.toContain('迟到的 rvc 日志');
   });
-  it('操作通知支持自动消隐与手动关闭', async () => {
-    mockBackend(); const root = mount(); await flush();
-    const route = root.querySelector<HTMLSelectElement>('#system-route')!;
-    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('请求已受理');
-    await vi.advanceTimersByTimeAsync(5300); await flush();
-    expect(root.textContent).not.toContain('请求已受理');
-    route.value = 'direct'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
-    expect(root.textContent).toContain('请求已受理');
-    iconButton(root, '关闭通知').click();
+  it('操作通知支持 M3 倒计时消隐、悬停暂停与手动关闭', async () => {
+    const backend = mockBackend(true); const root = mount(); await flush();
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    const toast = () => toastStack()?.querySelector('.toast-info') ?? null;
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    expect(toast()?.querySelector('.m3-progress-countdown')).not.toBeNull();
+
+    // 悬停期间暂停倒计时，离开后继续并在剩余时间后消隐。
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    toast()!.dispatchEvent(new MouseEvent('mouseenter')); await nextTick();
+    expect(toast()?.querySelector('.m3-progress.is-paused')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(4000); await flush();
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    toast()!.dispatchEvent(new MouseEvent('mouseleave')); await nextTick();
+    await vi.advanceTimersByTimeAsync(1800); await flush();
+    expect(toast()).toBeNull();
+
+    // 支持手动关闭。
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '恢复 default 预设').click(); await flush();
+    expect(toast()?.textContent).toContain('已恢复默认参数');
+    iconButton(toastStack()!, '关闭通知').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
-    expect(root.textContent).not.toContain('请求已受理');
+    expect(toast()).toBeNull();
   });
   it('无本地主题存储时保留首屏检测到的暗色主题', async () => {
     mockBackend();
@@ -945,10 +1088,9 @@ describe('控制台', () => {
     mockBackend(); const root = mount(); await flush();
     expect(root.querySelector('section[aria-label="翻译播报"]')).toBeNull();
     expect(root.querySelector('section[aria-label="播报设置"]')).toBeNull();
-    const route = root.querySelector<HTMLSelectElement>('#system-route')!;
-    route.value = 'rvc'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
+    routeButton(root, 'rvc').click(); await flush();
     expect(root.querySelector('section[aria-label="播报设置"]')).toBeNull();
-    route.value = 'broadcast'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
+    routeButton(root, 'broadcast').click(); await flush();
     const panel = section(root, '播报设置');
     expect(panel.textContent).toContain('开启中');
     expect(panel.textContent).toContain('清除播报队列');
@@ -960,7 +1102,7 @@ describe('控制台', () => {
     applied.bridge!.speech_enabled = true;
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(applied) })); await nextTick();
     expect(section(root, '播报设置').textContent).toContain('播报中');
-    route.value = 'direct'; route.dispatchEvent(new Event('change', { bubbles: true })); await flush();
+    routeButton(root, 'direct').click(); await flush();
     await vi.advanceTimersByTimeAsync(300); await flush();
     expect(root.querySelector('section[aria-label="播报设置"]')).toBeNull();
   });
@@ -1183,7 +1325,7 @@ describe('设备草稿', () => {
       { id: 'ulunas', label: 'UL-UNAS', stage: '16k_enhance_ipc', available: true },
     ];
     const root = mount(); await flush();
-    const radios = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] button[role="radio"]'));
+    const radios = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="降噪模型选择"] button[role="radio"]'));
     radios[2].click(); await flush();
     expect(backend.fetcher.mock.calls.some(([path, init]) =>
       path === '/api/v1/config'
@@ -1191,7 +1333,7 @@ describe('设备草稿', () => {
       && init.body.includes('"pre.dsp.denoise_mode"')
       && init.body.includes('"ulunas"'),
     )).toBe(true);
-    expect(root.textContent).toContain('降噪模型已切换为 UL-UNAS。');
+    expect(toastStack()?.querySelector('.toast-info')).toBeNull();
   });
 
   it('麦克风混音器写入按实际回读校正并在拒绝时回滚草稿，纯 AGC 设备也显示开关', async () => {
@@ -1227,7 +1369,8 @@ describe('设备草稿', () => {
     sw.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
     expect(slider().value).toBe('77');
-    expect(section(root, '设备').textContent).toContain('NotReady：混音器不可用');
+    expect(section(root, '设备').textContent).toContain('混音器不可用');
+    expect(section(root, '设备').textContent).not.toContain('NotReady：');
 
     // 无音量滑块但有 AGC 开关的设备仍应显示硬件 AGC 按钮。
     const status = reactive(statusFixture());
@@ -1417,6 +1560,11 @@ describe('模型管理、导入与定制训练演示', () => {
     pkgInput.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
 
     expect(voice.querySelector<HTMLInputElement>('#import-display-name')!.value).toBe('星尘角色');
+    const voiceHintSelect = voice.querySelector<HTMLSelectElement>('#import-voice-hint')!;
+    expect(voiceHintSelect).not.toBeNull();
+    expect(voice.querySelector('#import-voice-hint-help')?.textContent).toContain('自动配置 Sculptor 自动塑形与试音校准参数');
+    voiceHintSelect.value = 'female';
+    voiceHintSelect.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
     expect(voice.querySelector('#import-model-id')).toBeNull();
     const advBtn = [...voice.querySelectorAll('button')].find(el => el.textContent?.includes('模型标识（自动生成）'))!;
     expect(advBtn.textContent).toMatch(/voice-\d{8}-[a-z0-9]{4}/);
@@ -1444,6 +1592,7 @@ describe('模型管理、导入与定制训练演示', () => {
     const form = submitCall![1]!.body as FormData;
     expect(form.get('file')).toBe(pth);
     expect(form.get('model_id')).toBe('stardust-40k');
+    expect(form.get('voice_hint')).toBe('female');
     expect(form.get('confirm_stop_services')).toBe('true');
 
     // 推送各阶段人话进度并验证取消按钮与不泄露工具链词。
@@ -1770,7 +1919,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     const root = mount(); await flush();
     const initialModelFetches = backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length;
-    expect(root.textContent).not.toContain('模型导入完成：星野示例');
+    expect(toastStack()?.textContent ?? '').not.toContain('「星野示例」导入完成');
 
     // 跳过 running 态直接推送新 job_id 的 completed 终态：自动刷新 /models 并提示完成。
     const stream = sources.find(item => item.url.endsWith('/events/status'))!;
@@ -1780,7 +1929,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
     expect(backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/models').length).toBe(initialModelFetches + 1);
-    expect(root.textContent).toContain('模型导入完成：晴空男声');
+    expect(toastStack()?.textContent).toContain('「晴空男声」导入完成');
 
     // 重复收到同一 fast-job-2 不重复刷新。
     stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(fast) })); await flush();
@@ -1814,10 +1963,10 @@ describe('模型管理、导入与定制训练演示', () => {
     openModelsPage(root, '切换 / 管理'); await nextTick();
     const voice = section(root, '变声音色与模型管理');
     const tabs = [...voice.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs.map(t => t.tabIndex)).toEqual([0, -1, -1]);
+    expect(tabs.map(t => t.tabIndex)).toEqual([0, -1, -1, -1]);
     tabs[0].focus();
     tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); await nextTick();
-    expect(tabs.map(t => t.tabIndex)).toEqual([-1, 0, -1]);
+    expect(tabs.map(t => t.tabIndex)).toEqual([-1, 0, -1, -1]);
     expect(document.activeElement).toBe(tabs[1]);
 
     // 切回角色切换页，打开删除弹窗后直接按 Escape（无需点击弹窗内部）即可关闭。
@@ -1857,7 +2006,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(activeCard.textContent).toContain('当前主角');
     expect(activeCard.textContent).toContain('主页单行截断备注示例');
     expect(activeCard.textContent).toContain('共 6 个角色');
-    expect([...activeCard.querySelectorAll('.chip')].map(el => el.textContent?.trim())).toEqual(['当前']);
+    expect([...activeCard.querySelectorAll('.chip')].map(el => el.textContent?.trim())).toEqual([]);
     expect(activeCard.textContent).not.toContain('48k');
     expect(activeCard.textContent).not.toContain('自动塑形');
     expect(activeCard.textContent).not.toContain('女声');
@@ -1899,7 +2048,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(root.textContent).toContain('演示预览');
   });
 
-  it('后台导入进行中时主页卡片显示进度并可一键跳转查看导入页', async () => {
+  it('后台导入进行中时通过过程 Toast 展示 M3 进度条并可一键跳转查看导入页', async () => {
     const backend = mockBackend();
     backend.snapshot.model_import = modelImportFixture({
       state: 'running', job_id: 'imp-bg', model_id: 'new-voice', display_name: '后台角色', stage: 'compiling_realtime', percent: 45,
@@ -1907,9 +2056,14 @@ describe('模型管理、导入与定制训练演示', () => {
     const root = mount(); await flush();
     const activeCard = section(root, '变声音色');
     expect(activeCard.textContent).toContain('导入中 45%');
-    expect(activeCard.textContent).toContain('正在优化实时变声适配');
-    button(activeCard, '查看进度').click(); await nextTick();
+    const progressToast = toastStack()?.querySelector('.toast-progress') as HTMLElement | null;
+    expect(progressToast).not.toBeNull();
+    expect(progressToast!.textContent).toContain('正在优化实时变声适配');
+    expect(progressToast!.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('45');
+    button(progressToast!, '查看进度').click(); await nextTick();
+    await vi.advanceTimersByTimeAsync(300); await flush();
     expect(root.querySelector('#tab-models-import')?.getAttribute('aria-selected')).toBe('true');
+    expect(toastStack()?.querySelector('.toast-progress')).toBeNull();
     expect(section(root, '变声音色与模型管理').textContent).toContain('45%');
   });
 
@@ -1929,7 +2083,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(section(root, '变声音色').textContent).toContain('切换 / 管理');
   });
 
-  it('独立模型页切模遇 resultUnknown 时原地展示系统未知结果提示条，刷新后可原地核对解锁', async () => {
+  it('独立模型页切模遇 resultUnknown 时原地展示系统未知结果提示条，刷新拉回状态后自动解锁', async () => {
     const backend = mockBackend();
     const original = backend.fetcher.getMockImplementation()!;
     let failModelUse = true;
@@ -1947,11 +2101,9 @@ describe('模型管理、导入与定制训练演示', () => {
     iconButton(page, '切换模型 model-b').click(); await flush();
     expect(page.textContent).toContain('执行结果未知');
     expect(iconButton(page, '切换模型 model-b').disabled).toBe(true);
-    expect(button(page, '已核对状态').disabled).toBe(true);
+    expect([...page.querySelectorAll('button')].some(item => item.textContent?.trim() === '已核对状态')).toBe(false);
 
     iconButton(root, '刷新').click(); await flush();
-    expect(button(page, '已核对状态').disabled).toBe(false);
-    button(page, '已核对状态').click();
     await vi.advanceTimersByTimeAsync(300); await flush();
     expect(page.textContent).not.toContain('执行结果未知');
     expect(iconButton(page, '切换模型 model-b').disabled).toBe(false);
@@ -2058,7 +2210,7 @@ describe('模型管理、导入与定制训练演示', () => {
 
   it('正向百分比滑块将 protect、rms_mix_rate 与 index_rate 准确转换为后端极性与精度', async () => {
     const backend = mockBackend(true); const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     const rms = panel.querySelector<HTMLInputElement>('#param-rms_mix_rate')!;
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
@@ -2120,7 +2272,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(onSet).toHaveBeenCalledWith('rvc.protect', '0.15');
   });
 
-  it('参数写入 504 结果未知后刷新并点击「已核对参数」，绝不自动重试已提交写入且同步为已确认状态', async () => {
+  it('参数写入 504 结果未知后刷新拉回状态自动解锁，绝不自动重试已提交写入且同步为已确认状态', async () => {
     const backend = mockBackend(true);
     const original = backend.fetcher.getMockImplementation()!;
     let timeoutProtect = true;
@@ -2132,7 +2284,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
     expect(protect.value).toBe('34');
 
@@ -2143,13 +2295,9 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(configPuts()).toHaveLength(1);
     expect(JSON.parse(String(configPuts()[0][1]!.body))).toEqual({ key: 'rvc.protect', value: '0.15' });
     expect(root.textContent).toContain('执行结果未知');
-    const acknowledge = button(root, '已核对状态');
-    expect(acknowledge.disabled).toBe(true);
     expect(protect.disabled).toBe(true);
 
     iconButton(root, '刷新').click(); await flush();
-    expect(acknowledge.disabled).toBe(false);
-    acknowledge.click(); await flush();
 
     await vi.advanceTimersByTimeAsync(500); await flush();
     expect(configPuts()).toHaveLength(1);
@@ -2171,7 +2319,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const protect = panel.querySelector<HTMLInputElement>('#param-protect')!;
 
     // 1. 先拖到 99%（0.005）并等待 200ms 发出在途请求。
@@ -2204,7 +2352,7 @@ describe('模型管理、导入与定制训练演示', () => {
   it('防抖窗口内 SSE 断连（ready=false, params=null）后重连，脏草稿重新调度发送而不永久滞留', async () => {
     const backend = mockBackend(true);
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const index = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
     const puts = () => backend.fetcher.mock.calls
       .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
@@ -2293,18 +2441,18 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(onSet).toHaveBeenCalledWith('rvc.index_rate', '0.8');
   });
 
-  it('一键试音校准在 manual=false/true 与无 sculptor 能力下均可见，并在无模型或未知结果时禁用', async () => {
+  it('一键试音校准在 manual=false/true 与无 sculptor 能力下均可见，精简提示并在无模型或未知结果时禁用', async () => {
     const backend = mockBackend(false);
     backend.snapshot.rvc!.capabilities = ['realtime', 'file'];
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     const calBtn = button(panel, '一键试音校准');
     expect(calBtn.disabled).toBe(false);
-    expect(panel.textContent).toContain('点击后自然说话或唱歌约 5 秒，无需固定念词。');
+    expect(panel.textContent).not.toContain('点击后自然说话或唱歌约 5 秒，无需固定念词。');
     expect(panel.querySelector('input')).toBeNull();
 
     // manual=true 时同样可见且可用
-    button(panel, '手动调参（备用）').click(); await flush();
+    manualOption(panel, 'manual').click(); await flush();
     expect(button(panel, '一键试音校准').disabled).toBe(false);
 
     // model_id 为空时禁用
@@ -2314,7 +2462,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(button(panel, '一键试音校准').disabled).toBe(true);
   });
 
-  it('一键试音校准展示 5 s 倒计时、扬声器静音提示、分析阶段并锁定冲突控件', async () => {
+  it('一键试音校准在采音与分析期全卡接管展示大号倒计时、扬声器静音提示并锁定冲突控件，预览隐藏内部遥测', async () => {
     const backend = mockBackend(true);
     const original = backend.fetcher.getMockImplementation()!;
     let resolveCalibrate!: (resp: Response) => void;
@@ -2325,34 +2473,35 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
-    const routeSelect = root.querySelector<HTMLSelectElement>('#system-route')!;
-    const manualBtn = button(panel, '手动调参（备用）');
-    const pitchSlider = panel.querySelector<HTMLInputElement>('#param-pitch_shift')!;
-
-    button(panel, '一键试音校准').click();
+    const paramsSection = () => root.querySelector<HTMLElement>('section[aria-label="变声参数"]')!;
+    button(paramsSection(), '一键试音校准').click();
     await nextTick();
 
-    // t=0: capturing 5 s，静音提示可见，路由/滑块/开关/切模均锁定
-    expect(panel.textContent).toContain('采音倒计时 5 s');
-    expect(panel.textContent).toContain('采音期间扬声器输出已临时静音');
-    expect(routeSelect.disabled).toBe(true);
-    expect(manualBtn.disabled).toBe(true);
-    expect(pitchSlider.disabled).toBe(true);
-    expect(button(panel, '采音中 5s').disabled).toBe(true);
+    // t=0: 全卡接管视图取代标题/调参栏/滑块；大号倒计时 5 s + 扬声器静音徽章，路由与切模锁定
+    const takeover = paramsSection().querySelector('.calibrate-takeover');
+    expect(takeover).not.toBeNull();
+    expect(paramsSection().querySelector('h2')).toBeNull();
+    expect(paramsSection().querySelector('.manual-segmented')).toBeNull();
+    expect(paramsSection().querySelector('.param-list')).toBeNull();
+    expect(takeover!.textContent).toContain('正在采音');
+    expect(takeover!.textContent).toContain('扬声器已静音');
+    expect(takeover!.textContent).toContain('自然说话或唱歌即可');
+    expect(takeover!.querySelector('.calibrate-takeover-timer')?.textContent?.trim()).toBe('5 s');
+    expect(routeButtons(root).every(btn => btn.disabled)).toBe(true);
 
     // 切到模型页确认切换按钮也被锁定
     openModelsPage(root, '切换 / 管理'); await nextTick();
     expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
     button(root, '返回控制台').click(); await nextTick();
 
-    // 倒计时 5 -> 4 -> 3 -> 2 -> 1 -> 分析中…
+    // 倒计时 5 -> 4 -> 1 -> 全卡接管「正在分析评分」与不确定进度条
     await vi.advanceTimersByTimeAsync(1000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('采音倒计时 4 s');
+    expect(paramsSection().querySelector('.calibrate-takeover-timer')?.textContent?.trim()).toBe('4 s');
     await vi.advanceTimersByTimeAsync(3000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('采音倒计时 1 s');
+    expect(paramsSection().querySelector('.calibrate-takeover-timer')?.textContent?.trim()).toBe('1 s');
     await vi.advanceTimersByTimeAsync(1000); await nextTick();
-    expect(section(root, '参数').textContent).toContain('正在闭环分析评分');
+    expect(paramsSection().textContent).toContain('正在分析评分');
+    expect(paramsSection().querySelector('.m3-progress-indeterminate')).not.toBeNull();
 
     resolveCalibrate(jsonResponse({
       pitch_shift: -3,
@@ -2372,31 +2521,29 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    // 退出全卡接管，恢复正常标题与预览卡：保留 4 项推荐参数与无 .index 提醒，不展示内部 Hz/帧/dBFS 遥测
+    const updatedPanel = section(root, '变声参数');
+    expect(updatedPanel.querySelector('.calibrate-takeover')).toBeNull();
     expect(updatedPanel.textContent).toContain('校准推荐参数');
     expect(updatedPanel.textContent).toContain('-3 半音');
     expect(updatedPanel.textContent).toContain('0%');
     expect(updatedPanel.textContent).toContain('34%');
     expect(updatedPanel.textContent).toContain('75%');
-    expect(updatedPanel.textContent).toContain('140.2 Hz');
-    expect(updatedPanel.textContent).toContain('210.5 Hz');
-    expect(updatedPanel.textContent).toContain('120 帧');
-    expect(updatedPanel.textContent).toContain('1.20 s');
-    expect(updatedPanel.textContent).toContain('-3.5 dBFS');
-    expect(updatedPanel.textContent).toContain('-52.0 dBFS');
-    expect(updatedPanel.textContent).toContain('48.5 dB');
-    expect(updatedPanel.textContent).toContain('缺失');
+    expect(updatedPanel.textContent).not.toContain('140.2 Hz');
+    expect(updatedPanel.textContent).not.toContain('120 帧');
+    expect(updatedPanel.textContent).not.toContain('dBFS');
+    expect(updatedPanel.textContent).not.toContain('查看详细检测数据');
     expect(updatedPanel.textContent).toContain('当前模型无有效 .index，已跳过索引与保护搜索，保持默认回退（0% / 34%）。');
     // 预览阶段绝不修改后端参数
     expect(backend.snapshot.rvc_params!.pitch_shift).toBe(0);
-    expect(root.querySelector<HTMLSelectElement>('#system-route')!.disabled).toBe(false);
+    expect(routeButtons(root).every(btn => !btn.disabled)).toBe(true);
   });
 
   it('应用推荐参数先取消待发滑块防抖，再按四参数+manual_params顺序串行写回且不保存预设', async () => {
     const backend = mockBackend(true);
     backend.snapshot.rvc_params!.pitch_shift = 2;
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     // 先拖动滑块留下未到期的 200 ms 防抖草稿
     const indexSlider = panel.querySelector<HTMLInputElement>('#param-index_rate')!;
@@ -2436,14 +2583,14 @@ describe('模型管理、导入与定制训练演示', () => {
       return origA(path, init);
     });
     const rootA = mount(); await flush();
-    const panelA = section(rootA, '参数');
+    const panelA = section(rootA, '变声参数');
     button(panelA, '一键试音校准').click(); await flush();
     expect(panelA.textContent).toContain('当前模型缺少目标音高配置（sculptor.json）');
     expect(panelA.textContent).not.toContain('NotReady：');
     expect(button(panelA, '一键试音校准').disabled).toBe(false);
-    expect(button(panelA, '手动调参（备用）').disabled).toBe(false);
+    expect(manualOption(panelA, 'manual').disabled).toBe(false);
 
-    // Case B: 校准 504 resultUnknown -> 锁定，需刷新后点击「已核对状态」解锁
+    // Case B: 校准 504 resultUnknown -> 锁定，刷新拉回最新状态后自动解锁
     const backendB = mockBackend(false);
     const origB = backendB.fetcher.getMockImplementation()!;
     let failCal = true;
@@ -2456,14 +2603,13 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     const rootB = mount(); await flush();
     const voiceCardB = section(rootB, '变声参数');
-    const panelB = section(rootB, '参数');
+    const panelB = section(rootB, '变声参数');
     button(panelB, '一键试音校准').click(); await flush();
     expect(voiceCardB.textContent).toContain('执行结果未知');
     expect(button(panelB, '一键试音校准').disabled).toBe(true);
-    expect(button(voiceCardB, '已核对状态').disabled).toBe(true);
     iconButton(rootB, '刷新').click(); await flush();
-    expect(button(voiceCardB, '已核对状态').disabled).toBe(false);
-    button(voiceCardB, '已核对状态').click(); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(voiceCardB.textContent).not.toContain('执行结果未知');
     expect(button(panelB, '一键试音校准').disabled).toBe(false);
 
     // Case C: 串行应用第 3 步 (rvc.protect) 400 错误 -> 中止 4-5 步、保留预览卡、可重试成功
@@ -2481,14 +2627,15 @@ describe('模型管理、导入与定制训练演示', () => {
       return origC(path, init);
     });
     const rootC = mount(); await flush();
-    const panelC = section(rootC, '参数');
+    const panelC = section(rootC, '变声参数');
     button(panelC, '一键试音校准').click(); await flush();
     button(panelC, '应用推荐参数').click(); await flush();
     const putsC1 = backendC.fetcher.mock.calls
       .filter(([path, init]) => path === '/api/v1/config' && init?.method === 'PUT')
       .map(([, init]) => JSON.parse(String(init?.body)).key);
     expect(putsC1).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
-    expect(panelC.textContent).toContain('InvalidArgument：protect 超出范围');
+    expect(panelC.textContent).toContain('protect 超出范围');
+    expect(panelC.textContent).not.toContain('InvalidArgument：');
     expect(panelC.textContent).toContain('校准推荐参数');
     // 重试成功
     button(panelC, '应用推荐参数').click(); await flush(); await flush();
@@ -2497,7 +2644,7 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(panelC.textContent).not.toContain('InvalidArgument');
     expect(backendC.snapshot.rvc_manual_params).toBe(true);
 
-    // Case D: 串行应用第 3 步 504 resultUnknown -> 立即中止、禁止自动重试、锁定直至刷新核对
+    // Case D: 串行应用第 3 步 504 resultUnknown -> 立即中止、禁止自动重试、锁定直至刷新拉回状态自动解锁
     const backendD = mockBackend(false);
     const origD = backendD.fetcher.getMockImplementation()!;
     let timeoutProtect = true;
@@ -2513,7 +2660,7 @@ describe('模型管理、导入与定制训练演示', () => {
     });
     const rootD = mount(); await flush();
     const voiceCardD = section(rootD, '变声参数');
-    const panelD = section(rootD, '参数');
+    const panelD = section(rootD, '变声参数');
     button(panelD, '一键试音校准').click(); await flush();
     button(panelD, '应用推荐参数').click(); await flush();
     await vi.advanceTimersByTimeAsync(500); await flush();
@@ -2523,24 +2670,23 @@ describe('模型管理、导入与定制训练演示', () => {
     expect(putsD).toEqual(['rvc.pitch_shift', 'rvc.index_rate', 'rvc.protect']);
     expect(voiceCardD.textContent).toContain('执行结果未知');
     expect(button(panelD, '应用推荐参数').disabled).toBe(true);
-    expect(button(voiceCardD, '已核对状态').disabled).toBe(true);
     iconButton(rootD, '刷新').click(); await flush();
-    expect(button(voiceCardD, '已核对状态').disabled).toBe(false);
-    button(voiceCardD, '已核对状态').click(); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(voiceCardD.textContent).not.toContain('执行结果未知');
     expect(button(panelD, '应用推荐参数').disabled).toBe(false);
   });
 
   it('预览期间切换模型自动清除旧模型的校准推荐结果', async () => {
     const backend = mockBackend(false);
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     button(panel, '一键试音校准').click(); await flush();
     expect(panel.textContent).toContain('校准推荐参数');
 
     openModelsPage(root, '切换 / 管理'); await nextTick();
     iconButton(root, '切换模型 model-b').click(); await flush();
     button(root, '返回控制台').click(); await nextTick();
-    expect(section(root, '参数').textContent).not.toContain('校准推荐参数');
+    expect(section(root, '变声参数').textContent).not.toContain('校准推荐参数');
   });
 
   it('校准在途收到 SSE 切换模型推送时丢弃过期结果、不打开预览且零参数写回', async () => {
@@ -2554,10 +2700,11 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     button(panel, '一键试音校准').click(); await nextTick();
-    expect(panel.textContent).toContain('采音倒计时 5 s');
+    expect(root.querySelector('section[aria-label="变声参数"]')!.textContent).toContain('正在采音');
+    expect(root.querySelector('.calibrate-takeover-timer')?.textContent?.trim()).toBe('5 s');
 
     // 校准仍在途时，SSE 将当前模型从 model-a 切到 model-b
     backend.snapshot.rvc!.model_id = 'model-b';
@@ -2583,7 +2730,7 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    const updatedPanel = section(root, '变声参数');
     expect(updatedPanel.textContent).not.toContain('校准推荐参数');
     expect(updatedPanel.querySelectorAll('button').length).toBeGreaterThan(0);
     expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
@@ -2603,7 +2750,7 @@ describe('模型管理、导入与定制训练演示', () => {
       return original(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
 
     button(panel, '一键试音校准').click(); await nextTick();
 
@@ -2631,7 +2778,7 @@ describe('模型管理、导入与定制训练演示', () => {
     }));
     await flush();
 
-    const updatedPanel = section(root, '参数');
+    const updatedPanel = section(root, '变声参数');
     expect(updatedPanel.textContent).not.toContain('校准推荐参数');
     expect([...updatedPanel.querySelectorAll('button')].some(b => b.textContent?.trim() === '应用推荐参数')).toBe(false);
     expect(updatedPanel.textContent).toContain('当前模型已变更，请重新试音校准。');
@@ -2710,36 +2857,55 @@ describe('模型管理、导入与定制训练演示', () => {
       return orig(path, init);
     });
     const root = mount(); await flush();
-    const panel = section(root, '参数');
+    const panel = section(root, '变声参数');
     button(panel, '一键试音校准').click(); await flush();
     expect(panel.textContent).toContain('有效人声不足');
     expect(panel.textContent).not.toContain('InvalidArgument');
     expect(panel.textContent).not.toContain('frames');
   });
 
-  it('一次性操作报错 8 秒后自动消隐，持久连接或列表读取错误不自动清除', async () => {
+  it('操作报错保持展示不自动消失，直到手动关闭或再次操作；待核对提示提供「立即刷新」按钮', async () => {
     vi.useFakeTimers();
     try {
       const backend = mockBackend(false);
       const orig = backend.fetcher.getMockImplementation()!;
+      let mode = 'err';
       backend.fetcher.mockImplementation((path, init) => {
-        if (path === '/api/v1/rvc/calibrate') {
+        if (path === '/api/v1/rvc/calibrate' && mode === 'err') {
           return Promise.resolve(errorResponse('InvalidArgument', 'insufficient voiced speech (10 frames / 0.10s < 0.50 s)', 400));
+        }
+        if (path === '/api/v1/mute' && mode === 'unknown') {
+          mode = 'ok';
+          return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
         }
         return orig(path, init);
       });
       const root = mount();
       await vi.advanceTimersByTimeAsync(0);
-      const panel = section(root, '参数');
+      const panel = section(root, '变声参数');
       button(panel, '一键试音校准').click();
       await vi.advanceTimersByTimeAsync(0);
       expect(panel.textContent).toContain('有效人声不足');
 
-      await vi.advanceTimersByTimeAsync(7900);
+      // 超过原 8 秒阈值后报错依然清晰保留，不自动溜走。
+      await vi.advanceTimersByTimeAsync(12000);
       expect(panel.textContent).toContain('有效人声不足');
 
-      await vi.advanceTimersByTimeAsync(200);
+      // 用户手动关闭后清除。
+      iconButton(panel, '关闭提示').click();
+      await vi.advanceTimersByTimeAsync(300);
       expect(panel.textContent).not.toContain('有效人声不足');
+
+      // 结果未知时，PendingResult 内直接提供「立即刷新」按钮，点击后立刻拉取状态自动解锁。
+      mode = 'unknown';
+      section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      const pending = section(root, '路由').parentElement!.querySelector('.pending-box') as HTMLElement;
+      expect(pending.getAttribute('role')).toBe('alert');
+      expect(pending.textContent).toContain('执行结果未知');
+      button(pending, '立即刷新').click();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(section(root, '路由').parentElement!.querySelector('.pending-box')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -2780,5 +2946,1644 @@ describe('模型管理、导入与定制训练演示', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('播放欠载与采集溢出已恢复告警中文化并 10 秒无新增自动收起，真设备错误保持常驻', async () => {
+    vi.useFakeTimers();
+    try {
+      const status = reactive(statusFixture());
+      status.pre!.last_error = 'playback underrun recovered (total 1)';
+      const standalone = mount(defineComponent({
+        render: () => h(DevicesPanel, {
+          status,
+          baselines: { capture: 'mic-a', playback: 'speaker-a' },
+          devices: [],
+          ready: true,
+          busy: false,
+        }),
+      }));
+      await nextTick();
+      expect(standalone.textContent).toContain('播放缓冲发生短暂欠载并已恢复（近期 1 次）');
+      expect(standalone.textContent).not.toContain('playback underrun recovered');
+
+      await vi.advanceTimersByTimeAsync(10000);
+      await nextTick();
+      expect(standalone.textContent).not.toContain('播放缓冲发生短暂欠载');
+
+      status.pre!.last_error = 'playback underrun recovered (total 3)';
+      await nextTick();
+      expect(standalone.textContent).toContain('播放缓冲发生短暂欠载并已恢复（近期 2 次）');
+
+      iconButton(standalone, '关闭提示').click();
+      await nextTick();
+      expect(standalone.textContent).not.toContain('播放缓冲发生短暂欠载');
+
+      status.pre!.last_error = 'capture overrun recovered (total 1)';
+      await nextTick();
+      expect(standalone.textContent).toContain('采集缓冲发生短暂溢出并已恢复（近期 1 次）');
+      await vi.advanceTimersByTimeAsync(10000);
+      await nextTick();
+      expect(standalone.textContent).not.toContain('采集缓冲发生短暂溢出');
+
+      status.pre!.last_error = 'playback open (speaker-a): ENODEV';
+      await nextTick();
+      await vi.advanceTimersByTimeAsync(15000);
+      await nextTick();
+      expect(standalone.textContent).toContain('playback open (speaker-a): ENODEV');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('按需刷新：普通写入与局部刷新绝不误拉设备与模型列表，系统拉起与断线恢复才全量补拉', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.output_mode = { requested: 'broadcast', applied: 'broadcast', phase: 'applied', last_error: null };
+    backend.snapshot.bridge!.speech_enabled = true;
+    (backend.snapshot.pre as NonNullable<typeof backend.snapshot.pre> & Record<string, unknown>).aec = {
+      enabled: false, backend: 'webrtc-aec3', active: false, delay_ms: null, erle_db: null,
+      ref_dropped: 0, ref_underruns: 0, resets: 0, capture_clips: 0, last_error: null,
+    };
+    (backend.snapshot.pre as NonNullable<typeof backend.snapshot.pre> & Record<string, unknown>).dsp = {
+      denoise: true, gate: false, agc: false, limiter: false,
+    };
+    const root = mount(); await flush();
+    const paths = () => backend.fetcher.mock.calls.map(([path]) => String(path));
+
+    // 1. 切路由、切翻译、清播报、开 AEC、调软件增益、停服：只拉 /health + /status，不拉 /devices、/models、/preset、/config?key=pre.*
+    backend.fetcher.mockClear();
+    button(section(root, '播报设置'), '清除播报队列').click(); await flush();
+    section(root, '路由').querySelector<HTMLButtonElement>('.translate-toggle')!.click(); await flush();
+    routeButton(root, 'rvc').click(); await flush();
+    const aecBtn = [...section(root, '设备').querySelectorAll('button')].find(el => el.textContent?.includes('回声消除 (AEC)'))!;
+    aecBtn.click(); await flush();
+    iconButton(section(root, '设备'), '提高软件增益').click(); await flush();
+    expect(paths().some(p => p === '/api/v1/devices' || p === '/api/v1/models' || p === '/api/v1/preset' || p.startsWith('/api/v1/config?key=pre.'))).toBe(false);
+
+    // 2. 保存/恢复预设只拉 /preset，不拉 /models 或 /devices
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    backend.fetcher.mockClear();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/preset/save', '/api/v1/health', '/api/v1/status', '/api/v1/preset']);
+
+    // 3. 文件转换局部「刷新」只拉 /health + /status + /files，不拉 /devices 或 /models
+    backend.fetcher.mockClear();
+    iconButton(section(root, '文件转换'), '刷新').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/health', '/api/v1/status', '/api/v1/files']);
+
+    // 4. 停止系统不拉 /models、/preset、/devices；启动系统按全量拉起补齐全部资源
+    backend.fetcher.mockClear();
+    button(root, '停止系统').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/system/down', '/api/v1/health', '/api/v1/status']);
+
+    backend.fetcher.mockClear();
+    button(root, '启动系统').click(); await flush();
+    expect(paths()).toContain('/api/v1/devices');
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+    expect(paths()).toContain('/api/v1/config?key=pre.capture_device');
+    expect(paths()).toContain('/api/v1/config?key=pre.playback_device');
+
+    // 5. 适配器短暂离线后在定时轮询中恢复：自动全量补拉设备与模型列表
+    const original = backend.fetcher.getMockImplementation()!;
+    let offline = true;
+    backend.fetcher.mockImplementation((path, init) => offline && path === '/api/v1/health'
+      ? Promise.reject(new TypeError('offline')) : original(path, init));
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('无法连接到设备服务');
+    expect(toastStack()?.textContent ?? '').not.toContain('无法连接到设备服务');
+    offline = false;
+    backend.fetcher.mockClear();
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    expect(paths()).toContain('/api/v1/devices');
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+  });
+
+  it('SSE 在线时幂等写入 504 由定时 HTTP 轮询自动解锁；文件暂停自动解锁而文件提交保留人工确认', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let failMute = true;
+    let failPause = true;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/mute' && failMute) {
+        failMute = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
+      }
+      if (path === '/api/v1/files/pause' && failPause) {
+        failPause = false;
+        return Promise.resolve(errorResponse('GatewayTimeout', '网关超时', 504));
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    statusStream.onopen?.(new Event('open'));
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+
+    // 1. 静音（幂等）504 后，即使 SSE 立即推送状态也不会提前解锁；3 s 定时轮询主动发 HTTP GET /status 后自动解锁。
+    section(root, '设备').querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await flush();
+    expect(section(root, '路由').parentElement!.textContent).toContain('执行结果未知');
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }));
+    await nextTick();
+    expect(section(root, '路由').parentElement!.textContent).toContain('执行结果未知');
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(section(root, '路由').parentElement!.textContent).not.toContain('执行结果未知');
+
+    // 2. 文件暂停（幂等）504 不展示人工按钮，轮询拉回队列后自动解锁；文件提交（不可幂等）仍保留「已核对队列」人工按钮。
+    const files = section(root, '文件转换');
+    iconButton(files, '暂停队列').click(); await flush();
+    expect(files.textContent).toContain('执行结果未知');
+    expect([...files.querySelectorAll('button')].some(el => el.textContent?.trim() === '已核对队列')).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(files.textContent).not.toContain('执行结果未知');
+
+    backend.failSubmit();
+    pickFile(files, 'sample.wav'); await flush();
+    expect(button(files, '已核对队列').disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000); await flush();
+    expect(files.textContent).toContain('执行结果未知');
+    expect(button(files, '已核对队列').disabled).toBe(false);
+  });
+
+  it('手动刷新在途不闪烁为未知状态，热切输出声卡设为默认支持无重启保存', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let releaseStatus: ((res: Response) => void) | undefined;
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/status' && releaseStatus === undefined && backend.fetcher.mock.calls.filter(([p]) => p === '/api/v1/status').length >= 2) {
+        return new Promise<Response>(resolve => { releaseStatus = resolve; });
+      }
+      if (path === '/api/v1/config' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        if (body.key === 'pre.playback_device') {
+          return original(path, init).then(async () => jsonResponse({ ...body, restart_required: false, affected: [] }));
+        }
+      }
+      return original(path, init);
+    });
+    const root = mount(); await flush();
+
+    // 手动刷新期间，页面保持在线与当前状态，不闪成未知。
+    iconButton(root, '刷新').click(); await flush();
+    expect(routeButtons(root).every(btn => !btn.disabled)).toBe(true);
+    expect(section(root, '变声音色').textContent).not.toContain('状态未知');
+    releaseStatus?.(jsonResponse(backend.snapshot));
+    await flush();
+
+    // 热切输出声卡到 speaker-b 后，设为默认（restart_required=false）不重启 pre 并清除差异按钮。
+    const panel = section(root, '设备');
+    const playback = root.querySelector<HTMLSelectElement>('#device-playback')!;
+    playback.value = 'speaker-b'; playback.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    iconButton(panel, '设置输出设备').click(); await flush();
+    expect(toastStack()?.textContent).toContain('已切换输出设备：扬声器 B');
+    expect(panel.textContent).toContain('当前仅临时生效');
+
+    backend.fetcher.mockClear();
+    button(panel, '设为默认').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/services/pre/restart')).toBe(false);
+    expect(toastStack()?.textContent).toContain('已设为默认输出设备');
+    expect(panel.textContent).not.toContain('当前仅临时生效');
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+  });
+
+  it('字幕流持久数据错误在主界面展示单独降级提示，恢复正常数据后自动清除', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    const emitSubError = () => {
+      const stream = sources.filter(item => item.url.includes('/events/subtitles')).at(-1)!;
+      stream.onerror?.(new MessageEvent('error', { data: JSON.stringify({ status: 'error', code: 'SourceUnavailable', reason: '字幕损坏', data: null }) }));
+    };
+    emitSubError(); await nextTick();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+    await vi.advanceTimersByTimeAsync(1000);
+    emitSubError(); await nextTick();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+    await vi.advanceTimersByTimeAsync(2000);
+    emitSubError(); await nextTick();
+    const banner = root.querySelector('[aria-label="系统连接状态"]')!;
+    expect(banner.textContent).toContain('实时字幕同步异常：字幕损坏（持续异常，已降级为低频重试）');
+    expect(banner.textContent).not.toContain('SourceUnavailable');
+    expect(toastStack()?.textContent ?? '').not.toContain('字幕损坏');
+
+    await vi.advanceTimersByTimeAsync(10000);
+    sendSubtitle('g1:10', { zh: '恢复', en: 'ok', translation_status: 'completed' });
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(root.textContent).not.toContain('持续异常，已降级为低频重试');
+  });
+
+  it('业务服务停止（status.pre=null）时禁用热切但保留「设为默认」入口以修改持久化声卡基线', async () => {
+    const backend = mockBackend();
+    backend.snapshot.pre = null;
+    backend.snapshot.processes.pre.state = 'stopped';
+    const root = mount(); await flush();
+    const panel = section(root, '设备');
+
+    // pre 未运行时热切按钮禁用，基线未改时不显示「设为默认」。
+    expect(iconButton(panel, '设置输入设备').disabled).toBe(true);
+    expect(iconButton(panel, '设置输出设备').disabled).toBe(true);
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+
+    // 切换输入下拉到 mic-b：显示「设为默认」，点击后经 PUT /api/v1/config 保存基线，不调用 /devices/use。
+    const capture = root.querySelector<HTMLSelectElement>('#device-capture')!;
+    capture.value = 'mic-b'; capture.dispatchEvent(new Event('change', { bubbles: true })); await nextTick();
+    expect(iconButton(panel, '设置输入设备').disabled).toBe(true);
+    backend.fetcher.mockClear();
+    button(panel, '设为默认').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/devices/use')).toBe(false);
+    expect(backend.fetcher.mock.calls.some(([p, init]) =>
+      p === '/api/v1/config' && init?.method === 'PUT'
+      && init.body === JSON.stringify({ key: 'pre.capture_device', value: 'mic-b' }),
+    )).toBe(true);
+    expect(capture.value).toBe('mic-b');
+    expect([...panel.querySelectorAll('button')].some(el => el.textContent?.trim() === '设为默认')).toBe(false);
+  });
+
+  it('HTTP 状态查询在途遇 SSE 先推高版本号后断连，HTTP 返回后仍恢复 ready=true', async () => {
+    const backend = mockBackend(); let ui!: ReturnType<typeof useConsole>;
+    mount(defineComponent({ setup() { ui = useConsole(); return () => h('div'); } })); await flush();
+    const stream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const original = backend.fetcher.getMockImplementation()!;
+    let resolveStatus!: (res: Response) => void;
+    backend.fetcher.mockImplementation((path, init) => path === '/api/v1/status'
+      ? new Promise<Response>(resolve => { resolveStatus = resolve; }) : original(path, init));
+
+    const reload = ui.reload(); await flush();
+    // 在途期间 SSE 先推一次新快照，随后立刻断连把 statusFresh 置 false。
+    const pushed = statusFixture();
+    pushed.hw!.cpu_percent = 77;
+    stream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(pushed) }));
+    stream.onerror?.(new Event('error'));
+    expect(ui.ready.value).toBe(false);
+
+    // HTTP 状态查询成功返回后，必须恢复 ready=true，不卡死在未就绪。
+    const httpSnap = statusFixture();
+    httpSnap.hw!.cpu_percent = 55;
+    resolveStatus(jsonResponse(httpSnap));
+    await reload;
+    expect(ui.ready.value).toBe(true);
+    expect(ui.status.value?.hw?.cpu_percent).toBe(55);
+  });
+
+  it('重启 rvc 同步重拉 models 与 preset（不拉 devices），重启 pre 不拉 models 与 preset', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const paths = () => backend.fetcher.mock.calls.map(([p]) => String(p));
+
+    backend.fetcher.mockClear();
+    iconButton(section(root, '服务'), '重启 rvc').click(); await flush();
+    expect(paths()).toContain('/api/v1/models');
+    expect(paths()).toContain('/api/v1/preset');
+    expect(paths()).not.toContain('/api/v1/devices');
+
+    backend.fetcher.mockClear();
+    iconButton(section(root, '服务'), '重启 pre').click(); await flush();
+    expect(paths()).toEqual(['/api/v1/services/pre/restart', '/api/v1/health', '/api/v1/status']);
+  });
+
+  it('横向调参方式分段栏与右侧栏顺序（变声参数位于设备上方）符合控制台布局约定', async () => {
+    mockBackend();
+    const root = mount(); await flush();
+    const panel = section(root, '变声参数');
+    const devicesCard = section(root, '设备');
+    // 变声参数在 DOM 顺序中位于设备卡片之前（桌面端与移动端一致）
+    expect(Boolean(panel.compareDocumentPosition(devicesCard) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(panel.classList.contains('order-3')).toBe(true);
+    expect(devicesCard.parentElement?.classList.contains('order-4')).toBe(true);
+
+    const group = panel.querySelector('.manual-segmented[role="radiogroup"]')!;
+    expect(group).not.toBeNull();
+    const autoBtn = manualOption(panel, 'auto');
+    const manualBtn = manualOption(panel, 'manual');
+    expect(autoBtn.classList.contains('is-active')).toBe(true);
+    expect(manualBtn.classList.contains('is-active')).toBe(false);
+    manualBtn.click(); await flush();
+    expect(manualBtn.classList.contains('is-active')).toBe(true);
+    expect(autoBtn.classList.contains('is-active')).toBe(false);
+  });
+
+  it('点击主页角色头像直接打开快速切换弹窗，支持搜索、切换模型、Escape 关闭与跳转到管理页', async () => {
+    const backend = mockBackend();
+    const root = mount(); await flush();
+    const card = section(root, '变声音色');
+    // 不再渲染独立的「快速切换」文字按钮，改由点击头像本身触发
+    expect([...card.querySelectorAll('button')].some(b => b.textContent?.trim() === '快速切换')).toBe(false);
+    const trigger = avatarTrigger(card);
+    expect(trigger.disabled).toBe(false);
+    expect(trigger.getAttribute('aria-label')).toBe('点击头像快速切换角色');
+    expect(trigger.querySelector('.voice-avatar-badge')).not.toBeNull();
+
+    // 1. 点击头像打开弹窗、按关键词搜索并直接切换到 model-b
+    trigger.click(); await nextTick();
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="快速切换角色"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelectorAll('[data-quick-model-id]')).toHaveLength(2);
+    expect(iconButton(dialog, '快速切换模型 model-a').disabled).toBe(true);
+    expect(iconButton(dialog, '快速切换模型 model-b').disabled).toBe(false);
+
+    const search = dialog.querySelector<HTMLInputElement>('#quick-model-search')!;
+    search.value = '晴空'; search.dispatchEvent(new Event('input', { bubbles: true })); await nextTick();
+    expect(dialog.querySelectorAll('[data-quick-model-id]')).toHaveLength(1);
+    iconButton(dialog, '快速切换模型 model-b').click(); await flush();
+
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+    expect(card.textContent).toContain('晴空男声');
+    expect(backend.snapshot.rvc?.model_id).toBe('model-b');
+
+    // 2. 再次点击头像打开后按 Escape 关闭
+    avatarTrigger(card).click(); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+
+    // 3. 点击「管理全部角色」关闭弹窗并进入独立模型管理页
+    avatarTrigger(card).click(); await nextTick();
+    button(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')!, '管理全部角色').click(); await nextTick();
+    expect(document.body.querySelector('[role="dialog"][aria-label="快速切换角色"]')).toBeNull();
+    expect(window.location.hash).toBe('#models/switch');
+  });
+
+  it('导入进行中或状态未就绪时主页头像切换触发按钮禁用', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'running', job_id: 'imp-lock', model_id: 'new-voice', display_name: '导入中角色', stage: 'exporting', percent: 25,
+    });
+    const root = mount(); await flush();
+    const card = section(root, '变声音色');
+    const trigger = avatarTrigger(card);
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.querySelector('.voice-avatar-badge')).toBeNull();
+  });
+
+  it('主页精简冗余小字与技术徽章，变声参数、设备、服务与文件卡片不堆砌工程遥测（诊断收拢至 INFO）', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.pre!.aec = {
+      enabled: true, backend: 'webrtc-aec3', active: true, delay_ms: 96, erle_db: 0.2,
+      erl_db: 20, divergent_fraction: 0, ref_dropped: 2, ref_underruns: 0, resets: 0, capture_clips: 0, last_error: null,
+    };
+    backend.snapshot.enhance = {
+      backend: 'ulunas', frames_in: 100, frames_out: 100, sessions: 1, algorithm_delay_samples: 640, last_error: null,
+    };
+    const root = mount(); await flush();
+    const paramsCard = section(root, '变声参数');
+    expect(paramsCard.textContent).not.toContain('星野示例');
+    expect(paramsCard.textContent).not.toContain('未加载');
+    expect(paramsCard.textContent).not.toContain('音高提取');
+
+    const devicesCard = section(root, '设备');
+    expect(devicesCard.textContent).not.toContain('REALTIME');
+    expect(devicesCard.textContent).not.toContain('实际：');
+    expect(devicesCard.textContent).not.toContain('无硬件混音');
+    expect(devicesCard.textContent).not.toContain('webrtc-aec3');
+    expect(devicesCard.textContent).not.toContain('ERLE');
+
+    const systemCard = section(root, '服务');
+    expect(systemCard.textContent).not.toContain('增强后端');
+    expect(systemCard.textContent).not.toContain('算法延迟');
+    expect(systemCard.textContent).not.toContain('GPU 占用');
+
+    const filesCard = section(root, '文件转换');
+    expect(filesCard.textContent).not.toContain('未选择文件');
+    expect(filesCard.textContent).not.toContain('0 项');
+
+    const infoDrawer = root.querySelector('details.console-log')!;
+    expect(infoDrawer.textContent).toContain('增强后端：ulunas');
+    expect(infoDrawer.textContent).toContain('AEC webrtc-aec3');
+  });
+
+  it('单服务重启仅弹出一条重启过程 Toast（不冲突显示启动系统），且 Toast 悬停与聚焦状态互相独立', async () => {
+    const backend = mockBackend(true);
+    backend.snapshot.processes.rvc.state = 'restarting';
+    const root = mount(); await flush();
+
+    // 单服务 restarting 时只弹「正在重启变声引擎…」，不误弹「正在启动系统服务…」。
+    const progressToasts = [...(toastStack()?.querySelectorAll('.toast-progress') ?? [])].map(el => el.textContent?.trim() ?? '');
+    expect(progressToasts).toEqual(['正在重启变声引擎…']);
+
+    // 同时悬停与聚焦通知时，仅移出鼠标不恢复倒计时；失去焦点后才恢复并自动消隐。
+    backend.snapshot.processes.rvc.state = 'running';
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    const toast = () => toastStack()?.querySelector('.toast-info') as HTMLElement | null;
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    toast()!.dispatchEvent(new MouseEvent('mouseenter'));
+    toast()!.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    await nextTick();
+    toast()!.dispatchEvent(new MouseEvent('mouseleave'));
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(4000); await flush();
+    expect(toast()?.textContent).toContain('已保存为默认参数');
+    toast()!.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body }));
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(1800); await flush();
+    expect(toast()).toBeNull();
+  });
+
+  it('Toast 挂载于 body 顶层，滚顶时带避让类，并支持触控横滑或上滑关闭', async () => {
+    const backend = mockBackend(true);
+    const root = mount(); await flush();
+
+    // 默认 scrollY=0 时挂载在 body 直接子级并带有 .is-below-header，滚过顶栏后自动移除。
+    const stack = toastStack()!;
+    expect(stack.parentElement).toBe(document.body);
+    expect(stack.classList.contains('is-below-header')).toBe(true);
+    Object.defineProperty(window, 'scrollY', { value: 160, configurable: true });
+    window.dispatchEvent(new Event('scroll')); await nextTick();
+    expect(stack.classList.contains('is-below-header')).toBe(false);
+    Object.defineProperty(window, 'scrollY', { value: 0, configurable: true });
+    window.dispatchEvent(new Event('scroll')); await nextTick();
+    expect(stack.classList.contains('is-below-header')).toBe(true);
+
+    const dispatchTouch = (el: Element, type: string, x: number, y: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'touches', { value: type === 'touchend' ? [] : [{ clientX: x, clientY: y }] });
+      el.dispatchEvent(event);
+    };
+
+    // 触发瞬态通知：触控按住期间暂停倒计时，小幅抖动/多指触碰不关闭，横向滑动超过阈值即关闭。
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '保存为 default 预设').click(); await flush();
+    const infoToast = () => stack.querySelector<HTMLElement>('.toast-info');
+    expect(infoToast()).not.toBeNull();
+    expect(infoToast()!.classList.contains('toast-dismissible')).toBe(true);
+    dispatchTouch(infoToast()!, 'touchstart', 100, 200);
+    await nextTick();
+    expect(infoToast()!.querySelector('.m3-progress.is-paused')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(4500); await flush();
+    expect(infoToast()).not.toBeNull();
+    dispatchTouch(infoToast()!, 'touchmove', 120, 200);
+    dispatchTouch(infoToast()!, 'touchend', 120, 200);
+    await nextTick();
+    expect(infoToast()).not.toBeNull();
+    expect(infoToast()!.querySelector('.m3-progress.is-paused')).toBeNull();
+
+    // 多指触控时中止拖拽，不误触发关闭。
+    dispatchTouch(infoToast()!, 'touchstart', 100, 200);
+    dispatchTouch(infoToast()!, 'touchmove', 180, 200);
+    const multiTouch = new Event('touchmove', { bubbles: true, cancelable: true });
+    Object.defineProperty(multiTouch, 'touches', { value: [{ clientX: 180, clientY: 200 }, { clientX: 200, clientY: 220 }] });
+    infoToast()!.dispatchEvent(multiTouch);
+    dispatchTouch(infoToast()!, 'touchend', 180, 200);
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(infoToast()).not.toBeNull();
+
+    dispatchTouch(infoToast()!, 'touchstart', 100, 200);
+    dispatchTouch(infoToast()!, 'touchmove', 180, 200);
+    dispatchTouch(infoToast()!, 'touchend', 180, 200);
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(infoToast()).toBeNull();
+
+    // 上滑超过阈值同样可关闭。
+    backend.markPresetDirty(); iconButton(root, '刷新').click(); await flush();
+    iconButton(root, '恢复 default 预设').click(); await flush();
+    expect(infoToast()).not.toBeNull();
+    dispatchTouch(infoToast()!, 'touchstart', 100, 200);
+    dispatchTouch(infoToast()!, 'touchmove', 100, 150);
+    dispatchTouch(infoToast()!, 'touchend', 100, 150);
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(infoToast()).toBeNull();
+  });
+});
+
+describe('AI 找音色与原料工作区', () => {
+  it('错误与状态提示清洗拦截底层工具链、Agent 工具名与本机路径', () => {
+    const cleanErr1 = sanitizeFinderError('rig-core tool http_read failed on /var/lib/mozart/finder.sock with ONNX trtexec');
+    expect(cleanErr1).not.toMatch(/rig-core|http_read|finder\.sock|onnx|trtexec|\/var\//i);
+    expect(cleanErr1).toContain('未能完成');
+
+    const cleanErr2 = sanitizeFinderError('api_key missing or 401 unauthorized');
+    expect(cleanErr2).toContain('设置');
+
+    expect(sanitizeFinderHint('calling http_read for query')).toBe('正在公开社区检索合适音色…');
+    expect(sanitizeFinderHint('ws_inspect /home/demo/staging/a.zip')).toBe('正在核对压缩包与兼容性…');
+    expect(sanitizeFinderHint('{"tool":"ws_fetch"}')).toBe('正在安全获取候选音色文件…');
+    expect(sanitizeFinderHint('主站偏慢，已切到备用镜像…')).toBe('主站偏慢，已切到备用镜像…');
+  });
+
+  it('进入 AI 找音色自动恢复活跃会话、支持新对话、历史进行中徽章、分组数据源/步数设置与权重库缓存/安装记录', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let savedConfigBody: Record<string, unknown> | null = null;
+    let cleanupOrphansCalled = false;
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = init.method ?? 'GET';
+      if (path === '/api/v1/finder/config' && method === 'GET') {
+        return jsonResponse({
+          enabled: true,
+          idle_timeout_secs: 300,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: 'demo-chat',
+          api_key_configured: true,
+          api_key_hint: 'sk-...demo',
+          llm_ready: true,
+          max_staging_bytes: 2 * 1024 * 1024 * 1024,
+          max_tool_steps: 0,
+          max_sessions: 20,
+          enabled_sources: ['modelscope', 'moegirl'],
+          token_slots: { hf_token: { configured: true, hint: 'hf_...99' } },
+        });
+      }
+      if (path === '/api/v1/finder/config' && method === 'PUT') {
+        savedConfigBody = JSON.parse(String(init.body));
+        return jsonResponse({
+          enabled: true,
+          idle_timeout_secs: 300,
+          llm_base_url: String(savedConfigBody?.llm_base_url ?? 'https://api.example.com/v1'),
+          llm_model: String(savedConfigBody?.llm_model ?? 'demo-chat-2'),
+          api_key_configured: true,
+          api_key_hint: 'sk-...demo',
+          llm_ready: true,
+          max_staging_bytes: 2 * 1024 * 1024 * 1024,
+          max_tool_steps: Number(savedConfigBody?.max_tool_steps ?? 0),
+          max_sessions: 20,
+          enabled_sources: (savedConfigBody?.enabled_sources as string[]) ?? ['modelscope'],
+          token_slots: { hf_token: { configured: true, hint: 'hf_...99' } },
+        });
+      }
+      if (path === '/api/v1/finder/sources' || (path === '/api/v1/finder/sources/reload' && method === 'POST')) {
+        return jsonResponse({
+          reloaded: path.endsWith('/reload'),
+          sources: [
+            { name: 'modelscope', display_name: 'ModelScope 魔搭', asset_kinds: ['rvc'], enabled: true, priority: 10, default_enabled: true, region: 'domestic', token_slot: 'modelscope_token', builtin: true },
+            { name: 'moegirl', display_name: '萌娘百科', asset_kinds: ['avatar'], enabled: true, priority: 10, default_enabled: true, region: 'domestic', builtin: true },
+            { name: 'custom-mirror', display_name: '自定义国际站', asset_kinds: ['rvc'], enabled: false, priority: 80, default_enabled: false, region: 'global', token_slot: 'custom_demo_token', builtin: false },
+          ],
+          rejected: [],
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({
+          items: [
+            {
+              item_id: 'demo-item-1',
+              model_id: 'demo-voice-1',
+              display_name: '示例清亮音色',
+              source_id: 'modelscope',
+              source_name: 'ModelScope 魔搭',
+              license: 'MIT',
+              total_bytes: 52 * 1024 * 1024,
+              has_avatar: true,
+              preflight: 'ok',
+              preflight_ok: true,
+              installed: true,
+              downloaded_at: '1700000000',
+            },
+          ],
+          used_bytes: 52 * 1024 * 1024,
+          max_bytes: 1024 * 1024 * 1024,
+          orphan_download_bytes: cleanupOrphansCalled ? 0 : 18 * 1024 * 1024,
+          import_active: false,
+          active_session_id: 'sess-old',
+          download: null,
+        });
+      }
+      if (path === '/api/v1/finder/staging/cleanup-orphans' && method === 'POST') {
+        cleanupOrphansCalled = true;
+        return jsonResponse({ freed_bytes: 18 * 1024 * 1024, removed_dirs: 1 });
+      }
+      if (path === '/api/v1/finder/staging/demo-item-1' && method === 'DELETE') {
+        return jsonResponse({ item_id: 'demo-item-1', deleted: true, freed_bytes: 52 * 1024 * 1024 });
+      }
+      if (path.startsWith('/api/v1/models/import/history') && method === 'GET') {
+        return jsonResponse({
+          records: [
+            {
+              job_id: 'imp-ok',
+              model_id: 'demo-voice-1',
+              display_name: '示例清亮音色',
+              state: 'completed',
+              stage: 'restoring_services',
+              started_unix_ms: 1700000000000,
+              finished_unix_ms: 1700000060000,
+            },
+            {
+              job_id: 'imp-oom',
+              model_id: 'heavy-voice',
+              display_name: '重型音色',
+              state: 'failed',
+              stage: 'compiling_realtime',
+              failure_class: 'resource_or_timeout',
+              error: 'oom',
+              started_unix_ms: 1700000100000,
+              finished_unix_ms: 1700000150000,
+            },
+          ],
+        });
+      }
+      if (path === '/api/v1/finder/sessions' && method === 'GET') {
+        return jsonResponse({
+          active_session_id: 'sess-old',
+          sessions: [
+            { session_id: 'sess-old', title: '上次找过的示例声线', message_count: 2, running: false, updated_at: '2026-12-06' },
+            { session_id: 'sess-live-bg', title: '后台检索任务', message_count: 1, running: true, updated_at: '2026-12-08' },
+          ],
+        });
+      }
+      if (path === '/api/v1/finder/sessions/sess-old' && method === 'GET') {
+        return jsonResponse({
+          session_id: 'sess-old',
+          title: '上次找过的示例声线',
+          running: false,
+          messages: [
+            { id: 'msg_0', role: 'user', text: '找个柔和声音', cards: [], proposals: [] },
+            {
+              id: 'msg_1',
+              role: 'assistant',
+              text: '已找到 **示例柔和音色**。',
+              status: 'completed',
+              status_summary: '已完成检索 · 2 步',
+              status_hints: ['正在 ModelScope 检索…', '正在核对兼容性…'],
+              cards: [],
+              proposals: [],
+            },
+          ],
+        });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    expect(root.querySelector('header.app-header [role="tablist"]')).toBeNull();
+
+    // 点击主页「AI 找音色」直达 #models/finder，并自动恢复活跃会话 sess-old（含状态摘要与 Markdown 渲染）。
+    openModelsPage(root, 'AI 找音色'); await flush();
+    expect(window.location.hash).toBe('#models/finder');
+    expect(root.querySelector('#tab-models-finder')?.getAttribute('aria-selected')).toBe('true');
+
+    const finderStage = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    expect(finderStage.textContent).toContain('已找到 示例柔和音色。');
+    expect(finderStage.querySelector('.finder-assistant-md strong')?.textContent).toBe('示例柔和音色');
+    expect(finderStage.textContent).toContain('已完成检索 · 2 步');
+
+    // 点击「新对话」随时清空回空白声纹舞台。
+    button(finderStage, '新对话').click(); await nextTick();
+    expect(finderStage.textContent).toContain('想找什么样的音色？');
+    expect(finderStage.textContent).toContain('温柔清亮女声');
+
+    // 打开「历史」弹层：运行中会话展示「进行中」徽章，点击历史可恢复。
+    iconButton(finderStage, '打开历史对话').click(); await flush();
+    const historyDialog = document.body.querySelector('[role="dialog"][aria-label="历史对话"]')!;
+    expect(historyDialog.textContent).toContain('后台检索任务');
+    expect(historyDialog.textContent).toContain('进行中');
+    iconButton(historyDialog, '恢复历史 上次找过的示例声线').click(); await flush();
+    expect(finderStage.textContent).toContain('已找到 示例柔和音色。');
+
+    // 打开「设置」弹层：验证最大检索步数（0=不限制/32/64）、国内首选/国际备选分组、密钥脱敏与自定义 token_slot。
+    iconButton(finderStage, '打开找音色设置').click(); await flush();
+    const settingsDialog = document.body.querySelector('[role="dialog"][aria-label="AI 找音色设置"]')!;
+    expect(settingsDialog.textContent).toContain('sk-...demo');
+    expect(settingsDialog.textContent).toContain('最大检索步数');
+    expect(settingsDialog.textContent).toContain('不限制（默认）');
+    expect(settingsDialog.textContent).toContain('国内首选');
+    expect(settingsDialog.textContent).toContain('国际备选');
+    expect(settingsDialog.textContent).toContain('音色源');
+    expect(settingsDialog.textContent).toContain('图源');
+    expect(settingsDialog.textContent).toContain('自定义国际站 令牌（可选）');
+    const apiKeyInput = settingsDialog.querySelector<HTMLInputElement>('#finder-api-key')!;
+    expect(apiKeyInput.value).toBe('');
+    button(settingsDialog, '32 步').click(); await nextTick();
+    const stepsInput = settingsDialog.querySelector<HTMLInputElement>('#finder-max-tool-steps')!;
+    expect(stepsInput.value).toBe('32');
+    const customTokenInput = settingsDialog.querySelector<HTMLInputElement>('#finder-token-custom_demo_token')!;
+    customTokenInput.value = 'tok-custom-1';
+    customTokenInput.dispatchEvent(new Event('input'));
+    button(settingsDialog, '刷新数据源').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/finder/sources/reload' && i?.method === 'POST')).toBe(true);
+    const modelInput = settingsDialog.querySelector<HTMLInputElement>('#finder-model')!;
+    modelInput.value = 'demo-chat-2';
+    modelInput.dispatchEvent(new Event('input'));
+    button(settingsDialog, '保存设置').click(); await flush();
+    expect(savedConfigBody).toMatchObject({ llm_model: 'demo-chat-2', max_tool_steps: 32, tokens: { custom_demo_token: 'tok-custom-1' } });
+    expect('api_key' in (savedConfigBody ?? {})).toBe(false);
+
+    // 打开「权重库」弹层：展示配额、孤立下载缓存清理、最近安装记录与一键清理已安装原件。
+    iconButton(finderStage, '打开权重库').click(); await flush();
+    const stagingDialog = document.body.querySelector('[role="dialog"][aria-label="权重库"]')!;
+    expect(stagingDialog.textContent).toContain('示例清亮音色');
+    expect(stagingDialog.textContent).toContain('未清理下载缓存');
+    expect(stagingDialog.textContent).toContain('最近安装记录');
+    expect(stagingDialog.textContent).toContain('重型音色');
+    expect(stagingDialog.textContent).toContain('设备内存紧张或适配超时');
+    button(stagingDialog, '清理下载缓存').click(); await flush();
+    expect(cleanupOrphansCalled).toBe(true);
+    button(stagingDialog, '清理已安装原件（1）').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/finder/staging/demo-item-1' && i?.method === 'DELETE')).toBe(true);
+    iconButton(stagingDialog, '关闭弹层').click(); await nextTick();
+  });
+
+  it('AI 检索流渲染候选卡、合规停服确认、三级提案与编译完成后的切换/校准闭环', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    const encoder = new TextEncoder();
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = init.method ?? 'GET';
+      if (path === '/api/v1/finder/config') {
+        return jsonResponse({
+          enabled: true,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: 'demo-chat',
+          api_key_configured: true,
+          api_key_hint: 'sk-...ok',
+          enabled_sources: ['demo-hub'],
+          token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({ items: [], used_bytes: 0, max_bytes: 1024 * 1024 * 1024, download: null });
+      }
+      if (path === '/api/v1/finder/chat' && method === 'POST') {
+        const sse = [
+          'event: session\ndata: {"session_id":"sess-live"}\n\n',
+          'event: status_hint\ndata: {"text":"正在公开社区检索合适音色…"}\n\n',
+          'event: text_delta\ndata: {"delta":"为你找到以下高匹配候选音色："}\n\n',
+          'event: cards\ndata: {"cards":[{"candidate_id":"cand-demo","title":"示例女声 A","summary":"自然清亮声线","source_name":"公开社区","license":"Apache-2.0","size_bytes":48000000,"page_url":"https://example.com/demo"}]}\n\n',
+          'event: action_proposal\ndata: {"proposal_id":"prop-del","action_type":"delete_staging","summary":"清理 1 份过期原始权重","items":[{"id":"old-1","label":"旧原件"}]}\n\n',
+          'event: done\ndata: {"session_id":"sess-live","summary":"已完成检索 · 1 步"}\n\n',
+        ].join('');
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(sse));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path === '/api/v1/finder/staging/download' && method === 'POST') {
+        return jsonResponse({ item_id: 'demo-item-new', download_id: 'dl-new', state: 'downloading' });
+      }
+      if (path === '/api/v1/finder/proposals/prop-del/confirm' && method === 'POST') {
+        return jsonResponse({ proposal_id: 'prop-del', status: 'confirmed', message: '已完成清理' });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const finderStage = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+
+    // 点击灵感胶囊发起检索。
+    button(finderStage, '温柔清亮女声').click(); await flush();
+    expect(finderStage.textContent).toContain('为你找到以下高匹配候选音色：');
+    expect(finderStage.textContent).toContain('示例女声 A');
+    expect(finderStage.textContent).toContain('已完成检索 · 1 步');
+
+    // 点击候选卡「下载并安装」→ 合规确认勾选前禁用，勾选后触发下载。
+    button(finderStage, '下载并安装').click(); await nextTick();
+    const confirmModal = document.body.querySelector('[role="dialog"][aria-label="确认下载与安装"]')!;
+    const submitBtn = button(confirmModal, '确认下载并安装');
+    expect(submitBtn.disabled).toBe(true);
+    const checkbox = confirmModal.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event('change')); await nextTick();
+    expect(submitBtn.disabled).toBe(false);
+    submitBtn.click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/finder/staging/download' && i?.method === 'POST')).toBe(true);
+
+    // 确认三级提案卡片。
+    button(finderStage, '确认执行').click(); await flush();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/finder/proposals/prop-del/confirm' && i?.method === 'POST')).toBe(true);
+    expect(finderStage.textContent).toContain('已确认执行');
+
+    // 模拟 daemon 编译完成推送：内嵌进度条展示一键切换与「去 5 s 试音校准」，点击后切模并回到控制台。
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const completedSnap = statusFixture();
+    completedSnap.model_import = modelImportFixture({
+      state: 'completed',
+      job_id: 'imp-done',
+      model_id: 'model-b',
+      display_name: '晴空男声',
+      percent: 100,
+    });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(completedSnap) }));
+    await flush();
+    expect(finderStage.textContent).toContain('立即切换此音色');
+    expect(finderStage.textContent).toContain('去 5 s 试音校准');
+
+    button(finderStage, '去 5 s 试音校准').click(); await flush();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+    expect(backend.fetcher.mock.calls.some(([p, i]) => p === '/api/v1/model' && i?.method === 'PUT' && String(i.body).includes('model-b'))).toBe(true);
+  });
+
+  it('确认 install_models 提案传入 session_id、保持对话与抽屉可用、不误调 models/reload，编译完成后刷新权重库', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    const encoder = new TextEncoder();
+    let confirmCalls = 0;
+    let confirmBody: Record<string, unknown> | null = null;
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = init.method ?? 'GET';
+      if (path === '/api/v1/finder/config') {
+        return jsonResponse({
+          enabled: true,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: 'demo-chat',
+          api_key_configured: true,
+          api_key_hint: 'sk-...ok',
+          llm_ready: true,
+          max_tool_steps: 0,
+          enabled_sources: ['demo-hub'],
+          token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({
+          items: [{ item_id: 'stg-1', model_id: 'demo-voice', display_name: '示例权重', total_bytes: 1024, preflight: 'ok', preflight_ok: true, installed: false }],
+          used_bytes: 1024,
+          max_bytes: 1024 * 1024 * 1024,
+          download: null,
+        });
+      }
+      if (path === '/api/v1/finder/chat' && method === 'POST') {
+        const sse = [
+          'id: 1\nevent: session\ndata: {"session_id":"sess-inst","title":"安装示例"}\n\n',
+          'id: 2\nevent: action_proposal\ndata: {"proposal_id":"prop-inst","action_type":"install_models","item_ids":["stg-1"],"summary":"安装示例权重到本机音色库","requires_stop_services":true,"status":"pending","items":[{"id":"stg-1","label":"示例权重"}]}\n\n',
+          'id: 3\nevent: done\ndata: {"session_id":"sess-inst","message":"请确认安装操作。"}\n\n',
+        ].join('');
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(sse));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path === '/api/v1/finder/proposals/prop-inst/confirm' && method === 'POST') {
+        confirmCalls += 1;
+        confirmBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({
+          proposal_id: 'prop-inst',
+          action_type: 'install_models',
+          status: 'confirmed',
+          session_id: 'sess-inst',
+          job_id: 'imp-prop-1',
+          batch_id: null,
+        });
+      }
+      if (path === '/api/v1/finder/sessions/sess-inst') {
+        return jsonResponse({ session_id: 'sess-inst', title: '安装示例', running: false, messages: [] });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const finderStage = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+
+    button(finderStage, '温柔清亮女声').click(); await flush();
+    expect(finderStage.textContent).toContain('安装示例权重到本机音色库');
+
+    // 勾选合规与停服确认后清空调用记录，点击「确认执行」。
+    const proposalBox = finderStage.querySelector('[aria-label="操作确认卡片"]')!;
+    const check = proposalBox.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    check.checked = true;
+    check.dispatchEvent(new Event('change')); await nextTick();
+
+    backend.fetcher.mockClear();
+    button(proposalBox, '确认执行').click(); await flush();
+    expect(confirmCalls).toBe(1);
+    expect(confirmBody).toMatchObject({ session_id: 'sess-inst', confirm_stop_services: true, confirm_compliance: true });
+    // 显示非告警提示，且输入框保持可输入状态（编译期间仍可继续对话检索）。
+    expect(finderStage.textContent).toContain('当前有模型正在编译安装，仍可继续对话检索');
+    expect(finderStage.querySelector<HTMLTextAreaElement>('#finder-chat-input')?.disabled).toBe(false);
+    // 绝不向处于编译锁中的 daemon 发 models/reload。
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/models/reload')).toBe(false);
+
+    // 模拟 SSE 推送编译运行中 -> 编译完成：完成后自动刷新权重库与模型列表。
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const runningSnap = statusFixture();
+    runningSnap.model_import = modelImportFixture({ state: 'running', job_id: 'imp-prop-1', model_id: 'demo-voice', stage: 'compiling_realtime', percent: 50 });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(runningSnap) }));
+    await flush();
+    expect(finderStage.querySelector<HTMLTextAreaElement>('#finder-chat-input')?.disabled).toBe(false);
+
+    const doneSnap = statusFixture();
+    doneSnap.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-prop-1', model_id: 'demo-voice', percent: 100 });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(doneSnap) }));
+    await flush();
+    expect(backend.fetcher.mock.calls.some(([p]) => p === '/api/v1/finder/staging')).toBe(true);
+  });
+
+  it('AI 就绪态要求三项俱全，导入期间对话保活仅冻结下载/并发安装，503 暴露清洗后错误', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let configMode: 'partial' | 'importing' | 'unavailable' = 'partial';
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      if (path === '/api/v1/finder/config') {
+        if (configMode === 'unavailable') return errorResponse('UpstreamUnavailable', 'connect /run/mozart/finder.sock failed', 503);
+        if (configMode === 'importing') {
+          return jsonResponse({
+            enabled: true,
+            llm_base_url: 'https://api.example.com/v1',
+            llm_model: 'demo-chat',
+            api_key_configured: true,
+            api_key_hint: 'sk-...ok',
+            llm_ready: true,
+            max_tool_steps: 0,
+            enabled_sources: ['modelscope'],
+            token_slots: {},
+          });
+        }
+        return jsonResponse({
+          enabled: true,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: '',
+          api_key_configured: true,
+          api_key_hint: 'sk-...only',
+          llm_ready: false,
+          max_tool_steps: 0,
+          enabled_sources: [],
+          token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        if (configMode === 'unavailable') return errorResponse('UpstreamUnavailable', 'connect /run/mozart/finder.sock failed', 503);
+        return jsonResponse({
+          items: [{ item_id: 'stg-x', display_name: '待装音色', total_bytes: 1024, preflight: 'ok', preflight_ok: true, installed: false }],
+          used_bytes: 1024,
+          max_bytes: 1024 * 1024,
+          import_active: configMode === 'importing',
+          download: null,
+        });
+      }
+      if (path === '/api/v1/finder/sessions') {
+        return jsonResponse({ sessions: [], active_session_id: null });
+      }
+      return original(path, init);
+    });
+
+    // 1. 有 api_key 但缺 llm_model（llm_ready=false）：显示「待配置接口」而非「AI 已就绪」。
+    const root1 = mount(); await flush();
+    openModelsPage(root1, 'AI 找音色'); await flush();
+    const stage1 = root1.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    expect(stage1.textContent).toContain('待配置接口');
+    expect(stage1.textContent).not.toContain('AI 已就绪');
+    expect(stage1.textContent).toContain('去配置');
+
+    // 2. 模型编译安装期间：展示温和提示、无红色报错框、对话输入框与权重库抽屉保持可用，仅禁用并发安装按钮。
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    configMode = 'importing';
+    backend.snapshot.model_import = modelImportFixture({ state: 'running', job_id: 'imp-live', model_id: 'm1', stage: 'compiling_realtime', percent: 40 });
+    const root2 = mount(); await flush();
+    openModelsPage(root2, 'AI 找音色'); await flush();
+    const stage2 = root2.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    expect(stage2.textContent).toContain('当前有模型正在编译安装，仍可继续对话检索');
+    expect(stage2.querySelector('.alert-box-error')).toBeNull();
+    expect(stage2.querySelector<HTMLTextAreaElement>('#finder-chat-input')?.disabled).toBe(false);
+    iconButton(stage2, '打开权重库').click(); await flush();
+    const stagingDialog = document.body.querySelector('[role="dialog"][aria-label="权重库"]')!;
+    expect(button(stagingDialog, '安装为模型').disabled).toBe(true);
+    iconButton(stagingDialog, '关闭弹层').click(); await nextTick();
+
+    // 3. 503 UpstreamUnavailable：展示脱敏后的友好错误横幅，不泄露 socket 路径。
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    backend.snapshot.model_import = modelImportFixture({ state: 'idle' });
+    configMode = 'unavailable';
+    const root3 = mount(); await flush();
+    openModelsPage(root3, 'AI 找音色'); await flush();
+    const stage3 = root3.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    const errBox = stage3.querySelector('.alert-box-error');
+    expect(errBox).not.toBeNull();
+    expect(errBox?.textContent).toContain('暂时无法连接检索服务');
+    expect(errBox?.textContent).not.toMatch(/finder\.sock|\/run\//);
+  });
+
+  it('AI 找音色卡片点击下载并安装时传递 session_id 并自动承接后端下载续流与安装完成续写', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    const encoder = new TextEncoder();
+    let downloadBody: Record<string, unknown> | null = null;
+    const chatBodies: Array<Record<string, unknown>> = [];
+    const streamPaths: string[] = [];
+    let stagingPhase: 'idle' | 'downloading' | 'handoff' | 'installed' = 'idle';
+
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (path === '/api/v1/finder/config') {
+        return jsonResponse({
+          enabled: true,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: 'demo-chat',
+          api_key_configured: true,
+          api_key_hint: 'sk-...ok',
+          llm_ready: true,
+          max_tool_steps: 0,
+          enabled_sources: ['modelscope'],
+          token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/sessions') {
+        return jsonResponse({ sessions: [], active_session_id: null });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({
+          items: stagingPhase === 'handoff' || stagingPhase === 'installed'
+            ? [{ item_id: 'stg-auto-1', model_id: 'clear-voice', display_name: '清亮女声', total_bytes: 2048, preflight: 'ok', preflight_ok: true, installed: stagingPhase === 'installed' }]
+            : [],
+          used_bytes: stagingPhase === 'idle' ? 0 : 2048,
+          max_bytes: 1024 * 1024 * 1024,
+          download: stagingPhase === 'downloading'
+            ? {
+                active: true,
+                download_id: 'dl-1',
+                candidate_id: 'cand-auto-1',
+                title: '清亮女声',
+                downloaded_bytes: 1024,
+                total_bytes: 2048,
+                percent: 50,
+                stage: 'downloading',
+                session_id: 'sess-auto',
+              }
+            : stagingPhase === 'handoff' || stagingPhase === 'installed'
+              ? {
+                  active: false,
+                  download_id: 'dl-1',
+                  candidate_id: 'cand-auto-1',
+                  item_id: 'stg-auto-1',
+                  title: '清亮女声',
+                  downloaded_bytes: 2048,
+                  total_bytes: 2048,
+                  percent: 100,
+                  stage: 'installing',
+                  session_id: 'sess-auto',
+                  handoff_started: true,
+                  handoff_run_id: 'run-dl-handoff',
+                }
+              : null,
+        });
+      }
+      if (path === '/api/v1/finder/chat' && method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        chatBodies.push(body);
+        const sse = [
+          'id: 1\nevent: session\ndata: {"session_id":"sess-auto","title":"找清亮女声"}\n\n',
+          'id: 2\nevent: cards\ndata: {"cards":[{"candidate_id":"cand-auto-1","title":"清亮女声","source_name":"ModelScope","license":"MIT","size_bytes":2048,"summary":"公开测试音色"}]}\n\n',
+          'id: 3\nevent: done\ndata: {"session_id":"sess-auto","message":"为你找到一款公开音色。"}\n\n',
+        ].join('');
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(encoder.encode(sse)); controller.close(); },
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path === '/api/v1/finder/staging/download' && method === 'POST') {
+        downloadBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        stagingPhase = 'downloading';
+        return jsonResponse({ download_id: 'dl-1', candidate_id: 'cand-auto-1', session_id: 'sess-auto', state: 'downloading' });
+      }
+      if (path === '/api/v1/finder/sessions/sess-auto/stream?after=0') {
+        streamPaths.push(path);
+        const sse = [
+          'id: 1\nevent: status_hint\ndata: {"text":"正在补配角色头像并整理条目…"}\n\n',
+          'id: 2\nevent: text_delta\ndata: {"delta":"已校验兼容并补好头像，后端已自动衔接停服安装。"}\n\n',
+          'id: 3\nevent: done\ndata: {"session_id":"sess-auto"}\n\n',
+        ].join('');
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(encoder.encode(sse)); controller.close(); },
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path === '/api/v1/finder/sessions/sess-auto') {
+        return jsonResponse({
+          session_id: 'sess-auto',
+          title: '找清亮女声',
+          running: false,
+          messages: [
+            { id: 'u1', role: 'user', text: '帮我找一个温柔清亮的女声音色', cards: [], proposals: [] },
+            { id: 'a1', role: 'assistant', text: '为你找到一款公开音色。', cards: [], proposals: [] },
+            { id: 'u2', role: 'user', text: '下载并安装：清亮女声', cards: [], proposals: [] },
+            { id: 'a2', role: 'assistant', text: '已校验兼容并补好头像，后端已自动衔接停服安装。', cards: [], proposals: [] },
+            { id: 'a3', role: 'assistant', text: '清亮女声已安装完成并载入设备，可直接切换试音。', status: 'completed', cards: [], proposals: [] },
+          ],
+        });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const finderStage = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+
+    button(finderStage, '温柔清亮女声').click(); await flush();
+    button(finderStage, '下载并安装').click(); await flush();
+
+    const modal = document.body.querySelector('[aria-label="确认下载与安装"]')!;
+    const check = modal.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    check.checked = true;
+    check.dispatchEvent(new Event('change')); await nextTick();
+    button(modal, '确认下载并安装').click(); await flush();
+
+    expect(downloadBody).toMatchObject({
+      candidate_id: 'cand-auto-1',
+      session_id: 'sess-auto',
+      auto_install: true,
+      confirm_stop_services: true,
+      handoff_to_agent: true,
+      confirm_compliance: true,
+    });
+    const dock = finderStage.querySelector('.finder-dock')!;
+    expect(dock.textContent).toContain('正在从公开社区下载权重');
+    expect(dock.textContent).toContain('50%');
+
+    // 下载完成（handoff_started: true）-> 直接挂载后端续写流，绝不由前端重复发 POST /chat。
+    stagingPhase = 'handoff';
+    await vi.advanceTimersByTimeAsync(1300); await flush();
+    expect(chatBodies).toHaveLength(1);
+    expect(streamPaths).toEqual(['/api/v1/finder/sessions/sess-auto/stream?after=0']);
+    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('已校验兼容并补好头像');
+
+    // 本机适配完成 -> 同步后端收尾回复，并挂出一键切换与校准按钮。
+    stagingPhase = 'installed';
+    backend.modelList.push(modelFixture({ id: 'clear-voice', loaded: false, meta: { display_name: '清亮女声', tags: [], note: null, voice_hint: 'female', source: null, avatar_version: null } }));
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const doneSnap = statusFixture();
+    doneSnap.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-auto-1', model_id: 'clear-voice', display_name: '清亮女声', percent: 100 });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(doneSnap) }));
+    await flush();
+    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('清亮女声已安装完成并载入设备');
+    expect(finderStage.querySelector('.finder-body')?.textContent).toContain('立即切换此音色');
+  });
+
+  it('切换分页与返回控制台绝不中断进行中的 SSE 流、不调用 /cancel 且完整保留对话与安全 Markdown', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let aborted = false;
+    let cancelCalled = false;
+
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (path === '/api/v1/finder/config') {
+        return jsonResponse({ enabled: true, llm_base_url: 'https://api.example.com/v1', llm_model: 'demo', api_key_configured: true, llm_ready: true, max_tool_steps: 0, enabled_sources: [], token_slots: {} });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({ items: [], used_bytes: 0, max_bytes: 1024 * 1024, download: null });
+      }
+      if (path === '/api/v1/finder/sessions') {
+        return jsonResponse({ sessions: [], active_session_id: null });
+      }
+      if (path === '/api/v1/finder/chat' && method === 'POST') {
+        init.signal?.addEventListener('abort', () => { aborted = true; });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(encoder.encode('id: 1\nevent: session\ndata: {"session_id":"sess-persist"}\n\n'));
+            controller.enqueue(encoder.encode('id: 2\nevent: text_delta\ndata: {"delta":"前半段 **加粗** "}\n\n'));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path.endsWith('/cancel') && method === 'POST') {
+        cancelCalled = true;
+        return jsonResponse({ cancelled: true });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const stage1 = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    button(stage1, '温柔清亮女声').click(); await flush();
+    expect(stage1.textContent).toContain('前半段 加粗');
+
+    // 切换到「角色切换」分页，再返回控制台主页。
+    root.querySelector<HTMLButtonElement>('#tab-models-switch')!.click(); await nextTick();
+    expect(root.querySelector('[aria-label="AI 找音色主交互区"]')).toBeNull();
+    expect(aborted).toBe(false);
+    expect(cancelCalled).toBe(false);
+
+    button(root, '返回控制台').click(); await nextTick();
+    expect(root.querySelector('aside.right-sidebar')).not.toBeNull();
+    expect(aborted).toBe(false);
+
+    // 在页面切走期间，后端继续推送 Markdown 内容、危险脚本标签与完成事件。
+    streamController.enqueue(encoder.encode('id: 3\nevent: text_delta\ndata: {"delta":"与 [安全链接](https://www.modelscope.cn/demo) <script>alert(1)</script>"}\n\n'));
+    streamController.enqueue(encoder.encode('id: 4\nevent: done\ndata: {"session_id":"sess-persist"}\n\n'));
+    streamController.close();
+    await flush();
+
+    // 切回「AI 找音色」：完整保留整段对话，安全渲染 Markdown 且转义脚本标签。
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const stage2 = root.querySelector('[aria-label="AI 找音色主交互区"]')!;
+    expect(stage2.querySelector('.finder-assistant-md strong')?.textContent).toBe('加粗');
+    const link = stage2.querySelector<HTMLAnchorElement>('.finder-assistant-md a.finder-md-link');
+    expect(link?.getAttribute('href')).toBe('https://www.modelscope.cn/demo');
+    expect(stage2.querySelector('.finder-assistant-md script')).toBeNull();
+    expect(stage2.textContent).toContain('<script>alert(1)</script>');
+    expect(aborted).toBe(false);
+    expect(cancelCalled).toBe(false);
+  });
+
+  it('导入完成后若模型列表尚未包含新模型则短退避重试刷新，且切回角色切换页自动补刷', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let modelsFetchesAfterComplete = 0;
+    let importCompleted = false;
+
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      if (path === '/api/v1/models') {
+        if (importCompleted) {
+          modelsFetchesAfterComplete += 1;
+          if (modelsFetchesAfterComplete === 2) {
+            backend.modelList.push(modelFixture({
+              id: 'fresh-voice',
+              loaded: false,
+              meta: { display_name: '刚装好角色', tags: [], note: null, voice_hint: 'female', source: null, avatar_version: null },
+            }));
+          }
+        }
+        return jsonResponse({ models: [...backend.modelList] });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, '导入'); await flush();
+
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const runningSnap = statusFixture();
+    runningSnap.model_import = modelImportFixture({ state: 'running', job_id: 'imp-retry', model_id: 'fresh-voice', display_name: '刚装好角色', percent: 80 });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(runningSnap) }));
+    await flush();
+
+    // 推送导入完成：首次 /api/v1/models 尚未出现 fresh-voice，1 s 后退避重试拉到新模型。
+    importCompleted = true;
+    const doneSnap = statusFixture();
+    doneSnap.model_import = modelImportFixture({ state: 'completed', job_id: 'imp-retry', model_id: 'fresh-voice', display_name: '刚装好角色', percent: 100 });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(doneSnap) }));
+    await flush();
+    expect(modelsFetchesAfterComplete).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await flush();
+    expect(modelsFetchesAfterComplete).toBe(2);
+
+    // 切到「角色切换」分页：刚完成导入自动再触发一次刷新并立即可见「刚装好角色」。
+    const countBeforeSwitch = modelsFetchesAfterComplete;
+    root.querySelector<HTMLButtonElement>('#tab-models-switch')!.click();
+    await flush();
+    expect(modelsFetchesAfterComplete).toBe(countBeforeSwitch + 1);
+    expect(root.textContent).toContain('刚装好角色');
+  });
+
+  it('AI 找音色复用全局 Toast、M3 进度条并精简非告警胶囊，且导入期间不重复弹出全局导入 Toast', async () => {
+    const backend = mockBackend();
+    backend.snapshot.model_import = modelImportFixture({
+      state: 'running', job_id: 'imp-finder', model_id: 'voice-x', display_name: '测试音色', stage: 'compiling_realtime', percent: 60,
+    });
+    const original = backend.fetcher.getMockImplementation()!;
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      if (path === '/api/v1/finder/config' && (init.method ?? 'GET') === 'GET') {
+        return jsonResponse({
+          enabled: true, llm_base_url: 'https://api.example.com/v1', llm_model: 'demo-chat',
+          api_key_configured: true, api_key_hint: 'sk-...ok', enabled_sources: ['demo-hub'], token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/config' && init.method === 'PUT') {
+        return jsonResponse({
+          enabled: true, llm_base_url: 'https://api.example.com/v1', llm_model: 'demo-chat',
+          api_key_configured: true, api_key_hint: 'sk-...ok', enabled_sources: ['demo-hub'], token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({ items: [], used_bytes: 0, max_bytes: 1024 * 1024, download: null });
+      }
+      if (path === '/api/v1/finder/sources') {
+        return jsonResponse({ sources: [{ name: 'demo-hub', display_name: '公开社区', enabled: true, asset_kinds: ['pth'] }] });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    // 控制台主页显示全局过程 Toast，切到 AI 找音色页后由内嵌停靠进度条承接，不重复弹全局导入 Toast。
+    expect(toastStack()?.querySelector('.toast-progress')).not.toBeNull();
+    openModelsPage(root, 'AI 找音色');
+    await vi.advanceTimersByTimeAsync(300); await flush();
+    expect(toastStack()?.querySelector('.toast-progress')).toBeNull();
+
+    const finderStage = root.querySelector('.finder-stage')!;
+    const ribbon = finderStage.querySelector('.finder-ribbon')!;
+    expect(ribbon.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('60');
+    expect(ribbon.querySelectorAll('.chip')).toHaveLength(0);
+
+    // 切入 cancelling 态时展示明确取消文案与不确定进度条（不依赖已移除的 status chip）。
+    const statusStream = sources.find(item => item.url.endsWith('/events/status'))!;
+    const cancellingSnap = statusFixture();
+    cancellingSnap.model_import = modelImportFixture({
+      state: 'cancelling', job_id: 'imp-finder', model_id: 'voice-x', display_name: '测试音色', stage: 'compiling_realtime', percent: 60,
+    });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(cancellingSnap) }));
+    await flush();
+    expect(ribbon.textContent).toContain('正在取消安装');
+    expect(ribbon.querySelector('.m3-progress-indeterminate')).not.toBeNull();
+
+    // 结束导入后保存设置：提示统一通过全局 Toast 弹出，不在 finder-dock 内嵌绿色横幅。
+    const idleSnap = statusFixture();
+    idleSnap.model_import = modelImportFixture({ state: 'idle' });
+    statusStream.dispatchEvent(new MessageEvent('status', { data: JSON.stringify(idleSnap) }));
+    await flush();
+
+    iconButton(finderStage, '打开找音色设置').click(); await flush();
+    const settingsDialog = document.body.querySelector('[role="dialog"][aria-label="AI 找音色设置"]')!;
+    expect(settingsDialog.querySelectorAll('.chip')).toHaveLength(0);
+    button(settingsDialog, '保存设置').click(); await flush();
+    expect(toastStack()?.textContent).toContain('AI 找音色设置已保存。');
+  });
+
+  it('AI 找音色仅在对话/整理过程中启用雾色动态背景，并清晰展示整理中、失败重试与空正文失败轮次', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let downloadPhase: 'none' | 'curating' | 'failed' = 'none';
+    const chatMessages: string[] = [];
+
+    backend.fetcher.mockImplementation(async (path, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (path === '/api/v1/finder/config') {
+        return jsonResponse({
+          enabled: true,
+          llm_base_url: 'https://api.example.com/v1',
+          llm_model: 'demo-chat',
+          api_key_configured: true,
+          api_key_hint: 'sk-...ok',
+          llm_ready: true,
+          max_tool_steps: 0,
+          enabled_sources: ['modelscope'],
+          token_slots: {},
+        });
+      }
+      if (path === '/api/v1/finder/sessions') {
+        return jsonResponse({
+          active_session_id: 'sess-fail-turn',
+          sessions: [{ session_id: 'sess-fail-turn', title: '失败恢复示例', message_count: 2, running: false }],
+        });
+      }
+      if (path === '/api/v1/finder/sessions/sess-fail-turn') {
+        return jsonResponse({
+          session_id: 'sess-fail-turn',
+          title: '失败恢复示例',
+          running: false,
+          messages: [
+            { id: 'u1', role: 'user', text: '帮我整理刚下载的文件', cards: [], proposals: [] },
+            { id: 'a1', role: 'assistant', text: '', status: 'failed', error: 'LLM completion timed out', cards: [], proposals: [] },
+          ],
+        });
+      }
+      if (path === '/api/v1/finder/staging') {
+        return jsonResponse({
+          items: [],
+          used_bytes: 0,
+          max_bytes: 1024 * 1024,
+          download: downloadPhase === 'none'
+            ? null
+            : {
+                active: false,
+                download_id: 'dl-mist',
+                candidate_id: 'cand-mist',
+                title: '示例音色包',
+                downloaded_bytes: 4096,
+                total_bytes: 4096,
+                percent: 100,
+                stage: 'downloaded',
+                downloaded_files: ['downloads/cand-mist/model.pth'],
+                handoff_started: true,
+                handoff_run_id: 'run-mist',
+                handoff_status: downloadPhase === 'curating' ? 'running' : 'failed',
+                handoff_error: downloadPhase === 'failed' ? '401 unauthorized api_key' : null,
+              },
+        });
+      }
+      if (path === '/api/v1/finder/chat' && method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { message?: string };
+        chatMessages.push(body.message ?? '');
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(encoder.encode('id: 1\nevent: session\ndata: {"session_id":"sess-fail-turn"}\n\n'));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    openModelsPage(root, 'AI 找音色'); await flush();
+    const stage = root.querySelector<HTMLElement>('.finder-stage')!;
+
+    // 1. 空闲态无 .is-conversing；正文为空但 status=failed 的历史助手轮次仍可见紧凑错误提示。
+    expect(stage.classList.contains('is-conversing')).toBe(false);
+    const turnErr = stage.querySelector('.finder-turn-error');
+    expect(turnErr).not.toBeNull();
+    expect(turnErr?.textContent).toContain('大模型响应超时');
+
+    // 2. 下载完成且 handoff_status=running：dock 显示整理中不确定进度条，舞台激活 .is-conversing。
+    downloadPhase = 'curating';
+    iconButton(stage, '打开权重库').click(); await flush();
+    iconButton(document.body.querySelector('[role="dialog"][aria-label="权重库"]')!, '关闭弹层').click(); await nextTick();
+    expect(stage.classList.contains('is-conversing')).toBe(true);
+    const curatingRibbon = stage.querySelector('[aria-label="权重检查与整理进度"]');
+    expect(curatingRibbon?.textContent).toContain('正在检查兼容性并整理：示例音色包');
+    expect(curatingRibbon?.querySelector('.m3-progress-indeterminate')).not.toBeNull();
+
+    // 3. handoff_status=failed 且有未整理文件：退出 .is-conversing，dock 显示失败原因与「重新检查并整理」按钮。
+    downloadPhase = 'failed';
+    await vi.advanceTimersByTimeAsync(1300); await flush();
+    expect(stage.classList.contains('is-conversing')).toBe(false);
+    const failRibbon = stage.querySelector('[aria-label="权重整理未完成"]')!;
+    expect(failRibbon.textContent).toContain('「示例音色包」已下载完成，但自动检查与整理未能完成');
+    expect(failRibbon.textContent).toContain('大模型接口鉴权失败');
+
+    // 4. 点击「重新检查并整理」触发对话流：流式过程中激活 .is-conversing，结束后淡出。
+    downloadPhase = 'none';
+    button(failRibbon, '重新检查并整理').click(); await flush();
+    expect(chatMessages).toHaveLength(1);
+    expect(chatMessages[0]).toContain('示例音色包');
+    expect(chatMessages[0]).toContain('downloads/cand-mist/model.pth');
+    expect(stage.classList.contains('is-conversing')).toBe(true);
+
+    streamController.enqueue(encoder.encode('id: 2\nevent: text_delta\ndata: {"delta":"已完成重新整理。"}\n\n'));
+    streamController.enqueue(encoder.encode('id: 3\nevent: done\ndata: {"session_id":"sess-fail-turn"}\n\n'));
+    streamController.close();
+    await flush();
+    expect(stage.classList.contains('is-conversing')).toBe(false);
+  });
+
+  it('文件转换队列按最新提交/完成倒序展示，最新转换结果排在最上方', async () => {
+    const backend = mockBackend();
+    const original = backend.fetcher.getMockImplementation()!;
+    let currentJobs: FileJob[] = [
+      jobFixture({
+        job_id: 'job-1',
+        name: 'first.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 1000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-2',
+        name: 'second.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 2000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-3',
+        name: 'latest.wav',
+        state: 'completed',
+        result_ready: true,
+        created_unix_ms: 3000,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+    ];
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/files' && (init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(jsonResponse({ jobs: currentJobs, paused: false }));
+      }
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+    const filesCard = section(root, '文件转换');
+    const names = () => [...filesCard.querySelectorAll('ul > li .text-sm.font-bold')].map(el => el.textContent?.trim());
+    expect(names()).toEqual(['latest.wav', 'second.wav', 'first.wav']);
+
+    // 追加新任务并刷新后，最新任务显示在最上方，旧任务下移。
+    currentJobs = [
+      ...currentJobs,
+      jobFixture({
+        job_id: 'job-4',
+        name: 'brand-new.wav',
+        state: 'processing',
+        created_unix_ms: 4000,
+        progress: { stage: 'infer', percent: 35, blocks_done: 1, blocks_total: 4 },
+      }),
+    ];
+    iconButton(filesCard, '刷新').click(); await flush();
+    expect(names()).toEqual(['brand-new.wav', 'latest.wav', 'second.wav', 'first.wav']);
+  });
+
+  it('文件转换过程中置灰冲突控制按钮、保留队列与路由预约入口，并在转换结束后自动刷新队列恢复可用', async () => {
+    const backend = mockBackend(true, [
+      modelFixture({ id: 'model-a', loaded: true }),
+      modelFixture({ id: 'model-b', loaded: false }),
+      modelFixture({ id: 'model-c', loaded: false }),
+    ]);
+    backend.markPresetDirty();
+    const original = backend.fetcher.getMockImplementation()!;
+    let currentJobs: FileJob[] = [
+      jobFixture({
+        job_id: 'job-done',
+        name: 'done.wav',
+        model_id: 'model-a',
+        state: 'completed',
+        result_ready: true,
+        progress: { stage: 'publish', percent: 100, blocks_done: 1, blocks_total: 1 },
+      }),
+      jobFixture({
+        job_id: 'job-active',
+        name: 'converting.wav',
+        model_id: 'model-b',
+        state: 'processing',
+        progress: { stage: 'infer', percent: 45, blocks_done: 2, blocks_total: 4 },
+      }),
+    ];
+    backend.snapshot.arbiter = { gpu: { owner: 'file' }, file_return_pending: false };
+    backend.snapshot.rvc!.stream_kind = 'file';
+    backend.fetcher.mockImplementation((path, init) => {
+      if (path === '/api/v1/files' && (init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(jsonResponse({ jobs: currentJobs, paused: false }));
+      }
+      if (path === '/api/v1/finder/config') return Promise.resolve(jsonResponse({ enabled: true, llm_base_url: 'https://api.example.com/v1', llm_model: 'gpt-4o-mini', api_key_configured: true, enabled_sources: [] }));
+      if (path === '/api/v1/finder/sources') return Promise.resolve(jsonResponse({ sources: [] }));
+      if (path === '/api/v1/finder/staging') {
+        return Promise.resolve(jsonResponse({
+          items: [{ item_id: 'stg-1', display_name: '待装音色', total_bytes: 1024, preflight: 'ok', preflight_ok: true, installed: false }],
+          used_bytes: 1024,
+          max_bytes: 102400,
+          import_active: false,
+          download: null,
+        }));
+      }
+      if (path === '/api/v1/finder/sessions') return Promise.resolve(jsonResponse({ sessions: [], active_session_id: null }));
+      if (path.startsWith('/api/v1/models/import/history')) return Promise.resolve(jsonResponse({ records: [] }));
+      return original(path, init);
+    });
+
+    const root = mount(); await flush();
+
+    // 1. 顶部「停止系统」、头像快速切换、变声参数与校准、服务重启均已置灰禁用。
+    expect(button(root, '停止系统').disabled).toBe(true);
+    expect(avatarTrigger(root).disabled).toBe(true);
+    const paramsCard = section(root, '变声参数');
+    expect(button(paramsCard, '一键试音校准').disabled).toBe(true);
+    expect(manualOption(paramsCard, 'auto').disabled).toBe(true);
+    expect(manualOption(paramsCard, 'manual').disabled).toBe(true);
+    expect(paramsCard.querySelector<HTMLInputElement>('#param-pitch_shift')!.disabled).toBe(true);
+    expect(iconButton(paramsCard, '保存为 default 预设').disabled).toBe(true);
+    expect(iconButton(paramsCard, '恢复 default 预设').disabled).toBe(true);
+    const systemCard = section(root, '服务');
+    expect(iconButton(systemCard, '重启 rvc').disabled).toBe(true);
+    expect(iconButton(systemCard, '重启 pre').disabled).toBe(true);
+
+    // 2. 路由切换（等待槽）与文件队列自身操作（暂停、取消、上传、下载）保持可用。
+    expect(routeButtons(root).every(btn => !btn.disabled)).toBe(true);
+    const filesCard = section(root, '文件转换');
+    expect(filesCard.querySelector<HTMLInputElement>('input[type="file"]')!.disabled).toBe(false);
+    expect(iconButton(filesCard, '暂停队列').disabled).toBe(false);
+    expect(iconButton(filesCard, '取消 converting.wav').disabled).toBe(false);
+    expect(iconButton(filesCard, '下载').disabled).toBe(false);
+
+    // 3. 模型管理页：切换置灰，正被文件任务引用的 model-b 不可删除，空闲的 model-c 仍可删除；导入页表单禁用。
+    openModelsPage(root, '切换 / 管理'); await flush();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(true);
+    expect(iconButton(root, '删除 model-b').disabled).toBe(true);
+    expect(iconButton(root, '删除 model-c').disabled).toBe(false);
+
+    button(root, '导入与管理').click(); await nextTick();
+    expect(root.textContent).toContain('当前有文件转换任务正在运行，完成后才可暂停服务并导入模型。');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="主模型文件"]')!.disabled).toBe(true);
+    expect(button(root, '开始导入').disabled).toBe(true);
+
+    // 4. AI 找音色页：对话输入框保持可用，但「安装为模型」按钮置灰。
+    button(root, 'AI 找音色').click(); await flush();
+    expect(root.querySelector<HTMLTextAreaElement>('#finder-chat-input')!.disabled).toBe(false);
+    iconButton(root, '打开权重库').click(); await flush();
+    const stagingDialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="权重库"]')!;
+    expect(button(stagingDialog, '安装为模型').disabled).toBe(true);
+    iconButton(stagingDialog, '关闭弹层').click(); await nextTick();
+
+    button(root, '返回控制台').click(); await nextTick();
+
+    // 5. 状态 SSE 推送 GPU 租约释放：自动刷新 /files，冲突按钮立即恢复可用。
+    currentJobs = [
+      currentJobs[0],
+      {
+        ...currentJobs[1],
+        state: 'completed',
+        result_ready: true,
+        progress: { stage: 'publish', percent: 100, blocks_done: 4, blocks_total: 4 },
+      },
+    ];
+    backend.snapshot.arbiter = { gpu: { owner: null }, file_return_pending: false };
+    backend.snapshot.rvc!.stream_kind = null;
+    backend.fetcher.mockClear();
+    sources.find(item => item.url.endsWith('/events/status'))!.dispatchEvent(
+      new MessageEvent('status', { data: JSON.stringify(backend.snapshot) }),
+    );
+    await flush();
+
+    expect(backend.fetcher.mock.calls.some(([path]) => path === '/api/v1/files')).toBe(true);
+    expect(button(root, '停止系统').disabled).toBe(false);
+    expect(avatarTrigger(root).disabled).toBe(false);
+    expect(button(section(root, '变声参数'), '一键试音校准').disabled).toBe(false);
+    expect(iconButton(section(root, '服务'), '重启 rvc').disabled).toBe(false);
+    openModelsPage(root, '切换 / 管理'); await flush();
+    expect(iconButton(root, '切换模型 model-b').disabled).toBe(false);
+    expect(iconButton(root, '删除 model-b').disabled).toBe(false);
   });
 });

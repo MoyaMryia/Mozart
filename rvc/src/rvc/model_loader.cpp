@@ -538,6 +538,25 @@ void ModelManager::trim_cache() {
     }
 }
 
+void ModelManager::unload_all() {
+    // 淘汰对象移到锁外析构，避免在持 load_mutex_ / mutex_ 期间释放引擎资源。
+    std::vector<std::shared_ptr<RVCModel>> evicted;
+    {
+        std::lock_guard<std::mutex> loading(load_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_model_id_.clear();
+        evicted.reserve(models_.size());
+        for (auto& [id, model] : models_) {
+            evicted.push_back(std::move(model));
+        }
+        models_.clear();
+        last_used_.clear();
+    }
+    if (!evicted.empty()) {
+        spdlog::info("Unloaded {} cached RVC model(s)", evicted.size());
+    }
+}
+
 size_t ModelManager::cached_model_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return models_.size();

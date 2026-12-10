@@ -2,25 +2,27 @@
 //! 对账以 daemon 的期望状态为准，切路由与轮询共用同一把 transition 锁。
 //! llama-server 无控制协议，不建 ServiceLink，只由 supervisor 监管进程。
 
+use crate::device::{self, AutoDevicePolicy, SwitchMode, UsbAudioDevice};
 use crate::preset::PresetManager;
 use crate::runtime::SharedConfig;
 use crate::state::{
     lock_state, RvcParamsUnconfirmed, State, RVC_CALIBRATE_MUTE_RESTORE_REASON,
-    RVC_CALIBRATE_STREAM_RESTORE_REASON, RVC_SESSION_REASON,
+    RVC_CALIBRATE_STREAM_RESTORE_REASON, RVC_CALIBRATE_TTS_RESTORE_REASON, RVC_SESSION_REASON,
 };
 use crate::state_file::{BridgeRestore, SpeechStop, StateFile};
+use crate::supervisor::RestartHandle;
 use mozart_core::config::{Config, RvcConfig};
 use mozart_core::ctl::schema::{
-    Activity, AsrStatus, BridgeStatus, EnhanceStatus, ModelEntry, ModelReloadData, OutputPhase,
-    PreStatus, Response, Route, RvcCalibrateData, RvcRegistryEntry, RvcReloadRegistryRequest,
-    RvcStatus, TtsStatus,
+    Activity, AsrStatus, BridgeStatus, DeviceKind, DeviceUseRequest, EnhanceStatus, ModelEntry,
+    ModelReloadData, OutputMode, OutputPhase, PreStatus, ProcessState, Response, Route,
+    RvcCalibrateData, RvcRegistryEntry, RvcReloadRegistryRequest, RvcStatus, TtsStatus,
 };
 use mozart_core::ctl::{self, Seqpacket};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 5 s 闭环试音校准内部单次 RPC 有界超时（留 >= 5 s 给清理恢复，总预算 >= 20 s）。
 pub(crate) const RVC_CALIBRATE_TIMEOUT: Duration = Duration::from_millis(15_000);
@@ -35,47 +37,84 @@ pub struct Services {
     asr: Mutex<ServiceLink>,
     tts: Mutex<ServiceLink>,
     bridge: Mutex<ServiceLink>,
+    tts_restart: Mutex<Option<RestartHandle>>,
+    device_policy: Mutex<AutoDevicePolicy>,
     transition: Mutex<()>,
 }
 
 impl Services {
     pub fn new(config: &SharedConfig) -> Self {
+        let initial = config.snapshot();
         Self {
-            enhance: Mutex::new(config.snapshot().enhance.as_ref().map(|_| {
+            enhance: Mutex::new(initial.enhance.as_ref().map(|_| {
                 ServiceLink::new(
                     ctl::ENHANCE_HELLO,
-                    config.snapshot().enhance_socket(),
+                    initial.enhance_socket(),
                     config.clone(),
                 )
             })),
             config: config.clone(),
             pre: Mutex::new(ServiceLink::new(
                 ctl::PRE_HELLO,
-                config.snapshot().pre_socket(),
+                initial.pre_socket(),
                 config.clone(),
             )),
             rvc: Mutex::new(ServiceLink::new(
                 ctl::RVC_HELLO,
-                config.snapshot().rvc_socket(),
+                initial.rvc_socket(),
                 config.clone(),
             )),
             asr: Mutex::new(ServiceLink::new(
                 ctl::ASR_HELLO,
-                config.snapshot().asr_socket(),
+                initial.asr_socket(),
                 config.clone(),
             )),
             tts: Mutex::new(ServiceLink::new(
                 ctl::TTS_HELLO,
-                config.snapshot().tts_socket(),
+                initial.tts_socket(),
                 config.clone(),
             )),
             bridge: Mutex::new(ServiceLink::new(
                 ctl::BRIDGE_HELLO,
-                config.snapshot().bridge_socket(),
+                initial.bridge_socket(),
                 config.clone(),
+            )),
+            tts_restart: Mutex::new(None),
+            device_policy: Mutex::new(AutoDevicePolicy::new(
+                initial.pre.capture_device.clone(),
+                initial.pre.playback_device.clone(),
             )),
             transition: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn set_tts_restart(&self, handle: RestartHandle) {
+        *self
+            .tts_restart
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn device_policy(&self) -> MutexGuard<'_, AutoDevicePolicy> {
+        self.device_policy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn reset_device_policy(&self, config: &Config, ignore_startup_id: Option<String>) {
+        self.device_policy().reset_from_config(
+            config.pre.capture_device.clone(),
+            config.pre.playback_device.clone(),
+            ignore_startup_id,
+        );
+    }
+
+    pub(crate) fn reset_device_observation(&self) {
+        self.device_policy().reset_observation();
+    }
+
+    pub(crate) fn record_manual_device_switch(&self, kind: DeviceKind, device: String) {
+        self.device_policy().on_manual_switch(kind, device);
     }
 
     pub fn refresh_enhance(&self, config: &Config) {
@@ -168,7 +207,10 @@ impl Services {
         &self,
         aec: &mozart_core::config::PreAecConfig,
     ) -> Result<(), (String, String)> {
-        let body = serde_json::to_vec(aec)
+        let req = ctl::schema::AecSetRequest {
+            enabled: aec.enabled,
+        };
+        let body = serde_json::to_vec(&req)
             .map_err(|err| (ctl::CODE_INTERNAL.to_string(), err.to_string()))?;
         let data = self
             .pre()
@@ -238,6 +280,18 @@ impl Services {
     /// LoadModel：返回 StartStream 必填的 model_handle。
     pub fn load_model(&self, model_id: &str) -> Result<u64, (String, String)> {
         self.load_model_handle(model_id)
+            .map_err(CallError::into_rejection)
+    }
+
+    /// TTS_LOAD_MODEL：使用 >= 30 s 扩展超时加载 MOSS-TTS-Nano / 合成引擎。
+    pub(crate) fn tts_load_model(&self) -> Result<(), (String, String)> {
+        let timeout = Duration::from_millis(ctl::request_timeout_ms(
+            self.config.snapshot().daemon.rpc_timeout_ms,
+            ctl::TTS_LOAD_MODEL,
+        ));
+        self.tts()
+            .call_ok_with_timeout(ctl::TTS_LOAD_MODEL, b"{}", timeout)
+            .map(|_| ())
             .map_err(CallError::into_rejection)
     }
 
@@ -359,7 +413,13 @@ impl Services {
 
     fn load_model_handle(&self, model_id: &str) -> Result<u64, CallError> {
         let body = json!({"model_id": model_id}).to_string();
-        let response = self.rvc().call_ok(ctl::RVC_LOAD_MODEL, body.as_bytes())?;
+        let timeout = Duration::from_millis(ctl::request_timeout_ms(
+            self.config.snapshot().daemon.rpc_timeout_ms,
+            ctl::RVC_LOAD_MODEL,
+        ));
+        let response = self
+            .rvc()
+            .call_ok_with_timeout(ctl::RVC_LOAD_MODEL, body.as_bytes(), timeout)?;
         response
             .data
             .get("model_handle")
@@ -444,6 +504,10 @@ impl ServiceLink {
 
     fn timeout(&self) -> Duration {
         Duration::from_millis(self.config.snapshot().daemon.rpc_timeout_ms)
+    }
+
+    fn reset(&mut self) {
+        self.conn = None;
     }
 
     fn call_ok(&mut self, type_: u16, body: &[u8]) -> Result<Response, CallError> {
@@ -757,6 +821,127 @@ pub fn restore_bridge_switches(services: &Services, pending: &mut BridgeRestore)
     }
 }
 
+fn is_peer_absent(err: &CallError) -> bool {
+    matches!(
+        err,
+        CallError::Transport(io_err)
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            )
+    )
+}
+
+struct TtsVramYieldGuard<'a>(&'a Mutex<State>);
+
+impl Drop for TtsVramYieldGuard<'_> {
+    fn drop(&mut self) {
+        lock_state(self.0).set_tts_vram_yielding(false);
+    }
+}
+
+/// 卸载已加载的 TTS 后执行计划内进程回收（`--defer-load`，不计崩溃 `restarts`），
+/// 使 ORT/CUDA 统一内存与显存上下文彻底归还系统，防止切换 RVC 时触及 8 GB 内存红线。
+fn recycle_tts_after_unload(
+    state: &Mutex<State>,
+    services: &Services,
+    old_pid: Option<u32>,
+) {
+    let handle = services
+        .tts_restart
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(handle) = handle else {
+        return;
+    };
+    lock_state(state).set_tts_vram_yielding(true);
+    let _guard = TtsVramYieldGuard(state);
+    services.tts().reset();
+    if handle.restart(services.config.snapshot()).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let (proc_state, pid) = lock_state(state).tts_process();
+        if proc_state == ProcessState::Running && pid.is_some() && pid != old_pid {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    services.tts().reset();
+    while Instant::now() < deadline {
+        if services.tts().call_ok(ctl::TTS_GET_STATUS, b"{}").is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn unload_tts_for_mode(
+    state: &Mutex<State>,
+    services: &Services,
+) -> Result<(), (String, String)> {
+    let (absent, was_loaded, old_pid) = {
+        let current = lock_state(state);
+        let (_, pid) = current.tts_process();
+        (current.tts_absent(), current.tts_model_loaded(), pid)
+    };
+    if absent {
+        return Ok(());
+    }
+    let reply = services.tts().call_ok(ctl::TTS_UNLOAD_MODEL, b"{}");
+    match reply {
+        Ok(_) => {
+            lock_state(state).set_tts_model_loaded(false);
+            if was_loaded {
+                recycle_tts_after_unload(state, services, old_pid);
+            }
+            Ok(())
+        }
+        Err(err) if is_peer_absent(&err) => {
+            lock_state(state).set_tts_model_loaded(false);
+            Ok(())
+        }
+        Err(err) => Err(err.into_rejection()),
+    }
+}
+
+pub(crate) fn unload_rvc_for_mode(
+    state: &Mutex<State>,
+    services: &Services,
+) -> Result<(), (String, String)> {
+    if lock_state(state).rvc_absent() {
+        return Ok(());
+    }
+    match services.rvc().call_ok(ctl::RVC_UNLOAD_MODEL, b"{}") {
+        Ok(_) => {
+            lock_state(state).set_rvc_idle();
+            Ok(())
+        }
+        Err(err) if is_peer_absent(&err) => {
+            lock_state(state).set_rvc_idle();
+            Ok(())
+        }
+        Err(err) => Err(err.into_rejection()),
+    }
+}
+
+pub(crate) fn tts_load_model_for_mode(
+    state: &Mutex<State>,
+    services: &Services,
+) -> Result<(), (String, String)> {
+    services.tts_load_model()?;
+    let mut state = lock_state(state);
+    state.set_tts_model_loaded(true);
+    state.clear_degraded_prefix(RVC_CALIBRATE_TTS_RESTORE_REASON);
+    Ok(())
+}
+
 fn switch_direct(state: &Mutex<State>, services: &Services) -> Result<Route, (String, String)> {
     set_pre_route(services, Route::Direct).map_err(CallError::into_rejection)?;
     lock_state(state).commit_route(Route::Direct);
@@ -983,11 +1168,12 @@ pub fn poll(
     presets: &PresetManager,
 ) {
     let mut degraded = Vec::new();
+    let device_epoch = services.device_policy().epoch();
     let enhance_status = poll_enhance(services, &mut degraded);
-    let pre_status = poll_pre(services, &mut degraded);
+    let mut pre_status = poll_pre(services, &mut degraded);
     let rvc_status = poll_rvc(services, &mut degraded);
     let asr_status = poll_asr(services, &mut degraded);
-    let tts_status = poll_tts(services, &mut degraded);
+    let mut tts_status = poll_tts(services, &mut degraded);
     let bridge_status = poll_bridge(services, &mut degraded);
 
     let transition = match services.transition.try_lock() {
@@ -1008,6 +1194,12 @@ pub fn poll(
             pre_status.as_ref(),
             &mut degraded,
         );
+        // 若 poll_pre 与获取 transition 之间发生过 device use / restart pre，丢弃旧快照留待下轮对账。
+        if services.device_policy().epoch() == device_epoch {
+            reconcile_devices(services, config, pre_status.as_mut(), &mut degraded);
+        } else if let Some(pre) = pre_status.as_ref() {
+            append_device_degraded(services, config, pre, &mut degraded);
+        }
         reconcile(
             state,
             services,
@@ -1015,8 +1207,11 @@ pub fn poll(
             presets,
             pre_status.as_ref(),
             rvc_status.as_ref(),
+            tts_status.as_mut(),
             &mut degraded,
         );
+    } else if let Some(pre) = pre_status.as_ref() {
+        append_device_degraded(services, config, pre, &mut degraded);
     }
 
     let mut state = lock_state(state);
@@ -1100,6 +1295,100 @@ fn poll_pre(services: &Services, degraded: &mut Vec<String>) -> Option<PreStatus
             None
         }
     }
+}
+
+fn append_device_degraded(
+    services: &Services,
+    config: &Config,
+    pre: &PreStatus,
+    degraded: &mut Vec<String>,
+) {
+    let reasons = services.device_policy().degraded_reasons(
+        &pre.capture_device,
+        pre.capture_active,
+        config.pre.capture_file.is_some(),
+        &pre.playback_device,
+        pre.playback_active,
+    );
+    degraded.extend(reasons);
+}
+
+/// 真实 USB 音频设备热插拔与待机降级对账：调用方已持 transition 锁；
+/// 枚举与 `PRE_SET_DEVICE` RPC 在 `device_policy`/`state` 锁外执行，避免阻塞状态快照读取。
+fn reconcile_devices(
+    services: &Services,
+    config: &Config,
+    pre_status: Option<&mut PreStatus>,
+    degraded: &mut Vec<String>,
+) {
+    let Some(pre) = pre_status else {
+        return;
+    };
+    let usb_devices = match device::list_usb_audio() {
+        Ok(devices) => devices,
+        Err((_, reason)) => {
+            degraded.push(format!("usb device probe: {reason}"));
+            append_device_degraded(services, config, pre, degraded);
+            return;
+        }
+    };
+    reconcile_devices_with(services, config, pre, &usb_devices, Instant::now(), degraded);
+}
+
+fn reconcile_devices_with(
+    services: &Services,
+    config: &Config,
+    pre: &mut PreStatus,
+    usb_devices: &[UsbAudioDevice],
+    now: Instant,
+    degraded: &mut Vec<String>,
+) {
+    let capture_file_active = config.pre.capture_file.is_some();
+    let plans = services
+        .device_policy()
+        .plan_switches(pre, capture_file_active, usb_devices, now);
+    for plan in plans {
+        let req = DeviceUseRequest {
+            kind: plan.kind,
+            device: plan.target.clone(),
+        };
+        match services.set_device(&req) {
+            Ok(_) => {
+                let mut live = (*services.config.snapshot()).clone();
+                match plan.kind {
+                    DeviceKind::Capture => {
+                        live.pre.capture_device = plan.target.clone();
+                        pre.capture_device = plan.target.clone();
+                        pre.capture_active = true;
+                    }
+                    DeviceKind::Playback => {
+                        live.pre.playback_device = plan.target.clone();
+                        pre.playback_device = plan.target.clone();
+                        pre.playback_active = true;
+                    }
+                }
+                services.config.replace(live);
+                services.device_policy().record_result(&plan, Ok(()), now);
+                let label = match plan.mode {
+                    SwitchMode::RestorePreferred => "restore",
+                    SwitchMode::AdoptNew => "hotplug",
+                    SwitchMode::Fallback => "fallback",
+                };
+                eprintln!(
+                    "mozart-daemon: auto-switched {} device to {} ({label})",
+                    plan.kind.as_str(),
+                    plan.target
+                );
+            }
+            Err((code, reason)) => {
+                let detail = format!("{code}: {reason}");
+                services
+                    .device_policy()
+                    .record_result(&plan, Err(&detail), now);
+            }
+        }
+    }
+    append_device_degraded(services, config, pre, degraded);
 }
 
 fn poll_rvc(services: &Services, degraded: &mut Vec<String>) -> Option<RvcStatus> {
@@ -1206,12 +1495,36 @@ fn reconcile(
     presets: &PresetManager,
     pre_status: Option<&PreStatus>,
     rvc_status: Option<&RvcStatus>,
+    mut tts_status: Option<&mut TtsStatus>,
     degraded: &mut Vec<String>,
 ) {
-    let (desired, mut active, mute, gpu_owner, mut returning_realtime, playout, reattaching) = {
+    let (
+        desired,
+        mut active,
+        mute,
+        gpu_owner,
+        mut returning_realtime,
+        playout,
+        reattaching,
+        applied_mode,
+    ) = {
         let mut state = lock_state(state);
         if let Some(pre) = pre_status {
             crate::mode::observe_pre_playout(&mut state, pre);
+        }
+        if let Some(tts) = tts_status.as_deref() {
+            if tts.model_loaded {
+                if state.output_mode.as_ref().is_some_and(|mode| {
+                    mode.requested == OutputMode::Broadcast && mode.phase == OutputPhase::Applied
+                }) {
+                    state.clear_degraded_prefix(RVC_CALIBRATE_TTS_RESTORE_REASON);
+                }
+            } else if let Some(mode) = state.output_mode.as_mut() {
+                if mode.requested == OutputMode::Broadcast && mode.phase == OutputPhase::Applied {
+                    mode.phase = OutputPhase::Routing;
+                    mode.applied = None;
+                }
+            }
         }
         (
             state.route_desired(),
@@ -1220,9 +1533,31 @@ fn reconcile(
             state.gpu_owner(),
             state.realtime_return_pending(),
             state.playout_policy,
-            state.output_mode.as_ref().is_some_and(|mode| mode.phase == mozart_core::ctl::schema::OutputPhase::ReattachingPlayout),
+            state.output_mode.as_ref().is_some_and(|mode| {
+                mode.phase == mozart_core::ctl::schema::OutputPhase::ReattachingPlayout
+            }),
+            state.output_mode.as_ref().and_then(|mode| {
+                (mode.phase == OutputPhase::Applied)
+                    .then_some(mode.applied)
+                    .flatten()
+            }),
         )
     };
+
+    if matches!(applied_mode, Some(OutputMode::Direct | OutputMode::Rvc))
+        && tts_status.as_deref().is_some_and(|tts| tts.model_loaded)
+    {
+        match unload_tts_for_mode(state, services) {
+            Ok(()) => {
+                if let Some(tts) = tts_status.as_deref_mut() {
+                    tts.model_loaded = false;
+                }
+            }
+            Err((code, reason)) => {
+                degraded.push(format!("tts unload reconcile: {code}: {reason}"));
+            }
+        }
+    }
 
     // 文件任务持有 GPU 时 rvc 流归文件数据面，实时对账不得停/起流；
     // pre 路由/静音仍按 active（direct）对账。
@@ -1692,7 +2027,9 @@ fn restore_model_stream(
 fn restore_calibrate_mute(state: &Mutex<State>, services: &Services, saved_mute: bool) {
     match set_pre_mute(services, saved_mute) {
         Ok(()) => {
-            lock_state(state).clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+            let mut current = lock_state(state);
+            current.clear_degraded_prefix(RVC_CALIBRATE_MUTE_RESTORE_REASON);
+            current.patch_pre_status(|pre| pre.mute = saved_mute);
         }
         Err(err) => {
             lock_state(state).push_degraded(format!(
@@ -1714,13 +2051,37 @@ pub(crate) fn rvc_calibrate_locked(
     rvc_calibrate_locked_with_timeout(state, services, config, RVC_CALIBRATE_TIMEOUT)
 }
 
+fn cleanup_temp_calibrate_models(
+    state: &Mutex<State>,
+    services: &Services,
+    restore_tts: bool,
+) {
+    match unload_rvc_for_mode(state, services) {
+        Ok(()) => {
+            lock_state(state).clear_degraded_prefix("rvc calibrate unload:");
+            if restore_tts {
+                if let Err((code, reason)) = tts_load_model_for_mode(state, services) {
+                    lock_state(state).push_degraded(format!(
+                        "{RVC_CALIBRATE_TTS_RESTORE_REASON} {code}: {reason}"
+                    ));
+                }
+            }
+        }
+        Err((code, reason)) => {
+            lock_state(state).push_degraded(format!(
+                "rvc calibrate unload: {code}: {reason}"
+            ));
+        }
+    }
+}
+
 pub(crate) fn rvc_calibrate_locked_with_timeout(
     state: &Mutex<State>,
     services: &Services,
     config: &Config,
     calibrate_timeout: Duration,
 ) -> Result<RvcCalibrateData, (String, String)> {
-    let saved_mute = {
+    let (saved_mute, applied_mode) = {
         let current = lock_state(state);
         if current.is_shutting_down() {
             return Err((
@@ -1763,42 +2124,72 @@ pub(crate) fn rvc_calibrate_locked_with_timeout(
                 "output mode transition is in progress".to_string(),
             ));
         }
-        current.mute()
+        (
+            current.mute(),
+            current.output_mode.as_ref().and_then(|mode| mode.applied),
+        )
     };
 
     let rvc_status = services.rvc_status()?;
-    let Some(saved_model_id) = rvc_status.model_id.clone().filter(|id| !id.is_empty()) else {
-        return Err((
-            ctl::CODE_NOT_LOADED.to_string(),
-            "no model loaded".to_string(),
-        ));
-    };
-    if rvc_status.state == "idle" {
-        return Err((
-            ctl::CODE_NOT_LOADED.to_string(),
-            "no model loaded".to_string(),
-        ));
-    }
     if rvc_status.stream_kind.as_deref() == Some("file") {
         return Err((
             ctl::CODE_BUSY.to_string(),
             "cannot calibrate while file stream is active".to_string(),
         ));
     }
+    let loaded_model_id = rvc_status.model_id.clone().filter(|id| !id.is_empty());
+    let is_idle = rvc_status.state == "idle" || loaded_model_id.is_none();
+    let (saved_model_id, temp_loaded, restore_tts) = if !is_idle {
+        (loaded_model_id.expect("checked non-empty"), false, false)
+    } else if matches!(
+        applied_mode,
+        Some(OutputMode::Direct) | Some(OutputMode::Broadcast)
+    ) && !config.rvc.model_id.is_empty()
+    {
+        let restore_tts = applied_mode == Some(OutputMode::Broadcast);
+        if restore_tts {
+            unload_tts_for_mode(state, services)?;
+        }
+        if let Err(err) = services.load_model(&config.rvc.model_id) {
+            if restore_tts {
+                if let Err((code, reason)) = tts_load_model_for_mode(state, services) {
+                    lock_state(state).push_degraded(format!(
+                        "{RVC_CALIBRATE_TTS_RESTORE_REASON} {code}: {reason}"
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        (config.rvc.model_id.clone(), true, restore_tts)
+    } else {
+        return Err((
+            ctl::CODE_NOT_LOADED.to_string(),
+            "no model loaded".to_string(),
+        ));
+    };
     let was_realtime_streaming =
         rvc_status.state == "streaming" && rvc_status.stream_kind.as_deref() == Some("realtime");
 
     // Step 1: 确认 pre 处于非文件接收态并断言实时发送，再静音扬声器、等待淡出与采播稳定。
-    let pre = services
-        .pre_status()
-        .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), reason))?;
-    if !pre.mode_asserted || pre.file_mode {
-        services
-            .pre_set_file_mode(false)
-            .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), format!("pre file mode: {reason}")))?;
+    let step1 = (|| -> Result<(), (String, String)> {
+        let pre = services
+            .pre_status()
+            .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), reason))?;
+        if !pre.mode_asserted || pre.file_mode {
+            services
+                .pre_set_file_mode(false)
+                .map_err(|(_, reason)| (ctl::CODE_NOT_READY.to_string(), format!("pre file mode: {reason}")))?;
+        }
+        set_pre_mute(services, true)
+            .map_err(|err| (ctl::CODE_NOT_READY.to_string(), format!("pre mute: {}", err.describe())))?;
+        Ok(())
+    })();
+    if let Err(err) = step1 {
+        if temp_loaded {
+            cleanup_temp_calibrate_models(state, services, restore_tts);
+        }
+        return Err(err);
     }
-    set_pre_mute(services, true)
-        .map_err(|err| (ctl::CODE_NOT_READY.to_string(), format!("pre mute: {}", err.describe())))?;
     std::thread::sleep(RVC_CALIBRATE_SETTLE);
 
     // Step 2: 实时流运行中先停流以释放 rvc-in.sock 与单推理线程；失败须无条件恢复静音。
@@ -1815,7 +2206,7 @@ pub(crate) fn rvc_calibrate_locked_with_timeout(
     // Step 3: 有界单次超时调用 RVC_CALIBRATE。
     let result = services.rvc_calibrate(calibrate_timeout);
 
-    // Step 4: 无论成功、远端拒绝还是超时，无条件恢复实时流（若 Step 2 曾停流）与原静音状态。
+    // Step 4: 无论成功、远端拒绝还是超时，无条件恢复实时流（若 Step 2 曾停流）、原静音状态与显存互斥布局。
     if was_realtime_streaming {
         match start_rvc_stream(services, &config.rvc, &saved_model_id, false) {
             Ok(_) => {
@@ -1832,6 +2223,9 @@ pub(crate) fn rvc_calibrate_locked_with_timeout(
         }
     }
     restore_calibrate_mute(state, services, saved_mute);
+    if temp_loaded {
+        cleanup_temp_calibrate_models(state, services, restore_tts);
+    }
     result
 }
 
@@ -1979,7 +2373,10 @@ mod tests {
 
     #[test]
     fn aec_echo_requires_exact_boolean_match() {
-        let expected = mozart_core::config::PreAecConfig { enabled: true };
+        let expected = mozart_core::config::PreAecConfig {
+            enabled: true,
+            ..Default::default()
+        };
         assert!(validate_aec_echo(serde_json::json!({"enabled": true}), &expected).is_ok());
         for invalid in [
             serde_json::json!({}),
@@ -2047,6 +2444,7 @@ mod tests {
             &presets,
             None,
             Some(&stale),
+            None,
             &mut degraded,
         );
         peer.join().unwrap();
@@ -3356,6 +3754,235 @@ mod tests {
 
         rvc_peer.join().unwrap();
         pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconcile_devices_switches_fallback_and_restores_over_pre_rpc() {
+        let dir = crate::file::testutil::temp_dir("reconcile-devices");
+        let mut config = Config::default();
+        config.daemon.run_dir = dir.clone();
+        config.pre.capture_device = "plughw:CARD=MIC,DEV=0".to_string();
+        config.pre.playback_device = "plughw:CARD=Device,DEV=0".to_string();
+        let shared = SharedConfig::new(config.clone());
+        let services = Services::new(&shared);
+        let pre_listener = Seqpacket::bind(&config.pre_socket()).unwrap();
+        pre_listener.listen(4).unwrap();
+
+        let pre_peer = std::thread::spawn(move || {
+            let t = Duration::from_secs(2);
+            let conn = pre_listener.accept().unwrap();
+            let h = conn.recv(Some(t)).unwrap();
+            conn.send(ctl::PRE_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+
+            // 第 1 次切换：降级到 plughw:CARD=Device,DEV=0
+            let req1 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ req1.header.type_ }, ctl::PRE_SET_DEVICE);
+            let body1: DeviceUseRequest = serde_json::from_slice(&req1.body).unwrap();
+            assert_eq!(body1.kind, DeviceKind::Capture);
+            assert_eq!(body1.device, "plughw:CARD=Device,DEV=0");
+            conn.send(
+                ctl::PRE_SET_DEVICE,
+                req1.header.request_id,
+                &ctl::schema::ok_body(json!({"kind":"capture","device":body1.device,"previous_device":"plughw:CARD=MIC,DEV=0"})),
+            )
+            .unwrap();
+
+            // 第 2 次切换：主麦插回，切回 plughw:CARD=MIC,DEV=0
+            let req2 = conn.recv(Some(t)).unwrap();
+            assert_eq!({ req2.header.type_ }, ctl::PRE_SET_DEVICE);
+            let body2: DeviceUseRequest = serde_json::from_slice(&req2.body).unwrap();
+            assert_eq!(body2.kind, DeviceKind::Capture);
+            assert_eq!(body2.device, "plughw:CARD=MIC,DEV=0");
+            conn.send(
+                ctl::PRE_SET_DEVICE,
+                req2.header.request_id,
+                &ctl::schema::ok_body(json!({"kind":"capture","device":body2.device,"previous_device":"plughw:CARD=Device,DEV=0"})),
+            )
+            .unwrap();
+        });
+
+        let t0 = Instant::now();
+        let only_dongle = vec![UsbAudioDevice {
+            id: "plughw:CARD=Device,DEV=0".to_string(),
+            has_capture: true,
+            has_playback: true,
+        }];
+        let mut pre: PreStatus = serde_json::from_value(json!({
+            "state": "running",
+            "route": "direct",
+            "mute": false,
+            "capture_device": "plughw:CARD=MIC,DEV=0",
+            "playback_device": "plughw:CARD=Device,DEV=0",
+            "capture_active": false,
+            "playback_active": true,
+            "frames_captured": 0,
+            "frames_played": 10,
+            "frames_dropped": 0,
+            "queue_depth": 0,
+            "consumer_drops": {},
+            "last_error": "capture open (plughw:CARD=MIC,DEV=0): ENODEV",
+            "version": "0.1.0"
+        }))
+        .unwrap();
+
+        // t=0 建立基线，报待机不切换。
+        let mut degraded = Vec::new();
+        reconcile_devices_with(&services, &config, &mut pre, &only_dongle, t0, &mut degraded);
+        assert_eq!(degraded, vec!["pre capture standby: plughw:CARD=MIC,DEV=0"]);
+
+        // t=5s 自动降级切换到 Device，并同步更新共享配置与降级提示。
+        degraded.clear();
+        reconcile_devices_with(
+            &services,
+            &config,
+            &mut pre,
+            &only_dongle,
+            t0 + Duration::from_secs(5),
+            &mut degraded,
+        );
+        assert_eq!(pre.capture_device, "plughw:CARD=Device,DEV=0");
+        assert!(pre.capture_active);
+        assert_eq!(shared.snapshot().pre.capture_device, "plughw:CARD=Device,DEV=0");
+        assert_eq!(
+            degraded,
+            vec!["pre capture fallback: plughw:CARD=Device,DEV=0 (preferred plughw:CARD=MIC,DEV=0)"]
+        );
+
+        // t=7s 主麦 MIC 插回，自动切回并清除降级。
+        let both = vec![
+            UsbAudioDevice {
+                id: "plughw:CARD=Device,DEV=0".to_string(),
+                has_capture: true,
+                has_playback: true,
+            },
+            UsbAudioDevice {
+                id: "plughw:CARD=MIC,DEV=0".to_string(),
+                has_capture: true,
+                has_playback: false,
+            },
+        ];
+        degraded.clear();
+        reconcile_devices_with(
+            &services,
+            &config,
+            &mut pre,
+            &both,
+            t0 + Duration::from_secs(7),
+            &mut degraded,
+        );
+        assert_eq!(pre.capture_device, "plughw:CARD=MIC,DEV=0");
+        assert_eq!(shared.snapshot().pre.capture_device, "plughw:CARD=MIC,DEV=0");
+        assert!(degraded.is_empty(), "{degraded:?}");
+
+        pre_peer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconcile_unloads_unexpected_tts_in_applied_direct_and_rvc_modes() {
+        for mode in [OutputMode::Direct, OutputMode::Rvc] {
+            let (dir, config, services, state, presets) =
+                make_calibrate_fixture("reconcile-unload-tts", 300);
+            {
+                let mut st = lock_state(&state);
+                st.output_mode = Some(ctl::schema::OutputModeStatus {
+                    requested: mode,
+                    applied: Some(mode),
+                    phase: OutputPhase::Applied,
+                    last_error: None,
+                });
+                if mode == OutputMode::Rvc {
+                    st.commit_route(Route::Rvc);
+                }
+            }
+            let tts_listener = Seqpacket::bind(&config.tts_socket()).unwrap();
+            tts_listener.listen(2).unwrap();
+            let tts_peer = std::thread::spawn(move || {
+                let t = Duration::from_secs(2);
+                let conn = tts_listener.accept().unwrap();
+                let h = conn.recv(Some(t)).unwrap();
+                assert_eq!({ h.header.type_ }, ctl::TTS_HELLO);
+                conn.send(ctl::TTS_HELLO, h.header.request_id, &ctl::schema::ok_body(json!({}))).unwrap();
+                let unload = conn.recv(Some(t)).unwrap();
+                assert_eq!({ unload.header.type_ }, ctl::TTS_UNLOAD_MODEL);
+                conn.send(
+                    ctl::TTS_UNLOAD_MODEL,
+                    unload.header.request_id,
+                    &ctl::schema::ok_body(json!({"model_loaded": false})),
+                )
+                .unwrap();
+            });
+
+            let mut tts_status = TtsStatus {
+                model_loaded: true,
+                state: "idle".to_string(),
+                version: "0.1.0".to_string(),
+                ..Default::default()
+            };
+            lock_state(&state).set_tts_status(Some(tts_status.clone()));
+            let _transition = services.transition();
+            let mut degraded = Vec::new();
+            reconcile(
+                &state,
+                &services,
+                &config,
+                &presets,
+                None,
+                None,
+                Some(&mut tts_status),
+                &mut degraded,
+            );
+            assert!(degraded.is_empty(), "{degraded:?}");
+            assert!(!tts_status.model_loaded);
+            assert!(!lock_state(&state).tts_model_loaded());
+
+            tts_peer.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn reconcile_clears_calibrate_tts_restore_degraded_when_broadcast_tts_loaded() {
+        let (dir, config, services, state, presets) =
+            make_calibrate_fixture("reconcile-clear-tts-restore", 300);
+        {
+            let mut st = lock_state(&state);
+            st.output_mode = Some(ctl::schema::OutputModeStatus {
+                requested: OutputMode::Broadcast,
+                applied: Some(OutputMode::Broadcast),
+                phase: OutputPhase::Applied,
+                last_error: None,
+            });
+            st.push_degraded(format!("{RVC_CALIBRATE_TTS_RESTORE_REASON} NotReady: busy"));
+        }
+        let mut tts_status = TtsStatus {
+            model_loaded: true,
+            state: "idle".to_string(),
+            version: "0.1.0".to_string(),
+            ..Default::default()
+        };
+        let _transition = services.transition();
+        let mut degraded = Vec::new();
+        reconcile(
+            &state,
+            &services,
+            &config,
+            &presets,
+            None,
+            None,
+            Some(&mut tts_status),
+            &mut degraded,
+        );
+        assert!(degraded.is_empty(), "{degraded:?}");
+        assert!(
+            !lock_state(&state)
+                .status()
+                .degraded
+                .iter()
+                .any(|d| d.starts_with(RVC_CALIBRATE_TTS_RESTORE_REASON)),
+            "Broadcast TTS loaded must clear stale restore degraded prefix"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
