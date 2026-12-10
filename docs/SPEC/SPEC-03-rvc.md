@@ -89,7 +89,7 @@
 
 - 控制面传输：Unix `SOCK_SEQPACKET`，可靠、保留消息边界；数据面保持 Unix `SOCK_DGRAM`。
 - 消息格式：定长头 + JSON 体。头含 `magic`、`version`、`type`、`request_id`、`body_len`。
-- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）、`UnloadModel`（`RVC_UNLOAD_MODEL`，`0x030B`）。不提供 `Shutdown` 命令；退出用 SIGTERM。（`core/src/ctl.rs:186-204@ab3ae70`、`rvc/control/stream_session.cpp:159-205@ab3ae70`、`rvc/main.cpp`）
+- 命令：`Hello`、`LoadModel`、`ListModels`、`StartStream`、`StopStream`、`ResetStream`、`GetStatus`、`SetParams`（`0x0308`）、`ReloadRegistry`（`0x0309`）、`Calibrate`（`RVC_CALIBRATE`，`0x030A`）、`UnloadModel`（`RVC_UNLOAD_MODEL`，`0x030B`）。不提供 `Shutdown` 命令；退出用 SIGTERM。（`core/src/ctl.rs:186-204@e65873f`、`rvc/control/stream_session.cpp:159-205@e65873f`、`rvc/main.cpp`）
 - 响应：`request_id` + `status`（`ok` / `error`）+ `code` + `reason` + 可选体（错误响应遵循 `core/src/ctl/schema.rs`，`data` 恒为 `null`，数值诊断写入 `reason`）。
 - 错误码：`InvalidArgument`、`NotLoaded`、`NotReady`、`Busy`、`Unsupported`、`InferenceFailed`、`Internal`。
 - `Hello` 做协议版本握手；不兼容时拒绝并关闭连接。
